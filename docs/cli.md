@@ -245,3 +245,5 @@ Reusable assets shared across branches and sessions live under `--cache-dir` (de
 ### User configuration and state
 
 Static user configuration lives in `~/.config/fore-rsi/` (`$XDG_CONFIG_HOME/fore-rsi` when set, or `%APPDATA%\fore-rsi` on Windows), including `config.toml` (terminal settings), `pricing.toml` (optional per-model USD rate overrides), and `ui-language`. Runtime user state for both Python and `fore-rsi-terminal` (`sessions.sqlite3`, `session-locks/`, and `sessions/<session>/` terminal sockets, snapshots, and logs) is unified under `~/.local/state/fore-rsi/` (`$XDG_STATE_HOME/fore-rsi` when set, or `%LOCALAPPDATA%\fore-rsi` on Windows).
+
+Note: **Always** check session names before deleting.
