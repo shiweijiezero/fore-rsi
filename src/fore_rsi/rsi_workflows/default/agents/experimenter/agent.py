@@ -34,6 +34,7 @@ from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
+    check_experiment_budget,
     list_experiments,
     set_experiment_capacity,
     set_experiment_resources,
@@ -79,6 +80,7 @@ class ExperimenterAgent(BaseAgent):
                 for tool in (
                     set_experiment_resources,
                     set_experiment_capacity,
+                    check_experiment_budget,
                     track_experiment,
                     list_experiments,
                     submit_experiment_report,

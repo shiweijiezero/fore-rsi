@@ -77,6 +77,8 @@ flowchart TD
 
 Explorers use applicable skills from their harness to check proposals, implementation, and conclusions. An Explorer can explicitly request routine retirement for a diagnostic item with no substantive finding or follow-up fix. If the workgroup is starting a fresh round and the item is eligible, the workflow records the Explorer's self-check in `record.md`, retires the item, and counts the round as no new progress. The Checker still independently reviews baseline and reference adoption, direction proposals, implementation and evaluation plans, formal measurements, publication, multi-parent synthesis, and finish or whole-task stop decisions. A continuation that could trigger a stall pivot also requires independent review.
 
+Once the command and scope of an experiment are ready, the Experimenter calls `check_experiment_budget` just before launching it. This read-only query compares the estimate for the remaining work with the task's live active-time budget. If there is a shortfall, the Experimenter can shorten the run and check again or discuss a budget adjustment with the Coordinator.
+
 The default workflow executes in four coordinated stages:
 
 1. Task publication and live revisions: `CoordinatorAgent` starts in the `global` workgroup. As soon as `submit_task` publishes the first `TaskRevision` (`runtime/task/revision_1.json`) and installs role quotas on `AgentScheduler`, the workflow launches exploration, experiment, Watchdog, and reporting subflows concurrently. Later revisions steer running agents immediately when task requirements change (`mode="steer"`), or queue inbox notices when only quotas, resource pools, or deadlines change.
