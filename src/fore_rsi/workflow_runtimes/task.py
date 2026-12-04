@@ -392,6 +392,14 @@ class Task:
         return monotonic() + (budget - self.elapsed_seconds)
 
     @property
+    def remaining_time_budget_seconds(self) -> float | None:
+        """Return unrounded active task time left for launch estimates without latching a stop."""
+        revision = self.current_task
+        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
+            return None
+        return max(0.0, budget - self.elapsed_seconds)
+
+    @property
     def stop_decision(self) -> TaskStop | None:
         """Return the latched `TaskStop`, recording a `deadline` or `budget` stop first if reached."""
         if self.recorded_stop is None and self.active_since is not None and (revision := self.current_task) is not None:

@@ -1102,13 +1102,7 @@ class ExperimentSubflow:
         """Register background execution or team-wide capacity deferral (`track_experiment` MCP tool)."""
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
-        if (
-            self.assigned_experiments.get(exploration_id) is not member
-            or exploration_id in self.awaiting_cleanup
-        ):
-            raise ValueError(
-                f"Exploration item {exploration_id!r} is not an active unsettled assignment on your session."
-            )
+        self.require_member_assignment(member, exploration_id)
 
         if state == "waiting_for_capacity":
             return self.defer_member_experiment(
@@ -1387,6 +1381,29 @@ class ExperimentSubflow:
                 row["deferred_on_you"] = member in self.deferred_by.get(item_id, ())
             entries.append(row)
         return entries
+
+    def check_member_experiment_budget(
+        self, member: ExperimenterAgent, exploration_id: str, estimated_seconds: int,
+    ) -> dict[str, object]:
+        """Compare an assigned launch estimate with the live task clock for the Experimenter tool.
+
+        This query leaves the assignment, lease, tracking state, and task stop state untouched.
+        """
+        self.require_member_assignment(member, exploration_id)
+        remaining = self.workflow.task.remaining_time_budget_seconds
+        return {
+            "estimated_seconds": estimated_seconds,
+            "remaining_seconds": remaining,
+            "fits": estimated_seconds <= remaining if remaining is not None else None,
+            "shortfall_seconds": max(0.0, estimated_seconds - remaining) if remaining is not None else None,
+        }
+
+    def require_member_assignment(self, member: ExperimenterAgent, exploration_id: str) -> None:
+        """Require an unsettled assignment owned by the caller before checking or tracking it."""
+        if self.assigned_experiments.get(exploration_id) is not member or exploration_id in self.awaiting_cleanup:
+            raise ValueError(
+                f"Exploration item {exploration_id!r} is not an active unsettled assignment on your session."
+            )
 
     def list_member_experiments(self, member: ExperimenterAgent) -> dict[str, object]:
         """Return live status of shared free resources, active leases, `member`'s runs, peer runs, and queue."""

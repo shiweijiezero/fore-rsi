@@ -1836,6 +1836,12 @@ async def verify_submit_and_failure_reporting() -> None:
         wf.exploration_pool.update(exp_cand_id, status="experimenting")
         wf.experiments.assigned_experiments[exp_cand_id] = budget_exp
         wf.experiments.experiment_leases[exp_cand_id] = ("gpu0",)
+        check_budget = next(
+            tool for tool in budget_exp.agent_runtime.tools if tool.__name__ == "check_experiment_budget"
+        )
+        uncapped = await check_budget(exploration_id=exp_cand_id, estimated_seconds=600)
+        if any(uncapped[field] is not None for field in ("remaining_seconds", "fits", "shortfall_seconds")):
+            raise AssertionError(f"An unbounded experiment budget should return null fields: {uncapped!r}")
         active_sibs = wf.exploration_pool.active_items_summary(exclude_id=cand_id)
         active_sib_ids = {str(entry["id"]) for entry in active_sibs}
         if (
@@ -1850,7 +1856,7 @@ async def verify_submit_and_failure_reporting() -> None:
             cur_sub.model_copy(
                 update={
                     "constraints": cur_sub.constraints.model_copy(
-                        update={"time_budget": 300.0, "cost_budget": 10.0}
+                        update={"time_budget": 720.0, "cost_budget": 10.0}
                     )
                 }
             )
@@ -1875,6 +1881,38 @@ async def verify_submit_and_failure_reporting() -> None:
             or "Concurrent direction selection:" not in rendered_sel
         ):
             raise AssertionError(f"Unexpected budget/sibling context in `select_direction.j2`:\n{rendered_sel}")
+        # Simulate command preparation on the task's cumulative active clock, without a model or GPU.
+        elapsed_before = wf.task.base_elapsed_seconds
+        wf.task.base_elapsed_seconds = 180.25
+        too_long = await check_budget(exploration_id=exp_cand_id, estimated_seconds=600)
+        shorter = await check_budget(exploration_id=exp_cand_id, estimated_seconds=240)
+        wf.task.base_elapsed_seconds = 720.0
+        exhausted = await check_budget(exploration_id=exp_cand_id, estimated_seconds=1)
+        wf.task.base_elapsed_seconds = elapsed_before
+        if (
+            too_long != {"estimated_seconds": 600, "remaining_seconds": 539.75, "fits": False, "shortfall_seconds": 60.25}
+            or shorter != {"estimated_seconds": 240, "remaining_seconds": 539.75, "fits": True, "shortfall_seconds": 0.0}
+            or exhausted != {"estimated_seconds": 1, "remaining_seconds": 0.0, "fits": False, "shortfall_seconds": 1.0}
+            or wf.task.recorded_stop is not None
+            or wf.experiments.assigned_experiments.get(exp_cand_id) is not budget_exp
+            or wf.experiments.experiment_leases[exp_cand_id] != ("gpu0",)
+            or exp_cand_id in wf.experiments.running_experiments
+            or wf.exploration_pool.get(exp_cand_id).status != "experimenting"
+        ):
+            raise AssertionError(f"Expected live, read-only launch budget checks: {too_long!r}, {shorter!r}, {exhausted!r}")
+
+        wf.experiments.awaiting_cleanup.add(exp_cand_id)
+        try:
+            for unlaunchable_id in (queued_cand_id, exp_cand_id):
+                try:
+                    await check_budget(exploration_id=unlaunchable_id, estimated_seconds=240)
+                except ToolError:
+                    pass
+                else:
+                    raise AssertionError(f"Budget check accepted an inactive assignment: {unlaunchable_id}")
+        finally:
+            wf.experiments.awaiting_cleanup.remove(exp_cand_id)
+
         tracked_res = wf.experiments.track_member_experiment(
             budget_exp,
             exp_cand_id,
@@ -2643,6 +2681,9 @@ def verify_builtin_workflows_and_prompts() -> None:
             }
             if any(not text.strip() for text in renders.values()):
                 raise AssertionError(f"Empty rendered role prompt in {wf.workflow_name}.")
+            for step in ("experimenter/run_experiment", "experimenter/check_experiments"):
+                if "check_experiment_budget" not in renders[step]:
+                    raise AssertionError(f"Missing experiment launch budget guidance in {wf.workflow_name} {step}.")
             if (
                 "Requested publication: `publish=true`" not in renders["checker/check_progress"]
                 or "Requested publication: `publish=false`" not in renders["checker/check_finish"]

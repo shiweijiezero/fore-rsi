@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers exposed to `ExperimenterAgent` for per-experiment leases, capacity, tracking, and reports.
+"""MCP tool handlers exposed to `ExperimenterAgent` for leases, budget checks, tracking, and reports.
 
-Docstrings on `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`,
+Docstrings on `set_experiment_resources`, `set_experiment_capacity`, `check_experiment_budget`, `track_experiment`,
 `list_experiments`, and `submit_experiment_report` are surfaced directly to the Experimenter LLM;
 shared-pool exclusivity, proactive concurrency opt-in, anti-starvation coalescing, and PID/timer
 reminders live in `ExperimentSubflow`.
@@ -140,6 +140,27 @@ async def track_experiment(
 async def list_experiments(*, experimenter: "ExperimenterAgent") -> dict[str, object]:
     """Query your active background experiments, shared free resources, active leases, and queue."""
     return experimenter.workflow.experiments.list_member_experiments(experimenter)
+
+
+async def check_experiment_budget(
+    exploration_id: RequiredText,
+    estimated_seconds: PositiveInt,
+    *,
+    experimenter: "ExperimenterAgent",
+) -> dict[str, object]:
+    """Check an assigned experiment's estimate against live remaining task time just before launch.
+
+    Include remaining setup, warmup, measurement, and cleanup. If `fits` is false, consider
+    an informative shorter run or raise the budget gap with the Coordinator. Repeat the check
+    after revising the plan. With no time limit, `remaining_seconds`, `fits`, and
+    `shortfall_seconds` are null. This query leaves experiment and task state untouched.
+    """
+    try:
+        return experimenter.workflow.experiments.check_member_experiment_budget(
+            experimenter, exploration_id, estimated_seconds
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error
 
 
 async def submit_experiment_report(
