@@ -1209,13 +1209,16 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             return
         active_wait = asyncio.create_task(self.active_event.wait())
         stop_wait = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {active_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await asyncio.wait(
+                (active_wait, stop_wait),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for item in (active_wait, stop_wait):
+                if not item.done():
+                    item.cancel()
+            await asyncio.gather(active_wait, stop_wait, return_exceptions=True)
 
     async def wait_for_supervisor_interrupt(self) -> None:
         """Wait at zero LLM cost until `operator_interrupt` or `stop_requested` fires."""

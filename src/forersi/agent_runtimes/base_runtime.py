@@ -92,6 +92,7 @@ class AgentRuntime(ABC):
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
         self.on_model_selection_changed: Callable[[], None] | None = None
+        self.on_entry_pane_activated: Callable[[], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
         self.tools = tuple(tools)
@@ -342,6 +343,9 @@ class AgentRuntime(ABC):
         command = self.build_launch_command(
             executable, system_prompt=self.effective_system_prompt()
         )
+        promoted_entry = self.is_entry_pane and self.current_pane_state == "paused"
+        if promoted_entry:
+            self.current_pane_state = "ready"
         pane = await self.launch_agent_pane(
             self.workspace_id,
             command,
@@ -355,12 +359,16 @@ class AgentRuntime(ABC):
             if not (was_headless and self.can_attach_pane_mid_turn):
                 await self.wait_for_dispatch_ready(agent)
         except BaseException:
+            if promoted_entry:
+                self.current_pane_state = "paused"
             try:
                 await self.suspend_to_dormant_pane()
             finally:
                 self.dormant = True
             raise
         self.failed_pane_id = None
+        if promoted_entry and self.on_entry_pane_activated is not None:
+            self.on_entry_pane_activated()
         get_pane_activation_manager(self.terminal_session_name).register(self)
 
     async def activate_for_viewer(self) -> None:

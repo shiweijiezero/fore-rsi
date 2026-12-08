@@ -719,6 +719,7 @@ async def verify_dormant_pane_and_persistent_ipc(
             tool_mcp_host=mcp_host,
         )
         try:
+            manager = get_pane_activation_manager(session_name)
             standby_entry_rt = PiAgentRuntime(
                 AgentConfig(harness="pi", model="openai/gpt-5.4"),
                 rt_session_dir,
@@ -738,9 +739,11 @@ async def verify_dormant_pane_and_persistent_ipc(
                 not standby_entry_rt.dormant
                 or standby_entry_rt.has_live_pane_process()
                 or standby_entry_rt.terminal_id is None
+                or standby_entry_rt.pane_id is None
+                or manager.runtimes_by_pane.get(standby_entry_rt.pane_id) is not standby_entry_rt
             ):
                 raise AssertionError(
-                    "Expected standby entry runtime (`dormant=True`) to mount zero-PTY dormant pane."
+                    "Expected standby entry runtime (`dormant=True`) to mount and register zero-PTY dormant pane."
                 )
             standby_tid = standby_entry_rt.terminal_id
             await standby_entry_rt.close(fast=True)
@@ -755,7 +758,6 @@ async def verify_dormant_pane_and_persistent_ipc(
                 raise AssertionError("Expected non-entry `PiAgentRuntime.start` to mount zero-PTY dormant pane.")
             initial_pane_id, initial_terminal_id = pi_rt.pane_id, pi_rt.terminal_id
 
-            manager = get_pane_activation_manager(session_name)
             live_sub_pane = await ensure_terminal_pane(
                 session_name,
                 key=pi_rt.pane_key,

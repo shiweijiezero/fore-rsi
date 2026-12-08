@@ -6,7 +6,6 @@
 import asyncio
 import sys
 from collections.abc import Sequence
-from contextlib import suppress
 from typing import NoReturn
 
 from forersi.cli.parser import parse_args
@@ -143,16 +142,20 @@ async def main(args: Sequence[str] | None = None) -> None:
     try:
         stop_requested = await terminal.run(progress=focus_progress, live=live)
     finally:
-        with suppress(SystemExit), session_startup(name):
-            stopping = asyncio.create_task(
-                stop_session(name, config.output_dir)
-                if stop_requested
-                else stop_inactive_session(name, config.output_dir)
-            )
-            try:
-                await asyncio.shield(stopping)
-            except asyncio.CancelledError:
-                await stopping
+        try:
+            with session_startup(name):
+                stopping = asyncio.create_task(
+                    stop_session(name, config.output_dir)
+                    if stop_requested
+                    else stop_inactive_session(name, config.output_dir)
+                )
+                try:
+                    await asyncio.shield(stopping)
+                except asyncio.CancelledError:
+                    await stopping
+                    raise
+        except SystemExit:
+            if stop_requested:
                 raise
 
 

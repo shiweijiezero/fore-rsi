@@ -492,6 +492,9 @@ class DefaultWorkflow(BaseWorkflow):
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = False
+        if self.standby:
+            self.standby = False
+            self.resume = True
         self.ensure_subflows_restored()
         if force_search_slots:
             self.exploration.clear_idle_search_states()

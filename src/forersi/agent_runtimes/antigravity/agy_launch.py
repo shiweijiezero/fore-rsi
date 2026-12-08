@@ -141,17 +141,15 @@ def run_without_controlling_tty(argv: list[str]) -> int:
                 os.close(read_fd)
         if proc is not None:
             terminate_child_process_group(proc)
-        if write_fd >= 0:
-            with suppress(OSError):
-                os.close(write_fd)
         if reaper is not None:
-            with suppress(subprocess.TimeoutExpired, OSError):
-                reaper.wait(timeout=1.0)
             if reaper.poll() is None:
                 with suppress(ProcessLookupError, OSError):
                     reaper.kill()
-                with suppress(OSError):
-                    reaper.wait()
+            with suppress(OSError):
+                reaper.wait()
+        if write_fd >= 0:
+            with suppress(OSError):
+                os.close(write_fd)
 
 
 def spawn_parent_death_reaper(target_pgid: int, pipe_read_fd: int) -> subprocess.Popen[bytes]:

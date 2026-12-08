@@ -732,7 +732,7 @@ fn process_job_stat_from_stat(stat: &str) -> Option<ProcessJobStat> {
     // After (comm): state(0) ppid(1) pgrp(2) session(3) ... starttime(19)
     Some(ProcessJobStat {
         state: fields.first()?.chars().next()?,
-        ppid: fields.get(1)?.parse().unwrap_or(0),
+        ppid: fields.get(1)?.parse().ok()?,
         pgrp: fields.get(2)?.parse().ok()?,
         session: fields.get(3)?.parse().ok()?,
         start_time: fields.get(19)?.parse().ok()?,
@@ -1630,6 +1630,7 @@ mod tests {
             process_job_stat_from_stat(stat),
             Some(ProcessJobStat {
                 state: 'T',
+                ppid: 1,
                 pgrp: 456,
                 session: 789,
                 start_time: 987654,
