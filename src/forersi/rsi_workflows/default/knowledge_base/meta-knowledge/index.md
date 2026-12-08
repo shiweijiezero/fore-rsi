@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Early Primary Inspection and Stop-Loss
 
-- [Inspect First-Wave Primary Artifacts Against Ideal Working Standards](supervision/early-primary-penetration-and-ideal-benchmark.md): Anchor workflow supervision on how a top human researcher or engineer works end to end, inspect raw first-wave transcripts and complete source modules before nodes finish, and cut broken inner runs early.
+- [Inspect First-Wave Primary Artifacts Against Ideal Working Standards](supervision/early-primary-inspection-and-ideal-benchmark.md): Anchor workflow supervision on how a top human researcher or engineer works end to end, inspect raw first-wave transcripts and complete source modules before nodes finish, and cut broken inner runs early.
 
 ## Upstream Workflow Refactoring
 
