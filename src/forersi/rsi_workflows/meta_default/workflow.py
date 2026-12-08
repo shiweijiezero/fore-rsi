@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import traceback
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -810,58 +810,47 @@ class DefaultMetaWorkflow(BaseWorkflow):
         """Block until `active_event` or `stop_requested` fires."""
         if self.active_event.is_set() or self.stop_requested.is_set():
             return
-        active_wait = asyncio.create_task(self.active_event.wait())
-        stop_wait = asyncio.create_task(self.stop_requested.wait())
-        try:
-            await asyncio.wait(
-                (active_wait, stop_wait),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for item in (active_wait, stop_wait):
-                if not item.done():
-                    item.cancel()
-            await asyncio.gather(active_wait, stop_wait, return_exceptions=True)
+        await self.wait_for_first_signal(
+            self.active_event.wait(),
+            self.stop_requested.wait(),
+        )
 
     async def wait_for_supervisor_interrupt(self) -> None:
         """Wait at zero LLM cost until `operator_interrupt` or `stop_requested` fires."""
         if self.operator_interrupt.is_set() or self.stop_requested.is_set():
             return
-        intr_wait = asyncio.create_task(self.operator_interrupt.wait())
-        stop_wait = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {intr_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
+        await self.wait_for_first_signal(
+            self.operator_interrupt.wait(),
+            self.stop_requested.wait(),
         )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
 
     async def wait_for_designer_wake(self) -> None:
         """Wait at zero LLM cost until `designer_wake` or `stop_requested` fires."""
         if self.designer_wake.is_set() or self.stop_requested.is_set():
             return
-        des_wait = asyncio.create_task(self.designer_wake.wait())
-        stop_wait = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {des_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
+        await self.wait_for_first_signal(
+            self.designer_wake.wait(),
+            self.stop_requested.wait(),
         )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
 
     async def wait_for_terminal_stop(self) -> None:
         """Block until either `Task.wait_for_stop()` latches or an operator stop is requested."""
-        task_stop = asyncio.create_task(self.task.wait_for_stop())
-        op_stop = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {task_stop, op_stop},
-            return_when=asyncio.FIRST_COMPLETED,
+        await self.wait_for_first_signal(
+            self.task.wait_for_stop(),
+            self.stop_requested.wait(),
         )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+
+    @staticmethod
+    async def wait_for_first_signal(*signals: Coroutine[Any, Any, object]) -> None:
+        """Wait for the first coroutine in `signals` to finish and cancel/drain all siblings."""
+        waiters = tuple(asyncio.create_task(sig) for sig in signals)
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
 
     def notify_operator_interrupt(self) -> None:
         """Wake `Supervisor` immediately after operator steering or task revision updates."""
