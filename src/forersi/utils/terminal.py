@@ -28,6 +28,7 @@ __all__ = [
     "report_terminal_metadata",
     "run_terminal",
     "subscribe_terminal_events",
+    "terminal_attached_clients",
     "terminal_command",
     "terminal_executable",
 ]
@@ -182,6 +183,24 @@ async def close_terminal_rpc_session(session: str) -> None:
         await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
 
 
+async def terminal_attached_clients(session: str) -> int | None:
+    """Return the live attached client count for `session`, or `None` if its server is stopped."""
+    result = await call_terminal_rpc(session, "session.snapshot")
+    if result is None:
+        try:
+            proc = await run_terminal(["api", "snapshot"], session, capture_output=True)
+            parsed = json.loads(proc.stdout)
+            raw_result = parsed.get("result") if isinstance(parsed, dict) else None
+            result = raw_result if isinstance(raw_result, dict) else None
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return None
+    snapshot = result.get("snapshot") if isinstance(result, dict) else None
+    if not isinstance(snapshot, dict):
+        return None
+    raw_count = snapshot.get("attached_clients")
+    return int(raw_count) if isinstance(raw_count, int) else 0
+
+
 async def run_terminal(
     arguments: list[str],
     session: str | None = None,
@@ -198,6 +217,11 @@ async def run_terminal(
     """
     if session is not None and arguments[:2] in (["session", "stop"], ["session", "delete"]):
         await close_terminal_rpc_session(session)
+    elif len(arguments) == 4 and arguments[:3] in (
+        ["session", "stop", "--"],
+        ["session", "delete", "--"],
+    ):
+        await close_terminal_rpc_session(arguments[3])
     elif session is None and len(arguments) >= 3 and arguments[:2] in (
         ["session", "stop"],
         ["session", "delete"],

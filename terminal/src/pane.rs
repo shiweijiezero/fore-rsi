@@ -1773,7 +1773,7 @@ fn shutdown_pane_processes(
     pids.sort_unstable();
     pids.dedup();
 
-    for (signal, grace) in [
+    for (round, (signal, grace)) in [
         (
             crate::platform::Signal::Hangup,
             std::time::Duration::from_millis(250),
@@ -1786,7 +1786,18 @@ fn shutdown_pane_processes(
             crate::platform::Signal::Kill,
             std::time::Duration::from_millis(250),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if round > 0 {
+            let roots = pids.clone();
+            for root_pid in roots {
+                pids.extend(crate::platform::session_processes(root_pid));
+            }
+            pids.sort_unstable();
+            pids.dedup();
+        }
         crate::platform::signal_processes(&pids, signal);
         if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
             info!(

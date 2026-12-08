@@ -132,6 +132,7 @@ class AgentRuntime(ABC):
         initial_state: str,
         is_entry: bool = False,
         focus_pane: bool | None = None,
+        dormant: bool = False,
         system_prompt: str | None = None,
     ) -> None:
         """Open this member's native conversation, launch its pane, and wait until dispatch-ready.
@@ -147,6 +148,7 @@ class AgentRuntime(ABC):
                 initial_state=initial_state,
                 is_entry=is_entry,
                 focus_pane=focus_pane,
+                dormant=dormant,
                 system_prompt=system_prompt,
             )
 
@@ -157,6 +159,7 @@ class AgentRuntime(ABC):
         initial_state: str,
         is_entry: bool,
         focus_pane: bool | None,
+        dormant: bool = False,
         system_prompt: str | None,
     ) -> None:
         """Acquire the MCP route, native conversation, and pane while `self.lifecycle` is held.
@@ -167,11 +170,11 @@ class AgentRuntime(ABC):
 
         Startup sequence:
             remove_failed_pane
-                +-- !is_entry & !focus_pane --> publish MCP + prepare_dormant_identity + mount_dormant_pane
-                +-- interactive start       --> ensure_installed --> publish MCP --> open_conversation()
-                                                --> build_launch_command --> launch_agent_pane (shielded)
-                                                --> [focus_pane / is_entry] focus pane
-                                                --> wait_for_terminal_ready --> wait_for_dispatch_ready
+                +-- dormant | (!is_entry & !focus_pane) --> publish MCP + prepare_dormant_identity + mount_dormant_pane
+                +-- interactive start                   --> ensure_installed --> publish MCP --> open_conversation()
+                                                            --> build_launch_command --> launch_agent_pane (shielded)
+                                                            --> [focus_pane / is_entry] focus pane
+                                                            --> wait_for_terminal_ready --> wait_for_dispatch_ready
                     (on any BaseException --> rollback_failed_start --> re-raise)
         """
         if self.terminal_id is not None and not self.dormant:
@@ -182,9 +185,9 @@ class AgentRuntime(ABC):
         if system_prompt is not None:
             self.system_prompt_text = system_prompt
 
-        # Step 1: Remove any pane left by an aborted startup and mount non-entry members dormant.
+        # Step 1: Remove any pane left by an aborted startup and mount standby/non-entry members dormant.
         await self.remove_failed_pane()
-        if not is_entry and not focus_pane:
+        if dormant or (not is_entry and not focus_pane):
             try:
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
@@ -193,6 +196,13 @@ class AgentRuntime(ABC):
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
                 pane = await self.mount_dormant_pane(workspace_id, initial_state=initial_state)
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                if is_entry:
+                    await report_terminal_metadata(
+                        self.terminal_session_name,
+                        "workspace",
+                        pane["workspace_id"],
+                        {"forersi_entry": pane["terminal_id"]},
+                    )
                 self.dormant = True
                 self.headless_active = False
                 self.failed_pane_id = None
@@ -297,9 +307,8 @@ class AgentRuntime(ABC):
                     return
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
-                if not manager.is_pane_viewed(self.pane_id):
-                    if not self.is_entry_pane:
-                        await manager.acquire_headless_turn_permit(self)
+                if not self.is_entry_pane and not manager.is_pane_viewed(self.pane_id):
+                    await manager.acquire_headless_turn_permit(self)
                     try:
                         if await self.open_headless_turn():
                             self.dormant = False
