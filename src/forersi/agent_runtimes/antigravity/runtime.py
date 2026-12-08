@@ -1584,7 +1584,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 rule_path,
                 f"---\ntrigger: always_on\n---\n\n{effective_prompt.strip()}\n",
             )
-        else:
+        elif self.tools:
             rule_path.unlink(missing_ok=True)
 
         hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
