@@ -180,8 +180,9 @@ class ExplorerSlot:
         item_id: str,
         *,
         feedback: str | None = None,
+        needs_entry_reset: bool = False,
     ) -> None:
-        """Transition into `implement` on `item_id` within the current coherent session."""
+        """Transition into `implement` on `item_id` within the current or restored session."""
         self.stage = "implement"
         self.item_id = item_id
         self.direction_feedback = feedback
@@ -189,9 +190,14 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.continuation_fast_follow_ups = ()
-        self.needs_entry_reset = False
+        self.needs_entry_reset = needs_entry_reset
 
-    def enter_conclude(self, item_id: str) -> None:
+    def enter_conclude(
+        self,
+        item_id: str,
+        *,
+        needs_entry_reset: bool = False,
+    ) -> None:
         """Transition into `conclude` once measurement or unmeasured implementation settles."""
         self.stage = "conclude"
         self.item_id = item_id
@@ -199,7 +205,7 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.continuation_fast_follow_ups = ()
-        self.needs_entry_reset = False
+        self.needs_entry_reset = needs_entry_reset
 
     def enter_publication_review(
         self,
@@ -236,6 +242,7 @@ class ExplorerSlot:
         """Populate slot fields from a reconciled `ExplorerSlotCheckpoint`."""
         self.stage = cp.stage
         self.item_id = cp.item_id
+        self.needs_entry_reset = cp.needs_entry_reset
         self.suggested_direction = cp.suggested_direction
         self.suggested_direction_tier = cp.suggested_direction_tier
         self.required_parent_exploration_id = cp.required_parent_exploration_id
@@ -257,6 +264,7 @@ class ExplorerSlot:
             explorer_name=self.explorer_name,
             dormant=self.dormant,
             idle_search=self.idle_search_state is not None,
+            needs_entry_reset=self.needs_entry_reset,
             finish_review_attempts=self.finish_review_attempts,
             rounds_without_progress=self.rounds_without_progress,
             stage=self.stage,
@@ -689,10 +697,32 @@ class ExplorationSubflow:
         return None
 
     def effective_slot_tier(self, slot: ExplorerSlot) -> ModelTier | None:
-        """Return `'strong'` or `'fast'` for `slot.explorer` when bound, else `None`."""
-        if slot.explorer is None:
+        """Return `'strong'` or `'fast'` when `slot.explorer` is bound and reusable, else `None`."""
+        if (
+            slot.explorer is None
+            or slot.explorer.state == AgentState.FAILED
+            or not self.can_reuse_slot(slot)
+        ):
             return None
         return self.workflow.agent_scheduler.agent_tier(slot.explorer)
+
+    def tier_assignment_eligibility(
+        self,
+        slot_tier: ModelTier | None,
+    ) -> tuple[bool, bool]:
+        """Return `(can_take_general, can_take_fast)` for `slot_tier` against live healthy/free tiers."""
+        scheduler = self.workflow.agent_scheduler
+        has_strong = scheduler.role_has_active_tier(ExplorerAgent, "strong")
+        has_fast = scheduler.role_has_active_tier(ExplorerAgent, "fast")
+        if slot_tier == "fast":
+            return (not has_strong, True)
+        if slot_tier == "strong":
+            return (True, not has_fast)
+        can_take_general = (
+            scheduler.role_has_free_tier(ExplorerAgent, "strong") or not has_strong
+        )
+        can_take_fast = scheduler.role_has_free_tier(ExplorerAgent, "fast") or not has_fast
+        return (can_take_general, can_take_fast)
 
     def has_any_requested_directions(self) -> bool:
         """Return True when either general/`strong` or `fast` direction queues hold work."""
@@ -700,11 +730,7 @@ class ExplorationSubflow:
 
     def has_claimable_round_assignment(self, slot_tier: ModelTier | None = None) -> bool:
         """Return True when `slot_tier` can claim a queued continuation parent or requested direction."""
-        scheduler = self.workflow.agent_scheduler
-        has_strong = scheduler.role_has_active_tier(ExplorerAgent, "strong")
-        has_fast = scheduler.role_has_active_tier(ExplorerAgent, "fast")
-        can_take_general = slot_tier != "fast" or not has_strong
-        can_take_fast = slot_tier == "fast" or slot_tier is None or not has_fast
+        can_take_general, can_take_fast = self.tier_assignment_eligibility(slot_tier)
         if can_take_fast and self.requested_fast_directions:
             return True
         return bool(
@@ -743,16 +769,14 @@ class ExplorationSubflow:
             return NewExplorationRound()
         if not ignore_pending_implementations and self.has_pending_implementations():
             return NewExplorationRound()
-        scheduler = self.workflow.agent_scheduler
-        has_strong = scheduler.role_has_active_tier(ExplorerAgent, "strong")
-        has_fast = scheduler.role_has_active_tier(ExplorerAgent, "fast")
+        can_take_general, can_take_fast = self.tier_assignment_eligibility(slot_tier)
         if slot_tier == "fast":
             if self.requested_fast_directions:
                 return NewExplorationRound(
                     suggested_direction=self.requested_fast_directions.popleft(),
                     suggested_direction_tier="fast",
                 )
-            if not has_strong:
+            if can_take_general:
                 if (parent_id := self.pop_continuation_parent()) is not None:
                     return NewExplorationRound(required_parent_exploration_id=parent_id)
                 if self.requested_directions:
@@ -761,14 +785,15 @@ class ExplorationSubflow:
                         suggested_direction_tier="strong",
                     )
             return NewExplorationRound()
-        if (parent_id := self.pop_continuation_parent()) is not None:
-            return NewExplorationRound(required_parent_exploration_id=parent_id)
-        if self.requested_directions:
-            return NewExplorationRound(
-                suggested_direction=self.requested_directions.popleft(),
-                suggested_direction_tier="strong",
-            )
-        if not has_fast and self.requested_fast_directions:
+        if can_take_general:
+            if (parent_id := self.pop_continuation_parent()) is not None:
+                return NewExplorationRound(required_parent_exploration_id=parent_id)
+            if self.requested_directions:
+                return NewExplorationRound(
+                    suggested_direction=self.requested_directions.popleft(),
+                    suggested_direction_tier="strong",
+                )
+        if can_take_fast and self.requested_fast_directions:
             return NewExplorationRound(
                 suggested_direction=self.requested_fast_directions.popleft(),
                 suggested_direction_tier="fast",
@@ -878,10 +903,10 @@ class ExplorationSubflow:
                 is not None
             ):
                 self.stash_round_assignment(slot)
-                slot.enter_conclude(ready_id)
+                slot.enter_conclude(ready_id, needs_entry_reset=True)
                 slot.fresh_node_session = False
                 self.workflow.save_checkpoint()
-                return await self.drive_item(slot, ready_id, reset_on_entry=True)
+                return await self.drive_item(slot, ready_id)
 
             # Priority 1.2: Fast-bounced pre-measurement repairs resume directly in `implement_item`
             # without waiting on new-direction backpressure or running a redundant conclusion turn.
@@ -896,10 +921,10 @@ class ExplorationSubflow:
             ):
                 fast_id, fast_fb = fast_fix
                 self.stash_round_assignment(slot)
-                slot.enter_implement(fast_id, feedback=fast_fb)
+                slot.enter_implement(fast_id, feedback=fast_fb, needs_entry_reset=True)
                 slot.fresh_node_session = False
                 self.workflow.save_checkpoint()
-                return await self.drive_item(slot, fast_id, reset_on_entry=True)
+                return await self.drive_item(slot, fast_id)
 
             # Natural queue backpressure when unstarted GPU backlog is already deep.
             if not self.can_start_new_direction():
@@ -920,10 +945,10 @@ class ExplorationSubflow:
             ):
                 deferred_id, deferred_fb = deferred_pair
                 self.stash_round_assignment(slot)
-                slot.enter_implement(deferred_id, feedback=deferred_fb)
+                slot.enter_implement(deferred_id, feedback=deferred_fb, needs_entry_reset=True)
                 slot.fresh_node_session = False
                 self.workflow.save_checkpoint()
-                return await self.drive_item(slot, deferred_id, reset_on_entry=True)
+                return await self.drive_item(slot, deferred_id)
 
             async with self.llm_step_gate(slot):
                 if slot.round_started_at is None:
@@ -976,11 +1001,11 @@ class ExplorationSubflow:
                 slot.suggested_direction = None
                 slot.suggested_direction_tier = None
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
-                slot.enter_conclude(ready_id)
+                slot.enter_conclude(ready_id, needs_entry_reset=True)
                 slot.fresh_node_session = False
                 self.workflow.save_checkpoint()
                 self.wake_dispatcher()
-                return await self.drive_item(slot, ready_id, reset_on_entry=True)
+                return await self.drive_item(slot, ready_id)
             if not self.can_start_new_direction(already_selected=True):
                 if slot.explorer is not None:
                     with suppress(OSError, RuntimeError):
@@ -995,9 +1020,7 @@ class ExplorationSubflow:
             self.workflow.save_checkpoint()
 
         assert slot.item_id is not None
-        reset_entry = slot.needs_entry_reset
-        slot.needs_entry_reset = False
-        return await self.drive_item(slot, slot.item_id, reset_on_entry=reset_entry)
+        return await self.drive_item(slot, slot.item_id)
 
     async def drive_item(
         self,
@@ -1008,11 +1031,13 @@ class ExplorationSubflow:
     ) -> RoundDecision:
         """Run coherent `implement -> [async detach | conclude]` or `conclude -> [implement]` steps."""
         conclude_feedback: str | None = None
-        needs_reset = reset_on_entry
+        needs_reset = reset_on_entry or slot.needs_entry_reset
 
         while not self.workflow.task.should_stop:
             if slot.stage == "implement":
                 async with self.llm_step_gate(slot):
+                    if needs_reset and item_id != BASELINE_ID:
+                        await self.replace_reconfigured_slot_member(slot)
                     explorer = await self.ensure_slot_explorer(slot)
                     if explorer is None:
                         if item_id == BASELINE_ID:
@@ -1021,6 +1046,9 @@ class ExplorationSubflow:
                     if needs_reset:
                         await self.activate_or_reset_for_node(explorer, item_id)
                         needs_reset = False
+                        if slot.needs_entry_reset:
+                            slot.needs_entry_reset = False
+                            self.workflow.save_checkpoint()
                     impl_outcome = await self.implement_item(
                         slot,
                         item_id,
@@ -1042,6 +1070,8 @@ class ExplorationSubflow:
                 return "task_stopped"
 
             async with self.llm_step_gate(slot):
+                if needs_reset and item_id != BASELINE_ID:
+                    await self.replace_reconfigured_slot_member(slot)
                 explorer = await self.ensure_slot_explorer(slot)
                 if explorer is None:
                     if item_id == BASELINE_ID:
@@ -1051,6 +1081,9 @@ class ExplorationSubflow:
                 if needs_reset:
                     warm_session = await self.activate_or_reset_for_node(explorer, item_id)
                     needs_reset = False
+                    if slot.needs_entry_reset:
+                        slot.needs_entry_reset = False
+                        self.workflow.save_checkpoint()
                 explorer.warm_node_session = warm_session
                 try:
                     conc_outcome = await self.conclude_item(
@@ -1609,11 +1642,11 @@ class ExplorationSubflow:
         """Wake idle slots on ready conclusions/frontier changes, park surplus, and scale up to `quota`."""
         if self.workflow.checker_pool is not None:
             await self.workflow.checker_pool.reconcile_idle_members()
-        changed = self.wake_idle_search_slots()
+        changed = False
         active_slots = [s for s in self.slots.values() if not s.dormant]
 
         # Stage 1: Park surplus idle slots dormant (preferring over-quota model allocations first)
-        # and swap out idle slots whose model allocation was rebalanced to 0.
+        # and swap out idle slots whose model allocation was rebalanced to 0 before waking queues.
         if quota != "unlimited" and len(active_slots) > quota:
             park_order = [
                 *[s for s in reversed(active_slots) if not self.can_reuse_slot(s)],
@@ -1640,6 +1673,9 @@ class ExplorationSubflow:
                 if slot.idle_search_state is not None:
                     slot.idle_search_state = None
                 changed = True
+
+        if self.wake_idle_search_slots():
+            changed = True
 
         # Stage 2: Launch `run_slot` for ready non-dormant slots.
         ready_existing = sorted(
@@ -1745,6 +1781,8 @@ class ExplorationSubflow:
             if dormant_candidates:
                 slot = dormant_candidates.pop(0)
                 slot.dormant = False
+                if slot.explorer is not None and not self.can_reuse_slot(slot):
+                    await self.discard_slot_member(slot)
             else:
                 prefer_fast = (
                     bool(self.requested_fast_directions)
@@ -1919,10 +1957,15 @@ class ExplorationSubflow:
     def should_park_surplus(self, slot: ExplorerSlot) -> bool:
         """Return True at a round boundary when active non-dormant slots exceed shrunk `quota`."""
         quota = self.explorer_pool_quota()
-        if quota == "unlimited":
+        if quota == "unlimited" or slot.item_id == BASELINE_ID:
             return False
-        active_count = sum(1 for s in self.slots.values() if not s.dormant)
-        return active_count > quota and slot.item_id != BASELINE_ID
+        active_slots = [s for s in self.slots.values() if not s.dormant]
+        if len(active_slots) <= quota:
+            return False
+        if not self.can_reuse_slot(slot):
+            return True
+        within_model_quota = sum(1 for s in active_slots if self.can_reuse_slot(s))
+        return within_model_quota > quota
 
     async def park_slot_dormant(self, slot: ExplorerSlot) -> None:
         """Park `slot` into `dormant` state, keeping its terminal pane open."""
@@ -2282,11 +2325,13 @@ class ExplorationSubflow:
             if cp.item_id is not None and item is None:
                 cp.stage = "select_direction"
                 cp.item_id = None
+                cp.needs_entry_reset = False
             elif cp.item_id is not None and item is not None:
                 if item.status in ("mature", "retired") and cp.stage != "review_publication" or item.status in ("queued_for_experiment", "experimenting"):
                     cp.stage = "select_direction"
                     cp.item_id = None
                     cp.direction_feedback = None
+                    cp.needs_entry_reset = False
                 elif item.status in ("approved", "exploring", "pending_confirmation"):
                     claimed_items.add(cp.item_id)
                     if cp.item_id in self.ready_to_conclude:
@@ -2395,7 +2440,9 @@ class ExplorationSubflow:
         for cp in reconciled_slots:
             slot = ExplorerSlot(explorer_name=cp.explorer_name)
             slot.apply_checkpoint(cp)
-            slot.needs_entry_reset = cp.explorer_name in rebound_slot_names
+            slot.needs_entry_reset = cp.needs_entry_reset or (
+                cp.explorer_name in rebound_slot_names
+            )
             if cp.dormant:
                 self.stash_round_assignment(slot)
                 slot.dormant = True

@@ -9623,10 +9623,32 @@ async def verify_checker_pool_and_subagents() -> None:
             sub_cls = role_map.get(target_cls)
             if sub_cls is not None:
                 sub_wf.agent_scheduler.quotas[sub_cls] = sub_wf.agent_scheduler.quotas[target_cls]
-                created = await sub_orig_create(**{**kwargs, "agent_class": sub_cls})
+                copied_tiers = {
+                    (sub_cls, k[1]): v
+                    for k, v in sub_wf.agent_scheduler.slot_tiers.items()
+                    if k[0] is target_cls
+                }
+                sub_wf.agent_scheduler.slot_tiers.update(copied_tiers)
+                remapped = [
+                    member
+                    for member, slot_val in list(sub_wf.agent_scheduler.active_agents.items())
+                    if slot_val[0] is target_cls
+                ]
+                for member in remapped:
+                    _, s_val = sub_wf.agent_scheduler.active_agents[member]
+                    sub_wf.agent_scheduler.active_agents[member] = (sub_cls, s_val)
+                try:
+                    created = await sub_orig_create(**{**kwargs, "agent_class": sub_cls})
+                finally:
+                    for member in remapped:
+                        if member in sub_wf.agent_scheduler.active_agents:
+                            _, s_val = sub_wf.agent_scheduler.active_agents[member]
+                            sub_wf.agent_scheduler.active_agents[member] = (target_cls, s_val)
+                    for tier_key in copied_tiers:
+                        sub_wf.agent_scheduler.slot_tiers.pop(tier_key, None)
+                    sub_wf.agent_scheduler.quotas.pop(sub_cls, None)
                 slot_entry = sub_wf.agent_scheduler.active_agents.pop(created)
                 sub_wf.agent_scheduler.active_agents[created] = (target_cls, slot_entry[1])
-                sub_wf.agent_scheduler.quotas.pop(sub_cls, None)
                 return created
             return await sub_orig_create(**kwargs)
 
@@ -10407,6 +10429,175 @@ async def verify_checker_pool_and_subagents() -> None:
         ):
             raise AssertionError(
                 "Expected warm `conclude_exploration` turn to omit redundant `record_excerpt` while cold fallback inlines it."
+            )
+
+        # Verify:
+        # (g) Combined `role_quotas` + `explorer_model_quotas` scales unpinned `strong` allocations
+        #     while keeping pinned `fast=0` intact (and rejects `role_quotas < pinned_sum`);
+        # (h) `should_park_surplus` parks over-model-quota `fast` slots without evicting healthy
+        #     `strong` slots, and unbound slots (`slot_tier=None`) claim `fast_directions` with
+        #     `suggested_direction_tier="fast"` when `fast` capacity is free;
+        # (i) `needs_entry_reset` persists across `save_checkpoint` / `restore_from_checkpoint` so
+        #     cross-node conclusions paused before `activate_or_reset_for_node` still reset on resume; and
+        # (j) `summarize_explorer_model_yield` honors explicit `tier="fast"` overrides in `agent_team.roles`.
+        rebalance_mix = {
+            "Explorer": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=2),
+                AgentAllocation(
+                    harness="claude",
+                    model="claude-sonnet-4-6",
+                    effort="medium",
+                    tier="fast",
+                    quota=2,
+                ),
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
+            ],
+            "Experimenter": [
+                AgentAllocation(harness="codex", model="gpt-5.4-mini", effort="medium", quota=1)
+            ],
+        }
+        assert sub_wf.task.current_task is not None
+        reb_sub = sub_wf.task.current_task.task_submission.model_copy(
+            update={
+                "agent_team": sub_wf.task.current_task.task_submission.agent_team.model_copy(
+                    update={"roles": rebalance_mix}
+                )
+            }
+        )
+        async with sub_wf.agent_scheduler.role_quota_update(
+            sub_wf.effective_team_roles(rebalance_mix)
+        ):
+            reb_rev = sub_wf.task.publish_task(reb_sub)
+
+        orig_can_start_reb = sub_wf.exploration.can_start_new_direction
+        sub_wf.exploration.can_start_new_direction = lambda: True  # type: ignore[method-assign]
+        try:
+            sub_wf.exploration.request_direction("Sweep block_n=64 on #1", tier="fast")
+            if not sub_wf.exploration.has_claimable_round_assignment(None):
+                raise AssertionError(
+                    "Expected unbound slot (`slot_tier=None`) to see claimable `fast_directions` when `fast` capacity is free."
+                )
+            unbound_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier=None)
+            if (
+                unbound_claim.suggested_direction != "Sweep block_n=64 on #1"
+                or unbound_claim.suggested_direction_tier != "fast"
+            ):
+                raise AssertionError(
+                    f"Expected unbound slot to claim `fast` direction with `suggested_direction_tier='fast'`, got {unbound_claim}"
+                )
+        finally:
+            sub_wf.exploration.can_start_new_direction = orig_can_start_reb  # type: ignore[method-assign]
+
+        sonnet_probe_ws = sub_wf.workspaces_directory / "sonnet-fast-probe"
+        sonnet_probe_ws.mkdir(parents=True, exist_ok=True)
+        write_private_text(sonnet_probe_ws / "p.py", "X = 1\n")
+        sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Explicit Fast Override Probe",
+                description="Explicit tier='fast' on non-haiku slug",
+                status="retired",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(sonnet_probe_ws),
+                explorer_model="claude-sonnet-4-6",
+            ),
+            task_revision_number=reb_rev.revision_number,
+        )
+        snap_override = watchdog_snapshot(sub_wf.experiments)
+        yield_map = snap_override["explorer_model_yield"]  # type: ignore[index]
+        if yield_map.get("claude-sonnet-4-6", {}).get("tier") != "fast":  # type: ignore[union-attr]
+            raise AssertionError(
+                f"Expected `explorer_model_yield` to honor explicit `tier='fast'` override, got {yield_map}"
+            )
+
+        # Combined `role_quotas={"Explorer": 4}` + `explorer_model_quotas={"fast": 0}` must shift
+        # all 4 slots onto `strong` (`gpt-5.4` quota=4, `claude-sonnet-4-6` quota=0).
+        comb_res = await sub_wf.apply_watchdog_rebalance(
+            reviewed_revision=reb_rev,
+            role_quotas={"Explorer": 4},
+            explorer_model_quotas={"fast": 0},
+        )
+        assert sub_wf.task.current_task is not None
+        new_ex_allocs = sub_wf.task.current_task.task_submission.agent_team.roles["Explorer"]
+        if (
+            comb_res.get("applied_role_quotas") != {"Explorer": 4}
+            or comb_res.get("applied_explorer_model_quotas") != {"fast": 0}
+            or [a.quota for a in new_ex_allocs] != [4, 0]
+        ):
+            raise AssertionError(
+                f"Expected combined `role_quotas={{'Explorer': 4}}` + `explorer_model_quotas={{'fast': 0}}` "
+                f"to yield `[4, 0]`, got res={comb_res}, allocs={new_ex_allocs}"
+            )
+        try:
+            await sub_wf.apply_watchdog_rebalance(
+                reviewed_revision=sub_wf.task.current_task,
+                role_quotas={"Explorer": 1},
+                explorer_model_quotas={"strong": 2},
+                validate_only=True,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "Expected `role_quotas['Explorer'] < explorer_model_quotas` sum to raise ValueError."
+            )
+
+        # Verify `should_park_surplus` protects within-quota `strong` slots when over-quota `fast`
+        # slots cause `active_slots > quota`.
+        for s in list(sub_wf.exploration.slots.values()):
+            await sub_wf.exploration.discard_slot_member(s)
+        sub_wf.exploration.slots.clear()
+        shrink_mix = {
+            **rebalance_mix,
+            "Explorer": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+                AgentAllocation(
+                    harness="claude",
+                    model="claude-sonnet-4-6",
+                    effort="medium",
+                    tier="fast",
+                    quota=1,
+                ),
+            ],
+        }
+        shrink_sub = sub_wf.task.current_task.task_submission.model_copy(
+            update={
+                "agent_team": sub_wf.task.current_task.task_submission.agent_team.model_copy(
+                    update={"roles": shrink_mix}
+                )
+            }
+        )
+        async with sub_wf.agent_scheduler.role_quota_update(
+            sub_wf.effective_team_roles(shrink_mix)
+        ):
+            shrink_rev = sub_wf.task.publish_task(shrink_sub)
+        strong_slot = await sub_wf.exploration.allocate_new_slot(preferred_tier="strong")
+        fast_slot = await sub_wf.exploration.allocate_new_slot(preferred_tier="fast")
+        assert strong_slot is not None and fast_slot is not None
+        await sub_wf.apply_watchdog_rebalance(
+            reviewed_revision=shrink_rev,
+            explorer_model_quotas={"fast": 0},
+        )
+        if (
+            sub_wf.exploration.should_park_surplus(strong_slot)
+            or not sub_wf.exploration.should_park_surplus(fast_slot)
+            or sub_wf.exploration.effective_slot_tier(fast_slot) is not None
+        ):
+            raise AssertionError(
+                "Expected `should_park_surplus` to spare within-quota `strong` slot and park zeroed `fast` slot."
+            )
+
+        # Verify `needs_entry_reset=True` survives `save_checkpoint` -> `restore_from_checkpoint`.
+        strong_slot.enter_conclude(ready_item_id, needs_entry_reset=True)
+        sub_wf.exploration_pool.update(ready_item_id, status="exploring")
+        sub_wf.save_checkpoint()
+        loaded_ckpt = load_checkpoint(sub_sess)
+        sub_wf.exploration.restore_from_checkpoint(loaded_ckpt)
+        restored_strong = sub_wf.exploration.slots.get(strong_slot.explorer_name)
+        if restored_strong is None or not restored_strong.needs_entry_reset:
+            raise AssertionError(
+                f"Expected `needs_entry_reset=True` to persist across checkpoint restore, got {restored_strong}"
             )
 
 

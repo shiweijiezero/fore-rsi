@@ -18,7 +18,10 @@ from forersi.workflow_runtimes.experiment_report import (
     ExperimentMetricResult,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.trajectory_digest import summarize_explorer_model_yield
+from forersi.workflow_runtimes.trajectory_digest import (
+    configured_explorer_model_tiers,
+    summarize_explorer_model_yield,
+)
 
 from ..agents.experimenter import ExperimenterAgent
 from ..workspaces import frontier_leader_exploration_ids
@@ -676,10 +679,17 @@ def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
     )
     anomalies = [msg for _, msg in detect_measurement_anomalies(subflow.exploration_pool)]
     cached_usage = getattr(subflow.workflow, "cached_usage_summary", None)
+    current_rev = subflow.workflow.task.current_task
+    model_tiers = (
+        configured_explorer_model_tiers(current_rev.task_submission.agent_team.roles)
+        if current_rev is not None
+        else None
+    )
     model_yield = summarize_explorer_model_yield(
         items,
         leader_ids=frontier_leader_exploration_ids(subflow.exploration_pool),
         by_node=cached_usage.by_node if cached_usage is not None else None,
+        model_tiers=model_tiers,
     )
     return {
         "free_resources": list(free_units(subflow)),

@@ -608,6 +608,16 @@ class AgentScheduler:
             for settings, limit in self.quotas.get(role, {}).items()
         )
 
+    def role_has_free_tier(self, role: type[BaseAgent], tier: ModelTier) -> bool:
+        """Return whether `role` currently has an unoccupied healthy slot in `tier`."""
+        occupied = Counter(self.active_agents.values())
+        return any(
+            (settings[0], settings[1]) not in self.exhausted_models
+            and self.slot_tier(role, settings) == tier
+            and (limit == "unlimited" or occupied[role, settings] < limit)
+            for settings, limit in self.quotas.get(role, {}).items()
+        )
+
     def has_healthy_role_quota(self, role: type[BaseAgent]) -> bool:
         """Return whether `role` has at least one non-exhausted model slot with nonzero quota."""
         return any(
@@ -816,8 +826,8 @@ FAST_MODEL_MARKERS: tuple[str, ...] = (
 
 
 def infer_model_tier(
-    harness: str,
-    model: str | None,
+    harness: str | None = None,
+    model: str | None = None,
     effort: ReasoningEffort | None = None,
     explicit_tier: ModelTier | None = None,
 ) -> ModelTier:

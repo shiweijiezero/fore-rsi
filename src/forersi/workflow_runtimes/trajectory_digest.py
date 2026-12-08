@@ -28,7 +28,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.agent_scheduler import infer_model_tier
+from forersi.workflow_runtimes.agent_scheduler import ModelTier, infer_model_tier
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "build_trajectory_digest",
+    "configured_explorer_model_tiers",
     "inspect_session_trajectories",
     "summarize_explorer_model_yield",
     "summarize_log_friction",
@@ -156,14 +157,15 @@ def build_trajectory_digest(
         else None
     )
     unit_count = 1
+    model_tiers: dict[str, ModelTier] = {}
     if (resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
         task_store = Task(resolved_dir, auto_start_clock=False)
         if task_store.current_task is not None:
-            units = (
-                task_store.current_task.task_submission.constraints.resources.experiment_resources.units
-            )
+            submission = task_store.current_task.task_submission
+            units = submission.constraints.resources.experiment_resources.units
             if units:
                 unit_count = max(1, len(units))
+            model_tiers = configured_explorer_model_tiers(submission.agent_team.roles)
     unit_utilization = (
         round(min(1.0, usage.experiment_unit_seconds / (active_secs * unit_count)), 3)
         if active_secs >= 1.0
@@ -221,6 +223,7 @@ def build_trajectory_digest(
             items,
             session_directory=resolved_dir,
             by_node=usage.by_node,
+            model_tiers=model_tiers,
         ),
         "tool_and_turn_friction": summarize_log_friction(WorkflowRunner.host_log_path(resolved_dir)),
         "artifacts_and_transcripts": summarize_artifacts(resolved_dir),
@@ -266,6 +269,7 @@ def summarize_explorations(
     *,
     session_directory: Path | None = None,
     by_node: Mapping[str, TokenUsage] | None = None,
+    model_tiers: Mapping[str, ModelTier] | None = None,
 ) -> dict[str, object]:
     """Distill status counts, per-node cost/retry forensics, rejections, failures, and mature leaves."""
     counts = Counter(item.status for item in items)
@@ -383,10 +387,19 @@ def summarize_explorations(
         and (norm := str(row["best_source"]).strip().lstrip("#"))
         and norm != "0"
     }
+    resolved_tiers = model_tiers
+    if (
+        resolved_tiers is None
+        and session_directory is not None
+        and (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir()
+        and (rev := Task(session_directory, auto_start_clock=False).current_task) is not None
+    ):
+        resolved_tiers = configured_explorer_model_tiers(rev.task_submission.agent_team.roles)
     model_yield = summarize_explorer_model_yield(
         items,
         leader_ids=leader_ids,
         by_node=node_usage,
+        model_tiers=resolved_tiers,
     )
     return {
         "total_items": len(items),
@@ -403,14 +416,35 @@ def summarize_explorations(
     }
 
 
+def configured_explorer_model_tiers(
+    roles: Mapping[str, Sequence[object]],
+) -> dict[str, ModelTier]:
+    """Map configured `Explorer` `model` keys (or `'default'`) to their effective `ModelTier`."""
+    tiers: dict[str, ModelTier] = {}
+    for alloc in roles.get("Explorer", ()):
+        model = getattr(alloc, "model", None)
+        key = str(model) if model else "default"
+        resolved = infer_model_tier(
+            getattr(alloc, "harness", None),
+            model,
+            getattr(alloc, "effort", None),
+            getattr(alloc, "tier", None),
+        )
+        prior = tiers.get(key)
+        tiers[key] = "strong" if "strong" in (prior, resolved) else resolved
+    return tiers
+
+
 def summarize_explorer_model_yield(
     items: Sequence[ExplorationItem],
     *,
     leader_ids: set[str] | frozenset[str] = frozenset(),
     by_node: Mapping[str, TokenUsage] | None = None,
+    model_tiers: Mapping[str, ModelTier] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Summarize non-baseline exploration outcomes and cost per `explorer_model`."""
     node_usage = by_node or {}
+    explicit_tiers = model_tiers or {}
     buckets: dict[str, dict[str, object]] = {}
     for item in items:
         eid = item.exploration_id
@@ -420,7 +454,8 @@ def summarize_explorer_model_yield(
         bucket = buckets.get(model_key)
         if bucket is None:
             bucket = {
-                "tier": infer_model_tier(None, item.explorer_model),
+                "tier": explicit_tiers.get(model_key)
+                or infer_model_tier(None, item.explorer_model),
                 "settled": 0,
                 "mature": 0,
                 "metric_leaders": 0,

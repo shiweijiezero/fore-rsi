@@ -1057,6 +1057,7 @@ class DefaultWorkflow(BaseWorkflow):
         updated_roles = {r: list(allocs) for r, allocs in submission.agent_team.roles.items()}
         applied_quotas: dict[str, int | str] = {}
         applied_explorer_models: dict[str, int | str] = {}
+        pinned_explorer_indices: set[int] = set()
         required_role_names = {r.role_name for r in self.exploration_roles}
 
         for raw_role, target_quota in (role_quotas or {}).items():
@@ -1084,16 +1085,10 @@ class DefaultWorkflow(BaseWorkflow):
                 )
             if role_name in required_role_names and target_quota == 0:
                 raise ValueError(f"{role_name} quota must remain at least 1 while the session is active.")
-
-            existing_allocs = updated_roles.get(role_name, [])
-            if not existing_allocs:
-                if target_quota == 0:
-                    continue
+            if not updated_roles.get(role_name, []) and target_quota != 0:
                 raise ValueError(
                     f"Role {role_name!r} is omitted from agent_team.roles (external/disabled mode) and cannot be enabled without operator authorization."
                 )
-            updated_roles[role_name] = scale_allocation_quotas(existing_allocs, target_quota)
-            applied_quotas[role_name] = target_quota
 
         if explorer_model_quotas:
             explorer_allocs = list(updated_roles.get(ExplorerAgent.role_name, []))
@@ -1157,16 +1152,72 @@ class DefaultWorkflow(BaseWorkflow):
                 )
                 for idx, new_alloc in zip(matched, scaled_subset, strict=True):
                     explorer_allocs[idx] = new_alloc
+                    pinned_explorer_indices.add(idx)
                 applied_explorer_models[selector] = target_quota
-
-            if not any(
-                alloc.quota == "unlimited" or int(alloc.quota) > 0
-                for alloc in explorer_allocs
-            ):
-                raise ValueError(
-                    "Explorer total quota across all model allocations must remain at least 1 while the session is active."
-                )
             updated_roles[ExplorerAgent.role_name] = explorer_allocs
+
+        for raw_role, target_quota in (role_quotas or {}).items():
+            role_name = raw_role.strip()
+            existing_allocs = list(updated_roles.get(role_name, []))
+            if not existing_allocs:
+                continue
+            if role_name == ExplorerAgent.role_name and pinned_explorer_indices:
+                unpinned = [
+                    idx for idx in range(len(existing_allocs)) if idx not in pinned_explorer_indices
+                ]
+                has_unlimited_pin = any(
+                    existing_allocs[idx].quota == "unlimited" for idx in pinned_explorer_indices
+                )
+                pinned_sum = sum(
+                    0
+                    if existing_allocs[idx].quota == "unlimited"
+                    else int(existing_allocs[idx].quota)
+                    for idx in pinned_explorer_indices
+                )
+                if target_quota == "unlimited":
+                    if not has_unlimited_pin:
+                        if not unpinned:
+                            raise ValueError(
+                                "role_quotas['Explorer']='unlimited' conflicts with finite explorer_model_quotas across all Explorer allocations."
+                            )
+                        scaled_rest = scale_allocation_quotas(
+                            [existing_allocs[idx] for idx in unpinned], "unlimited"
+                        )
+                        for idx, new_alloc in zip(unpinned, scaled_rest, strict=True):
+                            existing_allocs[idx] = new_alloc
+                else:
+                    if has_unlimited_pin:
+                        raise ValueError(
+                            "Finite role_quotas['Explorer'] conflicts with 'unlimited' in explorer_model_quotas."
+                        )
+                    if not unpinned:
+                        if target_quota != pinned_sum:
+                            raise ValueError(
+                                f"role_quotas['Explorer']={target_quota} conflicts with explorer_model_quotas sum ({pinned_sum})."
+                            )
+                    else:
+                        if target_quota < pinned_sum:
+                            raise ValueError(
+                                f"role_quotas['Explorer']={target_quota} is less than explorer_model_quotas sum ({pinned_sum})."
+                            )
+                        scaled_rest = scale_allocation_quotas(
+                            [existing_allocs[idx] for idx in unpinned],
+                            target_quota - pinned_sum,
+                        )
+                        for idx, new_alloc in zip(unpinned, scaled_rest, strict=True):
+                            existing_allocs[idx] = new_alloc
+                updated_roles[role_name] = existing_allocs
+            else:
+                updated_roles[role_name] = scale_allocation_quotas(existing_allocs, target_quota)
+            applied_quotas[role_name] = target_quota
+
+        if explorer_model_quotas and not any(
+            alloc.quota == "unlimited" or int(alloc.quota) > 0
+            for alloc in updated_roles.get(ExplorerAgent.role_name, ())
+        ):
+            raise ValueError(
+                "Explorer total quota across all model allocations must remain at least 1 while the session is active."
+            )
 
         updated_resources = submission.constraints.resources
         applied_units: list[str] | None = None
