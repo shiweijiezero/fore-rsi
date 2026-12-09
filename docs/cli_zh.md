@@ -33,13 +33,13 @@ forersi run --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 
 # 新开一轮会话，并将一个或多个历史会话作为只读参考挂载给团队
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-throughput sglang-baseline-exp \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
 - 默认需在交互式终端（TTY）中运行；加 `--detach` 时会在后台启动终端服务和工作流宿主（要求后端已完成非交互式认证），向 `stdout` 打印确认信息后立即返回，便于脚本或外层 `rsi-default` 工作流直接管理内层任务会话。

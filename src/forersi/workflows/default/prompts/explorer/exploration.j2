@@ -1,0 +1,36 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Implement item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, under `{{ task_file }}`.
+
+{{ exploration_item.description }}
+Parents: {{ exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ ancestor_ids | tojson }}
+Writable workspace: `{{ exploration_item.code_workspace_path }}` | Working record (read-only): `{{ exploration_record_path }}`
+Frontier brief: `{{ frontier_brief_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}` | Shared directory: `{{ shared_directory }}` | Pool: `{{ pool_directory }}`
+{% block extra_context_paths %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
+{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
+{% endif %}{% if exploration_item.prior_stage_durations %}Completed stage durations (s): {{ exploration_item.prior_stage_durations | tojson }}
+{% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
+{% endif %}{% if (pace_telemetry is defined and pace_telemetry) or (node_spend is defined and node_spend) %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and node_spend is defined and node_spend %} | {% endif %}{% if node_spend is defined and node_spend %}Current node usage: {{ node_spend | tojson }}{% endif %}
+{% endif %}
+{% if exploration_item.exploration_id == "0" %}
+Revise baseline `#0`'s evaluation specification ({{ feedback or 'see the working record' }}) while keeping all source files in `{{ exploration_item.code_workspace_path }}` unmodified.
+{% elif exploration_item.experiment_result is not none %}
+Revise this item's workspace or `experiment_spec` after an incomplete or failed run ({% if prior_retries is defined and prior_retries %}prior retries: {{ prior_retries }}; {% endif %}{{ feedback or 'see the working record' }}), verifying the full touched call chain locally before resubmitting.
+{% elif feedback %}
+Address feedback on this item: {{ feedback }}
+{% elif exploration_item.prior_stage_durations %}
+Continue stage {{ exploration_item.prior_stage_durations | length + 1 }} on this node after completed stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s): read `{{ exploration_record_path }}`, advance the implementation or evaluation tier in `{{ exploration_item.code_workspace_path }}`, and verify locally.
+{% else %}
+Implement and locally verify your changes inside `{{ exploration_item.code_workspace_path }}` (pre-provisioned from your primary parent checkout).
+{% endif %}
+{% if exploration_item.exploration_id != "0" %}
+{% block implementation_and_eval_guidance %}Verify modified components locally (correctness, positive trigger coverage, and standalone performance where applicable) before queuing expensive runs, and match evaluation depth to cost (`evaluation_mode="screen"` for fast `reference` screens progressing via `advance_experiment` to `"full"` `valid` runs, `"full"` directly for cheap evaluations or verified syntheses, or `has_experiment=false` for pure diagnostic/tooling work; `Experimenter` owns the shared evaluation runner, concrete commands, and resource leases).{% endblock %}
+{% endif %}
+
+Submit in two steps (no JSON-escaped Markdown):
+1. Write concise implementation & local verification notes (`<= ~400 words`) to `{{ record_draft_path }}`.
+2. If measurement is needed, write `{{ spec_draft_path }}` (stage goal, entry point/flags, conditions, metrics, early-stop signs for broken runs, and invariants—no hardcoded ports, device IDs, or guessed durations); otherwise leave `{{ spec_draft_path }}` unwritten.
+3. Call `{{ tool }}(exploration_id={{ exploration_item.exploration_id | tojson }}, has_experiment=..., required_units=..., evaluation_mode=..., target_metrics=..., parent_notes=...)` (`required_units`: minimum units for one instance; `evaluation_mode`: `"screen"` or `"full"`; `target_metrics` with pre-run `expected_value`).

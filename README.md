@@ -111,14 +111,14 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/task-workflows/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
 
 ```bash
 forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 Each startup option can be customized or omitted to use its default:

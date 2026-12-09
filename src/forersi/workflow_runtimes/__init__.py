@@ -67,9 +67,9 @@ if TYPE_CHECKING:
         TaskStop,
         TaskSubmission,
     )
-    from forersi.workflow_runtimes.trajectory_digest import (
-        build_trajectory_digest,
-        inspect_session_trajectories,
+    from forersi.workflow_runtimes.task_pool_workflow import (
+        BaseCoordinatorAgent,
+        TaskPoolWorkflow,
     )
     from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -86,6 +86,7 @@ LAZY_EXPORTS = {
     "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "ExperimentMetricResult": "forersi.workflow_runtimes.experiment_report:ExperimentMetricResult",
@@ -111,6 +112,7 @@ LAZY_EXPORTS = {
     "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
     "Task": "forersi.workflow_runtimes.task:Task",
     "TaskBudgets": "forersi.workflow_runtimes.task:TaskBudgets",
+    "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TaskRevision": "forersi.workflow_runtimes.task:TaskRevision",
     "TaskStop": "forersi.workflow_runtimes.task:TaskStop",
     "TaskSubmission": "forersi.workflow_runtimes.task:TaskSubmission",
@@ -120,10 +122,8 @@ LAZY_EXPORTS = {
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
-    "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
     "delegate_subagent": "forersi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
-    "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspace_provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "forersi.workflow_runtimes.workspace_provisioning:prune_git_worktrees",
@@ -141,6 +141,7 @@ __all__ = [
     "AgentScheduler",
     "AgentState",
     "BaseAgent",
+    "BaseCoordinatorAgent",
     "BaseWorkflow",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
@@ -165,6 +166,7 @@ __all__ = [
     "SharedDocs",
     "Task",
     "TaskBudgets",
+    "TaskPoolWorkflow",
     "TaskRevision",
     "TaskStop",
     "TaskSubmission",
@@ -174,10 +176,8 @@ __all__ = [
     "WorkflowState",
     "Workgroup",
     "Workgroups",
-    "build_trajectory_digest",
     "collect_session_usage",
     "delegate_subagent",
-    "inspect_session_trajectories",
     "knowledge_template_path",
     "provision_workspace_checkout",
     "prune_git_worktrees",

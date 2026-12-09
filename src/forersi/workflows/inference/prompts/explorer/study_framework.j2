@@ -1,0 +1,8 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/study_framework.j2" %}
+{% block study_steps %}- Inspect the starting engine checkout (reusing `{{ shared_cache.repos_dir.resolve() }}` when present), built-in inference `knowledge_base` indexes, and the target model's `config.json` / layer definitions: record exact layer structure (attention/recurrent blocks, dense or MoE dimensions), hidden/head/vocabulary sizes, context window, precision, and decoding mode.
+- Trace the end-to-end execution path from request ingress and scheduler/cache management through model runner, graph/stream execution, device kernels, collectives, and output streaming to spot generality overhead and co-design opportunities.
+- Write `{{ target_profile_path }}` as a concise factual reference covering model shapes and per-token memory footprint, target chip compute/memory/interconnect specs, hot-path modules, and Roofline bounds plus open stage-breakdown questions for `#0`—without prescribing a fixed optimization checklist.{% endblock %}

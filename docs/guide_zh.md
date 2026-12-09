@@ -143,7 +143,7 @@ Coordinator 会把这条方向排进待探索队列，由下一名空闲的 Expl
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-round1 sglang-exp-alt \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
 ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 和 `shared/` 以只读方式挂载给新团队，绝不修改原会话。开局时，首名 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束和评测口径是否一致：一致时直接将历史会话中最强的有效节点立为新会话的 `mature` `#0`（即使原代码目录已回收，也会从 `workspace.patch` 自动还原提交，免去重测 `#0`），同时按需迁入互补前沿节点、共享画像与知识库条目；若约束或评测方式已变，则重新建立 `#0`，保留历史资料供团队只读参考和移植代码。
@@ -157,17 +157,17 @@ ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`k
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/rsi-workflows/rsi-inference_zh.md
+  --task tasks/rsi-default/rsi-inference_zh.md
 
 # 将验证成熟的候选工作流目录直接用于新任务
 forersi --session sglang-next \
   --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
-- 统一架构演进与独立终审：`Supervisor` 保持连续上下文，统一负责查阅内层原始对话与实验产物、在 `workspaces/<id>-<name>/` 中编写或重构候选工作流、调用 `save_workflow_candidate` 完成 `<3s` `forersi.preflight_workflow_directory` 预检与 `explorations/<id>-<name>/archive/rev-<k>/` 自动备份，并通过原生 Bash 命令与运行时控制文件启动和切换内层任务会话；`Checker` 按需在全新上下文中唤醒，在候选工作流晋级 `mature`（`promote_candidate`）或会话结束（`finish`）前独立核验完整源码与内层实测结果。
+- 统一架构演进与独立终审：`Supervisor` 保持连续上下文，统一负责查阅内层原始对话与实验产物、在 `workspaces/<id>-<name>/` 中直接编写与验证候选工作流，并通过原生命令和运行时控制文件启动和切换内层任务会话；`Checker` 按需在全新上下文中唤醒，在候选工作流晋级 `mature`（`promote_candidate`）或会话结束（`finish`）前独立核验完整源码与内层实测结果。
 - 目录直载与平滑切换：任何包含 `workflow.py`（及可选 `agents/`、`subflows/`、`prompts/`、`knowledge_base/`）的目录都能直接传给 `--workflow <dir>` 运行，无需额外包装清单。候选工作流可写入 `runtime/.workflow-switch` 在线热切换（旧工作流自动备份至 `runtime/workflow_archive/`，在途节点按原快照收尾，报错自动回退），也可通过 `forersi resume --detach --workflow <dir>` 重载完整工作流类，或基于 `--reference` 最强节点新开干净会话。
 
 ### 由外部人工执行实验

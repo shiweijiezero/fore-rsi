@@ -1,0 +1,11 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/coordinator/system.j2" %}
+{% block domain_task_guidance %}
+- Lock the three inference target axes in `submit_task`:
+  1. Model & fidelity (`constraints.common_constraints`): exact checkpoint, fixed precision/dtype rules, context window, and numerical/output-quality invariants.
+  2. Hardware & deployment (`constraints.resources`): honor `[Fixed]` device caps verbatim while probing available physical accelerators when open; separate single-instance `deployment_resources` (chip SKU/count, parallelism limits, CPU, RAM) from team-wide `experiment_resources.units` (`1:1` with `Experimenter` `quota` when flexible), preferring native host environments and persistent model/compiler caches over containers.
+  3. Workload & deliverable: preserve `[Fixed]` evaluation flags, datasets, and concurrencies verbatim, specify throughput/latency/interactivity/accuracy metrics, and define the deliverable as one unified inference codebase and launch configuration for this target tuple.
+{% endblock %}

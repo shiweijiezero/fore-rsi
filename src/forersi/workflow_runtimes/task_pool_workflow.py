@@ -1,0 +1,728 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Shared `Task` + `ExplorationPool` workflow base class and `Coordinator` lifecycle primitives.
+
+Both Layer-1 task workflows (`DefaultWorkflow`, `InferenceWorkflow`) and Layer-2 RSI workflows
+(`RsiDefaultWorkflow`) operate over the same session stores (`Task`, `ExplorationPool`,
+`SharedDocs`, `KnowledgeBase`), standby/resume/stop control files, singleflight `report.md` /
+`frontier_brief.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
+`BaseCoordinatorAgent` own that shared session lifecycle in one place so concrete workflows only
+implement their role orchestration and domain validation rules.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, ClassVar, Literal, TypeVar
+
+from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
+
+from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    format_token_count,
+    format_usd,
+)
+from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
+from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
+from forersi.reporting.task_report import write_task_report
+from forersi.utils.paths import write_private_text
+from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
+from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.base_agent import (
+    TURN_RUNTIME_EXCEPTIONS,
+    AgentState,
+    BaseAgent,
+    ExpectedToolCalls,
+    first_recoverable_fault,
+)
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.task import (
+    Task,
+    TaskRevision,
+    TaskSubmission,
+    check_team_backends_ready,
+    find_unpriced_budget_models,
+)
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
+
+CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
+
+__all__ = [
+    "BaseCoordinatorAgent",
+    "TaskPoolWorkflow",
+    "commit_coordinator_task_submission",
+    "resume_pool_workflow",
+    "stop_pool_workflow",
+]
+
+
+class TaskPoolWorkflow(BaseWorkflow):
+    """Shared `Task` + `ExplorationPool` workflow lifecycle, standby/resume control, and reporting.
+
+    Lifecycle owned by `TaskPoolWorkflow`:
+        `__init__` --> bind `Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeBase`, & report dirty triggers
+        `start_coordinator_or_standby`
+            +-- `self.standby` --> dormant `Coordinator` + `mount_standby_member_runtimes`
+            +-- active launch  --> focused entry `Coordinator`
+        background watchers:
+            `watch_stop_requests`   --> `.stop-request` (`pause` | `finish`) -> `request_operator_stop`
+            `watch_resume_requests` --> `.resume-request` -> auto-activate or wake `Coordinator`
+            `publish_task_reports`  --> singleflight shielded `write_task_report` + `flush_usage`
+    """
+
+    supports_standby = True
+    WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
+
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
+        """Initialize shared session stores, standby/stop events, and coalesced report triggers."""
+        super().__init__(config, session_directory, cache_directory=cache_directory)
+        self.workspaces_directory = (self.session_directory / self.WORKSPACES_DIR_NAME).resolve()
+        self.overview_report_path = (self.session_directory / "report.md").resolve()
+        self.shared_docs = SharedDocs(self.session_directory)
+        self.shared_directory = self.shared_docs.directory.resolve()
+        self.task = Task(self.session_directory, auto_start_clock=False)
+        self.exploration_pool = ExplorationPool(
+            self.session_directory,
+            elapsed_clock=lambda: self.task.elapsed_seconds,
+        )
+        self.frontier_brief_path = (
+            self.exploration_pool.directory / FRONTIER_BRIEF_FILENAME
+        ).resolve()
+        self.knowledge_base = KnowledgeBase(
+            self.session_directory,
+            builtin_roots=self.knowledge_base_dirs,
+        )
+        self.coordinator: Any = None
+        self.active_event = asyncio.Event()
+        self.was_activated = False
+        self.stop_requested = asyncio.Event()
+        self.operator_pause_reason: str | None = None
+        self.can_clear_task_stop = False
+        self.resume_guidance_sent = False
+        self.report_requested = asyncio.Event()
+        self.report_lock = asyncio.Lock()
+        self.report_dirty_seq = 0
+        self.report_flushed_seq = 0
+        self.report_outcome: str | None = None
+        self.exploration_pool.on_update = self.request_report_refresh
+        self.knowledge_base.on_update = self.request_report_refresh
+
+    async def start_coordinator_or_standby(
+        self,
+        coordinator_class: type[CoordinatorT],
+        workspace_id: str,
+        *,
+        saved_coordinator_name: str | None = None,
+    ) -> CoordinatorT:
+        """Start `coordinator_class` live, or mount dormant standby panes when `self.standby` is set."""
+        if self.standby:
+            from forersi.agent_runtimes.saved_transcript import (
+                mount_standby_member_runtimes,
+            )
+
+            expected_coord = saved_coordinator_name or coordinator_class.role_name.lower()
+            coordinator, standby_runtimes = await asyncio.gather(
+                self.start_entry_agent(
+                    coordinator_class,
+                    workspace_id,
+                    focus_pane=False,
+                    dormant=True,
+                    initial_state=AgentState.PAUSED,
+                ),
+                mount_standby_member_runtimes(
+                    self.session_directory,
+                    workspace_id,
+                    tool_mcp_host=self.tool_mcp_host,
+                    default_harness=self.config.harness_or_default,
+                    role_configs=self.saved_standby_role_configs(),
+                    paused_members=self.paused_checkpoint_members(),
+                    skip_members=(
+                        (self.workgroups.global_workgroup.workgroup_name, expected_coord),
+                    ),
+                ),
+            )
+            self.standby_viewer_runtimes = list(standby_runtimes)
+        else:
+            coordinator = await self.start_entry_agent(
+                coordinator_class,
+                workspace_id,
+                focus_pane=True,
+                initial_state=None,
+            )
+        self.coordinator = coordinator
+        self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
+            coordinator.agent_name
+        )
+        if not self.standby:
+            self.save_checkpoint()
+        return coordinator
+
+    def paused_checkpoint_members(self) -> set[tuple[str, str]]:
+        """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
+        return set()
+
+    def effective_team_roles(
+        self,
+        roles: Mapping[str, list[AgentAllocation]],
+    ) -> dict[str, list[AgentAllocation]]:
+        """Normalize declared role allocations into effective `AgentScheduler` role tables."""
+        return {name: list(allocs) for name, allocs in roles.items()}
+
+    async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
+        """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
+        team = revision.task_submission.agent_team
+        effective = self.effective_team_roles(team.roles)
+        async with self.agent_scheduler.role_quota_update(
+            effective,
+            context_window_tokens=team.effective_context_window_tokens,
+            auto_compact_percent=team.effective_auto_compact_percent,
+        ):
+            pass
+
+    def extra_prompt_context(self) -> dict[str, Any]:
+        """Return extra template variables exposed to every `render_role_prompt` call."""
+        return {}
+
+    def render_role_prompt(
+        self,
+        template: str,
+        context: Mapping[str, Any] | None = None,
+        *,
+        exploration_id: str | None = None,
+    ) -> str:
+        """Render `template` from `prompts_dirs` with shared session paths and stores."""
+        _ = exploration_id
+        merged: dict[str, Any] = {
+            "session_directory": self.session_directory,
+            "workspaces_directory": self.workspaces_directory,
+            "shared_directory": self.shared_directory,
+            "shared_docs": self.shared_docs,
+            "shared_cache": self.shared_cache,
+            "knowledge_base": self.knowledge_base,
+            "overview_report_path": self.overview_report_path,
+            "frontier_brief_path": self.frontier_brief_path,
+            "reference_sessions": self.reference_sessions,
+            **self.extra_prompt_context(),
+        }
+        if context:
+            merged.update(context)
+        return render_prompt_from_dirs(template, self.prompts_dirs, merged)
+
+    async def activate_from_coordinator(self) -> None:
+        """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
+        await self.release_standby_viewer_runtimes(preserve_panes=True)
+        self.operator_pause_reason = None
+        self.stop_reason = None
+        self.can_clear_task_stop = False
+        if self.standby:
+            self.standby = False
+            self.resume = True
+        if self.on_resumed is not None:
+            self.on_resumed()
+        if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
+            await self.coordinator.set_state(AgentState.READY)
+        self.was_activated = True
+        self.active_event.set()
+        self.save_checkpoint()
+
+    def save_checkpoint(self) -> None:
+        """Persist workflow-specific checkpoint state to disk (overridden by subclasses)."""
+
+    async def wait_until_active(self) -> None:
+        """Block until `active_event` or `stop_requested` fires."""
+        if self.active_event.is_set() or self.stop_requested.is_set():
+            return
+        await self.wait_for_first_signal(
+            self.active_event.wait(),
+            self.stop_requested.wait(),
+        )
+
+    @staticmethod
+    async def wait_for_first_signal(*signals: Coroutine[Any, Any, object]) -> None:
+        """Wait for the first coroutine in `signals` to finish and cancel/drain all siblings."""
+        waiters = tuple(asyncio.create_task(sig) for sig in signals)
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+
+    def before_finish_operator_stop(self) -> None:
+        """Run subclass preparation before recording a terminal operator `TaskStop`."""
+
+    def after_operator_stop(self, *, finish_task: bool) -> None:
+        """Wake subclass monitors after `request_operator_stop` latches shutdown."""
+        _ = finish_task
+
+    def request_operator_stop(
+        self,
+        reason: str,
+        *,
+        finish_task: bool = False,
+    ) -> Literal["paused", "finished"]:
+        """Record a resumable operator pause (`finish_task=False`) or task stop (`finish_task=True`)."""
+        cleaned = reason.strip() or ("Stopped by operator" if finish_task else "Paused by operator")
+        if finish_task and self.task.current_task is not None:
+            self.before_finish_operator_stop()
+            self.standby = False
+            self.was_activated = True
+            stop = self.task.record_operator_stop(cleaned)
+            self.stop_reason = stop.reason
+            self.report_outcome = stop.reason
+            mode: Literal["paused", "finished"] = "finished"
+        else:
+            if self.was_activated or self.prior_state != WorkflowState.COMPLETED:
+                self.operator_pause_reason = f"Paused by user request: {cleaned}"
+                self.stop_reason = self.operator_pause_reason
+            mode = "paused"
+        self.shutting_down = True
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.active_event.set()
+        self.report_requested.set()
+        self.after_operator_stop(finish_task=finish_task)
+        return mode
+
+    async def watch_stop_requests(self) -> None:
+        """Watch `<session>/runtime/.stop-request` (`pause` or `finish`) from UI controls."""
+        request_file = WorkflowRunner.stop_request_path(self.session_directory)
+        while not self.shutting_down:
+            if request_file.is_file():
+                try:
+                    raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                except OSError:
+                    raw = "pause"
+                finally:
+                    request_file.unlink(missing_ok=True)
+                finish_task = raw == "finish"
+                reason = "Stopped from UI" if finish_task else "Paused from UI"
+                self.request_operator_stop(reason, finish_task=finish_task)
+                return
+            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    async def watch_resume_requests(self) -> None:
+        """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
+        request_file = WorkflowRunner.resume_request_path(self.session_directory)
+        while not self.active_event.is_set() and not self.shutting_down:
+            if request_file.is_file():
+                try:
+                    can_auto_run = (
+                        (self.task.current_task is not None or self.config.task is not None)
+                        and self.task.recorded_stop is None
+                        and self.prior_state != WorkflowState.COMPLETED
+                    )
+                    if can_auto_run:
+                        problem = await check_team_backends_ready(self)
+                        if problem is None:
+                            await self.activate_from_coordinator()
+                            return
+                        if self.coordinator is not None:
+                            self.coordinator.add_to_inbox(
+                                f"Cannot auto-resume session: {problem} Run `forersi resume` in a "
+                                "terminal to authenticate interactively, or update `agent_team.roles` "
+                                "with `submit_task`."
+                            )
+                    if self.coordinator is not None:
+                        if self.coordinator.state == AgentState.PAUSED:
+                            await self.coordinator.set_state(AgentState.READY)
+                        await self.coordinator.agent_runtime.activate_for_viewer()
+                        terminal_id = self.coordinator.agent_runtime.terminal_id
+                        if terminal_id is not None:
+                            await run_terminal(
+                                ["agent", "focus", terminal_id],
+                                self.coordinator.agent_runtime.terminal_session_name,
+                                capture_output=True,
+                            )
+                        self.subflow_tasks.create_task(
+                            self.prompt_coordinator_for_resume_decision()
+                        )
+                finally:
+                    request_file.unlink(missing_ok=True)
+            if await self.should_exit_unattached_standby(is_active=self.active_event.is_set()):
+                self.stop_requested.set()
+                return
+            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    def build_resume_notice(
+        self,
+        needs_operator_update: bool,
+        *,
+        default_completion_reason: str = "Prior workflow run finished.",
+        idle_resume_actions: str = "call `resume_workflow` or `submit_task` to continue.",
+    ) -> str:
+        """Build a concise `[Session recovery]` summary orienting the resumed `Coordinator`."""
+        items = self.exploration_pool.list()
+        counts: dict[str, int] = {}
+        for item in items:
+            counts[item.status] = counts.get(item.status, 0) + 1
+        summary = (
+            ", ".join(f"{status}={count}" for status, count in sorted(counts.items())) or "empty"
+        )
+        revision = self.task.current_task
+        rev_text = (
+            f"task revision {revision.revision_number} ({revision.revision_file_path.resolve()})"
+            if revision is not None
+            else "no accepted task yet"
+        )
+        elapsed = f"{self.task.elapsed_seconds:.1f}s"
+        usage_note = ""
+        if self.task.used_tokens > 0:
+            cost_suffix = (
+                f" ({format_usd(self.task.used_cost_usd)})" if self.task.used_cost_usd > 0 else ""
+            )
+            usage_note = (
+                f"; accumulated usage: {format_token_count(self.task.used_tokens)} tokens"
+                f"{cost_suffix}"
+            )
+        if self.standby:
+            mode = (
+                "Session opened in standby inspection mode. Team execution is paused until "
+                "the user asks to continue (call `resume_workflow` or `submit_task`)."
+            )
+        elif needs_operator_update:
+            recorded_stop = self.task.recorded_stop
+            reason = (
+                recorded_stop.reason if recorded_stop is not None else default_completion_reason
+            )
+            if recorded_stop is None:
+                next_action = idle_resume_actions
+            elif recorded_stop.cause == "operator":
+                next_action = (
+                    "call `resume_workflow` to continue under the current task, or `submit_task` "
+                    "to revise requirements."
+                )
+            elif recorded_stop.cause in ("deadline", "budget"):
+                next_action = (
+                    "call `submit_task` with an updated `time_budget`, `token_budget`, "
+                    "or `cost_budget` to continue."
+                )
+            else:
+                next_action = (
+                    "call `submit_task` with updated `stop_conditions` or budgets to continue."
+                )
+            mode = (
+                f"Session resumed in interactive mode ({reason}). Wait for the user's "
+                f"instructions, then {next_action}"
+            )
+        else:
+            mode = "Session resumed; in-flight workgroups and tasks are continuing."
+        return (
+            f"[Session recovery] Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
+            f"accumulated active runtime: {elapsed}{usage_note}; pool items: {summary}. {mode}"
+        )
+
+    async def prompt_coordinator_for_resume_decision(self) -> None:
+        """Greet the operator in the Coordinator pane when a stopped/completed task needs guidance."""
+        coordinator = self.coordinator
+        if (
+            self.resume_guidance_sent
+            or coordinator is None
+            or self.shutting_down
+            or self.active_event.is_set()
+        ):
+            return
+        self.resume_guidance_sent = True
+        notice = self.build_resume_notice(needs_operator_update=True)
+        prompt = (
+            f"{notice}\n\n"
+            "Briefly summarize in 1-2 sentences why this session previously stopped and ask the "
+            "user how they would like to proceed (do not call `resume_workflow` or `submit_task` "
+            "until the user confirms their choice)."
+        )
+        try:
+            await coordinator.run_unstructured_turn(prompt, step="resume_guidance")
+        except TURN_RUNTIME_EXCEPTIONS as error:
+            logger.warning("Coordinator resume greeting skipped after turn error: {}", error)
+
+    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
+        """Enforce cumulative `token_budget` and `cost_budget` caps in real time."""
+        if not self.shutting_down:
+            self.task.record_usage(
+                total_tokens=summary.total.total_tokens,
+                cost_usd=summary.total.cost_usd,
+            )
+
+    def request_report_refresh(self) -> None:
+        """Mark `<session>/report.md` dirty and wake the background report publisher."""
+        self.report_dirty_seq += 1
+        self.report_requested.set()
+
+    async def ensure_fresh_report(self) -> Path:
+        """Flush `<session>/report.md` and `explorations/frontier_brief.md` when dirty or missing."""
+        if self.task.current_task is not None and (
+            self.report_requested.is_set()
+            or self.report_flushed_seq < self.report_dirty_seq
+            or not self.overview_report_path.is_file()
+            or not self.frontier_brief_path.is_file()
+        ):
+            needed_seq = max(1, self.report_dirty_seq)
+            self.report_requested.clear()
+            await self.publish_task_report(min_seq=needed_seq)
+        return self.overview_report_path
+
+    async def publish_task_reports(self) -> None:
+        """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
+        while not self.shutting_down:
+            self.report_requested.clear()
+            ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
+            if self.shutting_down:
+                return
+            if (not ok and not self.report_requested.is_set()) or (
+                self.report_flushed_seq >= self.report_dirty_seq
+            ):
+                await self.report_requested.wait()
+
+    async def publish_task_report(
+        self,
+        *,
+        outcome: str | None = None,
+        min_seq: int | None = None,
+    ) -> bool:
+        """Render `<session>/report.md`, `explorations/frontier_brief.md`, `runtime/usage.json`, and charts."""
+        if self.storage_abandoned:
+            return True
+        revision = self.task.current_task
+        if revision is None:
+            return True
+        effective_outcome = outcome if outcome is not None else self.report_outcome
+
+        def render_snapshot() -> SessionUsageSummary:
+            items = self.exploration_pool.list()
+            usage = self.flush_usage(
+                active_seconds=self.task.elapsed_seconds,
+                items=items,
+            )
+            write_task_report(
+                self.exploration_pool,
+                revision.task_submission.goal,
+                outcome=effective_outcome,
+                usage=usage,
+                knowledge_base=self.knowledge_base,
+            )
+            return usage
+
+        async with self.report_lock:
+            if (
+                outcome is None
+                and min_seq is not None
+                and self.report_flushed_seq >= min_seq
+                and self.overview_report_path.is_file()
+                and self.frontier_brief_path.is_file()
+            ):
+                return True
+            captured_seq = max(1, self.report_dirty_seq)
+            publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
+            # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
+            try:
+                usage_snapshot = await asyncio.shield(publication)
+            except asyncio.CancelledError:
+                await asyncio.gather(publication, return_exceptions=True)
+                raise
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError):
+                logger.exception("Could not refresh {}", self.overview_report_path)
+                return False
+            else:
+                self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
+                self.on_usage_updated(usage_snapshot)
+                return True
+
+    @classmethod
+    def finalize_stopped_pool_artifacts(
+        cls,
+        session_directory: Path,
+        pool: ExplorationPool,
+        goal: str,
+        stop_reason: str,
+    ) -> None:
+        """Update `runtime/workflow.json`, reclaim retired checkouts, and render final `report.md`."""
+        record_path = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                record["state"] = WorkflowState.STOPPED.value
+                record["stop_reason"] = stop_reason
+                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        reclaim_retired_workspaces(
+            pool,
+            (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
+        )
+        write_task_report(
+            pool,
+            goal,
+            outcome=stop_reason,
+            knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
+        )
+
+
+class BaseCoordinatorAgent(BaseAgent):
+    """Shared user-facing `Coordinator` entry agent for `TaskPoolWorkflow` subclasses."""
+
+    role_name = "Coordinator"
+    parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
+
+    def __init__(
+        self,
+        agent_name: str,
+        workgroup: Workgroup,
+        agent_config: AgentConfig,
+        *,
+        workflow: TaskPoolWorkflow,
+        coordinator_tools: Sequence[Callable[..., Awaitable[Any]]],
+    ) -> None:
+        """Bind `coordinator_tools` onto `workflow` and render `common/system.j2` + `coordinator/system.j2`."""
+        self.workflow: Any = workflow
+        self.task = workflow.task
+        tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
+        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        self.system_prompt = merge_prompts(
+            [
+                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt(
+                    "coordinator/system.j2",
+                    {"role_name": self.role_name},
+                ),
+            ]
+        )
+
+    async def receive_task(self) -> None:
+        """Parse `--task` once when configured; subsequent Coordinator turns are operator-driven."""
+        task_file = self.workflow_config.task
+        if task_file is None or self.task.current_task is not None:
+            return
+        if self.workflow.standby:
+            await self.workflow.wait_until_active()
+        if self.workflow.shutting_down or self.task.current_task is not None:
+            return
+        prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "coordinator/parse_task.j2",
+                    {"startup_task_file": str(task_file)},
+                ),
+            ]
+        )
+        try:
+            submitted = await self.request_submission(
+                prompt,
+                self.parse_task_tools,
+                max_attempts=2,
+                retry_prompt=(
+                    f"Using the task declaration you already read at `{task_file}`, call "
+                    "`submit_task` now without repeating prior reads."
+                ),
+            )
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
+        if not submitted:
+            attempts = min(self.workflow_config.max_attempts, 2)
+            raise RuntimeError(
+                f"{self.agent_name} did not submit {task_file} after {attempts} attempts."
+            )
+
+
+async def commit_coordinator_task_submission(
+    workflow: TaskPoolWorkflow,
+    task_submission: TaskSubmission,
+    effective_roles: Mapping[str, list[AgentAllocation]],
+    *,
+    before_backend_check: Callable[[], None] | None = None,
+) -> tuple[TaskRevision | None, TaskRevision]:
+    """Validate pricing, custom pre-checks, and backend auth, then commit quotas and `TaskRevision`."""
+    usage_summary = workflow.collect_usage()
+    workflow.task.sync_usage(
+        total_tokens=usage_summary.total.total_tokens,
+        cost_usd=usage_summary.total.cost_usd,
+    )
+    if task_submission.constraints.cost_budget is not None and (
+        unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)
+    ):
+        models_text = ", ".join(repr(name) for name in unpriced)
+        raise ToolError(
+            "Task declaration was not accepted: constraints.cost_budget requires USD pricing "
+            f"for every active model, but no rate was found for {models_text}. Configure "
+            f"per-1M-token USD rates in {user_pricing_path()} or use constraints.token_budget instead."
+        )
+
+    if before_backend_check is not None:
+        before_backend_check()
+
+    if problem := await check_team_backends_ready(workflow, effective_roles):
+        raise ToolError(f"Task declaration was not accepted: {problem}")
+
+    try:
+        team = task_submission.agent_team
+        async with workflow.agent_scheduler.role_quota_update(
+            effective_roles,
+            context_window_tokens=team.effective_context_window_tokens,
+            auto_compact_percent=team.effective_auto_compact_percent,
+        ):
+            previous = workflow.task.current_task
+            revision = workflow.task.publish_task(
+                task_submission,
+                allow_clear_stop=workflow.can_clear_task_stop,
+            )
+    except ValueError as error:
+        raise ToolError(f"Task declaration was not accepted: {error}") from error
+    return previous, revision
+
+
+async def resume_pool_workflow(workflow: TaskPoolWorkflow) -> TaskRevision:
+    """Validate and clear an operator stop on `workflow` before resuming team execution."""
+    revision = workflow.task.current_task
+    if revision is None:
+        raise ToolError("No accepted task exists yet; call submit_task to start the session.")
+    if workflow.task.submissions_closed:
+        raise ToolError("This workflow is shutting down and cannot be resumed.")
+    if problem := await check_team_backends_ready(workflow):
+        raise ToolError(f"Cannot resume workflow: {problem}")
+    recorded_stop = workflow.task.recorded_stop
+    if recorded_stop is not None:
+        if recorded_stop.cause == "operator":
+            workflow.task.clear_stop()
+        else:
+            raise ToolError(
+                f"{recorded_stop.reason} Update constraints.time_budget, constraints.token_budget, "
+                "constraints.cost_budget, or constraints.stop_conditions with submit_task to continue."
+            )
+    return revision
+
+
+def stop_pool_workflow(
+    workflow: TaskPoolWorkflow,
+    reason: str,
+    *,
+    finish_task: bool = False,
+) -> dict[str, object]:
+    """Pause (`finish_task=False`) or conclude (`finish_task=True`) `workflow` from Coordinator."""
+    if workflow.shutting_down:
+        return {"stopping": True, "mode": "finished" if finish_task else "paused"}
+    mode = workflow.request_operator_stop(reason, finish_task=finish_task)
+    return {"stopping": True, "mode": mode, "reason": reason}

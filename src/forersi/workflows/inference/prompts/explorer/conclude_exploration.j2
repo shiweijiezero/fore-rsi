@@ -1,0 +1,7 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/conclude_exploration.j2" %}
+{% block conclusion_integrity_checks %}Confirm zero request errors, output-token parity vs `#0`, numerical/accuracy invariants, and active fast-path execution without silent fallbacks or graph breaks across tested concurrencies (updating `{{ target_profile_path }}` if a `mature` win shifts stage hotspot shares).
+{% endblock %}

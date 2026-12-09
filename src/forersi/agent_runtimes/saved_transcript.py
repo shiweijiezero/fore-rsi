@@ -48,6 +48,7 @@ __all__ = [
     "discover_saved_members",
     "format_dormant_member_transcript",
     "infer_member_role_name",
+    "list_saved_member_transcript_files",
     "mount_saved_member_panes",
     "mount_standby_member_runtimes",
     "preview_pane_key",
@@ -358,7 +359,7 @@ def render_saved_member_transcript(
             from forersi.agent_runtimes.antigravity.record_file import (
                 agy_member_conversations_dir,
             )
-            from forersi.agent_runtimes.antigravity.runtime import (
+            from forersi.agent_runtimes.antigravity.transcript_view import (
                 format_native_transcript,
             )
 
@@ -490,7 +491,7 @@ def render_saved_member_transcript(
                     candidate.name == "transcript.jsonl"
                     and ".system_generated" in candidate.parts
                 ):
-                    from forersi.agent_runtimes.antigravity.runtime import (
+                    from forersi.agent_runtimes.antigravity.transcript_view import (
                         format_native_transcript,
                     )
 
@@ -535,15 +536,168 @@ def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
     for subdir in harnesses_root.iterdir():
         if not subdir.is_dir():
             continue
-        for entry in subdir.iterdir():
-            parsed = decode_member_entry(entry.name)
+        scan_dirs = [subdir, subdir / "conversations", subdir / "projects" / "agents"]
+        for scan_dir in scan_dirs:
+            if not scan_dir.is_dir():
+                continue
+            for entry in scan_dir.iterdir():
+                parsed = decode_member_entry(entry.name)
+                if parsed is not None:
+                    candidates.add((parsed[0], parsed[1]))
+    if (harnesses_root / "codex").is_dir():
+        from forersi.agent_runtimes.codex.usage import discover_codex_history_members
+
+        for hist_member in discover_codex_history_members(session_directory):
+            parsed = decode_member_entry(hist_member)
             if parsed is not None:
                 candidates.add((parsed[0], parsed[1]))
     return {
         pair
         for pair in candidates
         if find_saved_member_harnesses(session_directory, pair[0], pair[1])
+        or list_saved_member_transcript_files(session_directory, pair[0], pair[1])
     }
+
+
+def list_saved_member_transcript_files(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+) -> list[Path]:
+    """Return chronological saved conversation JSONL files for `(workgroup_name, agent_name)` across all harnesses."""
+    harnesses = list(find_saved_member_harnesses(session_directory, workgroup_name, agent_name))
+    harnesses_root = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    )
+    if harnesses_root.is_dir():
+        for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+            if harness_key not in harnesses and (harnesses_root / storage_dir).is_dir():
+                harnesses.append(harness_key)
+
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_path(candidate: Path) -> None:
+        if not candidate.is_file():
+            return
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            discovered.append(resolved)
+
+    for harness in harnesses:
+        runtime_cls = get_agent_runtime_class(harness)
+        if runtime_cls.harness_name == "agy":
+            from forersi.agent_runtimes.antigravity.record_file import (
+                agy_member_conversations_dir,
+            )
+            from forersi.agent_runtimes.antigravity.usage import find_agy_transcript
+
+            id_path = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".id"
+            )
+            conv_dir = agy_member_conversations_dir(id_path)
+            if conv_dir.is_dir():
+                for match in conv_dir.rglob("transcript.jsonl"):
+                    add_path(match)
+            for meta in (
+                id_path,
+                *(id_path.parent.glob(f"{id_path.stem}.scope-*.id") if id_path.parent.is_dir() else ()),
+            ):
+                if meta.is_file():
+                    cid = meta.read_text(encoding="utf-8", errors="replace").strip()
+                    if cid and (tp := find_agy_transcript(cid, agy_dir=id_path.parent, member_stem=id_path.stem)):
+                        add_path(tp)
+            history_path = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".history-ids"
+            )
+            if history_path.is_file():
+                for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    cid = line.strip()
+                    if cid and (tp := find_agy_transcript(cid, agy_dir=id_path.parent, member_stem=id_path.stem)):
+                        add_path(tp)
+        elif runtime_cls.harness_name == "pi":
+            member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
+            if member_dir.is_dir():
+                for path in member_dir.glob("*.jsonl"):
+                    add_path(path)
+        elif runtime_cls.harness_name == "claude":
+            session_file = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".session"
+            )
+            proj_dir = session_file.parent / "projects" / "agents" / session_file.stem
+            if proj_dir.is_dir():
+                for path in proj_dir.glob("*.jsonl"):
+                    add_path(path)
+            for meta_file in (
+                session_file,
+                *(
+                    session_file.parent.glob(f"{session_file.stem}.scope-*.session")
+                    if session_file.parent.is_dir()
+                    else ()
+                ),
+            ):
+                if meta_file.is_file():
+                    try:
+                        payload = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(payload, dict):
+                        if isinstance(link := payload.get("transcript_link"), str) and link:
+                            add_path(Path(link))
+                        if isinstance(cid := payload.get("id"), str) and cid and session_file.parent.is_dir():
+                            for match in session_file.parent.rglob(f"{cid}.jsonl"):
+                                if "subagents" not in match.parts:
+                                    add_path(match)
+            history_file = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".history-sessions"
+            )
+            if history_file.is_file():
+                for raw_line in history_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        payload = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if isinstance(payload, dict):
+                        if isinstance(link := payload.get("transcript_link"), str) and link:
+                            add_path(Path(link))
+                        if isinstance(cid := payload.get("id"), str) and cid and session_file.parent.is_dir():
+                            for match in session_file.parent.rglob(f"{cid}.jsonl"):
+                                if "subagents" not in match.parts:
+                                    add_path(match)
+        elif runtime_cls.harness_name == "codex":
+            from forersi.agent_runtimes.codex.threads import member_record_files
+
+            id_path = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".id"
+            )
+            rollouts = [r for r in member_record_files(session_directory, id_path) if r.suffix == ".jsonl"]
+            for rollout in rollouts:
+                add_path(rollout)
+            if not rollouts and id_path.is_file() and (id_path.parent / "sessions").is_dir():
+                tid = id_path.read_text(encoding="utf-8", errors="replace").strip()
+                if tid:
+                    for match in (id_path.parent / "sessions").rglob(f"rollout-*{tid}*.jsonl"):
+                        add_path(match)
+
+    checkpoint_path = (
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if checkpoint_path.is_file():
+        try:
+            retired = json.loads(checkpoint_path.read_text(encoding="utf-8")).get(
+                "retired_records", {}
+            )
+            for raw in retired.get(f"{workgroup_name}/{agent_name}", ()):
+                add_path(Path(raw))
+        except (OSError, ValueError):
+            pass
+
+    discovered.sort(key=lambda p: p.stat().st_mtime if p.is_file() else 0.0)
+    return discovered
 
 
 def agent_sort_key(agent_name: str) -> tuple[int, str, int]:

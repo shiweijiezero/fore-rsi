@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/watchdog/review.j2" %}
+{% block review_dimensions %}Inspect primary engine/kernel modules, transcripts, raw `artifacts/`, and live cluster state across:
+1. Net latency and throughput progress vs strongest node and `{{ target_profile_path }}` Roofline bounds, single-mechanism kernel/engine attribution, full-module code cohesion (catching silent fallbacks, graph breaks, or stride/memory bugs), `mature` banking of condition-scoped wins, and completed-request/token ruler parity (`invalidate_measurements` on truncated or wrong-provenance non-`#0` runs).
+2. Live accelerator and host-RAM utilization vs `experiment_resources.units`, queue hygiene (`cancel_queued_experiments`), standalone component benchmarking, and warm server/cache reuse.
+3. Per-model yield (`explorer_model_yield` & `usage_summary.by_model` vs `role_allocations`), token/GPU efficiency, and Pareto frontier synthesis pacing.{% endblock %}

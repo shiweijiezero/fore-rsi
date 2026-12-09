@@ -1,0 +1,33 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Audit live progress against task revision {{ revision }} (`{{ task_file }}`).{% if shard_focus is defined and shard_focus %}
+Assigned audit shard: {{ shard_focus }}
+{% endif %}{% if wake_reasons|default([]) %}
+
+Wake reason(s) — investigate these first:
+{% for reason in wake_reasons %}- {{ reason }}
+{% endfor %}{% endif %}
+Session state & primary paths:
+- Overview & frontier: `{{ frontier_brief_path }}`, `{{ overview_report_path }}`, SQLite `{{ pool.database_path.resolve() }}`, item records `{{ pool.directory.resolve() }}/<id>-<slug>/`, candidate `workspaces/<id>-<slug>/`, and shared docs `{{ target_profile_path }}` / `{{ runbook_path }}` (`{{ shared_directory }}`).
+{% if comparison_catalog is defined and comparison_catalog %}- Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
+{% endif %}{% if team_configuration is defined and team_configuration %}- Configured team quotas & resource units: {{ team_configuration | tojson }}
+{% endif %}- Live experiment runtime: {{ experiment_runtime | tojson }}
+- Session token, cost, & compute telemetry: {{ usage_summary | tojson }}
+{% if budget_status is defined and budget_status %}- Configured task budget status: {{ budget_status | tojson }}
+{% endif %}{% if reports %}- Previous review: `{{ reports[-1] }}`
+{% endif %}- Knowledge base (`{{ knowledge_base.directory }}`): {% if knowledge_base.active_session_index_path("knowledge") %}session knowledge `{{ knowledge_base.active_session_index_path("knowledge") }}`; {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}session meta-knowledge `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`; {% endif %}built-in indexes {% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %}`{{ idx }}`{% if not loop.last or knowledge_base.active_builtin_index_paths("knowledge") %}, {% endif %}{% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %}`{{ idx }}`{% if not loop.last %}, {% endif %}{% endfor %}.
+{% block extra_review_sources %}{% endblock %}
+Member transcripts:
+{% for name, (state, files) in members.items() %}
+- {{ name }} ({{ state }}): {% for path in files %}`{{ path }}`{% if not loop.last %}, {% endif %}{% else %}no transcript available{% endfor %}
+{% endfor %}
+
+{% block review_dimensions %}Inspect primary code, transcripts, raw `artifacts/`, and live host state across:
+1. Net progress vs strongest node and ceiling, single-mechanism attribution, full-module code quality, `mature` banking of verified wins, and evaluation ruler parity (`invalidate_measurements` on distorted non-`#0` metrics).
+2. Physical hardware vs `experiment_resources.units`, `time_weighted_unit_utilization`, queue hygiene (`cancel_queued_experiments`), and warm-instance reuse.
+3. Per-model yield (`explorer_model_yield` & `usage_summary.by_model` vs `role_allocations`), token/compute efficiency, and frontier synthesis pacing.{% endblock %}
+
+Write a concise Markdown review to `{{ review_path }}` covering primary-evidence findings, concrete interventions applied, and status of prior open items. Update `{{ knowledge_base.directory }}` (`index.md`) via `record_knowledge_entry` / `remove_knowledge_entry` when warranted, then call `{{ tool }}` with `report_path` and any active interventions.

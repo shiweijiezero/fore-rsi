@@ -33,13 +33,13 @@ forersi run --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 
 # Start a fresh session with one or more prior sessions visible as read-only references
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-throughput sglang-baseline-exp \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 - Requires an interactive terminal (`stdin` and `stdout` connected to a TTY) unless `--detach` is passed. With `--detach`, ForeRSI starts the session's terminal server and workflow host in the background (requiring pre-configured non-interactive backend credentials), prints the started session path to `stdout`, and returns immediately without attaching a foreground UI—also safe to run from automation scripts or an outer `--workflow rsi-default` session.

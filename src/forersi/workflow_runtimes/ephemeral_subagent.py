@@ -42,7 +42,7 @@ SUBAGENT_SEQ = count(1)
 
 async def delegate_subagent(
     prompt: RequiredText,
-    harness: Literal["agy", "codex", "claude", "pi"] = "codex",
+    harness: Literal["agy", "codex", "claude", "pi"] | None = None,
     model: str | None = None,
     effort: ReasoningEffort | None = None,
     working_directory: str | None = None,
@@ -52,27 +52,26 @@ async def delegate_subagent(
 ) -> dict[str, object]:
     """Run an isolated one-shot ephemeral subagent on `agy`, `codex`, `claude`, or `pi`.
 
-    Prefer your own CLI's built-in subagent tool when it already supports the target backend,
-    model, and effort. Match `model` and `effort` to subtask complexity—using lighter, lower-cost
-    models (and lower `effort`) for log triage, broad codebase or literature searches, and
-    mechanical checks while selecting deeper reasoning models for independent architectural or
-    mathematical derivation. Use `delegate_subagent` when a subtask needs another CLI backend, when
-    your CLI has no native subagent tool (such as `pi`), or when targeting an exact `model` and
-    `effort`. Counts toward `max_subagents`, kills hung runs after `timeout_seconds`, and
-    attributes token/cost usage.
+    Defaults `harness` (and omitted `model`/`effort` on the same backend) to the calling agent's
+    configured runtime. Prefer your CLI's built-in subagent tool when available; use
+    `delegate_subagent` when your CLI has no native subagent tool (such as `pi`), when a subtask
+    needs another CLI backend, or when overriding `model` and `effort`. Counts toward
+    `max_subagents`, kills hung runs after `timeout_seconds`, and attributes token/cost usage.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 
     if timeout_seconds < 1:
         raise ToolError("timeout_seconds must be at least 1 second.")
+    caller_cfg = caller.agent_runtime.agent_config
+    requested_harness = harness if harness is not None else caller_cfg.harness
     try:
-        canonical = canonical_harness_name(harness)
+        canonical = canonical_harness_name(requested_harness)
     except ValueError as error:
         raise ToolError(str(error)) from error
     runtime_class = get_agent_runtime_class(canonical)
     if not runtime_class.supports_ephemeral_subagent:
         raise ToolError(
-            f"Harness {harness!r} does not expose a headless ephemeral subagent mode; "
+            f"Harness {requested_harness!r} does not expose a headless ephemeral subagent mode; "
             "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
         )
 
@@ -85,9 +84,15 @@ async def delegate_subagent(
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
 
     clean_model = model.strip() if model and model.strip() else None
+    effective_effort = effort
+    if harness is None:
+        if clean_model is None and caller_cfg.model and caller_cfg.model.strip():
+            clean_model = caller_cfg.model.strip()
+        if effective_effort is None:
+            effective_effort = caller_cfg.effort
     if not await runtime_class.can_open_standby(model=clean_model):
         raise ToolError(
-            f"Target subagent harness {harness!r} is not installed or signed in on this host"
+            f"Target subagent harness {canonical!r} is not installed or signed in on this host"
             + (f" for model {clean_model!r}." if clean_model else ".")
         )
     executable = await runtime_class.ensure_installed()
@@ -98,7 +103,7 @@ async def delegate_subagent(
             prompt=prompt,
             cwd=cwd,
             model=clean_model,
-            effort=effort,
+            effort=effective_effort,
             timeout_seconds=float(timeout_seconds),
         )
 

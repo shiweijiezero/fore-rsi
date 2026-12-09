@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/experimenter/run_experiment.j2" %}
+{% block extra_run_context %}Inference compiler/weight cache: `{{ inference_cache_dir }}`
+{% endblock %}
+{% block domain_execution_rules %}Check both free accelerators and per-host `MemAvailable` alongside `peer_active_experiments` and shared locks before placing runs (recording `host`, devices, and port in `claim_experiment` / `track_experiment`, and deferring via `state="waiting_for_capacity"` if devices or host RAM are saturated). Reuse persistent caches under `{{ inference_cache_dir }}` and run the shared harness in `{{ shared_directory }}/`, warming compilation/graphs outside timed windows and verifying zero request errors plus completed-request and output-token parity vs `#0` before recording `"valid"`.
+{% endblock %}

@@ -1,0 +1,12 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Read `{{ task_file }}`{% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %}, `{{ idx }}`{% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %}, `{{ idx }}`{% endfor %}{% if knowledge_base.active_session_index_path("knowledge") %}, `{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}, `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}, inspect the available hosts and evaluation environment, prepare shared warm state, and write `{{ runbook_path }}` for all Experimenter teammates:
+
+{% block environment_audit_steps %}1. Survey target hosts and overhead breakdown: inspect devices, host/NUMA available RAM, CPU/storage layout, native toolchains/virtualenvs, datasets/assets, and caches; measure setup, warmup, and timed evaluation durations and determine safe per-host concurrency limits.
+2. Prepare shared native environments, persistent caches (`{{ shared_cache.envs_dir.resolve() }}`, `{{ shared_cache.build_dir.resolve() }}`, `{{ shared_cache.repos_dir.resolve() }}`, and remote host equivalents), and an atomic device/port/RAM reservation helper so concurrent Experimenters never collide.
+3. Write `{{ runbook_path }}` covering host/device/RAM capacity and reservation rules, timing baselines for `estimated_seconds`, the shared evaluation harness in `{{ shared_directory }}/` (keeping warmup outside timed windows and ensuring full workload completion without truncation), warm-instance reuse, wrapper `pid` tracking, and clean teardown.{% endblock %}
+
+Index any portable measurement-fidelity finding via `record_knowledge_entry` if helpful, leaving per-item resource leases and runs to measurement turns.

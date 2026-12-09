@@ -1,0 +1,8 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/exploration.j2" %}
+{% block extra_context_paths %}Inference compiler/weight cache: `{{ inference_cache_dir }}`
+{% endblock %}
+{% block implementation_and_eval_guidance %}Verify changes cheaply before full server runs: check Amdahl stage share and byte-level memory budgets, dry-run modified Python/C++/CUDA call chains and builds locally reusing `{{ inference_cache_dir }}`, and benchmark any modified kernel or operator standalone against `#0` on exact model shapes/strides (confirming numerical parity, active dispatch, and standalone speedup before server integration). Leave warm server orchestration and clean status reporting (`"valid"` on full completed-request/token parity vs `#0`, `"reference"` on intentional fast screens, `"failed"` with `value: null` on early aborts or truncation) to `Experimenter`'s shared harness in `{{ shared_directory }}/`.{% endblock %}

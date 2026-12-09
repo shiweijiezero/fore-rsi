@@ -23,7 +23,7 @@ def render_prompt(
 
 
 def build_prompt_environment(search_dirs: Sequence[str | Path]):
-    """Build a `StrictUndefined` Jinja2 `Environment` mounting `task_workflows` and `rsi_workflows`."""
+    """Build a `StrictUndefined` Jinja2 `Environment` mounting built-in `workflows/` prefixes."""
     from jinja2 import (
         ChoiceLoader,
         Environment,
@@ -33,36 +33,22 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
     )
 
     paths = [Path(directory).resolve() for directory in search_dirs if Path(directory).is_dir()]
-    forersi_root = Path(__file__).resolve().parents[1]
-    task_workflows_root = (forersi_root / "task_workflows").resolve()
-    rsi_workflows_root = (forersi_root / "rsi_workflows").resolve()
+    workflows_root = (Path(__file__).resolve().parents[1] / "workflows").resolve()
 
     prefixed: dict[str, FileSystemLoader] = {}
     for path in paths:
-        if not path.parent.name:
-            continue
-        if path.is_relative_to(rsi_workflows_root):
-            slug = path.parent.name.replace("_", "-")
-            prefixed[f"rsi-{slug}"] = FileSystemLoader(path)
-            prefixed[f"rsi_{path.parent.name}"] = FileSystemLoader(path)
-        else:
-            prefixed[path.parent.name] = FileSystemLoader(path)
+        if path.parent.name:
+            loader = FileSystemLoader(path)
+            prefixed[path.parent.name] = loader
+            prefixed[path.parent.name.replace("_", "-")] = loader
 
-    if task_workflows_root.is_dir():
-        for pkg_dir in sorted(task_workflows_root.iterdir()):
+    if workflows_root.is_dir():
+        for pkg_dir in sorted(workflows_root.iterdir()):
             builtin_prompts = pkg_dir / "prompts"
             if pkg_dir.is_dir() and builtin_prompts.is_dir():
                 loader = FileSystemLoader(builtin_prompts)
                 prefixed[pkg_dir.name] = loader
                 prefixed[pkg_dir.name.replace("_", "-")] = loader
-    if rsi_workflows_root.is_dir():
-        for pkg_dir in sorted(rsi_workflows_root.iterdir()):
-            builtin_prompts = pkg_dir / "prompts"
-            if pkg_dir.is_dir() and builtin_prompts.is_dir():
-                loader = FileSystemLoader(builtin_prompts)
-                slug = pkg_dir.name.replace("_", "-")
-                prefixed[f"rsi-{slug}"] = loader
-                prefixed[f"rsi_{pkg_dir.name}"] = loader
     return Environment(
         loader=ChoiceLoader([FileSystemLoader(paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
@@ -78,10 +64,9 @@ def render_prompt_from_dirs(
 ) -> str:
     """Render `template_name` from `search_dirs` with `<workflow>/...` base-template inheritance.
 
-    Called by `DefaultWorkflow.render_role_prompt`, `DefaultRsiWorkflow.render_role_prompt`, and
-    `render_prompt`. Searches `search_dirs` in priority order and mounts built-in task workflows
-    under `<name>/...` (`default/...`, `inference/...`) and built-in RSI workflows under
-    `rsi-<name>/...` (`rsi-default/...`).
+    Called by `TaskPoolWorkflow.render_role_prompt` and `render_prompt`. Searches `search_dirs` in
+    priority order and mounts built-in workflows under `<name>/...` (`default/...`,
+    `inference/...`, `rsi-default/...`).
     """
     environment = build_prompt_environment(search_dirs)
     return environment.get_template(template_name).render(context or {})

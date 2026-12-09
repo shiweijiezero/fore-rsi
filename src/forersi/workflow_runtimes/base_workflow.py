@@ -231,28 +231,10 @@ class BaseWorkflow(ABC):
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
 
-    def inspected_session_directories(self) -> tuple[Path, ...]:
-        """Return additional read-only session directories authorized for `inspect_session_trajectories`."""
-        return ()
-
-    def allowed_inspection_roots(self) -> tuple[Path, ...]:
-        """Return parent directories under which sibling/child sessions may be inspected read-only."""
-        return ()
-
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
         _ = agent
         return ()
-
-    def role_conversation_reset_tokens(
-        self,
-        role_name: str,
-        *,
-        continuous: bool = False,
-    ) -> int | None:
-        """Return custom prompt-token rotation threshold for `role_name`, or `None` for runtime defaults."""
-        _ = (role_name, continuous)
-        return None
 
     def team_graph_metadata(self) -> dict[str, object]:
         """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.
@@ -668,7 +650,7 @@ class BaseWorkflow(ABC):
                     "active_subagents": agent.active_subagent_count(),
                     "max_subagents": agent.effective_max_subagents(),
                     "native_session_id": runtime.native_session_id(),
-                    "transcript_path": str(files[0]) if files else None,
+                    "transcript_path": str(files[-1]) if files else None,
                 }
                 if caller is not None:
                     entry["is_self"] = agent is caller
@@ -710,7 +692,7 @@ class BaseWorkflow(ABC):
                         "active_subagents": 0 if paused_all else agent.active_subagent_count(),
                         "max_subagents": agent.effective_max_subagents(),
                         "native_session_id": runtime.native_session_id(),
-                        "transcript_path": str(files[0]) if files else None,
+                        "transcript_path": str(files[-1]) if files else None,
                     }
                 )
         if paused_all and not members:
