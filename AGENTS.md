@@ -132,10 +132,10 @@ Trace the complete execution and cleanup path across owning modules before editi
   `.j2` overlays, and `knowledge_base/`), and harness/turn mechanics (`harness`, `model`, `effort`, `max_subagents`,
   `role_conversation_reset_tokens`) without maintaining a parallel state machine or manifest wrapper.
 - Keep MCP tools minimal: agents already have native Bash execution, file read/write/edit, and Python invocation.
-  Register MCP tools only for transactional workflow state transitions, cross-workgroup wakeups, and shared session
-  store writes—never add MCP wrappers around CLI commands (`forersi run --detach`, `forersi stop`, `forersi resume`),
-  control files (`runtime/.workflow-switch`), workspace file copies, local preflight scripts, or log/source inspection
-  that agents can run directly in Bash or Python.
+  Register MCP tools only for transactional workflow state transitions, cross-workgroup wakeups, shared session store
+  writes, and deterministic workflow preflight—never add MCP wrappers around CLI commands (`forersi run --detach`,
+  `forersi stop`, `forersi resume`), control files (`runtime/.workflow-switch`), workspace file copies, or log/source
+  inspection that agents can run directly in Bash or Python.
 - Keep built-in role prompts grounded in first-principles reasoning rather than illustrative examples from discussion:
   never hard-code named optimization recipes, fixed trick catalogs, or a single analytical formula as exhaustive review
   or exploration criteria, as prescriptive examples anchor and narrow downstream agent creativity.

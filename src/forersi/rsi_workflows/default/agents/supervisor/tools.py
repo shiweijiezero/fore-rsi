@@ -596,8 +596,9 @@ async def submit_supervision_turn(
                 clean_inner,
                 register_managed=True,
             )
-        if obs_item.status != "mature":
-            workflow.checkpoint.observing_candidate_id = clean_obs
+        workflow.checkpoint.observing_candidate_id = (
+            None if obs_item.status == "mature" else clean_obs
+        )
         if obs_item.status == "exploring":
             workflow.exploration_pool.update(
                 clean_obs,

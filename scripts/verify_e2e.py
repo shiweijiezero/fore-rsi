@@ -6566,6 +6566,20 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `activate_workflow_directory` + `submit_supervision_turn(observing_candidate_id=...)` "
                 "to archive prior inner workflow and mark candidate `experimenting`."
             )
+        rollback_obs_path = supervisor.reports.start_review("supervisor", 99)
+        supervisor.review_path = rollback_obs_path
+        write_private_text(rollback_obs_path, "# Supervision Rollback Check\n")
+        supervisor.step_tool_calls = StepToolCalls(supervisor.supervise_tools, attempt_number=1)
+        await submit_supervision_turn(
+            report_path=str(rollback_obs_path),
+            action="observe",
+            active_inner_session=inner_live_name,
+            observing_candidate_id="0",
+            supervisor=supervisor,
+        )
+        if outer_wf.checkpoint.observing_candidate_id is not None:
+            raise AssertionError("Expected rolling `observing_candidate_id` back to `#0` (`mature`) to clear active candidate observation.")
+        outer_wf.checkpoint.observing_candidate_id = cid
 
         checker_rounds = 0
 

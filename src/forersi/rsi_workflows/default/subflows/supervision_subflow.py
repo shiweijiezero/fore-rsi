@@ -287,11 +287,10 @@ async def execute_supervision_decision(
         )
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
-        stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
-        if stop_cond:
+        if verdict.confirmed_stop_condition:
             workflow.task.confirm_stop_condition(
                 revision,
-                stop_cond,
+                verdict.confirmed_stop_condition,
                 verdict.reason,
             )
             return True, ()

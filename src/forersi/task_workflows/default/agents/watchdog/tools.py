@@ -11,6 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
 
 if TYPE_CHECKING:
     from .agent import WatchdogAgent
@@ -100,6 +101,12 @@ async def submit_watchdog_report(
             affected = workflow.exploration_pool.invalidate_measurements(item_id, reason)
             if affected:
                 invalidated[item_id] = affected
+        if invalidated:
+            reclaim_retired_workspaces(
+                workflow.exploration_pool,
+                workflow.workspaces_directory,
+                shared_cache=workflow.shared_cache,
+            )
     cancelled: list[str] = []
     skipped_cancellations: list[str] = []
     if (
