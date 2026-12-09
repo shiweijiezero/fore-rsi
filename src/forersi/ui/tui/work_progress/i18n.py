@@ -489,7 +489,11 @@ def resolve_node_inner_sessions(
                         continue
                     row = json.loads(line)
                     if isinstance(row, Mapping):
-                        for key in ("previous_workflow_dir", "next_workflow_dir"):
+                        for key in (
+                            "previous_workflow_spec",
+                            "previous_workflow_dir",
+                            "next_workflow_dir",
+                        ):
                             arch_cid = match_node_id(str(row.get(key) or ""))
                             if arch_cid is not None and arch_cid != current_cid:
                                 historical_by_node.setdefault(arch_cid, []).append(sname)

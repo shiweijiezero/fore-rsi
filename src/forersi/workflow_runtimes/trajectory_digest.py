@@ -860,8 +860,8 @@ def detect_pool_measurement_anomalies(
                 anom_msg = (
                     f"Split-signal divergence on #{cid} ({condition}): improved "
                     f"{', '.join(improved[:2])} vs #0 while {', '.join(regressed[:2])} "
-                    "dropped sharply; inspect raw per-sample artifacts for timeout/grace-cliff "
-                    "request cancellation (survivorship bias) or peel off the winning sub-mechanism."
+                    "dropped sharply; inspect raw per-sample artifacts for timeout or early-cutoff "
+                    "sample truncation (survivorship bias) or peel off the winning sub-mechanism."
                 )
                 anomalies.append((anom_key, anom_msg))
 
@@ -911,8 +911,8 @@ def detect_pool_measurement_anomalies(
                 f"Suspicious cross-node metric collision on {condition} · {metric}: distinct "
                 f"nodes {', '.join('#' + c for c in cids)} landed on nearly identical regressed "
                 f"value ~{rep_val:.6g} {unit} ({rep_gain:+.1f}% vs #0); audit evaluation "
-                "wrapper scripts and raw per-sample artifacts for timeout/grace-cliff "
-                "truncation or cold-JIT contamination."
+                "wrapper scripts and raw per-sample artifacts for timeout or early-cutoff "
+                "sample truncation or cold-JIT contamination."
             )
             anomalies.append((anom_key, anom_msg))
     return anomalies

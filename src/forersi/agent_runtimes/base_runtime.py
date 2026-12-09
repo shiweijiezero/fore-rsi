@@ -871,10 +871,8 @@ class AgentRuntime(ABC):
                 f"subagents or `delegate_subagent` (`max_subagents={limit}` concurrent; use "
                 f"`delegate_subagent` for cross-backend calls or when your CLI lacks a native "
                 f"subagent tool or exact model/effort selector) so only concise conclusions return "
-                f"to your main context. Always pass `Model=\"inherit\"` (never `flash` or "
-                f"`flash_lite`) when invoking native CLI subagents so subagents keep your "
-                f"assigned role model and effort unless the task explicitly authorizes another "
-                f"subagent model."
+                f"to your main context. Keep native CLI subagents on your assigned role model "
+                f"(default/`inherit`) unless the task explicitly authorizes another subagent model."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 

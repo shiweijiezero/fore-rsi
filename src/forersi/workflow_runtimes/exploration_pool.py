@@ -999,11 +999,11 @@ class ExplorationPool:
         return summary
 
     def comparison_catalog(self) -> builtins.list[dict[str, object]]:
-        """Return canonical comparison keys with `#0` baseline, strongest node, and expected target.
+        """Return canonical comparison keys with `#0` baseline and strongest node.
 
         Consumed by reports and role prompt templates so parallel branches reuse identical
-        `(condition, metric, unit, direction)` tuples and compare progress against `#0`, the
-        strongest valid node so far, and any expected target declared on `#0`.
+        `(condition, metric, unit, direction)` tuples and compare progress directly against `#0`
+        and the strongest valid node so far without artificial numeric target caps.
         """
         with self.cache_lock:
             try:

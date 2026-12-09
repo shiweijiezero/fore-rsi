@@ -6684,6 +6684,18 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         from rich.console import Console
 
+        from forersi.ui.tui.work_progress.i18n import resolve_node_inner_sessions
+
+        hist_only_sessions = resolve_node_inner_sessions(
+            outer_wf.session_directory,
+            outer_wf.exploration_pool.list(),
+            {},
+        )
+        if not any(s.name == inner_live_name for s in hist_only_sessions.get("0", ())):
+            raise AssertionError(
+                f"Expected `history.jsonl` `previous_workflow_spec` to bind #0 to {inner_live_name}: {hist_only_sessions}"
+            )
+
         outer_wf.save_checkpoint()
         ev_app = WorkProgressApp(outer_wf.session_directory)
         async with ev_app.run_test(size=(150, 36)) as pilot:
