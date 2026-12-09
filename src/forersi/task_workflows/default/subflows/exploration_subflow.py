@@ -1346,6 +1346,8 @@ class ExplorationSubflow:
 
         reason = review["reason"]
         if not review["approved"]:
+            if review.get("invalidate_measurements"):
+                pool.invalidate_measurements(exploration_item_id, reason)
             heading = (
                 "Baseline #0 publication rejected — revise #0"
                 if is_baseline
