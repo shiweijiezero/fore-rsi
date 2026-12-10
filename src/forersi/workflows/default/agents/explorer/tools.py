@@ -340,11 +340,13 @@ async def submit_reference_adoption(
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, object]:
-    """Stage selected `mature` nodes and/or `knowledge_base/` sessions from `--reference` for Checker review.
+    """Stage selected `mature` or `valid`-verified nodes and/or `knowledge_base/` sessions from `--reference`.
 
-    Pass `nodes=[{"session": "<ref>", "exploration_id": "0"}, ...]` (must include `'0'` when
-    non-empty; use `[]` when importing only `knowledge_sessions`), `knowledge_sessions=["<ref>", ...]`,
-    and a concise `rationale` justifying constraint and evaluation parity.
+    Pass `nodes=[{"session": "<ref>", "exploration_id": "<strongest_id>"}]` to seed `#0` directly
+    from the strongest verified prior node without re-benchmarking old `#0` (or include `'0'`
+    alongside orthogonal unmerged frontier nodes; use `[]` when importing only
+    `knowledge_sessions`), `knowledge_sessions=["<ref>", ...]`, and a concise `rationale`
+    justifying constraint and evaluation parity.
     """
     explorer.require_tool_submission(submit_reference_adoption.__name__)
     if explorer.workflow.task.should_stop:

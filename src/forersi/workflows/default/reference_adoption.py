@@ -90,7 +90,10 @@ class ReferenceNodeSelection(BaseModel):
         description="Name of the attached `--reference` session holding this node."
     )
     exploration_id: RequiredText = Field(
-        description="Exploration ID in that reference session (include '0' when adopting nodes)."
+        description=(
+            "Exploration ID in that reference session (pass the strongest verified node alone to "
+            "seed `#0` directly, or include `'0'` as common root when adopting multiple sibling nodes)."
+        )
     )
 
 
