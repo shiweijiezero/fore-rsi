@@ -29,18 +29,11 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 {% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
 {% endif %}
 {% if is_menu %}
-### Pending Candidate Menu (self-select via `{{ claim_fn }}` or prune via `{{ return_fn }}`)
+### Pending Candidate Menu (inspect `Record` on demand; self-select via `{{ claim_fn }}` or prune via `{{ return_fn }}`)
 {% for entry in menu_entries %}
-#### Candidate `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }}){% if entry.requested_direction %} [requested]{% endif %}{% if entry.evaluation_mode %} [mode={{ entry.evaluation_mode }}]{% endif %}{% if entry.coalescing_capacity %} [coalescing {{ entry.exploration_item.required_units }} units]{% endif %}
-- Summary: {{ entry.exploration_item.description }}
-- Parents: {{ entry.exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ entry.ancestor_ids | tojson }}{% if entry.retired_ancestors is defined and entry.retired_ancestors %} | Retired non-leader ancestors: {{ entry.retired_ancestors | tojson }}{% endif %} | Required units: {{ entry.exploration_item.required_units }}{% if entry.warm_free_units %} | Warm free units: {{ entry.warm_free_units | tojson }}{% endif %}
-{% if entry.exploration_item.target_metrics %}- Target metrics: {{ entry.exploration_item.model_dump(mode="json")["target_metrics"] | tojson }}
-{% endif %}{% if entry.exploration_item.prior_stage_durations %}- Completed stage durations (s): {{ entry.exploration_item.prior_stage_durations | tojson }}
-{% endif %}{% if entry.node_spend %}- Node spend: {{ entry.node_spend | tojson }}
-{% endif %}- Workspace (read-only): `{{ entry.exploration_item.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
-- Record: `{{ entry.exploration_record_path }}` | Report Markdown: `{{ entry.report_markdown_path }}` | Report JSON: `{{ entry.report_path }}`
-- Experiment request:
-{{ entry.exploration_item.experiment_spec }}
+- `#{{ entry.exploration_item.exploration_id }}` **{{ entry.exploration_item.name }}**{% if entry.requested_direction %} [requested]{% endif %}{% if entry.evaluation_mode %} [mode={{ entry.evaluation_mode }}]{% endif %}{% if entry.coalescing_capacity %} [coalescing {{ entry.exploration_item.required_units }} units]{% endif %} | parents={{ entry.exploration_item.parent_exploration_ids | tojson }}{% if entry.retired_ancestors is defined and entry.retired_ancestors %}, retired_ancestors={{ entry.retired_ancestors | tojson }}{% endif %} | units={{ entry.exploration_item.required_units }}{% if entry.warm_free_units %}, warm={{ entry.warm_free_units | tojson }}{% endif %}{% if entry.exploration_item.prior_stage_durations %}, prior_stages={{ entry.exploration_item.prior_stage_durations | tojson }}s{% endif %}
+  Summary: {{ entry.exploration_item.description }}
+  Workspace (read-only): `{{ entry.exploration_item.code_workspace_path }}` | Record & spec: `{{ entry.exploration_record_path }}` | Artifacts: `{{ entry.artifacts_directory }}` | Report: `{{ entry.report_markdown_path }}` / `{{ entry.report_path }}`
 {% endfor %}
 {% else %}
 {% set items = batch_assignments if batch_assignments else [{
@@ -70,7 +63,7 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 {% endif %}
 
 {% block domain_execution_rules %}{% endblock %}
-Step back before launching or reporting: inspect primary scripts and raw outputs directly (confirming full workload completion without timeout/error truncation rather than trusting summary lines alone), and whenever non-timed startup, compile, load, or warmup overhead drags turnaround, streamline the shared runner in `{{ shared_directory }}/` and `{{ runbook_path }}` safely without changing fixed task evaluation criteria.
+Step back before launching or reporting: read the chosen candidate's `Record` (`experiment_spec` and expected targets) directly on disk, prune duplicates or candidates whose theoretical ceiling cannot advance the frontier before spending GPU time, lease spare free units in parallel when concurrent conditions cut wall-clock turnaround safely, dry-run any edits to `{{ shared_directory }}/` scripts, and confirm full workload completion without truncation before recording `"valid"`.
 Settle every {% if is_menu %}claimed, returned, or deferred{% else %}assigned{% endif %} item in this turn:
 1. Return queued candidate (non-`#0`): `{{ return_fn }}(exploration_id=..., reason=..., retire=true)` to retire duplicates/falsified ideas, or `retire=false, resources_released=true` after cleaning up a pre-measurement build/startup fault.
 2. Defer on occupied capacity: `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` (if `required_units` exceeds `Resource inventory`, report via `{{ tool }}` with `measurements: []`, `resources_released: true`).

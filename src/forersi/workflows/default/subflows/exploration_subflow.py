@@ -96,9 +96,8 @@ class ExplorationSubflow(ExplorerPoolBase):
             |                              or fall back to `ensure_target_profile` + fresh `#0`)
             +-- cold start             --> `ensure_target_profile` (`shared/target_profile.md`)
                                            --> `prepare_baseline` (`#0`)
-            +-- `experiment_spec` set  --> head-queue `#0` (`register_in_flight_experiment`),
-            |                              open up to `COLD_START_SCOUT_EXPLORERS` scouts while `#0` runs,
-            |                              & scale to full `explorer-1..K` once `#0` settles
+            +-- `experiment_spec` set  --> head-queue `#0` (`register_in_flight_experiment`) &
+            |                              launch full `explorer-1..K` pool in parallel while `#0` runs
             +-- `experiment_spec` null --> conclude & batch-review `#0` (`mature`)
         [`explorers/explorer-1..K` slot coroutines (`run_slot`)]
             Priority 1: pop `ready_to_conclude` --> resume warm node session --> `conclude_item`
@@ -125,7 +124,6 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.baseline_settled = False
         self.baseline_attempts = 0
         self.target_profile_attempted = False
-        self.target_profile_lock = asyncio.Lock()
         self.consecutive_no_direction_count = 0
         self.settled_candidates_total = 0
         self.startup_audit_requested = False
@@ -258,13 +256,13 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.ready_to_conclude.append(item_id)
 
     def pop_ready_conclusion(self, *, preferred_explorer: str | None = None) -> str | None:
-        """Pop the next conclude-ready item, preferring `#0` first, then `preferred_explorer`'s own node."""
+        """Pop the next conclude-ready item, keeping authored nodes on their live author's warm session."""
         if not self.ready_to_conclude:
             return None
         if self.ready_to_conclude[0] == BASELINE_ID and self.can_conclude_item(BASELINE_ID):
             return self.ready_to_conclude.popleft()
+        pool = self.workflow.exploration_pool
         if preferred_explorer:
-            pool = self.workflow.exploration_pool
             for idx, cand_id in enumerate(self.ready_to_conclude):
                 if not self.can_conclude_item(cand_id):
                     continue
@@ -273,9 +271,21 @@ class ExplorationSubflow(ExplorerPoolBase):
                         del self.ready_to_conclude[idx]
                         return cand_id
         for idx, alt_id in enumerate(self.ready_to_conclude):
-            if self.can_conclude_item(alt_id):
-                del self.ready_to_conclude[idx]
-                return alt_id
+            if not self.can_conclude_item(alt_id):
+                continue
+            with suppress(FileNotFoundError, KeyError):
+                author = pool.get(alt_id).explorer_name
+                if author and author != preferred_explorer:
+                    author_slot = self.slots.get(author)
+                    if (
+                        author_slot is not None
+                        and not author_slot.dormant
+                        and author_slot.paused_error is None
+                        and author_slot.explorer is not None
+                    ):
+                        continue
+            del self.ready_to_conclude[idx]
+            return alt_id
         return None
 
     def can_implement_deferred_item(self, item_id: str) -> bool:
@@ -693,10 +703,11 @@ class ExplorationSubflow(ExplorerPoolBase):
                         slot.required_parent_exploration_id = claimed.required_parent_exploration_id
                         slot.suggested_direction = claimed.suggested_direction
                         self.workflow.save_checkpoint()
-                if slot.direction_feedback is None and not slot.fresh_node_session:
+                if slot.direction_feedback is None and not slot.fresh_node_session and slot.session_dirty:
                     with suppress(OSError, RuntimeError):
                         await explorer.reset_conversation()
-                    slot.fresh_node_session = True
+                    slot.session_dirty = False
+                slot.fresh_node_session = True
                 selected = await self.select_direction(slot, slot.current_round_spec())
             if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
                 await self.reclaim_workspaces_if_needed()
@@ -807,6 +818,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                         item_id,
                         initial_feedback=conclude_feedback,
                     )
+                    slot.session_dirty = True
                 finally:
                     explorer.warm_node_session = False
             conclude_feedback = None
@@ -861,6 +873,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             )
         finally:
             slot.proposing_direction = False
+            slot.working_focus = None
             explorer.current_exploration_item_id = None
             if pending_suggestion is not None and explorer.inbox:
                 notice_text = f"Consider this requested direction: {pending_suggestion}"
@@ -898,6 +911,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             return NoViableDirectionFound(state_before_propose)
 
         self.consecutive_no_direction_count = 0
+        slot.session_dirty = True
         return exploration_item_id
 
     async def implement_item(

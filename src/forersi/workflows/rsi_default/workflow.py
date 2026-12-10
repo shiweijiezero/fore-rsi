@@ -28,6 +28,10 @@ from typing import ClassVar, Literal, cast
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    read_saved_session_usage,
+)
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.task_report import write_task_report
@@ -437,18 +441,26 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
 
         sup_task = asyncio.create_task(run_supervision_subflow(self, workspace_id))
         stop_task = asyncio.create_task(self.wait_for_terminal_stop())
-        done, pending = await asyncio.wait(
-            {sup_task, stop_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            done, pending = await asyncio.wait(
+                {sup_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
-        if sup_task in done and not sup_task.cancelled():
-            exc = sup_task.exception()
-            if exc is not None:
-                raise exc
+            if sup_task in done and not sup_task.cancelled():
+                exc = sup_task.exception()
+                if exc is not None:
+                    raise exc
+        finally:
+            if (
+                self.task.recorded_stop is not None
+                or self.stop_requested.is_set()
+                or self.operator_pause_reason is not None
+            ):
+                await self.stop_managed_inner_sessions()
 
         if self.task.recorded_stop is not None or self.operator_pause_reason is not None:
             self.report_outcome = (
@@ -465,6 +477,56 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
         self.workgroups.clear_pending_inboxes()
         self.save_checkpoint()
         return None
+
+    def managed_inner_usage_totals(self) -> tuple[int, float]:
+        """Sum persisted `(total_tokens, cost_usd)` across detached inner sessions managed by this run."""
+        extra_tokens = 0
+        extra_cost = 0.0
+        seen_dirs: set[Path] = set()
+        out_root = self.session_directory.parent.resolve()
+        for ref in self.checkpoint.managed_inner_sessions:
+            with suppress(OSError, ValueError):
+                _, _, target_dir = resolve_inner_session_target(out_root, ref)
+                resolved = target_dir.resolve()
+                if resolved == self.session_directory.resolve() or resolved in seen_dirs:
+                    continue
+                seen_dirs.add(resolved)
+                saved = read_saved_session_usage(resolved)
+                if saved is not None:
+                    extra_tokens += saved.total.total_tokens
+                    extra_cost += saved.total.cost_usd
+        return extra_tokens, extra_cost
+
+    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
+        """Enforce outer `token_budget` and `cost_budget` against outer plus managed inner spend."""
+        if not self.shutting_down:
+            inner_tokens, inner_cost = self.managed_inner_usage_totals()
+            self.task.record_usage(
+                total_tokens=summary.total.total_tokens + inner_tokens,
+                cost_usd=summary.total.cost_usd + inner_cost,
+            )
+
+    def refresh_combined_budget_usage(self) -> None:
+        """Poll managed inner `usage.json` updates during zero-token monitor waits to enforce budgets."""
+        if self.shutting_down or not self.checkpoint.managed_inner_sessions:
+            return
+        summary = self.cached_usage_summary or self.collect_usage()
+        self.on_usage_updated(summary)
+        if self.task.should_stop:
+            self.operator_interrupt.set()
+
+    async def stop_managed_inner_sessions(self) -> None:
+        """Stop still-running detached inner sessions when the outer RSI session stops or pauses."""
+        if not self.checkpoint.managed_inner_sessions:
+            return
+        from forersi.sessions.manager import stop_session
+
+        out_root = self.session_directory.parent.resolve()
+        for ref in tuple(self.checkpoint.managed_inner_sessions):
+            with suppress(Exception):
+                snap = self.inner_monitor.snapshot(ref)
+                if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
+                    await stop_session(snap.session_name, out_root)
 
     async def close_workflow(self) -> None:
         """Freeze the active task clock and wake any waiting monitors on shutdown."""

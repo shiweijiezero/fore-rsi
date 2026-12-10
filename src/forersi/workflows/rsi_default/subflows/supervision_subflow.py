@@ -133,6 +133,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             wake_after_events=decision.wake_after_inner_events,
             min_routine_interval_seconds=min_routine_s,
             interrupt_event=workflow.operator_interrupt,
+            on_poll=workflow.refresh_combined_budget_usage,
         )
         extra = tuple(workflow.checkpoint.pending_wake_reasons)
         workflow.checkpoint.pending_wake_reasons.clear()

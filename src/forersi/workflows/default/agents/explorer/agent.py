@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
     ConclusionDecision,
+    announce_exploration_focus,
     report_no_viable_direction,
     submit_exploration_item,
     submit_exploration_update,
@@ -75,6 +76,7 @@ class ExplorerAgent(BaseAgent):
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         self.warm_node_session = False
         tools: list[AgentTool] = [
+            announce_exploration_focus,
             submit_exploration_item,
             report_no_viable_direction,
             submit_exploration_update,

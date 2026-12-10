@@ -17,4 +17,4 @@ Attached `--reference` session(s) are available:
 Submit `#0` (no JSON-escaped Markdown):
 1. Write baseline `record` Markdown to `{{ record_draft_path }}` (source origin, revision, architecture notes, baseline settings, and expected artifacts).
 2. If an evaluation applies, write `{{ spec_draft_path }}` (baseline flags, conditions, quality invariants, and breakdown metrics—no hardcoded device IDs, ports, containers, or guessed durations); otherwise leave it unwritten.
-3. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[], code_workspace_path=..., required_units=..., target_metrics=...)` (`name` `<= 14` Chinese / `<= 28` English chars; `description` 2–3 plain sentences; canonical `target_metrics` keys omitting `expected_value` on `#0`).
+3. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[], code_workspace_path=..., required_units=..., target_metrics=...)` (`name` `<= 28` Chinese / `<= 64` English chars in plain natural words; `description` 2–3 plain sentences; canonical `target_metrics` keys omitting `expected_value` on `#0`).

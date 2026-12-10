@@ -347,10 +347,7 @@ class ExperimenterPoolBase:
             and self.pending_team_revision is revision
             and not self.workflow.task.should_stop
         ):
-            need_serial_step = bool(self.dormant_members) or (
-                not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted
-            )
-            batch_size = 1 if need_serial_step else (team_size - len(self.members))
+            batch_size = 1 if self.dormant_members else (team_size - len(self.members))
             outcomes = await asyncio.gather(
                 *(self.start_experimenter() for _ in range(batch_size)),
                 return_exceptions=True,
@@ -1002,15 +999,21 @@ class ExperimenterPoolBase:
             )
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name
-            if not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted:
+            should_study_runbook = (
+                not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted
+            )
+            if should_study_runbook:
+                self.runbook_study_attempted = True
                 try:
                     if self.workflow.task.should_stop:
+                        self.runbook_study_attempted = False
                         await group.discard_member(member)
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
-                    self.runbook_study_attempted = True
                     self.workflow.save_checkpoint()
                 except BaseException as error:
+                    if not self.workflow.has_experiment_runbook():
+                        self.runbook_study_attempted = False
                     if extract_quota_errors(error):
                         failed_by_quota = True
                         if (

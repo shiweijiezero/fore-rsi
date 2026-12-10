@@ -122,6 +122,8 @@ class ExplorerSlot:
     proposing_direction: bool = False
     concluding_item: bool = False
     active_llm_step: bool = False
+    working_focus: str | None = None
+    session_dirty: bool = False
     fresh_node_session: bool = False
     needs_entry_reset: bool = False
     finish_review_attempts: int = 0
@@ -152,6 +154,7 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
+        self.working_focus = None
         self.fresh_node_session = False
         self.needs_entry_reset = False
 
@@ -257,7 +260,6 @@ class ExplorerPoolBase:
     """Manage `explorers` worker slots, quota scaling, transient/quota recovery, and checkpoints."""
 
     PAUSED_SLOT_COOLDOWN_SECONDS: ClassVar[float] = 60.0
-    COLD_START_SCOUT_EXPLORERS: ClassVar[int] = 2
     EARLY_STARTUP_AUDIT_CANDIDATES: ClassVar[int] = 2
 
     workflow: DefaultWorkflow
@@ -275,7 +277,6 @@ class ExplorerPoolBase:
     baseline_settled: bool
     baseline_attempts: int
     target_profile_attempted: bool
-    target_profile_lock: asyncio.Lock
     settled_candidates_total: int
     startup_audit_requested: bool
 
@@ -354,9 +355,10 @@ class ExplorerPoolBase:
         if waiting == 0:
             return True
         quota = self.explorer_pool_quota()
-        eff_explorers = 8 if quota == "unlimited" else max(1, int(quota))
         eff_units = max(1, len(exp_subflow.resource_units))
-        return waiting < max(eff_explorers, eff_units)
+        if quota == 0:
+            return False
+        return waiting < max(2, eff_units)
 
     async def reconcile_explorer_pool(
         self,
@@ -469,12 +471,6 @@ class ExplorerPoolBase:
             if quota == "unlimited"
             else quota
         )
-        if not self.baseline_settled and self.has_active_baseline():
-            cold_floor = max(
-                self.COLD_START_SCOUT_EXPLORERS,
-                conclude_ready_count + priority2_demand,
-            )
-            target_count = min(target_count, cold_floor)
         waiting_authors = self.waiting_author_names()
         dormant_candidates = sorted(
             (s for s in self.slots.values() if s.dormant),
@@ -598,22 +594,20 @@ class ExplorerPoolBase:
         return None if self.workflow.task.should_stop else spawned
 
     async def ensure_target_profile(self, explorer: ExplorerAgent) -> None:
-        """Generate `shared/target_profile.md` once when absent, skipping immediately if persisted."""
+        """Generate `shared/target_profile.md` once on the first entrant without blocking peers."""
         if (
             self.workflow.task.should_stop
             or self.workflow.has_target_profile()
             or self.target_profile_attempted
         ):
             return
-        async with self.target_profile_lock:
-            if (
-                self.workflow.task.should_stop
-                or self.workflow.has_target_profile()
-                or self.target_profile_attempted
-            ):
-                return
+        self.target_profile_attempted = True
+        try:
             await explorer.study_framework(self.workflow.task.current_revision_file)
-            self.target_profile_attempted = True
+        except BaseException:
+            if not self.workflow.has_target_profile():
+                self.target_profile_attempted = False
+            raise
 
     def can_reuse_slot(self, slot: ExplorerSlot) -> bool:
         """Return whether `slot.explorer` fits within current `Explorer` model quotas."""
@@ -1193,16 +1187,22 @@ class ExplorerPoolBase:
         self.requested_directions.clear()
 
     def selecting_peer_names(self, *, exclude: ExplorerAgent) -> list[str]:
-        """Return sorted `explorer-k` names actively in `select_direction`, excluding `exclude`."""
-        return sorted(
-            slot.explorer_name
-            for slot in self.slots.values()
-            if slot.explorer is not exclude
-            and not slot.dormant
-            and slot.idle_search_state is None
-            and not slot.waiting_on_backpressure
-            and slot.stage == "select_direction"
-        )
+        """Return sorted `explorer-k` labels (with live `working_focus`) actively in `select_direction`."""
+        peers: list[str] = []
+        for slot in sorted(self.slots.values(), key=lambda s: explorer_sort_key(s.explorer_name)):
+            if (
+                slot.explorer is exclude
+                or slot.dormant
+                or slot.idle_search_state is not None
+                or slot.waiting_on_backpressure
+                or slot.stage != "select_direction"
+            ):
+                continue
+            if slot.working_focus:
+                peers.append(f"{slot.explorer_name} (focus: {slot.working_focus})")
+            else:
+                peers.append(slot.explorer_name)
+        return peers
 
     def active_concluders_count(self) -> int:
         """Return the number of `Explorer`s actively inside `conclude_exploration` right now."""
@@ -1235,9 +1235,9 @@ class ExplorerPoolBase:
         )
 
     def current_search_state(self) -> SearchState:
-        """Return `(task_revision_number, settled_items)` visible to unconstrained direction search."""
+        """Return `(goal_signature_hash, settled_items)` ignoring pure quota-rebalance revisions."""
         revision = self.workflow.task.current_task
-        revision_number = revision.revision_number if revision is not None else 0
+        goal_sig = hash(revision.task_submission.goal) if revision is not None else 0
         settled = tuple(
             (item.exploration_id, item.status)
             for item in self.workflow.exploration_pool.list()
@@ -1249,7 +1249,7 @@ class ExplorerPoolBase:
                 or item.analysis_summary is not None
             )
         )
-        return (revision_number, settled)
+        return (goal_sig, settled)
 
     def active_continuation_parent_ids(self) -> set[str]:
         """Return `required_parent_exploration_id`s held by active slots or deferred on conclusion drain."""

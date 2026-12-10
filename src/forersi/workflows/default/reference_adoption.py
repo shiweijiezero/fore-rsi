@@ -722,6 +722,15 @@ def copy_reference_shared_docs(
                             f"into read-only `{ref_label}` directories).\n\n"
                         )
                         updated_text = note + stripped
+                    elif rel == Path("target_profile.md"):
+                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
+                        note = (
+                            f"> Inherited from reference session `{ref_label}`: verify and refresh "
+                            f"the active hot-path files and measured bottleneck breakdown against "
+                            f"session `{dest_session_resolved.name}`'s adopted `#0` checkout so "
+                            "stale assumptions from earlier generations do not mislead branches.\n\n"
+                        )
+                        updated_text = note + stripped
                     write_private_text(target, updated_text)
                     with suppress(OSError):
                         shutil.copymode(resolved, target)

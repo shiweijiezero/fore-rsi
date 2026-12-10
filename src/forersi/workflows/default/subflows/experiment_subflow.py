@@ -996,12 +996,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
             else None
         )
 
-        # Stage: Schedule one automatic early-progress inspection (`early_progress_check`) on long
-        # candidate runs (`>= 240s`) when not already inspected; otherwise bound the fallback
-        # reminder to the estimate overrun horizon so OS `pid` exit wakes within 2s without churn.
-        prior_early_done = existing is not None and (
-            existing.early_check_woken or existing.early_check_scheduled
-        )
+        # Stage: Schedule recurring periodic progress inspections (`periodic_progress_check`) on
+        # multi-minute runs so streaming health/metrics are checked throughout execution rather than
+        # only once during startup, while OS `pid` exit still wakes within 2s on fast completion.
         early_check_scheduled = False
         if check_after_seconds is not None:
             interval = max(
@@ -1010,14 +1007,17 @@ class ExperimentSubflow(ExperimenterPoolBase):
             )
             early_check_scheduled = True
         elif tracked_pid is not None:
-            if (
-                exploration_id != BASELINE_ID
-                and not prior_early_done
-                and resolved_estimate is not None
+            is_long_run = (
+                resolved_estimate is not None
                 and resolved_estimate >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
-                and (now - started_at) < 90.0
-            ):
-                interval = min(240.0, max(90.0, float(resolved_estimate) * 0.35))
+            ) or (now - started_at) >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
+            if is_long_run and (remaining_estimate is None or remaining_estimate > 120.0):
+                base_est = (
+                    float(resolved_estimate)
+                    if resolved_estimate is not None
+                    else AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
+                )
+                interval = min(240.0, max(120.0, base_est * 0.25))
                 early_check_scheduled = True
             elif remaining_estimate is not None and remaining_estimate > 0:
                 interval = min(
@@ -1033,7 +1033,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
             else:
                 interval = PID_STALL_CHECK_INTERVAL_SECONDS
         else:
-            interval = DEFAULT_CHECK_INTERVAL_SECONDS
+            interval = (
+                min(240.0, max(120.0, float(resolved_estimate) * 0.25))
+                if resolved_estimate is not None
+                and resolved_estimate >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
+                else DEFAULT_CHECK_INTERVAL_SECONDS
+            )
 
         next_check_at = now if pid_exited else now + interval
         current_lease = entry.leased_units
@@ -1079,10 +1084,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 last_activity_signature=existing.last_activity_signature if same_pid else None,
                 stall_wake_count=existing.stall_wake_count if same_pid else 0,
                 early_check_scheduled=early_check_scheduled,
-                early_check_woken=bool(
-                    existing is not None and (existing.early_check_woken or existing.early_check_scheduled)
-                    and not early_check_scheduled
-                ),
+                early_check_woken=False,
                 overrun_woken=overrun_deadline is not None and now >= overrun_deadline,
                 wake_reason="pid_exited" if pid_exited else None,
             ),

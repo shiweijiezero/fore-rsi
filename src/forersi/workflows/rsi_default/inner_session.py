@@ -111,6 +111,7 @@ class InnerSessionMonitor:
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
         interrupt_event: asyncio.Event | None = None,
+        on_poll: object | None = None,
     ) -> tuple[InnerSessionSnapshot | None, list[str]]:
         """Block with zero LLM spend until an urgent fault, debounced progress delta, or `timeout_seconds`."""
         bounded_timeout = max(0.2, float(timeout_seconds))
@@ -135,6 +136,8 @@ class InnerSessionMonitor:
         )
         deadline = started_at + bounded_timeout
         while True:
+            if callable(on_poll):
+                on_poll()
             if interrupt_event is not None and interrupt_event.is_set():
                 return self.snapshot(session_ref), ["operator_or_stop_signal"]
 

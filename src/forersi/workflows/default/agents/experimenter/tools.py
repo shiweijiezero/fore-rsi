@@ -169,13 +169,12 @@ async def track_experiment(
     claim and track in a single call). Before starting commands, estimate the run's wall-clock
     duration (`estimated_seconds`). For any non-trivial background run, detach a local wrapper
     process immediately and call `state="running"` with `experiment_commands`, `estimated_seconds`,
-    and `pid` (the local wrapper PID) so the runtime wakes you automatically within 2 seconds as
-    soon as that PID exits. On long candidate runs, you may set `check_after_seconds` once to
-    inspect initial steady-state metrics/logs early—if the run is clearly hopeless or broken, stop
-    it and submit its diagnostic report immediately; if healthy, call
-    `track_experiment(..., state="running", pid=...)` without `check_after_seconds` so it runs to
-    completion without polling churn (set `check_after_seconds` in 5-1800s as needed when `pid=0`),
-    and optionally pass `resource_ids` to adjust leased units.
+    and `pid` (the local wrapper PID) so the runtime wakes you within 2 seconds on PID exit while
+    also scheduling periodic trajectory checks on multi-minute runs. Pass `check_after_seconds`
+    (`5-1800s`) whenever you want the next check aligned to a concrete stage boundary (such as right
+    after startup/canary warmup or between conditions); if a streaming trajectory is clearly broken
+    or hopeless in steady state, stop the run early and submit its diagnostic report rather than
+    burning the full window.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
     team (or external cluster jobs) occupy the units or co-located host capacity an item requires;

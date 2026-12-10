@@ -169,7 +169,7 @@ ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
 )
 
 
-MAX_EXPLORATION_NAME_CELLS = 28
+MAX_EXPLORATION_NAME_CELLS = 64
 
 
 class ExplorationSubmission(BaseModel):
@@ -179,21 +179,21 @@ class ExplorationSubmission(BaseModel):
     name: SingleLineText = Field(
         max_length=160,
         description=(
-            "Concise technical node title within 28 display cells (<= 14 Chinese characters or <= 28 "
-            "English characters) stating the concrete mechanism(s) introduced or combined."
+            "Plain-language node title within 64 display cells (<= 32 Chinese characters or <= 64 "
+            "English characters) stating clearly what mechanism is introduced or combined."
         ),
     )
 
     @field_validator("name")
     @classmethod
     def validate_card_name(cls, value: str) -> str:
-        """Enforce `<= 28` display cells on node names so graph cards never truncate."""
+        """Enforce `<= 64` display cells on node names so titles stay concise and readable."""
         width = cell_len(value)
         if width > MAX_EXPLORATION_NAME_CELLS:
             raise ValueError(
                 f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
-                "display cells (at most 14 Chinese characters or 28 English characters) so node cards "
-                "never truncate."
+                "display cells (at most 32 Chinese characters or 64 English characters) in plain "
+                "natural words."
             )
         return value
     description: RequiredText = Field(

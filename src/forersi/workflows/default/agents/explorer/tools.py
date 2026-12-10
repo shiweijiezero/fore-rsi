@@ -98,15 +98,15 @@ async def submit_exploration_item(
 ) -> dict[str, str]:
     """Register baseline `#0` or a proposed direction after writing your Markdown record draft file.
 
-    Write the detailed proposal/baseline Markdown directly to your assigned `record` `.md` file
-    (and for `#0`, write the baseline `experiment_spec` Markdown to your assigned `spec` `.md` file
-    when a baseline benchmark applies), then pass `name` (<= 14 Chinese or <= 28 English chars),
-    `description` (2-3 plain-language bullets), `parent_exploration_ids`, `code_workspace_path`
-    (absolute path for `#0`, or `null` to auto-allocate `<session>/workspaces/<id>-<name>`),
-    `required_units` (minimum units required by one candidate instance—`1` for single-device
-    deliverables; `Experimenter` dynamically claims extra idle units when parallelizing conditions),
-    and `target_metrics`. Returns the registered `exploration_id`,
-    `code_workspace_path`, and `exploration_record_path`.
+    Write the proposal/baseline Markdown directly to your assigned `record` `.md` file (and for
+    `#0`, write the baseline `experiment_spec` Markdown to your assigned `spec` `.md` file when a
+    baseline benchmark applies), then pass `name` (concise plain-language phrase without cryptic
+    abbreviations, <= 28 Chinese or <= 64 English chars), `description` (2-3 plain-language bullets),
+    `parent_exploration_ids`, `code_workspace_path` (absolute path for `#0`, or `null` to
+    auto-allocate `<session>/workspaces/<id>-<name>`), `required_units` (minimum units required by
+    one candidate instance—`1` for single-device deliverables; `Experimenter` dynamically claims
+    extra idle units when parallelizing conditions), and `target_metrics`. Returns the registered
+    `exploration_id`, `code_workspace_path`, and `exploration_record_path`.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
     if explorer.workflow.task.should_stop:
@@ -278,6 +278,32 @@ async def submit_exploration_item(
         "exploration_id": exploration_item_id,
         "code_workspace_path": str(exploration_item.code_workspace_path or ""),
         "exploration_record_path": str(exploration_record_path),
+    }
+
+
+async def announce_exploration_focus(
+    focus: SingleLineText,
+    *,
+    explorer: "ExplorerAgent",
+) -> dict[str, str]:
+    """Broadcast a 1-line summary of the bottleneck or synthesis you are currently investigating.
+
+    Call or update this freely while investigating or running quick probes during direction
+    selection so concurrent peer Explorers immediately see your active area and avoid duplicating
+    the same direction before you formally register a node.
+    """
+    cleaned = focus.strip()[:160]
+    if hasattr(explorer.workflow, "exploration"):
+        slot = explorer.workflow.exploration.slot_for_explorer(explorer)
+        if slot is not None:
+            slot.working_focus = cleaned or None
+    return {
+        "working_focus": cleaned,
+        "selecting_peers": (
+            ", ".join(explorer.workflow.exploration.selecting_peer_names(exclude=explorer))
+            if hasattr(explorer.workflow, "exploration")
+            else ""
+        ),
     }
 
 

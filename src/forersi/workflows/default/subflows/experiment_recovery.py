@@ -376,10 +376,34 @@ def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
             subflow.tracking_changed.set()
             continue
 
+        item = subflow.exploration_pool.get(item_id)
+        report_file = subflow.exploration_pool.item_file(
+            item_id,
+            EXPERIMENT_REPORT_FILENAME,
+            name=item.name,
+        )
+        if report_file.is_file():
+            try:
+                disk_report = subflow.read_experiment_report(item_id)
+            except (OSError, ValueError) as error:
+                logger.warning(
+                    "Skipping invalid on-disk experiment_report.json for interrupted item #{}: {}",
+                    item_id,
+                    error,
+                )
+            else:
+                if valid_units:
+                    entry.leased_units = valid_units
+                    if not disk_report.resources_released:
+                        claimed_units.update(valid_units)
+                entry.owner = owner
+                entry.resume_pin = None
+                subflow.finish_measurement(item_id, disk_report)
+                continue
+
         saved.owner = owner.get_full_name()
         saved.units = list(valid_units)
         claimed_units.update(valid_units)
-        item = subflow.exploration_pool.get(item_id)
         if item.status == "experimenting":
             subflow.exploration_pool.update(
                 item_id,

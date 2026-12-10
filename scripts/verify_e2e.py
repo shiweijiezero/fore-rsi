@@ -3238,9 +3238,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=600,
                         pid=os.getpid(),
                     )
-                    if not (200.0 <= float(first_tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
+                    if not (120.0 <= float(first_tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected initial long candidate run to schedule one automatic early_progress_check (~210s), got {first_tracked}"
+                            f"Expected initial long candidate run to schedule periodic_progress_check (120-240s), got {first_tracked}"
                         )
                     tracked = team.track_member_experiment(
                         self,
@@ -3249,9 +3249,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         f"host=zxcpu1 units={team.entries[eid].leased_units}",
                         pid=os.getpid(),
                     )
-                    if float(tracked["next_check_in_seconds"]) < 650.0:  # type: ignore[arg-type]
+                    if not (120.0 <= float(tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected post-early-check PID run to avoid polling churn (>=650s), got {tracked}"
+                            f"Expected recurring periodic_progress_check on multi-minute PID run (120-240s), got {tracked}"
                         )
             return None
 
@@ -9234,7 +9234,11 @@ def build_e2e_workflow_class() -> type:
                 ExplorationSubmission,
             )
 
-            for bad_title in ("A" * 29, "超长探索节点名称测试超过十四个中文字上限"):
+            ExplorationSubmission(
+                name="在单次温热服务内渐进验证投机草稿并合流预填",
+                description="Natural plain-language Chinese title within 64 display cells.",
+            )
+            for bad_title in ("A" * 65, "超" * 33):
                 try:
                     ExplorationSubmission(name=bad_title, description="Valid summary.")
                 except ValidationError:
@@ -11384,9 +11388,10 @@ async def verify_checker_pool_and_subagents() -> None:
             or not sub_wf.exploration.baseline_settled
             or bool(sub_wf.experiments.entries)
             or sorted(reviewed_pub_ids) != ["0", "1"]
-            or max_pre_baseline_explorers > ExplorationSubflow.COLD_START_SCOUT_EXPLORERS
+            or max_pre_baseline_explorers < 1
+            or max_pre_baseline_explorers > 4
             or len(propose_calls_by_agent) != 4
-            or explorer_reset_calls < 4
+            or explorer_reset_calls < 1
             or "host=zxcpu1 CUDA_VISIBLE_DEVICES=2 port=30102" not in warm_notes
             or not settled_1.code_workspace_path
             or not Path(settled_1.code_workspace_path).is_dir()

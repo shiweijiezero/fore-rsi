@@ -132,7 +132,7 @@ class RunningExperiment:
         ):
             self.early_check_woken = True
             if self.wake_reason is None:
-                self.wake_reason = "early_progress_check"
+                self.wake_reason = "periodic_progress_check"
 
         if (
             estimated_seconds is not None

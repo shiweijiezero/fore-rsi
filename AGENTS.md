@@ -18,10 +18,40 @@ docs or source code unless the task itself modifies ForeRSI. Active development 
 Act as an owner of ForeRSI across its three layers: Layer-1 task execution, Layer-2 workflow evolution on the same
 runtime (treating a target workflow directory as `#0` and delivering `mature` workflow directories runnable via
 `--workflow <dir>` or live hot-switch), and Layer-3 core infrastructure. Read prior history, CI failures, and saved
-session postmortems upfront so past pitfalls are not repeated; think through how a strong human engineer or researcher
-in each role actually works end to end before designing prompts/tools or supervising runs; and design top-down from
-unified abstractions to concrete mechanisms, sweeping all symmetric paths and sibling states (`run`, `attach`,
-`standby`, `resume`; running and dormant panes; horizontal and vertical controls) in one pass.
+session postmortems upfront so past pitfalls are not repeated. Before editing code, revising prompts, or launching expensive runs, iterate in four explicit steps rather than patching
+symptoms, adding prompt slogans, or piling up rigid rules:
+1. Audit actual working logic, time-to-breakthrough, and spend: trace primary timelines, per-role/per-node cost
+   breakdowns, raw agent transcripts, and runtime code end to end to see how long the first substantive breakthrough
+   takes and where wall-clock minutes, turns, and tokens leak (such as unnecessary conversation resets forcing repeated
+   codebase re-reads, high-frequency polling, full-text menu dumps, non-timed startup/warmup drag, and mismatched
+   model/effort tiers).
+2. Define a high-velocity, high-gain, low-cost ideal working state from minute 0 to delivery: drive transitions by
+   readiness events and measured turnaround time rather than clock percentages (full parallel startup with lightweight
+   live focus visibility to prevent blind collisions, preserving author node sessions across turns); pursue step-change
+   breakthroughs by combining external literature/upstream code with lightweight hands-on diagnostic probes on measured
+   bottleneck breakdowns and saved real inputs/traces rather than desk-reading alone (exiting falsified probes at zero
+   heavy-eval cost while allowing promising structural work to iterate cleanly); crush non-timed evaluation overhead
+   upfront in `shared/` via multi-level warm reuse (in-memory assets, persistent compile/JIT caches, calibrated minimal
+   steady-state warmup, and live in-process reuse) with single-boot progressive screening that aborts losers early while
+   promoting winners seamlessly without double-boot penalties, parallelizing conditions across idle units, checking
+   streaming progress periodically throughout long runs using engineering judgment to stop hopeless trajectories early,
+   and updating shared profiles/predictors whenever measured results diverge from expectations; bank single-mechanism
+   wins into `mature` immediately, merge complementary `mature` leaves promptly into one clean trunk, match quotas and
+   model/effort tiers to hardware capacity and role difficulty, and require `Checker` across Layer 1 and Layer 2 to
+   perform quantitative causal verification plus forward logical prediction across unseen boundary states, merge
+   interactions, and full-timeline workflow dynamics.
+3. Remove true runtime blockers openly without adding rigid micro-rules: never try to fix behavioral symptoms with
+   arbitrary word/line caps (which force cryptic abbreviations and penalize deep designs), forced early-second
+   registration deadlines (which create unprobed stub nodes), brittle hardcoded script auto-kill thresholds (which
+   false-kill breakthroughs on startup/arrival jitter), or rigid retry-count bans (which punish ambitious kernels and
+   reward timid tweaks). Instead, remove real code barriers (serial startup locks, one-shot blind timers, gratuitous
+   conversation wipes, prompt text bloat, hardware-mismatched queue caps) and sweep all symmetric paths and sibling
+   states (`run`, `attach`, `standby`, `resume`; running and dormant panes; horizontal and vertical controls) in one
+   pass.
+4. Stress-test your own proposed design via adversarial forward simulation before shipping or running: explicitly ask
+   "What new failure modes or perverse incentives happen if agents follow this design literally?" and "Are these changes
+   genuinely sufficient to achieve fast, low-cost breakthroughs, or what gap still remains?"—subtracting stacked rules
+   and closing remaining gaps against primary evidence before execution.
 
 Keep runtime boundaries deterministic (isolation, atomic leases, persistence, budgets) while leaving research and
 scheduling judgment to models: `Experimenter`s self-select from the full pending queue (claiming warm-compatible/high-value

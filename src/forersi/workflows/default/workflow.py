@@ -295,8 +295,35 @@ class DefaultWorkflow(TaskPoolWorkflow):
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         if not self.task.should_stop and not self.stop_requested.is_set():
-                            exploration.result()
-                            completed = True
+                            try:
+                                exploration.result()
+                                completed = True
+                            except BaseException as exp_err:
+                                if (
+                                    first_recoverable_fault(exp_err) is not None
+                                    and self.agent_scheduler.has_healthy_role_quota(ExperimenterAgent)
+                                    and any(
+                                        e.phase == "running"
+                                        for e in self.experiments.entries.values()
+                                    )
+                                ):
+                                    logger.info(
+                                        "Draining active running experiments before pausing on Explorer fault: {}",
+                                        exp_err,
+                                    )
+                                    while (
+                                        not self.task.should_stop
+                                        and not self.stop_requested.is_set()
+                                        and self.agent_scheduler.has_healthy_role_quota(
+                                            ExperimenterAgent
+                                        )
+                                        and any(
+                                            e.phase == "running"
+                                            for e in self.experiments.entries.values()
+                                        )
+                                    ):
+                                        await asyncio.sleep(2.0)
+                                raise
         except BaseException as error:
             self.shutting_down = True
             if (fault := first_recoverable_fault(error)) is not None:
@@ -1006,22 +1033,27 @@ class DefaultWorkflow(TaskPoolWorkflow):
     def build_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
         """Load and smoke-render `<candidate_dir>/workflow.py` into a `WorkflowOverlay` without mounting."""
         loaded_cls = load_workflow_class_from_directory(candidate_dir)
-        if not issubclass(loaded_cls, DefaultWorkflow):
+        is_default_family = issubclass(loaded_cls, DefaultWorkflow) or any(
+            base.__name__ == "DefaultWorkflow" and hasattr(base, "mount_workflow_overlay")
+            for base in loaded_cls.__mro__
+        )
+        if not is_default_family:
             raise TypeError(
                 f"Candidate workflow {candidate_dir} ({loaded_cls.__name__}) must subclass DefaultWorkflow."
             )
-        delegate = object.__new__(loaded_cls)
+        workflow_type = cast("type[DefaultWorkflow]", loaded_cls)
+        delegate = object.__new__(workflow_type)
         delegate.__dict__ = self.__dict__
         resolved_dir = candidate_dir.expanduser().resolve()
-        extra_prompts = tuple(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ()))
+        extra_prompts = tuple(Path(p).resolve() for p in getattr(workflow_type, "prompts_dirs", ()))
         merged_prompts = tuple(
             dict.fromkeys((*extra_prompts, *(Path(p).resolve() for p in type(self).prompts_dirs)))
         )
-        extra_kb = tuple(Path(p).resolve() for p in getattr(loaded_cls, "knowledge_base_dirs", ()))
+        extra_kb = tuple(Path(p).resolve() for p in getattr(workflow_type, "knowledge_base_dirs", ()))
         merged_kb = tuple(dict.fromkeys((*extra_kb, *self.base_knowledge_roots)))
         overlay = WorkflowOverlay(
             package_dir=resolved_dir,
-            workflow_cls=loaded_cls,
+            workflow_cls=workflow_type,
             delegate=delegate,
             prompts_dirs=merged_prompts,
             knowledge_base_dirs=merged_kb,
@@ -1537,6 +1569,11 @@ class DefaultWorkflow(TaskPoolWorkflow):
         if elapsed >= 1.0:
             telemetry["active_runtime"] = format_seconds(round(elapsed))
             telemetry["elapsed_seconds"] = round(elapsed)
+        constraints = self.task.current_task.task_submission.constraints
+        if constraints.time_budget is not None:
+            rem_secs = max(0, round(constraints.time_budget - elapsed))
+            telemetry["time_remaining"] = format_seconds(rem_secs)
+            telemetry["time_remaining_seconds"] = rem_secs
         if has_tokens and tot is not None:
             telemetry["session_tokens"] = format_token_count(tot.total_tokens)
             telemetry["session_calls"] = tot.turns
@@ -1544,6 +1581,9 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 telemetry["session_cost_usd"] = format_usd(
                     tot.cost_usd, partial=bool(usage and usage.unpriced_models)
                 )
+                if constraints.cost_budget is not None:
+                    rem_cost = max(0.0, float(constraints.cost_budget) - tot.cost_usd)
+                    telemetry["cost_remaining_usd"] = format_usd(rem_cost)
             if tot.cache_hit_rate is not None:
                 telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
         if exp_wall > 0:
@@ -1552,6 +1592,16 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 if exp_unit > exp_wall
                 else format_seconds(exp_wall)
             )
+            settled_durs = sorted(
+                it.experiment_duration_seconds
+                for it in self.exploration_pool.list()
+                if it.exploration_id != BASELINE_ID
+                and it.status in ("mature", "retired")
+                and it.experiment_duration_seconds
+                and it.experiment_duration_seconds > 0
+            )
+            if settled_durs:
+                telemetry["median_experiment_seconds"] = settled_durs[len(settled_durs) // 2]
         return telemetry
 
     def node_spend_telemetry(self, exploration_id: str | None) -> dict[str, object] | None:
