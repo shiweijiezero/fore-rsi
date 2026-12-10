@@ -13,7 +13,15 @@ from typing import Any, Literal
 
 from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
-from forersi.reporting import BASELINE_ID
+from forersi.reporting import (
+    BASELINE_ID,
+    ComparisonKey,
+    MeasuredBaseline,
+    comparison_key,
+    improvement_percent,
+    relative_improvement_percent,
+)
+from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
@@ -22,10 +30,12 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
+type GainTier = Literal["parent", "baseline_only", "parent_only", "regressed", "neutral"]
 
 COLOR_BLUE = "#2f6fed"
 COLOR_SKY = "#0891b2"
 COLOR_GREEN = "#16a34a"
+COLOR_LIME = "#65a30d"
 COLOR_AMBER = "#c27803"
 COLOR_ROSE = "#e11d48"
 COLOR_LAVENDER = "#7c3aed"
@@ -50,6 +60,126 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "retired": ("Not adopted", "default"),
     "mature": ("Mature", COLOR_GREEN),
 }
+
+
+def measurement_parent_gains(
+    item: ExplorationItem,
+    measurement: ExperimentMetricResult,
+    *,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> list[float]:
+    """Return percentage deltas comparing `measurement` against the nearest measured ancestor on each parent branch."""
+    key = comparison_key(measurement)
+    gains: list[float] = []
+    seen_roots: set[str] = set()
+    for direct_pid in dict.fromkeys(item.parent_exploration_ids):
+        control = next((c for c in measurement.parents if c.exploration_id == direct_pid), None)
+        if control is not None:
+            delta = relative_improvement_percent(measurement, control.value)
+            if delta is not None:
+                gains.append(delta)
+            continue
+        queue = [direct_pid]
+        visited: set[str] = set()
+        while queue:
+            pid = queue.pop(0)
+            if pid in visited:
+                continue
+            visited.add(pid)
+            ref_value: float | None = None
+            if pid == BASELINE_ID:
+                if (base := baselines.get(key)) is not None:
+                    ref_value = base.value
+            elif (anc_item := items_by_id.get(pid)) is not None:
+                valid_match = next(
+                    (
+                        m
+                        for m in anc_item.measurements
+                        if comparison_key(m) == key and m.status == "valid" and m.value is not None
+                    ),
+                    None,
+                )
+                if valid_match is not None:
+                    ref_value = valid_match.value
+                else:
+                    queue.extend(anc_item.parent_exploration_ids)
+            if ref_value is not None and pid not in seen_roots:
+                seen_roots.add(pid)
+                delta = relative_improvement_percent(measurement, ref_value)
+                if delta is not None:
+                    gains.append(delta)
+    return gains
+
+
+def classify_measurement_gain(
+    item: ExplorationItem,
+    measurement: ExperimentMetricResult,
+    *,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> GainTier:
+    """Distinguish genuine forward gain over parent(s) (`COLOR_GREEN`) from baseline-only gain (`COLOR_LIME`)."""
+    if (
+        item.exploration_id == BASELINE_ID
+        or measurement.status != "valid"
+        or measurement.value is None
+    ):
+        return "neutral"
+    key = comparison_key(measurement)
+    base_gain = improvement_percent(measurement, baselines.get(key))
+    parent_gains = measurement_parent_gains(
+        item, measurement, baselines=baselines, items_by_id=items_by_id
+    )
+    beat_base = base_gain is not None and base_gain > 0.05
+    lost_base = base_gain is not None and base_gain < -0.05
+    beat_parents = (bool(parent_gains) and min(parent_gains) > 0.05) or (
+        not parent_gains and beat_base
+    )
+    lost_parents = bool(parent_gains) and min(parent_gains) < -0.05
+
+    if beat_parents and not lost_base:
+        return "parent"
+    if beat_base and not beat_parents:
+        return "baseline_only"
+    if beat_parents and lost_base:
+        return "parent_only"
+    if (lost_base and not beat_parents) or (base_gain is None and lost_parents):
+        return "regressed"
+    return "neutral"
+
+
+def resolve_node_display_color(
+    item: ExplorationItem | None,
+    status: DisplayStatus | None,
+    *,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> str:
+    """Resolve card/badge color: `COLOR_GREEN` when advancing over parent(s), `COLOR_LIME` when baseline-only."""
+    if item is None or status is None:
+        return "default"
+    if item.exploration_id == BASELINE_ID and status in ("mature", "approved"):
+        return "default"
+    if status not in ("mature", "approved", "retired"):
+        return STATUS_STYLES[status][1]
+
+    valid_all = [m for m in item.measurements if m.status == "valid" and m.value is not None]
+    if not valid_all:
+        return COLOR_GREEN if status in ("mature", "approved") else "default"
+
+    adopted = set(item.adopted_conditions)
+    scoped = [m for m in valid_all if not adopted or m.condition in adopted]
+    candidates = scoped or valid_all
+    tiers = {
+        classify_measurement_gain(item, m, baselines=baselines, items_by_id=items_by_id)
+        for m in candidates
+    }
+    if "parent" in tiers:
+        return COLOR_GREEN
+    if "baseline_only" in tiers or "parent_only" in tiers:
+        return COLOR_LIME
+    return "default"
 
 
 def translate(text: str, language: UiLanguage) -> str:

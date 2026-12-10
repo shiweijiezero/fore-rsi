@@ -37,7 +37,7 @@ Separate a high-precision recurrence checkpoint from a lower-precision readout c
 
 1. Append current inputs or draft-chain inputs to the request's replay window; compute corrections and outputs against the checkpoint plus preceding valid records.
 2. Advance the committed cursor only through accepted tokens. Exclude rejected records before any folding operation.
-3. At the flush boundary, reconstruct from the high-precision checkpoint and committed raw inputs, replace both checkpoint copies, and recycle folded records.
+3. At the flush boundary, reconstruct from the high-precision checkpoint and committed raw inputs, replace both checkpoint copies, and recycle folded records. Under adaptive or variable-width speculative decoding, always size ring capacity and trigger early-flush checks against the global maximum speculative step width (`D_max`) rather than the current step's dynamic draft count—otherwise switching from a short step (`k=1..2`) to a wide step (`k>=5`) can wrap the ring buffer before flushing and silently corrupt recurrent state.
 4. For prefix export or transfer, materialize the logical state or transfer checkpoint and committed records together. Reset cursor and buffer ownership when a slot is reused.
 
 SGLang merged ordinary decode in PR #28451 and speculative integration in #28695. The pinned `gdn_replayssm_spec_decode.py`, GDN backend, and state pool implement serving cursors and linear-chain verification. The separate compact-cache PR #27658 is not this merged path. KDA channel gates require a different replay derivation.

@@ -152,17 +152,20 @@ Trace the complete execution and cleanup path across owning modules before editi
   store writes—never add MCP wrappers around CLI commands (`forersi run --detach`, `forersi stop`, `forersi resume`),
   control files (`runtime/.workflow-switch`), workspace file copies, local preflight scripts, or log/source inspection
   that agents can run directly in Bash or Python.
-- Design role prompts from a blank slate with clean `system` vs `<step>` division and zero backend/incident coupling:
+- Design role prompts from a blank slate with clean `system` vs `<step>` division, periodic first-principles rethink cues, and zero backend/incident coupling:
   when writing or revising prompts, code, or docs, do not get anchored on compressing old paragraphs line by line or
   preserving string-matching scars from past postmortems—after checking historical rationale, step back to zero and ask
   what a strong model actually cannot infer on its own. Place durable role identity, session file layout, and hard state
   contracts once in the prompt-cached `system.j2` charter (short plain sentences, zero magic timing thresholds or `DO NOT`
-  walls), and keep per-turn `<step>.j2` prompts strictly to live turn state, decision boundaries, and tool submission
-  contracts without repeating `system.j2`. Pass primary file paths directly in prompts (backed by a 1-line `<session>/shared/`
-  file index) rather than inlining truncated file or diff excerpts or forking raw transcripts, and preserve continuous
-  auto-compacted conversations across turns (reconnecting in place on `pending_tool_refresh` and reserving
-  `reset_conversation()` strictly for independent `Checker` audits and fresh `Explorer` nodes). Never hard-code one
-  harness's file name (such as `agy`'s `transcript.jsonl` vs `pi`/`codex`/`claude` JSONL layouts), one target engine's
+  walls), and keep per-turn `<step>.j2` prompts focused on live turn state, decision boundaries, tool submission
+  contracts, and brief stage-appropriate cues to step out of local inertia and rethink from universal working principles
+  (understanding target design motivation, consulting external literature/upstream code, checking full modules/callers and
+  active-path execution, and streamlining non-timed evaluation overhead)—without repeating `system.j2` boilerplate or
+  prescribing concrete domain tricks that constrain model judgment. Pass primary file paths directly in prompts (backed by
+  a 1-line `<session>/shared/` file index) rather than inlining truncated file or diff excerpts or forking raw transcripts,
+  and preserve continuous auto-compacted conversations across turns (reconnecting in place on `pending_tool_refresh` and
+  reserving `reset_conversation()` strictly for independent `Checker` audits and fresh `Explorer` nodes). Never hard-code
+  one harness's file name (such as `agy`'s `transcript.jsonl` vs `pi`/`codex`/`claude` JSONL layouts), one target engine's
   endpoint/flag (such as SGLang's `/flush_cache`), or named optimization recipes into general prompts, cross-harness
   runtime helpers, or shared docs.
 - Respect workflow SDK contracts: register every role in `BaseWorkflow.agent_roles`, accept
@@ -233,7 +236,12 @@ Give each document a single responsibility instead of piling caveats onto refere
   multi-platform wheel/sdist CD architecture.
 
 Write direct, self-explanatory plain language and eliminate redundancy across conversations, documentation, prompts,
-task files, comments, and PR descriptions:
+task files, node proposals/reports, knowledge-base entries, comments, and PR descriptions:
+- Write human-facing titles, summaries, proposals, reports, and knowledge entries so an intelligent reader without deep
+  specialist background understands them immediately: lead in plain everyday words with what is currently slow or broken,
+  what is being changed, and why it helps, explaining necessary domain terms briefly on first mention and placing exact
+  code symbols and low-level parameters in technical subsections below rather than packing acronym piles into titles or
+  opening sentences.
 - Never invent numbered slogans, insider shorthand, metaphorical labels, or academic buzzwords (such as
   "three-yardstick", "three-gate", "forensic x-ray", "isomorphic substrate", or "counterfactual replay") when plain
   everyday words state the exact meaning on first read.

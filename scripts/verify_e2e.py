@@ -12409,17 +12409,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(
                 f"Expected concise condition-grouped `Overview` showing all branches without folding, got:\n{overview_text}"
             )
-        # Verify lineage-aware metric coloring: #3 (1200 tok/s, child of #1 at 1250 tok/s) sits above
-        # #0 (+20%) yet regressed vs its parent #1 (-4%), so its metric cell renders muted (`dim`), not green.
+        # Verify lineage-aware two-color distinction: #3 (1200 tok/s, child of #1 at 1250 tok/s) sits
+        # above #0 (+20%) yet regressed vs its parent #1 (-4%), so it renders in baseline-only lime
+        # (`#65a30d`) rather than parent-advancing emerald green (`#16a34a`).
         c16_key = next(k for k in app.comparable_groups if k[0] == "agentx-256k-c16")
         c16_obs_map = {obs.exploration_id: obs for obs in app.comparable_groups[c16_key]}
         regressed_cell = format_overview_metric_cell(
             app.details, "3", c16_key, c16_obs_map["3"], item_map=c16_obs_map, best_col_gain=25.0
         )
         regressed_styles = [str(span.style) for span in regressed_cell.spans]
-        if any("#16a34a" in st for st in regressed_styles) or not all("dim" in st for st in regressed_styles):
+        if any("#16a34a" in st for st in regressed_styles) or not any(
+            "#65a30d" in st for st in regressed_styles
+        ):
             raise AssertionError(
-                f"Expected regressed child #3 cell above #0 to render muted (`dim`), got spans={regressed_styles!r}"
+                f"Expected child #3 cell above #0 (regressed vs parent #1) to render in lime `#65a30d`, got spans={regressed_styles!r}"
             )
 
         overview_body = app.query_one("#overview-body", Static)

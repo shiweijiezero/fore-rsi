@@ -13,9 +13,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - [Attribute Bottlenecks and Estimate Ceilings Before Modifying Systems or Models](attribution/bottleneck-and-ceiling-attribution.md): Decompose end-to-end cost, error, or loss before proposing changes so effort targets dominant factors rather than low-ceiling micro-tweaks.
 
+## Code Architecture and Plain-Language Clarity
+
+- [Keep Multi-Generation Code Cohesive, Verify Active Execution, and Explain Changes in Plain Words](engineering/cohesive-code-evolution-and-active-path-verification.md): Read complete modules and callers, refactor multi-generation edits by subtraction without silent fallbacks, confirm active fast-path execution, and write plain-language proposals and summaries accessible to non-specialist readers.
+
 ## Experimental Design and Fidelity
 
 - [Screen Hypotheses with Fast Slices While Guarding Against Proxy Drift](evaluation/staged-screening-and-proxy-fidelity.md): Test unverified ideas on representative small slices or controlled setups before full evaluations, and verify that proxy gains hold on the true objective.
+- [Enforce Complete Workload Rulers, Isolate Host Noise, and Cut Non-Timed Turnaround](evaluation/ruler-completeness-noise-isolation-and-turnaround.md): Require full workload completion against survivorship bias, separate shared-host contention from code effects, leverage saved primary outputs for offline estimation, and streamline non-timed harness setup and warmup overhead.
 
 ## Frontier Convergence and Synthesis
 

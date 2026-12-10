@@ -48,7 +48,7 @@ Graph wrappers consume the selected key and mode. Capture-size choices and backe
 
 Replay replaces repeated host kernel submissions with a graph launch, reducing exposed launch gaps in small-compute steps. Workload-aligned buckets reduce padded execution while retaining replay for frequent shapes.
 
-More buckets add capture work and retained memory. If that memory displaces KV, lower launch cost can coincide with fewer resident sequences or more preemption. Full replay also remains limited by participating operations, so a batch that requires unsupported behavior stays on the piecewise or eager path.
+More buckets add capture work and retained memory. If that memory displaces KV, lower launch cost can coincide with fewer resident sequences or more preemption. In multi-step speculative decoding, two graph designs avoid that trade-off: capturing the entire draft-verify-commit superstep inside one device-resident cycle graph eliminates intermediate `.cpu()` or stream-event host synchronizations, and reusing a single-row static draft buffer across heterogeneous ragged multi-request verify steps covers mixed draft widths without `O(K^B)` combinatorial graph memory blowup. Full replay remains limited by participating operations, so a batch that requires unsupported behavior stays on the piecewise or eager path.
 
 ## References
 

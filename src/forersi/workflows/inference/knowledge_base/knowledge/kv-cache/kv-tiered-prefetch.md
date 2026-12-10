@@ -47,7 +47,7 @@ Dynamo's `offload/pipeline.rs` separates policy, batching, preconditions and tra
 
 Tiering extends reusable-cache capacity beyond HBM and can replace expensive prefill with cheaper loading. Prefetch reduces exposed waits only where useful computation overlaps actual transfers. Its costs include save/offload traffic, pinned host memory, destination reservations and eviction pressure.
 
-Repeated long contexts benefit most when transfer resources are available. Short prompts, low reuse or shared PCIe/host-memory contention can make lower-tier hits slower than recomputation. A high hit rate alone therefore does not imply lower TTFT.
+Repeated long contexts benefit most when transfer resources are available. Short prompts, low reuse or shared PCIe/host-memory contention can make lower-tier hits slower than recomputation. When overlapping host-DRAM restores with active GPU decode, prefer hardware DMA copy engines (`cudaMemcpyAsync` on a dedicated transfer stream) over SM-executed UVA copy kernels so H2D traffic does not steal compute SMs and inflate decode step latency, and avoid synchronous multi-hundred-gigabyte transparent-hugepage compaction or cross-NUMA staging bursts while latency-sensitive requests are running. A high hit rate alone therefore does not imply lower TTFT.
 
 ## References
 
