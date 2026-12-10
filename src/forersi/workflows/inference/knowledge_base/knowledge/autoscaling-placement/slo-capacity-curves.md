@@ -5,46 +5,53 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Size SLO Capacity Through Calibrated Service Curves
 
-Provisioning replicas from saturation token/s benchmarks systematically violates TTFT and ITL targets under bursty arrivals and variable prompt/output lengths. Calibrating per-replica SLO-qualified service curves across input/output length distributions and prefix-hit rates yields realistic replica counts before tail latency degrades.
+Provisioning GPU replicas by dividing target token traffic by peak saturation `tokens/s` benchmarks systematically violates time to first token (TTFT) and inter-token latency (ITL) targets once bursty arrivals and variable prompt lengths induce queueing. Calibrating per-replica service-level objective (SLO) capacity curves across realistic input/output distributions and prefix-hit rates establishes the true maximum sustainable request rate before tail latency degrades. Analytical queueing-model evaluations on H100 GPUs alongside upstream NVIDIA Dynamo and `llm-d` autoscaler source analysis ground both curve-based planning and closed-loop SLO feedback.
 
 ## Motivation
 
-Peak tokens/s does not establish how many requests a replica can serve while meeting TTFT and token-spacing objectives. Capacity changes with lengths, cache reuse, batching and target percentile. Sizing only decode throughput leaves prefill queues and first-token deadlines unprotected.
+Benchmark sheets routinely advertise a model replica's maximum batch throughput—such as `4,000 output tokens/s` at full GPU saturation—tempting capacity planners to divide expected cluster token demand by `4,000` to choose replica counts. At saturation batch sizes, however, each decode step stretches to tens or hundreds of milliseconds while incoming prompts wait seconds behind full prefill queues, violating interactive TTFT and ITL (or time per output token, TPOT) targets by wide margins.
+
+Sustainable per-replica capacity is not a single hardware constant: it shifts sharply with prompt and generation length distributions, prefix-cache hit rates, speculative decoding acceptance lengths, KV cache precision, and whether the contract specifies mean, P90, or P99 latency. Sizing replicas solely around peak decode throughput leaves prefill queues and HBM KV capacity ceilings completely unprotected.
 
 ## Principles and Analysis
 
-For an arrival rate λ in requests/s, define `μ_SLO = sup{λ: required latency and success constraints hold}` for the chosen workload. A first replica target is `ceil(λ_demand/μ_SLO)`, not a guarantee under imbalance, cache fragmentation or startup delay. In split serving, P/D capacities are separate and transfer consumes first-token budget.
+For a given workload distribution and replica configuration, define SLO-qualified single-replica capacity `μ_SLO` (in requests/s) as the highest offered arrival rate `λ` under which all declared latency percentile and completion-rate targets hold:
 
-The approximate queueing model uses `T(i)=α+iδ`: i is active batch occupancy, α fixed iteration overhead and δ marginal time per active request, including compute/KV access. Its birth–death state counts active plus queued requests; beyond batch limit B, only B are active. State-dependent service predicts occupancy, waiting and mean TTFT/ITL.
+```text
+μ_SLO = sup { λ : required TTFT, ITL/TPOT, and success-rate SLOs hold }
+N_replicas_baseline = ceil(λ_demand / μ_SLO)
+```
 
-Poisson arrivals and mean lengths make this a compact mean model, not a tail-latency predictor. Memory can limit capacity before compute does; cache dtype, hybrid groups, TP duplication and long outputs change that boundary independently of weight GEMM speed.
+Note that `ceil(λ_demand / μ_SLO)` provides an idealized uniform-load baseline rather than an upper bound under routing imbalance, KV fragmentation, or replica cold starts. In disaggregated prefill-decode (P/D) architectures, `μ_SLO` must be calibrated independently for prefill and decode pools while subtracting KV-transfer overhead from the end-to-end TTFT budget.
+
+To understand why latency rises nonlinearly well below peak token throughput, state-dependent continuous-batching queueing models approximate single-iteration execution time at active batch occupancy `i` (capped at scheduler batch limit `B`) as `T(i) = α + i * δ`, where `α` captures fixed per-step launch/fixed-weight overhead and `δ` captures marginal compute and KV-bandwidth cost per active sequence. Solving the resulting birth-death Markov chain over active plus queued requests predicts mean occupancy, queueing wait, and mean TTFT/ITL as functions of `λ`. Because closed-form birth-death solutions assume Poisson arrivals and exponential/mean length behavior, they serve as fast mean-latency estimators rather than exact P95/P99 tail predictors under heavy-tailed bursts. Furthermore, HBM KV memory exhaustion—governed by KV dtype, hybrid recurrent/sliding-window groups, tensor-parallel duplication, and long outputs—frequently caps `μ_SLO` before Tensor Core matrix compute saturates.
 
 ## Method
 
-### Design
+Bind every calibrated capacity curve explicitly to its deployment tuple: model checkpoint, GPU SKU, weight and KV precision, engine runtime flags, and tensor/pipeline parallelism. Always record tail latency percentiles and rejection/timeout rates alongside raw throughput so saturation points are never mistaken for SLO-compliant operating points.
 
-Associate each service curve with the model, device, weight/cache dtype, runtime and parallelism configuration. Keep latency percentiles and success outcomes alongside throughput. Dynamo already combines engine-capacity models with cache-hit and decode acceptance-length inputs, holding capacity when its model is not ready.
+Production autoscalers combine two complementary approaches—feed-forward profiled service curves and closed-loop SLO-ratio feedback:
 
-Latency feedback is another design: llm-d uses `max(P90_TTFT/S_TTFT, P90_TPOT/S_TPOT)`, where S_TTFT and S_TPOT are the respective latency targets. Its rules prefer predicted histograms, fall back to measured ones, compute P90 over a one-minute rate window, cap pressure at 2, then smooth for 45 seconds. The cited guide covers one variant/one SLO pair rather than split-stage estimation.
+- Profiled service curves: NVIDIA Dynamo's planner (`planner/README.md`, `throughput_scaling.py`) interpolates pre-profiled engine capacity models against live observed prefix-cache hit ratios and speculative-decoding acceptance lengths, holding current replica counts steady whenever profile calibration data is not yet ready.
+- Closed-loop latency-ratio feedback: `llm-d`'s SLO-aware autoscaling guide (`slo-aware/README.md`, `prometheus-rule.yaml`) drives Kubernetes KEDA from the dimensionless pressure signal `max(P90_TTFT / S_TTFT, P90_TPOT / S_TPOT)`, where `S_TTFT` and `S_TPOT` are the target millisecond thresholds. Its Prometheus recording rules prefer predicted latency histograms (falling back to measured histograms), evaluate P90 over a 1-minute rate window, cap maximum ratio pressure at `2.0`, and apply a 45-second smoothing window alongside KEDA dead-band hysteresis and pending-replica credit (scoped in the cited guide to a single monolithic deployment variant and single SLO pair rather than disaggregated P/D pools).
 
-### Implementation
+To size replicas cleanly via a stateless recommendation boundary while leaving stabilization windows, min/max bounds, and pod actuation to the cluster controller:
 
-1. Build a single-replica service curve from arrival rate and request mix, preserving offered arrivals and completion/rejection outcomes.
-2. Calibrate iteration costs and memory feasibility, or fit α and δ and solve the state-dependent queueing model for mean occupancy and delays.
-3. Find the largest rate satisfying the declared latency statistics and success constraints; do not replace a percentile target with its mean.
-4. Divide offered demand by that qualified capacity and round up; for P/D, calculate each stage and account for transfer.
-5. Return a recommendation through the existing decision boundary. The controller applies bounds, stabilization and pending-capacity constraints and owns actuation.
-
-Keeping the capacity-curve estimator stateless behind a clean recommendation interface lets the cluster controller own actuation, stabilization windows, and safety bounds independently; llm-d's feedback path similarly drives KEDA using a dead band and pending-capacity credit.
+1. Sweep single-replica offered arrival rates `λ` across representative prompt/output length pairs and prefix-hit ratios (using real benchmarks or calibrated replay), recording arrival-relative latencies and failure counts.
+2. Fit step-cost parameters `(α, δ)` and HBM KV token ceilings for fast analytical screening across adjacent operating points, verifying tail behavior empirically near the knee.
+3. Extract `μ_SLO` directly against the required tail percentile (such as P90 or P95) and error budget—never substituting a mean-latency formula when the SLA binds P95 or P99.
+4. Compute `ceil(λ_demand / μ_SLO)` per stage (sizing prefill and decode pools separately and budgeting KV transfer latency in P/D setups).
+5. Emit the stateless target replica count to the cluster controller so pending-boot accounting, cooldown hysteresis, and quota limits apply uniformly in one place.
 
 ## Results and Boundaries
 
-The queueing paper evaluates H100/vLLM with BF16 Llama-3.1-8B and Qwen2.5-14B, batch limit 256 and token budget 8192. Across 112 retained light/moderate-load points per model, mean relative ITL errors are 4.6%/7.9% and TTFT errors 13.6%/15.8%, respectively. Near-saturation runs were excluded. These quantify mean prediction accuracy, not serving speedups or tail accuracy. Calibrated sizing expresses latency-qualified capacity; tighter response can cost more replicas rather than faster inference.
+- Measured outcome: In benchmark evaluations of "An Approximate Queueing Model" running vLLM on NVIDIA H100 GPUs with BF16 Llama-3.1-8B and Qwen2.5-14B (`max_num_seqs = 256`, `max_num_batched_tokens = 8192`), fitting `T(i) = α + i * δ` across 112 light-to-moderate load operating points per model predicts mean ITL within `4.6%` (8B) and `7.9%` (14B) mean relative error, and mean TTFT within `13.6%` (8B) and `15.8%` (14B). Near-saturation instability runs were excluded from those fits, confirming that compact queueing curves capture pre-saturation mean scaling accurately without claiming tail-percentile accuracy at overload.
+- Trade-offs and boundaries: Provisioning against `μ_SLO` rather than peak saturation throughput deliberately trades lower average GPU FLOP utilization for reliable TTFT and ITL compliance—tightening a latency target requires allocating more replicas rather than making individual kernels faster. Pure latency-ratio feedback (`P90 / target`) reacts without offline profiling, yet lags during sudden traffic cliffs because capped ratios (`<= 2.0`) and 1-minute histogram windows cannot reveal whether demand jumped by 2x or 10x until new pods finish booting.
 
 ## References
 
-- [An Approximate Queueing Model](https://arxiv.org/html/2609.20957v1)
-- [Dynamo planner README](https://github.com/ai-dynamo/dynamo/blob/b2078c3127bd2ad3a70a6d39beeb06ff2d0a67fd/components/src/dynamo/planner/README.md)
-- [Dynamo throughput code](https://github.com/ai-dynamo/dynamo/blob/b2078c3127bd2ad3a70a6d39beeb06ff2d0a67fd/components/src/dynamo/planner/core/throughput_scaling.py)
-- [llm-d SLO guide](https://github.com/llm-d/llm-d/blob/277b34d062ff954435cf8b1b05efbd75090cf788/guides/workload-autoscaling/slo-aware/README.md)
-- [llm-d recording rules](https://github.com/llm-d/llm-d/blob/277b34d062ff954435cf8b1b05efbd75090cf788/guides/workload-autoscaling/slo-aware/prometheus-rule.yaml)
+- [An Approximate Queueing Model for Continuous-Batching LLM Serving (arXiv:2609.20957v1)](https://arxiv.org/html/2609.20957v1)
+- [NVIDIA Dynamo capacity planner architecture (commit b2078c31)](https://github.com/ai-dynamo/dynamo/blob/b2078c3127bd2ad3a70a6d39beeb06ff2d0a67fd/components/src/dynamo/planner/README.md)
+- [NVIDIA Dynamo throughput-scaling capacity estimator (commit b2078c31)](https://github.com/ai-dynamo/dynamo/blob/b2078c3127bd2ad3a70a6d39beeb06ff2d0a67fd/components/src/dynamo/planner/core/throughput_scaling.py)
+- [llm-d SLO-aware workload autoscaling guide (commit 277b34d0)](https://github.com/llm-d/llm-d/blob/277b34d062ff954435cf8b1b05efbd75090cf788/guides/workload-autoscaling/slo-aware/README.md)
+- [llm-d SLO pressure Prometheus recording rules (commit 277b34d0)](https://github.com/llm-d/llm-d/blob/277b34d062ff954435cf8b1b05efbd75090cf788/guides/workload-autoscaling/slo-aware/prometheus-rule.yaml)

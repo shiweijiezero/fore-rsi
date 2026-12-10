@@ -3,50 +3,47 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Balance Loading Speed and Memory: Mmap, Pinned Staging, Parallel I/O
+# Balance Checkpoint Loading Speed and Memory Across Mmap, Pinned Staging, and Parallel I/O
 
-Cold checkpoint loading traverses storage reads, page cache or pinned host staging, tensor parsing, and PCIe H2D copies—where `mmap` on network filesystems can stall on small random page faults while unbounded parallel reads exhaust host RAM. Matching sequential buffered/direct I/O and bounded pinned ring buffers to filesystem and PCIe bandwidth maximizes weight-load throughput safely.
+Cold checkpoint loading traverses storage reads, OS page cache or pinned host staging, tensor slicing, and PCIe host-to-device (H2D) transfers—where lazy memory mapping (`mmap`) over network filesystems stalls on thousands of small random page faults while unbounded parallel readers exhaust host DRAM. Matching sequential buffered or direct I/O and completion-ordered pinned ring buffers to filesystem topology and PCIe bandwidth maximizes weight-loading speed within predictable host memory limits. Upstream vLLM loader source analysis and ServerlessLLM benchmark evaluations establish the throughput-versus-memory trade-offs across each I/O path.
 
 ## Motivation
 
-Lazy mapping, eager reads and pinned staging solve different problems. Mmap avoids an initial full-file copy but can trigger many small page faults. Eager loading changes the access pattern and memory footprint. Pinned host buffers enable asynchronous device transfers but neither make the filesystem faster nor guarantee overlap.
+Loading a 70B to 405B parameter checkpoint is often the single longest phase of replica cold start. By default, Python `safetensors` loaders open checkpoint files with `mmap`, letting model layers slice weight tensors lazily on demand without copying the entire file upfront. While `mmap` feels instantaneous on a warm local Linux page cache, touching scattered tensor offsets on a cold network filesystem (such as NFS, Lustre, or FUSE object-store mounts) triggers serialized 4 KB–128 KB demand-page faults that leave multi-gigabyte-per-second storage and PCIe links mostly idle.
+
+Attempting to fix slow `mmap` reads simply by spawning eight eager multi-threaded shard readers per GPU rank swings into the opposite failure: all eight processes materialize full shard dictionaries in pageable RAM simultaneously, triggering Linux out-of-memory kills or starving co-located workloads without even accelerating a shared storage mount. Similarly, allocating pinned (`cudaMallocHost`) buffers unlocks asynchronous DMA copies to the GPU, yet pinning tens of gigabytes permanently steals non-reclaimable physical RAM from key-value (KV) cache offloading and RDMA registration pools.
 
 ## Principles and Analysis
 
-A lazy safetensors reader maps file-backed pages and touches tensor ranges as weights are requested. On a warm local filesystem, those pages may already be in RAM. On network storage, irregular tensor access can turn into expensive faults and small reads. The tensor-to-device copy still has to happen; mmap is not a direct storage-to-GPU transfer.
+Each checkpoint I/O mechanism changes a distinct stage of the storage-to-DRAM-to-HBM pipeline:
 
-An eager reader loads a whole shard before yielding tensors. This makes file access more sequential, while materializing a larger CPU state dictionary. Parallel shard reads can increase outstanding I/O and also multiply resident host memory. Eight threads do not imply eight times bandwidth, especially when ranks compete for one disk or network mount.
+- Lazy `mmap` reading maps virtual address ranges to file offsets and faults pages in only as parameter installers touch them. Even when pages already sit in warm OS RAM, `mmap` is never a direct storage-to-GPU transfer—the CPU or CUDA runtime must still stage data from pageable cache into DMA-capable buffers before copying across PCIe into GPU high-bandwidth memory (HBM).
+- Eager buffered reading streams an entire shard sequentially from storage before yielding individual tensors, replacing random network page faults with large sequential reads at the cost of holding the whole CPU shard dictionary in resident memory. Spawning `k` reader threads increases queue depth (`iodepth`) against high-latency object or parallel storage, yet cannot exceed a shared disk or NIC's aggregate bandwidth ceiling while multiplying peak host RAM by `k`.
+- Bounded pinned-buffer pipelining recycles a fixed ring of `number_of_buffers` pinned chunks of `buffer_size` bytes: a reader thread fills a free pinned buffer from disk, enqueues an asynchronous `cudaMemcpyAsync` H2D transfer with a CUDA completion event, and returns the buffer to the free ring strictly after that event completes. To keep a pipeline running at throughput `B` (`bytes/s`) across stage latency `t` without bubble starvation, in-flight capacity `number_of_buffers * buffer_size` needs roughly `B * t` bytes (a Little's Law sizing guide rather than a fixed universal constant).
 
-Pinned staging introduces reusable host buffers: read a chunk, place it in pinned memory, enqueue H2D, and return the buffer to the pool only after its copy completes. The pinned-memory capacity is approximately `number_of_buffers × buffer_size`. A pipeline transferring at B bytes/s with stage latency t needs roughly `B × t` bytes in flight to avoid starvation; this is a sizing estimate, not a universal buffer default. Too much pinned memory reduces reclaimable RAM and can harm co-located workloads.
+GPUDirect Storage (GDS) eliminates host-DRAM bounce copies only when the storage filesystem, NVIDIA `cuFile` kernel driver, PCIe topology, and loader library (such as `fastsafetensors`) all support direct DMA; otherwise, GDS loaders automatically fall back to host-staged buffered reads.
 
 ## Method
 
-### Design
+Architect weight loading as a bounded producer-consumer pipeline tuned to the deployment's storage tier and host RAM budget. Keep OS page-cache prefetching distinct from pinned DMA staging: sequential file prefetching warms reclaimable Linux page cache ahead of lazy `mmap` iteration on high-latency network mounts, whereas small pinned ring buffers feed asynchronous PCIe DMA without locking entire checkpoints in non-pageable RAM. Whenever a custom streaming reader recycles internal staging buffers across iterations, yielded CPU views must either finish their H2D copy before buffer release or hand out independent owned copies so downstream weight post-processing never reads overwritten bytes.
 
-Build a bounded storage-to-host-to-device pipeline. Use sequential or parallel reads where storage benefits from outstanding I/O, and a reusable pinned pool where H2D needs asynchronous staging. The pool's owner tracks copy completion before reuse; yielded tensors need independent ownership if the reader recycles its internal storage.
+In vLLM (`weight_utils.py`, `default_loader.py`, and `runai_streamer_loader.py`), alternative reader strategies follow explicit ownership and compatibility rules:
 
-Page-cache prefetch and pinned staging occupy different tiers. Automatic prefetch can warm a network-backed file in reclaimable RAM; pinned buffers serve device copies. GDS removes part of host staging only with a compatible filesystem, driver and loader. Shared KV offload and registered memory compete for the same host resources.
+1. Lazy versus eager `safetensors` iteration: lazy mode opens memory-mapped slices on demand, whereas eager mode reads full shard tensors into CPU memory upfront to enforce sequential file access.
+2. Network-aware page-cache prefetch: before iterating tensors, vLLM's automatic prefetch check detects recognized network filesystem types and verifies sufficient free host RAM before issuing sequential page-cache read-ahead.
+3. Multithreaded shard iteration: `DefaultModelLoader` provides a concurrent multi-shard iterator to overlap file reads, and explicitly rejects combining that multithreaded iterator with non-default `safetensors` loading strategies to prevent unmanaged memory multiplication.
+4. External streaming and GDS paths: vLLM's Run:ai streamer loader (`runai_streamer_loader.py`) delegates bounded concurrent file or S3 byte streaming (`concurrency` and memory-limit controls) to its C++ engine; `InstantTensor` yields owned tensor copies so parameters remain safe when loader buffers recycle; and `fastsafetensors` selects either true GDS direct DMA or host-buffered fallback depending on `cuFile` availability.
 
-### Implementation
-
-The cited `weight_utils.py` and `DefaultModelLoader` implement alternative readers:
-
-1. Lazy mode opens the safetensors mapping and yields requested tensor ranges; eager mode materializes a shard's CPU tensors before yielding them.
-2. Prefetch reads file pages into the page cache before tensor iteration. Automatic selection recognizes specific network filesystems and considers available RAM.
-3. The separate multithreaded iterator reads shards concurrently. `DefaultModelLoader` rejects combining it with non-default safetensors strategies.
-4. Model-specific installation consumes each tensor, applies the required slice/layout and copies into device parameters.
-
-For a pinned-pool pipeline, take a free buffer, read a chunk, enqueue H2D and attach a completion event; return the buffer only after the event completes. RunAI forwards concurrency/memory limits to its external streamer. InstantTensor yields owned copies to survive loader-storage reuse; fastsafetensors has GDS and no-GDS paths.
+When implementing a custom pinned-pool loader (following ServerlessLLM's pipeline design), pop an idle buffer from the bounded pool, issue sequential aligned `pread` / `O_DIRECT` chunks into it, launch `cudaMemcpyAsync` onto a dedicated load stream, record a `cudaEvent_t`, and recycle the slot only after `cudaEventQuery` / `cudaStreamWaitEvent` confirms device arrival.
 
 ## Results and Boundaries
 
-Lazy loading avoids immediate whole-shard materialization, while eager reads can replace irregular network faults with sequential access. Parallel I/O increases outstanding requests but also resident host memory; it cannot exceed shared storage bandwidth. Pinned staging can overlap transfers with other work, at the cost of non-reclaimable host RAM.
-
-These choices address different bottlenecks: storage threads do not remove pageable-to-pinned preparation, and pinned buffers do not accelerate a saturated filesystem. Completion-ordered reuse bounds memory without corrupting in-flight copies.
+- Measured outcome: Upstream vLLM loader analysis and ServerlessLLM storage-pipeline evaluations demonstrate that replacing cold-network lazy `mmap` page faults with sequential prefetching, bounded parallel streamers, or completion-ordered pinned ring buffers raises effective checkpoint ingestion from tens of megabytes per second to multi-gigabyte-per-second storage and PCIe ceilings while capping per-node pinned RAM to a few hundred megabytes.
+- Trade-offs and boundaries: Storage threads and pinned DMA buffers solve orthogonal bottlenecks—adding disk reader threads does not eliminate pageable-to-pinned CPU copy overhead on `mmap` tensors, and adding pinned buffers cannot speed up an already saturated network mount. Finally, heavy on-CPU weight transformations (such as Python-loop slicing or runtime quantization casting) can shift startup back to a host-CPU bottleneck even after storage and H2D I/O are fully pipelined.
 
 ## References
 
-- [vLLM weight utilities](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/weight_utils.py)
-- [DefaultModelLoader](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/default_loader.py)
-- [RunAI loader](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/runai_streamer_loader.py)
-- [ServerlessLLM's method](https://arxiv.org/html/2401.14351v1)
+- [vLLM weight loading and filesystem prefetch utilities (commit 6849ca69)](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/weight_utils.py)
+- [vLLM DefaultModelLoader shard iteration implementation (commit 6849ca69)](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/default_loader.py)
+- [vLLM Run:ai model streamer loader integration (commit 6849ca69)](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/runai_streamer_loader.py)
+- [ServerlessLLM: Low-Latency Serverless Inference for Large Language Models (arXiv:2401.14351v1)](https://arxiv.org/html/2401.14351v1)

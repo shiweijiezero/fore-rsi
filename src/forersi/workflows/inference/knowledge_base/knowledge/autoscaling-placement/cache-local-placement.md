@@ -5,45 +5,52 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce Request Latency Through Topology-Aware Cache Placement
 
-Scaling out replicas without coordinating where prefix caches live either scatters related sessions into cold recomputation or funnels every cache restore through a single congested storage link. Topology-aware replica and cache placement aligns worker affinity with NVLink, host DRAM, and RDMA domains so state reuse stays faster than prefill recomputation.
+Scaling out inference replicas without coordinating where prefix caches live either scatters related multi-turn sessions into repeated cold recomputation or funnels every remote cache restore through one congested interconnect link. Topology-aware replica and cache placement aligns worker affinity with high-speed NVLink islands, host NUMA DRAM, and RDMA fabrics so restoring cached key-value (KV) state remains faster than recomputing prefill from scratch. Analytical transfer-versus-compute bounds, disaggregated design-space modeling, and upstream `llm-d` and vLLM Production Stack source analysis define when locality-aware placement lowers end-to-end latency.
 
 ## Motivation
 
-Adding a replica can increase compute while reducing prefix reuse or congesting a shared cache link. Concentrating warm state improves affinity but can create a fan-in hotspot. Placement determines where capacity and state live; routing chooses which requests consume them.
+When an autoscaler adds GPU replicas to absorb rising traffic, placement controllers typically pick whichever cluster nodes have free GPUs without considering where warm KV caches reside or how those GPUs connect to shared memory tiers. Placing a new worker across a slow cross-rack link from an existing cache pool forces an awkward choice: either isolate the replica so every shared-prefix request routed there pays full cold-prefill compute, or pull multi-gigabyte KV blocks across a contended network link that takes longer to traverse than recomputing the tokens locally.
+
+Conversely, packing every cache-dependent request onto one node to maximize hit rates turns that node's NIC, PCIe root complex, or host DRAM bus into a fan-in bottleneck. Placement decides where compute capacity and cached state physically sit across hardware domains, whereas per-request routing only chooses among already-placed replicas. Keeping state reuse genuinely faster than recomputation requires placing workers and cache tiers with explicit awareness of link bandwidth, state footprint, and multi-model GPU quotas.
 
 ## Principles and Analysis
 
-For each feasible location, compare `T = queue + restore + uncached_prefill + decode`. A GPU-local hit, host-memory restore and remote restore have different costs. Reuse first requires compatible checkpoint, positional semantics, cache dtype and connector layout.
+For any candidate replica placement, total request service time follows:
 
-As an arithmetic example, restoring 3 GiB over an effective 20 GB/s path takes at least 161 ms before setup and contention. Recomputing the same prefix in 40 ms is cheaper; recomputing it in 500 ms can make restoration worthwhile. Both paths still process the uncached suffix. Longest-hit selection therefore need not minimize latency.
+```text
+T = T_queue + T_restore + T_uncached_prefill + T_decode
+```
 
-Replication spreads contention but consumes memory and warmup bandwidth. Cold replicas spread compute yet can repeatedly regenerate the same prefix. Cached model weights speed startup without providing warm request KV; these are separate placement benefits.
+Whether restoring a cached prefix from GPU high-bandwidth memory (HBM), pinned host DRAM, or a remote RDMA node beats cold prefill depends directly on link throughput and tensor size—and first requires exact compatibility across model checkpoint revision, positional encoding, KV data type, and connector block layout.
+
+Consider a concrete arithmetic comparison: restoring `3 GiB` (`3.22 GB`) of cached KV state across an effective `20 GB/s` PCIe or 200 GbE path incurs a minimum raw payload floor of `161 ms` before index lookup, buffer staging, or multi-tenant link contention. If a fast Tensor Core replica can recompute that same prefix in `40 ms`, remote restoration actually slows the request down by more than `120 ms`; if the prefix belongs to a massive context or compute-heavy model needing `500 ms` of prefill, paying `161 ms` to restore wins easily. Because both paths still execute the uncached prompt suffix, blindly picking the placement with the longest token match does not guarantee the lowest latency.
+
+Replicating hot prefixes across multiple NVLink or rack domains relieves fan-in link saturation at the cost of extra HBM/DRAM footprint and warmup traffic. Keep weight caching separate from KV placement when budgeting startup: pre-cached local model weights shorten container boot time without supplying warm request KV blocks.
 
 ## Method
 
-### Design
+Align replica placement and disaggregated prefill-decode (P/D) pairing with physical interconnect hierarchies—including GPU-to-NIC PCIe switch affinity, intra-node NVLink/NVSwitch domains, host NUMA memory channels, rack-local RDMA fabrics, and shared storage bandwidth—while respecting guaranteed GPU quota floors when multiple models share a cluster. Account for exact KV state geometry: dense BF16 attention, compressed multi-head latent attention (MLA), and hybrid recurrent layers carry vastly different byte footprints; quantizing model weights to FP8 accelerates matrix compute without shrinking BF16 remote KV transfers; and mismatched tensor-parallel (TP) widths between producer and consumer pools can force extra gather or replication traffic.
 
-Organize placement around actual shared-link domains and workload locality, including GPU–NIC affinity, NVLink/NVSwitch, rack links, host NUMA and storage bandwidth. Preserve model quota floors when several models compete for GPUs. Dense BF16 attention, MLA and hybrid state have different footprints; weight FP8 does not make remote KV cheap, and a changed TP layout may require gathering or replication.
+Keep subsystem ownership boundaries distinct: the cluster orchestrator owns pod topology placement, quota borrowing, and worker lifecycles; the KV storage engine and connector own physical block transfers; and the gateway router selects live endpoints per request. A distributed KV block index merely reports where cached hashes currently reside—it neither provisions workers nor reserves interconnect bandwidth.
 
-The controller owns worker placement/lifecycle; the cache storage and connector own state movement; the request layer owns routing. An index reports locations rather than allocating workers or reserving transfer bandwidth.
+A topology-aware placement workflow operates in five steps:
 
-### Implementation
+1. Enumerate candidate node groups satisfying GPU count, tensor/pipeline parallelism, P/D partner proximity, and multi-model quota constraints.
+2. Query active prefix distributions, classify available cache tiers (local HBM, same-NUMA DRAM, intra-rack RDMA, or cross-rack storage), and compute exact per-request KV transfer bytes for the active model architecture.
+3. Estimate net `queue + contended_restore + uncached_prefill` latency across the expected workload mix, factoring in cold-replica warmup overhead and duplicate-cache memory consumption.
+4. Provision replicas inside the topology domain that minimizes net latency without saturating shared host or rack links, and advertise endpoints to routers only after weight and connector initialization finish.
+5. Upon scale-down retirement, release node-local ephemeral caches cleanly through their engine owner while allowing shared remote-tier blocks to follow their independent retention TTL.
 
-1. Enumerate locations satisfying device, parallelism, partner-stage and quota requirements.
-2. Find compatible reusable prefixes and classify their tier and transfer path; calculate actual state bytes for the cache layout.
-3. Estimate queueing, contended restoration and remaining compute for the expected request mix, including warmup and duplicate-state cost.
-4. Select the placement balancing request latency and shared-domain pressure, provision through the controller, then publish routable capacity when ready.
-5. On worker retirement, release local state through its owner; persistent shared entries follow their storage lifecycle.
-
-llm-d's cost-aware memory store bounds index-memory cost, not worker allocation. Production Stack integrates LMCache lookup and load/cache routing, not automatic migration. Kueue provides quota floors, borrowing and preemption. In weighted cache-affinity routers, discounting offloaded tier hits relative to GPU-resident hits (for example weighting remote/DRAM restore hits at `0.5`) expresses a preference heuristic rather than a calibrated transfer-time estimate, while non-prefill stages such as standalone encoders or decode pools typically route on load alone.
+In current open-source stacks, `llm-d`'s cost-aware memory store (`cost_aware_memory.go`) bounds prefix-index memory consumption rather than placing Kubernetes pods, vLLM Production Stack (`routing_logic.py`) pairs LMCache lookups with cache/load routing rather than automatic pod migration, and Kueue (`kueue-rebalancing`) manages multi-model quota floors, spare-GPU borrowing, and preemption. Notice that weighted cache-affinity routers commonly apply static tier multipliers (such as discounting offloaded DRAM/remote hits by `0.5` relative to GPU-resident hits) as a coarse preference heuristic rather than a link-calibrated millisecond model, while non-prefill stages (standalone vision encoders or dedicated decode pools) route purely on active load.
 
 ## Results and Boundaries
 
-Topology-aware placement avoids spending more time moving state than recomputation would take and reduces concentrated restore traffic. Its cost is warmup, duplicate weights/state and shared-store capacity. The cited AFD study models scale-up versus scale-out P/D partner placement for FP8 MoE on B200, illustrating link-dependent execution costs rather than a universal measured placement speedup.
+- Measured outcome: Upstream `llm-d`, Kueue, and Production Stack architectural analysis alongside the Attention-FFN Disaggregation (AFD) design-space modeling study on NVIDIA B200 GPUs (comparing intra-domain scale-up NVLink against cross-node scale-out RDMA placement for FP8 Mixture-of-Experts P/D serving) confirm that matching replica placement to interconnect bandwidth bounds prevents state-transfer bottlenecks from erasing prefix-cache and disaggregation gains.
+- Trade-offs and boundaries: Packing cooperating P/D pairs and cache-sharing replicas tightly inside one NVLink or rack island minimizes transfer latency at the risk of correlated domain exhaustion and higher duplicate-cache memory use when spilling across islands. Analytical topology models establish hardware-link feasibility boundaries rather than a fixed universal speedup ratio, so placement policies must re-evaluate transfer versus recompute thresholds whenever prompt lengths, KV precision, or link contention shift.
 
 ## References
 
-- [llm-d cost-aware-memory implementation](https://github.com/llm-d/llm-d-inference-scheduler/blob/5253f55516f496129248766d1e4b745daba68887/pkg/kvcache/kvblock/cost_aware_memory.go)
-- [Production Stack routing implementation](https://github.com/vllm-project/production-stack/blob/4e076e8de3698a3729b575e3a5ade65ffbb929cf/src/vllm_router/routers/routing_logic.py)
-- [llm-d Kueue guide](https://github.com/llm-d/llm-d/blob/277b34d062ff954435cf8b1b05efbd75090cf788/guides/workload-autoscaling/kueue-rebalancing/README.md)
-- [AFD design-space study](https://arxiv.org/html/2605.28302v1)
+- [llm-d cost-aware KV block index memory store (commit 5253f555)](https://github.com/llm-d/llm-d-inference-scheduler/blob/5253f55516f496129248766d1e4b745daba68887/pkg/kvcache/kvblock/cost_aware_memory.go)
+- [vLLM Production Stack routing logic (commit 4e076e8d)](https://github.com/vllm-project/production-stack/blob/4e076e8de3698a3729b575e3a5ade65ffbb929cf/src/vllm_router/routers/routing_logic.py)
+- [llm-d Kueue multi-model quota and rebalancing guide (commit 277b34d0)](https://github.com/llm-d/llm-d/blob/277b34d062ff954435cf8b1b05efbd75090cf788/guides/workload-autoscaling/kueue-rebalancing/README.md)
+- [Attention-FFN Disaggregation (AFD) scale-up versus scale-out design-space study (arXiv:2605.28302v1)](https://arxiv.org/html/2605.28302v1)

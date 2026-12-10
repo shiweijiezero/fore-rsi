@@ -5,29 +5,40 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Match Workflow Deployment to Change Depth Across Hot-Switch, Resume, and Clean Relaunch
 
-Deploy candidate workflow directories onto inner sessions using the lightest lifecycle transition that preserves evaluation integrity: use zero-downtime `runtime/.workflow-switch` overlays for hook, prompt, and `knowledge_base/` upgrades on a healthy inner pool; use `forersi stop` plus `forersi resume --detach --workflow <dir>` when changing structural class definitions; and stop and relaunch cleanly (seeding `#0` via `--reference` from the last verified clean node when available) whenever a broken `#0` ruler has already polluted the inner `ExplorationPool`.
+Deploy candidate workflow directories onto inner sessions using the lightest lifecycle action that preserves evaluation integrity. Use zero-downtime `runtime/.workflow-switch` overlays for hook, prompt, and `knowledge_base/` upgrades on a clean inner pool, `stop` plus `resume --workflow` for structural class changes, and a fresh inner launch (seeding `#0` via `--reference` from the last verified clean node when available) whenever a broken `#0` ruler has polluted the inner `ExplorationPool`.
 
 ## Motivation
 
-Restarting an inner session from scratch on every prompt or validator refinement wastes hours redoing baseline setup, repository cloning, and `#0` benchmarking. Conversely, hot-switching a workflow overlay onto an inner session whose `#0` baseline or `best_value` leaderboard was already corrupted by truncated or wrong-provenance metrics leaves every subsequent branch comparing against a poisoned ruler.
+Treating every outer-loop workflow edit the same creates one of two costly errors. Restarting an inner session from scratch on every prompt or validator refinement throws away warm shared harnesses, completed `#0` measurements, and in-flight experiments—burning hours of scarce outer-loop budget on repeated cold starts. On the other hand, hot-switching an updated workflow overlay onto an inner session whose `#0` baseline or `best_value` leaderboard was already corrupted by timeout-truncated or wrong-provenance numbers leaves every subsequent branch comparing against a poisoned ruler.
+
+Observable warning signs show when the wrong lifecycle action was chosen:
+- Outer sessions launch three or four cold inner sessions that each spend 30–45 minutes redoing repository setup and `#0` benchmarking instead of advancing the frontier.
+- Post-switch inner nodes still fail promotion or chase bogus latency targets because an earlier truncated `#0` or non-`#0` record remains the active comparison baseline in `lineage.sqlite3`.
+- Custom `run_workflow` or `agent_roles` edits written into `runtime/.workflow-switch` appear to have no effect because live overlays only delegate `DefaultWorkflow` policy and validation hooks.
 
 ## Principles and Judgment
 
-1. Zero-downtime live overlay (`echo "<abs-candidate-dir>" > <inner-session>/runtime/.workflow-switch`) mounts new `DefaultWorkflow` hooks, `.j2` prompts, `extra_role_tools` (reconnecting active agents without wiping conversations), and `knowledge_base/` entries immediately while keeping in-flight nodes pinned to their starting snapshot and rolling back in under `1ms` on unhandled faults.
-2. Resumed structural reload (`forersi stop` followed by `forersi resume --detach --session <inner> --workflow <abs-candidate-dir>`) preserves accumulated `ExplorationPool` nodes, `shared/` harnesses, and checkpoints when changes touch `agent_roles` or `run_workflow` outside `WorkflowOverlay` delegation.
-3. Clean relaunch (`forersi run --detach --session <new-inner> --workflow <abs-candidate-dir>`, optionally pairing `--reference <prior-clean-session>`) is required whenever `#0` itself was mismeasured or survivorship-biased measurements cannot be cleanly isolated.
-4. Judge candidate workflows by causal behavioral and net-efficiency gains: verify that targeted upstream defects disappear in post-deployment transcripts and that verified `mature` gain per unit wall-clock time and USD improves without degrading code cleanliness.
+Choose among the three deployment boundaries using two criteria—whether the inner `#0` ruler is clean, and whether the candidate modifies only `WorkflowOverlay`-delegated hooks:
+
+1. Live overlay hot-switch (`echo "<abs-candidate-dir>" > <inner-session>/runtime/.workflow-switch`): best when the inner `#0` ruler is honest (any isolated distorted non-`#0` items can be cleared via `invalidate_measurements`) and changes stay within `DefaultWorkflow` hooks (`effective_team_roles`, `explorer_quota_cap`, `effective_watchdog_interval_seconds`, `extra_role_tools`, `validate_*`, `extra_prompt_context`), `prompts/`, and `knowledge_base/`. In-flight nodes finish cleanly on their starting snapshot, new MCP tools reconnect without wiping conversations, and unhandled hook/template faults roll back automatically in `<1ms`.
+2. Structural stop-and-resume (`forersi stop --session <inner>` then `forersi resume --detach --session <inner> --workflow <abs-candidate-dir>`): required when the inner pool and `#0` ruler are clean, but the candidate alters `agent_roles`, `run_workflow`, or custom subflow state outside `WorkflowOverlay` delegation.
+3. Clean inner relaunch (`forersi run --detach --session <new-inner> --workflow <abs-candidate-dir>`, pairing `--reference <prior-clean-session>` when compatible clean nodes exist): mandatory whenever `#0` itself was mismeasured or widespread ruler corruption makes in-place lineage recovery unreliable.
 
 ## Practice
 
-1. Before hot-switching, confirm `runtime/workflow.json` is `running` and `#0` measurements in `lineage.sqlite3` completed the full task workload without truncation; after writing `runtime/.workflow-switch`, inspect `runtime/active_workflow.json` to confirm `"status": "active"`.
-2. Match `next_check_after_seconds` to the inner evaluation duration so `InnerSessionMonitor` sleeps at zero LLM token spend between meaningful inner node settlements (overlay faults and session stops wake `Supervisor` immediately).
-3. Roll back or retire a candidate workflow promptly (`retire_candidate`) if post-switch inner transcripts show prompt confusion, tool-validation loops, or worse net frontier progress.
+1. Check ruler health and hook scope before deploying:
+   - Inspect `#0` measurements in `<inner>/explorations/lineage.sqlite3` and raw `artifacts/` to verify full workload completion, and diff `<candidate-dir>` against `#0` (`diff -ru`) to confirm whether changes stay within `DefaultWorkflow` overlay hooks.
+2. Execute the matched deployment and verify activation immediately:
+   - For a live hot-switch, write the absolute candidate directory path to `<inner>/runtime/.workflow-switch` and read `<inner>/runtime/active_workflow.json` to confirm `"status": "active"` (with zero `last_error`).
+   - For a structural reload or clean relaunch, confirm `<inner>/runtime/workflow.json` transitions to `"state": "running"` with `"workflow_spec"` pointing to the candidate directory.
+3. Sleep at zero idle tokens and evaluate causally:
+   - Set `next_check_after_seconds` to match one inner evaluation wave (`InnerSessionMonitor` wakes immediately in `0s` on overlay rollback faults or inner session stops).
+   - Compare pre-switch and post-switch primary transcripts and settled nodes: promote (`promote_candidate`) only when targeted upstream defects disappear in practice and net verified `mature` gain per hour and per dollar improves; otherwise roll back or `retire_candidate`.
 
 ## Boundaries and Exceptions
 
-Never coach or hand-edit an active inner session's candidate checkouts out-of-band from Layer 2: if a gain depends on manual `Supervisor` edits to inner task code rather than the candidate workflow directory itself, the workflow directory will fail to reproduce the improvement standalone via `forersi --workflow <dir>`.
+Never edit an active inner session's candidate checkouts, `shared/` scripts, or agent panes manually from Layer 2 to "help" a candidate workflow look good. Any intervention that lives outside `<candidate-dir>` breaks standalone reproducibility when a user runs `forersi --workflow <candidate-dir>` on a new session.
 
 ## Examples and References
 
-When an inner session's `#0` ruler is healthy but `Explorer`s pile up unmerged single-condition wins, hot-switching an updated workflow overlay via `runtime/.workflow-switch` guides the very next `select_direction` round into frontier synthesis without interrupting two 15-minute GPU runs already in flight. Conversely, when `#0` itself dropped 20% of requests under an aggressive timeout, stopping the polluted inner session and launching a fresh inner session on the fixed workflow establishes an honest `#0` ruler from Turn 1.
+On a live multi-GPU inner session with a clean `#0` baseline where `Experimenter` quota (`2`) lagged available GPUs (`4`) and `Explorer`s left orthogonal single-regime `mature` wins unmerged, hot-switching a candidate workflow via `runtime/.workflow-switch` immediately expanded active `Experimenter` slots to `4` and guided the next round into a dual-regime `mature` synthesis without interrupting two running 18-minute benchmarks. Conversely, in an earlier session where `#0` dropped tail requests under an aggressive grace timeout, stopping the poisoned session and relaunching cleanly on the fixed workflow prevented hours of wasted comparisons against an invalid baseline.

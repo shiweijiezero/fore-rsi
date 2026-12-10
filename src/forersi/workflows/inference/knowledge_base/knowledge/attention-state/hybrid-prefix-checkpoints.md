@@ -5,40 +5,47 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reuse Hybrid Prefixes with Aligned State Checkpoints
 
-Hybrid models combining paged KV attention with recurrent or convolutional layers cannot resume a cached prefix unless both state representations stop at the exact same token boundary. Recording aligned recurrent and conv snapshots at block boundaries—paired with copy-on-write state cloning—enables safe multi-turn prefix reuse without snapshotting state after every single token.
+Hybrid language models that interleave standard key-value (`KV`) attention layers with recurrent state-space or short-convolution layers cannot safely resume a cached prompt prefix unless every layer family stops at the exact same token position. Recording immutable recurrent and convolutional state snapshots at block-aligned boundaries—paired with copy-on-write state cloning—enables multi-turn and shared-prompt prefix reuse without saving full state tensors after every single token. This operational architecture is established through upstream vLLM cache-manager source analysis and hybrid allocation design documentation.
 
 ## Motivation
 
-A cached attention prefix is insufficient to resume a hybrid model: recurrent matrices and convolution buffers must represent exactly the same processed tokens. The previous request's final state cannot resume a continuation that diverged earlier. Aligned checkpoints make this shared boundary reusable without retaining a recurrent snapshot after every token.
+Consider a multi-turn chat or agent service hosting a hybrid model (such as Jamba, Qwen3-Next, or Nemotron-H) where dozens of requests share a 4,000-token system prompt or branch off an earlier assistant turn. In a pure Transformer, automatic prefix caching is straightforward because every token's key-value (`KV`) vectors sit independently in paged GPU memory: to branch from token 89 of a previous 150-token conversation, the engine simply points the new request at the first 90 KV positions.
+
+In a hybrid architecture, recurrent layers (such as Mamba or gated delta networks) and short causal convolutions compress the entire past sequence into a single fixed-size state matrix and a rolling activation window that are overwritten in place as generation advances. Once the previous request moves past token 89 to token 150, its final recurrent matrix already reflects tokens 90 through 149 and cannot be rewound to resume a new branch at token 89. Saving a separate copy of the recurrent state after every single token would explode high-bandwidth memory (`HBM`) consumption and copy traffic, while discarding prefix caching altogether forces every turn to recompute the entire shared history from scratch.
 
 ## Principles and Analysis
 
-Suppose requests share tokens 0–89. Attention KV covers 90 tokens, but recurrent checkpoints exist only after 64 and 128. The state after 128 already includes a different suffix; resume from 64 and replay tokens 64–89 instead.
+Suppose two requests share tokens `0–89` (90 shared tokens). Paged attention KV blocks already cover all 90 tokens, while recurrent checkpoints were saved periodically after tokens `64` and `128` of the earlier request:
 
-Usable cache coverage is the intersection across attention groups, recurrent layers, and convolution state. With checkpoint interval `C`, a usable preceding checkpoint can require up to `C-1` replayed tokens. Smaller intervals reduce recomputation but add snapshots and copying. Fixed-size decode state does not imply cheap snapshots.
+```text
+Request A processed: [0 .......... 63][64 ..... 89 ... 127][128 .. 149]
+Saved recurrent snapshots:            ^64                  ^128
+Request B shares prefix: [0 ................... 89] + new suffix [90 ...]
+```
 
-Physical allocation adds another constraint: vLLM groups compatible layers into equal-size pages. A large recurrent matrix can enlarge attention blocks or add padding. Physical page bytes and logical token intervals therefore have different effects on capacity and hit granularity.
+The snapshot at token `128` is unusable for Request B because tokens `90–127` come from Request A's divergent continuation. Instead, the engine rewinds to the latest valid common boundary at token `64`, clones that recurrent and convolutional state, and replays tokens `64–89` (26 tokens) through both the attention and recurrent layers before processing Request B's new suffix.
+
+More generally, usable prefix coverage is the strict intersection of valid boundaries across all attention cache groups, recurrent state layers, and convolution buffers. With a logical checkpoint interval of `C` tokens, resuming from the nearest preceding aligned snapshot requires replaying at most `C - 1` shared tokens. Shrinking `C` cuts replay compute at the cost of extra snapshot memory and copy bandwidth—having a history-independent decode state size does not make per-block state snapshots free.
+
+Physical memory management introduces a second trade-off. Because vLLM's unified allocator groups cache tensors into equal-byte physical pages across layer types, a large recurrent state matrix per layer can force wider logical block sizes on the attention side or introduce page padding. Physical page byte size and logical checkpoint interval `C` therefore pull memory capacity and prefix-hit granularity in opposite directions.
 
 ## Method
 
-### Design
+The cache manager treats aligned state snapshots as immutable, token-indexed records whose publication, remote transfer, and writable execution states remain strictly separated. When a request arrives, prefix lookup intersects all cache groups to locate the furthest token boundary that every attention, recurrent, and convolution group can supply. Before the model mutates any recurrent buffer, any pending remote connector transfers (which must move recurrent and convolution snapshots alongside attention KV pages) complete, and copy-on-write (`CoW`) allocates an independent writable state slot for the new continuation while preserving the immutable snapshot for future siblings.
 
-Publish immutable snapshots tagged by processed-token boundary. Lookup finds a boundary all required groups can supply; each continuation gets writable recurrent state through copy-on-write. Retain attention coverage for the suffix replay, then resume all groups at the same boundary.
+In concrete engine execution, aligned hybrid prefix reuse follows four steps:
 
-Publication, transfer, and writable state are separate lifecycle stages. A connector must move convolution and recurrent state as well as attention pages, and complete those transfers before use. The cache manager owns this coordination; router affinity alone cannot create missing state.
+1. Intersect prefix matches across every attention and state cache group to select the highest mutually resumable token checkpoint boundary.
+2. Pin the matched attention KV pages alongside the recurrent and convolution snapshots at that boundary, complete any asynchronous connector transfers, and materialize a writable recurrent buffer via copy-on-write before forward mutation.
+3. Replay the shared tail tokens between the checkpoint boundary and the end of the shared prefix through all layers in lockstep so attention KV and recurrent matrices stay synchronized, then continue into the request's divergent suffix.
+4. At eligible scheduler block boundaries, publish new immutable state snapshots tagged by processed-token count and manage retention or eviction through the unified block manager (since router affinity alone cannot reconstruct evicted recurrent state).
 
-### Implementation
-
-1. Match the request prefix against each cache group and find a mutually resumable checkpoint boundary.
-2. Acquire attention pages and the corresponding recurrent/convolution snapshots. Complete pending transfers and copy-on-write before mutation.
-3. Replay any tokens between the checkpoint and the shared-prefix end, updating every layer consistently; continue with the divergent suffix.
-4. At eligible scheduler boundaries, publish reusable snapshots and retain or evict their state blocks through the existing manager.
-
-The pinned `MambaManager` implements aligned lookup, internal checkpoints, partial-tail caching, and pending copies. vLLM v0.30.0 fine-grained matching requires `mamba-cache-mode=align`, EAGLE/MTP on the Mamba group, and an explicit `prefix-match-unit` smaller than the Mamba block size and dividing applicable block sizes. Its documentation excludes multi-module MTP. These prerequisites describe that version's finer matching mode, not all hybrid prefix reuse.
+In vLLM (`vllm/v1/core/single_type_kv_cache_manager.py` at commit `6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9`), `MambaManager` implements aligned block lookup, internal periodic checkpoints, partial-tail caching, and pending copy tracking. Enabling vLLM `v0.30.0`'s sub-block fine-grained matching mode specifically requires setting `mamba-cache-mode=align`, enabling EAGLE or single-module multi-token prediction (`MTP`) on the Mamba group, and configuring an explicit `prefix-match-unit` that is smaller than the Mamba block size and evenly divides all applicable group block sizes (multi-module MTP is excluded in that release's fine-grained mode, though standard block-boundary hybrid prefix reuse does not require speculative decoding).
 
 ## Results and Boundaries
 
-Aligned reuse avoids recomputing the whole shared prefix; in the 90-token example, the valid 64-token snapshot leaves 26 tokens to replay. This is boundary arithmetic, not a measured latency result. Finer checkpoints save replay at the cost of snapshot memory, copies, and potentially less KV capacity. Repeated system prompts and multi-turn continuations offer reusable boundaries; unrelated traffic mostly consumes retention capacity. Copy-on-write preserves independent divergent continuations, while the common-boundary rule prevents an attention-only hit from resuming the wrong recurrent history.
+- Analytical replay reduction: in the 90-token shared-prefix example with `C = 64`, resuming from the 64-token aligned snapshot cuts shared-prefix recomputation from 90 tokens down to 26 replayed tokens. These figures describe exact boundary arithmetic from the cache design rather than an end-to-end latency benchmark.
+- Trade-offs and workload boundaries: finer checkpoint intervals reduce replay FLOPs during prefill but consume HBM blocks for retained recurrent matrices, increase copy-on-write traffic, and reduce capacity available for active KV pages. Workloads with shared system prompts, tree search, or multi-turn continuations amortize snapshot retention well, whereas traffic with unshared single-turn prompts spends memory storing snapshots that never hit before eviction. Enforcing the cross-group intersection rule prevents an attention-only cache hit from silently pairing with stale recurrent history.
 
 ## References
 

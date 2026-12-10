@@ -7,4 +7,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Workflow Directory and Overlay Architecture
 
-- [ForeRSI Self-Contained Workflow Directory and Live Overlay Contracts](sdk/workflow-directory-and-overlay-contracts.md): Reference specification for `workflow.py` package structure, `DefaultWorkflow` extension hooks, Jinja2 template inheritance (`default/...`, `inference/...`), `knowledge_base/` validation rules, and `WorkflowOverlay` hot-switch compatibility.
+- [Structure Candidate Workflows as Self-Contained Packages Compatible with Standalone Launch and Live Overlays](sdk/workflow-directory-and-overlay-contracts.md): Package `workflow.py`, relative sibling modules, block-inherited `prompts/`, and validated `knowledge_base/` trees so candidate workflows work identically via `--workflow <dir>` and live `.workflow-switch` overlays.

@@ -3,33 +3,42 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# ForeRSI Self-Contained Workflow Directory and Live Overlay Contracts
+# Structure Candidate Workflows as Self-Contained Packages Compatible with Standalone Launch and Live Overlays
 
-Every candidate workflow produced under `<session>/workspaces/<id>-<name>/` is a standard self-contained ForeRSI workflow directory runnable directly via `forersi --workflow <dir>` and loadable in an isolated synthetic Python package namespace via `load_workflow_class_from_directory`.
+Every candidate workflow directory under `<session>/workspaces/<id>-<name>/` should package `workflow.py`, optional sibling Python modules, `prompts/`, and `knowledge_base/` so it loads identically via standalone `forersi --workflow <dir>` and zero-downtime live `WorkflowOverlay` switching. Backed by source analysis and end-to-end verification of `forersi`'s runtime loader and overlay delegation implementation, keeping hook overrides cohesive and template inheritance minimal prevents mid-session `StrictUndefined` faults and preserves instant automatic rollback.
 
 ## Motivation
 
-When authoring or evolving a domain workflow directory, breaking `BaseWorkflow` / `DefaultWorkflow` extension contracts or Jinja2 `{% extends %}` / `knowledge_base/` layouts breaks standalone `--workflow <dir>` loading, disables zero-downtime `.workflow-switch` live overlays, or causes runtime `StrictUndefined` template errors mid-session.
+When evolving a workflow in Layer 2 (`rsi-default`), two packaging mistakes commonly break deployment. First, copying and editing entire base prompt files or scattering ad-hoc helper scripts outside the workflow package causes drift against runtime prompt variables, resulting in Jinja2 `StrictUndefined` rendering errors mid-run or missing files when a user later launches `forersi --workflow <candidate-dir>` standalone. Second, mutating `BaseWorkflow` internals or changing `agent_roles` inside a candidate intended for live `.workflow-switch` deployment causes hot-mounting to fail or silently ignore the un-delegated methods, wasting outer-loop observation windows.
 
 ## Principles and Analysis
 
-`load_workflow_class_from_directory(<dir>)` imports `<dir>/workflow.py` inside a synthetic package (loading `<dir>/__init__.py` first so relative imports work cleanly) and prepends `<dir>/prompts` to `prompts_dirs` and `<dir>/knowledge_base` to `knowledge_base_dirs`.
+`load_workflow_class_from_directory(<dir>)` imports `<dir>/workflow.py` inside an isolated synthetic package namespace (`_forersi_workflow_<hash>`, loading `<dir>/__init__.py` first so intra-package relative imports resolve cleanly) and prepends `<dir>/prompts` to `prompts_dirs` and `<dir>/knowledge_base` to `knowledge_base_dirs`.
 
-Prompts render with Jinja2 `StrictUndefined` and a `PrefixLoader` exposing built-in prefixes `default/...`, `inference/...`, and `rsi-default/...`. Overriding single Jinja2 blocks via `{% extends "default/explorer/system.j2" %}` specializes behavior without duplicating base prompt text.
+Prompt rendering uses Jinja2 `StrictUndefined` with a `PrefixLoader` exposing built-in prefixes `default/...`, `inference/...`, and `rsi-default/...`. Extending a built-in template via `{% extends "default/explorer/select_direction.j2" %}` and overriding only specific `{% block ... %}` sections keeps prompt-cache prefixes stable and ensures non-overridden variables stay synchronized with the runtime.
 
-For zero-downtime `hot_switch` (`.workflow-switch` -> `DefaultWorkflow.mount_workflow_overlay`), the candidate class must subclass `DefaultWorkflow` (or `InferenceWorkflow`), keep `agent_roles` unchanged, and delegate hooks supported by `WorkflowOverlay` (`workflow_name`, `prompts_dirs`, `knowledge_base_dirs`, `explorer_quota_cap`, `extra_prompt_context`, `effective_team_roles`, `effective_watchdog_interval_seconds`, `extra_role_tools`, `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission`). Structural changes outside `DefaultWorkflow` hooks (such as custom `agent_roles` or custom `run_workflow`) take effect cleanly via `forersi stop` + `forersi resume --detach --workflow <dir>` or a new `forersi run --detach --workflow <dir>` session.
+For zero-downtime live hot-switching (`runtime/.workflow-switch` -> `DefaultWorkflow.mount_workflow_overlay`), the host `DefaultWorkflow` delegates a defined set of policy and validation hooks to the mounted `WorkflowOverlay` delegate while keeping active `Workgroups`, SQLite stores, and in-flight node snapshots intact:
+- Configuration and team sizing: `workflow_name`, `prompts_dirs`, `knowledge_base_dirs`, `explorer_quota_cap`, `extra_prompt_context`, `effective_team_roles`, `effective_watchdog_interval_seconds`, and `extra_role_tools`.
+- Boundary validators: `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, and `validate_conclusion_submission`.
+
+If any delegated hook or template raises an unhandled exception during live execution, `DefaultWorkflow` rolls back to the previous healthy workflow snapshot in under `1ms` and records the fault in `runtime/active_workflow.json`. Changes outside those delegated hooks (such as adding new `agent_roles` or overriding `run_workflow`) require a structural reload (`forersi stop` + `forersi resume --detach --workflow <dir>`) or a fresh session.
 
 ## Method
 
-1. Keep `<dir>/workflow.py` cohesive and place reusable helpers in sibling `.py` modules imported via relative imports.
-2. Override only needed Jinja2 blocks under `<dir>/prompts/<role>/<step>.j2` via `{% extends ... %}` and organize domain entries under `<dir>/knowledge_base/` with valid `index.md` links.
-3. Verify edits directly in Bash by importing the directory (`load_workflow_class_from_directory`), rendering prompts, or running `ruff` / `ty` / targeted reproduction tests before deploying to the inner session.
+Design the workflow directory around clear module boundaries before editing files:
+
+1. Package layout: keep `<dir>/__init__.py` and `<dir>/workflow.py` focused on the `DefaultWorkflow` (or `InferenceWorkflow`) subclass and its hook overrides, placing domain helpers or extra MCP tools in sibling `.py` modules imported via relative imports (`from . helpers import ...`).
+2. Minimal Jinja2 block overrides: place only changed templates under `<dir>/prompts/<role>/<step>.j2`, inherit via `{% extends "default/<role>/<step>.j2" %}` (or `inference/...`), and keep prose plain, concise, and task-appropriate without `DO NOT` walls.
+3. Validated knowledge trees: store curated domain `knowledge/` and process `meta-knowledge/` entries under `<dir>/knowledge_base/` following the five-section canonical templates and synchronized `index.md` links.
+4. Pre-deployment Bash verification: before deploying or promoting `<dir>`, verify `load_workflow_class_from_directory`, `validate_knowledge_tree`, representative `render_role_prompt` calls, `ruff check`, and `ty check` directly in Bash.
 
 ## Results and Boundaries
 
-Candidates within `DefaultWorkflow` overlay hooks hot-switch in place without interrupting in-flight experiments and roll back automatically on unhandled hook or template faults; candidates altering `run_workflow` or `agent_roles` deploy cleanly via `resume --workflow` or a fresh session.
+- Verified behavior: workflow directories adhering to `DefaultWorkflow` hook contracts load standalone via `forersi --workflow <dir>`, hot-mount onto live inner sessions without interrupting running external experiments (refreshing `extra_role_tools` via conversation-preserving `reconnect()`), and pass `validate_saved_session` across `stop`/`resume`/`standby` lifecycles.
+- Boundaries: `WorkflowOverlay` deliberately does not hot-swap active `run_workflow` control loops or `agent_roles` class tables mid-process; deploy topological role changes through `resume --workflow <dir>` or a fresh inner session instead.
 
 ## References
 
-- `forersi.load_workflow_class_from_directory` (`src/forersi/workflow_runtimes/loader.py`)
-- `forersi.workflows.default.workflow.DefaultWorkflow` (`src/forersi/workflows/default/workflow.py`)
+- `load_workflow_class_from_directory` in `src/forersi/workflow_runtimes/loader.py`
+- `DefaultWorkflow`, `WorkflowOverlay`, and `mount_workflow_overlay` in `src/forersi/workflows/default/workflow.py`
+- `validate_knowledge_tree` in `src/forersi/workflow_runtimes/knowledge_base.py`

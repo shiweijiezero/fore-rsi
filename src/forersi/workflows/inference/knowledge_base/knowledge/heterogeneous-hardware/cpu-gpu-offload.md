@@ -5,44 +5,53 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Balance Capacity and Latency Through CPU/GPU Placement
 
-Offloading model layers, KV pages, or MoE experts to host DRAM or slower companion GPUs expands runnable model and context capacity, but per-token PCIe weight transfers or imbalanced device shards can bottleneck generation speed by an order of magnitude. Partitioning contiguous stages proportionally to effective compute/bandwidth and prefetching asynchronously separates true throughput gains from capacity-only fallbacks.
+Spilling model layers, key-value cache pages, or sparse experts onto host system memory or slower secondary GPUs lets an engine load models and contexts that exceed primary GPU memory, yet naive splits can slow token generation by an order of magnitude. Distinguishing contiguous layer partitioning, streaming PCIe weight prefetch, CPU-resident execution, and heterogeneous tensor sharding separates genuine latency-hiding placements from capacity-only fallbacks. This analysis is grounded in memory-bandwidth bounds and upstream `llama.cpp` and vLLM CPU/multi-GPU documentation.
 
 ## Motivation
 
-Additional memory can make a model runnable without making it fast. CPU-resident layers, sequential GPU layer partitions, tensor shards, and per-forward weight transfers pay different costs. Equal-memory placement can leave a fast device waiting for a slower one, while weight offload can add link traffic to every generated token.
+Suppose a 70B-parameter model or a long-context serving session exceeds the high-bandwidth memory (HBM) of a workstation or mixed-GPU node, while plenty of host dynamic random-access memory (DRAM) or an older companion GPU sits available over Peripheral Component Interconnect Express (PCIe). Moving excess weights or key-value (KV) state into that extra memory makes the model runnable instead of crashing with an out-of-memory error.
+
+However, "making it fit" and "making it fast" obey very different physical bottlenecks. Splitting layers across two mismatched GPUs purely in proportion to their VRAM sizes leaves the fast GPU idling behind the slower GPU or waiting on repeated per-layer collectives. Worse, streaming unresident layer weights from host DRAM across PCIe on every generated token forces gigabytes of bus traffic per decode step, whereas running those offloaded layers directly on the host CPU avoids PCIe weight copies at the cost of DRAM-bandwidth-bound CPU matrix execution. Choosing the right placement requires separating memory feasibility from per-token transfer and compute bounds.
 
 ## Principles and Analysis
 
-Device j must fit `weights+state+workspace+graph_memory≤usable_memory`. Sequential layer latency is approximately partition compute plus activation transfers; a tensor-parallel layer follows the slowest shard plus communication. Memory-proportional placement establishes capacity, not balanced execution.
+First, memory feasibility requires every participating device `j` to satisfy:
 
-For S weight bytes crossing a link each token at sustained bandwidth B, transfer alone is at least S/B. As an explanatory dimensional example, 4 GiB at 32 GiB/s takes 125 ms before compute/synchronization. CPU-resident execution instead reads weights from CPU memory, while a layer boundary transfers activations rather than all weights. These are different offload mechanisms.
+```text
+weights_j + kv_state_j + scratch_workspace_j + graph_buffers_j <= usable_memory_j
+```
+
+Meeting this inequality guarantees capacity, not balanced execution speed. Execution latency depends on which offload mechanism runs:
+
+- Contiguous sequential layer partitioning assigns whole blocks of consecutive transformer layers (along with their local KV caches) to separate GPUs or to the host CPU. Only compact inter-layer activation tensors cross the PCIe boundary at partition edges, so total step time equals the sum of partition execution times plus a handful of small activation transfers.
+- Streaming weight offload keeps compute on the GPU while copying `S` bytes of unresident weights over a link of sustained bandwidth `B` on every forward step, imposing a hard transfer floor of `S / B` per token. For concrete scale, streaming `4 GiB` of weights over a `32 GiB/s` PCIe Gen4 x16 link adds at least `125 ms` to every single generated token before counting GPU compute or stream synchronization—unless a large batch or long prefill amortizes that copy across many tokens.
+- Heterogeneous tensor parallelism shards every individual layer across multiple GPUs, enabling concurrent intra-layer execution at the cost of two cross-device collective reductions per layer and strict slowest-shard pacing.
 
 ## Method
 
 ### Design
 
-Use contiguous layer placement to reduce boundaries when capacity is the main goal; retain each layer's KV/state with its execution owner. A supported tensor split exposes intra-layer parallelism but repeats reductions and requires compatible architecture, kernels and shard alignment.
+When expanding memory capacity is the primary goal—especially across asymmetric GPUs or CPU+GPU hosts—contiguous layer placement minimizes cross-link boundary crossings by keeping each layer's weights and KV cache colocated on its executing device. Tensor splitting across multiple GPUs pays off only when all participating GPUs share compatible kernel architectures, fast peer interconnects, and shard-aligned dimensions so parallel compute savings exceed per-layer reduction overhead.
 
-llama.cpp provides GPU-layer counts and split proportions. Its experimental tensor mode requires supported architectures and flash attention, excludes quantized cache types in the cited guide, and has no automatic fitting. Its performance guidance focuses on CUDA; HIP/RCCL defaults differ. vLLM CPU execution uses architecture-appropriate dtype/ISA and NUMA-local threads and memory.
+In upstream `llama.cpp` (`docs/multi-gpu.md`), layer-split mode (`--split-mode layer`) partitions contiguous layers across GPUs (and optional CPU layers via `-ngl`) according to device split proportions, whereas its experimental row/tensor split mode requires supported GPU architectures with FlashAttention enabled, excludes quantized KV cache formats in the referenced documentation, and performs no automatic speed-based fitting (with tuning notes focused on CUDA rather than ROCm HIP/RCCL defaults). For CPU-resident execution, vLLM's CPU backend binds worker processes to non-uniform memory access (NUMA)-local DRAM nodes and dispatches architecture-matched matrix instruction-set extensions (such as AMX or AVX-512 BF16/VNNI).
 
 ### Implementation
 
-For sequential placement:
+For contiguous sequential CPU/GPU or multi-GPU layer placement:
 
-1. Account for weights, target-context KV/state, workspace and graph buffers per device. Assign contiguous supported layers within each memory budget.
-2. Load or convert each layer's weights once into its owning backend representation. Initialize CPU-resident allocations on the rank's NUMA node and reserve host cores for serving.
-3. Execute a partition, transfer its activation to the next partition, wait on the copy-completion event, then execute the next. Return only required final results.
+1. Budget per-device memory across static weights, target-context KV/recurrent state, operator scratch workspaces, and captured graph buffers, then map contiguous layer ranges into each device's budget.
+2. Convert and pin each layer's weights once in its owning backend layout; for CPU-resident partitions, allocate weights and KV pages on the worker's local NUMA node and pin dedicated physical CPU cores away from host I/O threads.
+3. Run each contiguous partition to completion, copy only the boundary activation tensor to the next device, synchronize on the copy-completion event, and proceed through the final sampling stage.
 
-For streaming weight offload, allocate device staging buffers and pinned host storage; enqueue the next layer's weight copy on a transfer stream while the current layer computes. The compute stream waits for weight-ready; the transfer stream waits for last-use before overwriting a staging slot. Link bandwidth, staging capacity and actual independent work limit overlap.
-
-A tensor split instead partitions each supported operator's weights/state, executes local shards and performs its required collectives per layer. It is not interchangeable with the sequential algorithm. Mixed devices require compatible backend paths; a CPU matrix ISA does not itself supply GPU offload.
+When GPU streaming weight offload is used instead of CPU-resident compute, preallocate double-buffered GPU staging slots and page-locked (pinned) host DRAM buffers: enqueue layer `l + 1`'s host-to-device weight DMA on a dedicated transfer stream while the compute stream executes layer `l`, guard compute entry with a `weight_ready` event, and guard staging-slot overwrite with a `last_compute_use` event. Remember that sequential layer placement and intra-layer tensor sharding have incompatible state layouts and collective contracts and cannot be swapped without reinitializing weights and KV caches.
 
 ## Results and Boundaries
 
-Layer placement and CPU residency expand feasible model/context capacity. Contiguous partitions reduce activation boundaries; prefetched weight transfers can hide some link work. Costs remain CPU bandwidth, CPU matrix execution, link transfer, synchronization, and slow-shard waiting. Quantized weights reduce bytes only if conversion and kernels support the destination representation. A configuration that enables a larger model at higher latency is a capacity gain, not a speedup.
+- Structural outcomes: Contiguous GPU/CPU layer partitioning and NUMA-pinned CPU execution unlock models and context lengths beyond single-GPU HBM while restricting PCIe traffic to kilobyte-scale activations, and double-buffered asynchronous DMA hides weight-streaming transfers during compute-heavy prefill batches.
+- Trade-offs and boundaries: During low-batch decode, streaming gigabytes of unresident weights over PCIe hits the `S / B` bandwidth floor regardless of double-buffering because GPU compute finishes far faster than PCIe DMA, while CPU-resident layers remain capped by host DDR bandwidth. Weight quantization shrinks `S` and host DRAM reads only when the target CPU ISA or GPU kernel natively executes that quantized format without expensive on-the-fly dequantization copies. Always report capacity expansion separately from per-token latency: making a larger model fit at slower generation speed is a capacity trade-off, not a latency speedup.
 
 ## References
 
-- [llama.cpp multi-GPU execution at commit 77c4540](https://github.com/ggml-org/llama.cpp/blob/77c4540ce4667f4577753fe034a3a8042f510b8f/docs/multi-gpu.md).
-- [Current vLLM CPU ISA, dtype, NUMA, and threading guidance](https://docs.vllm.ai/en/latest/getting_started/installation/cpu/).
-- [llama.cpp token-generation performance entry point](https://github.com/ggml-org/llama.cpp/blob/77c4540ce4667f4577753fe034a3a8042f510b8f/docs/development/token_generation_performance_tips.md); its example measurements are historical, not current hardware comparisons.
+- [llama.cpp multi-GPU execution guide, commit 77c4540](https://github.com/ggml-org/llama.cpp/blob/77c4540ce4667f4577753fe034a3a8042f510b8f/docs/multi-gpu.md): contiguous layer splits versus experimental tensor-split prerequisites and KV quantization restrictions.
+- [vLLM CPU installation and tuning guide](https://docs.vllm.ai/en/latest/getting_started/installation/cpu/): CPU ISA selection, data types, NUMA memory binding, and thread pinning.
+- [llama.cpp token-generation performance tips, commit 77c4540](https://github.com/ggml-org/llama.cpp/blob/77c4540ce4667f4577753fe034a3a8042f510b8f/docs/development/token_generation_performance_tips.md): CPU/GPU offload bottleneck analysis (illustrative timings reflect historical hardware snapshots rather than current GPU baselines).

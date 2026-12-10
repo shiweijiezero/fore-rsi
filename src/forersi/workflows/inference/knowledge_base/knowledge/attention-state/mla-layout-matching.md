@@ -5,15 +5,17 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Match MLA Decode Kernels to Quantized Cache Layouts
 
-Multi-head Latent Attention (MLA) compresses KV history into shared latent vectors and positional RoPE keys, making decode throughput sensitive to scale placement, sparse page gathers, and dequantization layout. Matching cache writer packing directly to the target FlashMLA kernel generation and hardware capability avoids layout corruption and redundant conversion traffic.
+Multi-head Latent Attention (`MLA`) shrinks per-token key-value (`KV`) cache footprint by storing a single shared latent vector alongside decoupled Rotary Position Embedding (`RoPE`) features, shifting decode bottlenecks onto quantized block-scale placement, scattered sparse page gathers, and dequantization layout. Aligning the engine's KV-cache writer byte layout with the exact FlashMLA kernel revision and GPU architecture prevents silent numerical corruption and eliminates on-the-fly layout conversion copies. These byte-level format contracts are established through FlashMLA kernel documentation and DeepSeek-V3.2 sparse attention architecture analysis.
 
 ## Motivation
 
-Multi-head Latent Attention (MLA) stores latent history shared by query heads, but decode still scans it and combines partial outputs. Scale loads, scattered gathers, dequantization, and projection can dominate after cache compression. The cache producer and attention consumer must agree on a model-specific physical representation; a smaller format interpreted incorrectly is not an optimization.
+Standard multi-head or grouped-query attention stores separate key and value vectors per KV head, rapidly exhausting GPU high-bandwidth memory (`HBM`) at long contexts. Multi-head Latent Attention (`MLA`) instead compresses each historical token into one low-rank latent vector shared across all query heads plus a small positional RoPE vector, and absorbs the up-projection matrices into the query and output projections during decode so the compressed latent never expands back into per-head KV tensors in HBM.
+
+Once latent compression removes the bulk of KV bytes, further shrinking cache bandwidth with 8-bit (`FP8`) or 4-bit (`FP4`) quantization and sparse top-k token selection exposes tight coupling between the cache writer and the attention kernel. Different model generations and GPU architectures (`SM90` Hopper vs `SM100` Blackwell vs Ascend) pack latent bytes, positional RoPE dimensions, and block scaling factors (`FP32`, `E4M3`, or power-of-two `E8M0`) into completely different per-token row structures. Treating quantized MLA cache formats as interchangeable bit-width toggles either forces expensive runtime repacking or causes the decode kernel to misread scale bytes as positional features and silently corrupt model outputs.
 
 ## Principles and Analysis
 
-With latent state `c_t` and positional key `r_t`, projection absorption gives a simplified head computation:
+With compressed latent vector `c_t` and decoupled positional RoPE key `r_t` stored for historical token `t`, matrix-absorption decode evaluates each query head directly in latent space:
 
 ```text
 score(t) = q_latent · c_t + q_position · r_t
@@ -21,30 +23,36 @@ z        = sum_t softmax(score(t)) * c_t
 output   = project(z)
 ```
 
-The cache is not an expanded K/V pair for every head. Absorption changes kernel dimensions while preserving the model's projection and positional rules. Sparse selection changes which tokens contribute; quantization changes their represented values.
+Here `q_latent` absorbs the key up-projection into the query vector and `project(z)` absorbs the value up-projection into the output projection, keeping HBM reads proportional to the single shared vector `(c_t, r_t)` rather than query head count. Token-level sparse selection restricts `t` to selected indices, while cache quantization compresses `c_t` (and in newer formats `r_t`) using block scales.
 
-Split attention produces normalized partial outputs `o_i` and log-normalizers `L_i`. Merge with `L=logsumexp_i(L_i)` and `o=sum_i exp(L_i-L)*o_i`, not an unweighted average.
+When long histories are partitioned across parallel sequence splits (`split-KV`), each split `i` returns a locally normalized partial latent output `o_i` and its log-sum-exp normalizer `L_i`. Correct reduction across splits must reweight partials in log space rather than taking an unweighted average:
+
+```text
+L = logsumexp_i(L_i)
+o = sum_i exp(L_i - L) * o_i
+```
 
 ## Method
 
-### Design
+Cache writer packing must be co-selected with the target model architecture, FlashMLA version, and GPU instruction set because each format fixes exact byte offsets for values, RoPE features, and block scales:
 
-Select the layout together with the model and hardware. The earlier FlashMLA V3.2 sparse format uses 512 E4M3 latent bytes, four FP32 scales, and 64 BF16 RoPE values: 656 bytes per token. Each scale covers 128 latent values.
+- FlashMLA V3.2 sparse format: packs `512` `E4M3` FP8 latent bytes, `4` `FP32` block scales (`16` bytes, each scaling `128` latent elements), and `64` unquantized `BF16` RoPE values (`128` bytes), totaling `656` bytes per token.
+- FlashMLA V4.1 main format: packs `512` `FP8` values (with the `64` RoPE dimensions quantized inside those `512` elements) plus `16` `E8M0` power-of-two block scales, totaling `528` bytes per token. Its optional `FP4` `extra_k_cache` packs `512` `E2M1` 4-bit values into `256` bytes alongside `32` `E4M3` scales (`288` bytes total) as an auxiliary cache paired with—not replacing—the `528`-byte FP8 main cache.
+- FlashMLA V4.0 format: uses its own distinct dimension split and page-level scale placement incompatible with both V3.2 and V4.1.
 
-V4.1 instead stores 512 FP8 values including 64 RoPE dimensions, plus sixteen E8M0 scales: 528 bytes. Its optional FP4 `extra_k_cache` packs 512 E2M1 values into 256 bytes with 32 E4M3 scales, totaling 288 bytes, alongside the FP8 main cache. V4.0 has separate dimensions and page-scale placement. These are distinct formats, not interchangeable compression levels.
+End-to-end quantized MLA decode executes in four steps:
 
-### Implementation
+1. Quantize and pack each incoming token's latent vector, positional RoPE slice, and block scales directly into the target kernel's physical paged-cache row layout during cache insertion.
+2. Build physical token/page index tables and invoke `get_mla_metadata` for the batch's sequence lengths, sparse top-k budget, query token count, and head geometry.
+3. Run `flash_mla_with_kvcache` to gather selected cache rows, decode their block scales, evaluate `q_latent · c_t + q_position · r_t`, and accumulate latent-weighted partial outputs per split (preserving exact alignment between reordered physical indices, latent bytes, and RoPE features).
+4. Merge split-KV partial outputs using their `L_i` log-normalizers and apply the absorbed output projection.
 
-1. Pack each cache row and its scales using the selected model's layout, preserving positional components and page addressing.
-2. Prepare selected physical indices and `get_mla_metadata` for the current lengths, top-k, query count, and head configuration.
-3. In `flash_mla_with_kvcache`, gather rows, decode their scales, compute latent/positional scores, and accumulate latent-weighted partial outputs.
-4. Merge splits with their log-normalizers, then apply the model's output projection. Reordered gathers retain the association between indices, values, and positional features.
-
-The September 30, 2026 breaking change directs V3/V3.2/V4.0 and Hopper users to the cited earlier revision. That sparse path covers SM90/SM100; current V4.1 documents SM100/SM103 and Ascend 950 with quantized-only decode and different software requirements. When selection dominates, see [indexer head routing](indexer-head-routing.md).
+Upstream FlashMLA introduced a breaking repository split on September 30, 2026: deployments serving V3, V3.2, or V4.0 models—or running on NVIDIA Hopper (`SM90`)—must pin the earlier revision (`ba89a3466e9470ad08ab39738d4e7bb66989e1e7`, whose sparse decode path supports `SM90` and `SM100`), whereas current V4.1 (`2e5429fc5653bab6e081f09477126f731882a6a9`) targets NVIDIA Blackwell (`SM100`/`SM103`) and Huawei `Ascend 950` exclusively with quantized-only decode and newer toolkit dependencies. When sparse token selection itself dominates latency ahead of MLA decode, pair layout matching with [indexer head routing](indexer-head-routing.md).
 
 ## Results and Boundaries
 
-The documented 656-, 528-, and 288-byte rows quantify storage, not speedup: they belong to different model layouts, and the 288-byte representation is an extra cache rather than a main-cache substitute. Quantization reduces value traffic but adds scale reads and decoding; sparse gathers can remain bandwidth-inefficient when indices span distant pages. Long-context decode benefits when cache traffic is dominant, whereas small batches can remain launch-bound. Metadata, split reduction, cache insertion, and projection still contribute to full-model latency.
+- Storage footprint breakdown: the documented `656`-byte (V3.2 FP8 + BF16 RoPE), `528`-byte (V4.1 FP8), and `288`-byte (V4.1 auxiliary FP4 `extra_k_cache`) row sizes describe exact per-token HBM storage contracts across distinct model architectures rather than interchangeable compression ratios or linear decode speedups.
+- Operational boundaries: quantizing cache rows lowers value bandwidth at long contexts, but scattered sparse gathers across non-contiguous physical pages can still underutilize HBM cache lines, and tiny batch sizes remain kernel-launch-bound. Scheduling metadata (`get_mla_metadata`), split-KV log-sum-exp reduction, cache write quantization, and absorbed output projections remain outside the core FlashMLA kernel inner loop and continue contributing to end-to-end step time.
 
 ## References
 

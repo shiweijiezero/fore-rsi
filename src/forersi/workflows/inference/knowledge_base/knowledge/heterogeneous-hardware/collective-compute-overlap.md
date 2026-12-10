@@ -3,52 +3,69 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Reduce Collective Delays: Backend-Specific Algorithms and Compute Overlap
+# Reduce Collective Delays Through Backend-Specific Algorithms and Compute Overlap
 
-Overlapping NCCL, RCCL, or MCCL collectives with concurrent GEMMs only reduces end-to-end step latency when communication kernels do not starve compute SMs/CUs or stall behind rank arrival skew. Tuning protocol thresholds, channel SM/CU budgets, and layout-compatible buffers on the target interconnect ensures overlap shortens the complete stage rather than slowing both streams.
+Running cross-GPU collective transfers concurrently with matrix multiplications reduces end-to-end layer latency only when communication kernels neither starve compute cores nor stall behind straggler ranks. Selecting backend-specific collective protocols, bounding communication core budgets, and staging layout-compatible buffers across NVIDIA, AMD ROCm, and MetaX fabrics ensures overlap shortens the full serving step rather than slowing both streams. This analysis synthesizes upstream NCCL, RCCL, AMD ROCm, and vLLM-metax communicator implementations and documentation.
 
 ## Motivation
 
-Tensor/expert parallelism can move the bottleneck from GEMM to communication. The fastest isolated all-reduce may slow the complete stage by consuming compute resources or waiting for a late rank. NCCL, RCCL and MCCL have analogous interfaces but distinct topology, kernels, transport, and graph behavior.
+Scaling large dense or mixture-of-experts (MoE) models across multiple accelerators with tensor parallelism (TP) or expert parallelism (EP) shifts a growing share of step time from general matrix multiplications (GEMMs) into cross-device collectives (`all-reduce`, `reduce-scatter`, `all-gather`, and `all-to-all`). A natural reaction is to benchmark the collective in isolation, pick the highest-bandwidth ring or tree setting, and place it on a secondary GPU stream alongside compute.
+
+In live serving, that isolated optimum frequently backfires. Collective kernels on NVIDIA CUDA, AMD ROCm, and MetaX Compute Architecture (MACA)—implemented respectively by NCCL, RCCL, and MCCL—execute GPU-resident communication threads on streaming multiprocessors (SMs) or compute units (CUs) and read/write high-bandwidth memory (HBM). An aggressive collective that claims dozens of SMs/CUs can starve a concurrent GEMM of wave slots and HBM bandwidth, making the overlapped pair slower than running them back to back. Moreover, although NCCL, RCCL, and MCCL share similar C APIs, they differ substantially in low-latency protocols, custom low-precision reduction paths (such as AMD Quick Reduce), process-group routing, and graph-capture rules.
 
 ## Principles and Analysis
 
-A rough model is `T=α·steps+bytes/β`. Ring all-reduce moves about `2(p−1)/p` times the payload size per rank, with step count growing with p. Small decode messages tend toward latency limits; large prefill messages emphasize bandwidth. As an explanatory size example, BF16 width 4096 gives 8192 bytes per token and 8 MiB for 1024 tokens; actual parallel layouts alter message counts.
+Point-to-point and collective completion time follows a first-order latency-plus-bandwidth relationship:
 
-Independent overlap can approach `max(T_compute,T_comm)+T_unoverlapped`, but shared SM/HBM pressure can lengthen both. A second stream alone does not create independent work, and unequal expert loads can leave the slowest rank dominant.
+```text
+T_comm ≈ alpha * steps + payload_bytes / beta
+```
+
+where `alpha` captures per-hop startup and synchronization latency and `beta` represents effective link bandwidth. Across `p` ranks, a ring `all-reduce` transmits `2 * (p - 1) / p` times the tensor byte size per rank across `2 * (p - 1)` hops. Small decode payloads sit in the `alpha * steps` latency regime, whereas multi-thousand-token prefill tensors sit in the `payload_bytes / beta` bandwidth regime. For concrete scale, a BF16 activation of hidden width `4096` occupies `8,192` bytes (`8 KiB`) for a single decode token, versus `8 MiB` for a `1,024`-token batch—spanning three orders of magnitude in message size across normal serving traffic.
+
+When genuinely independent compute (`T_compute`) overlaps with a collective (`T_comm`), ideal wall-clock time approaches `max(T_compute, T_comm) + T_unoverlapped`. Three effects degrade this bound in practice:
+
+1. Shared SM/CU and HBM contention stretches both `T_compute` and `T_comm` simultaneously.
+2. Assigning dependent operations to a second stream provides zero concurrency because device events serialize them anyway.
+3. Under skewed MoE expert routing, every rank waits in the collective barrier for the most heavily loaded straggler rank.
 
 ## Method
 
 ### Design
 
-Keep collectives with the engine's communicator owner and preserve operation order per communicator. Overlap only computation independent of the collective result, such as an independent branch or a supported next tile. Consumer operations wait on device completion, not host enqueue completion.
+Keep all distributed collectives anchored inside the engine's communicator owner so every rank enqueues collectives in identical sequence per communicator. Overlap strictly independent computation—such as a parallel shared-expert branch, a non-dependent projection, or a chunked microbatch—and synchronize consumer kernels using device-side events rather than host CPU enqueue order.
 
-Algorithm/channel choice follows actual message sizes and topology through the supported backend. AMD documents Quick Reduce and ROCm all-gather/reduce-scatter expert paths; reduced-bit reductions additionally require quantization/dequantization and acceptable error. MetaX's plugin selects all-to-all managers and routes MACA all-gather through its base process group.
+Select transport protocols and channel counts according to payload bytes and vendor interconnect capabilities:
+
+- On AMD ROCm, AMD's vLLM V1 optimization guide configures custom Quick Reduce paths for latency-sensitive TP reductions (including optional low-bit quantized transport schedules where numerical accuracy tolerances permit) alongside `all-gather`/`reduce-scatter` EP strategies.
+- On MetaX MACA, `vLLM-metax` (`cuda_communicator.py`) dispatches specialized `all-to-all` managers for MoE while routing MACA `all-gather` through its base PyTorch `ProcessGroup` path.
+- On NVIDIA CUDA, NCCL protocol selection (`LL`, `LL128`, `Simple`) and SM channel caps govern the balance between small-message latency, peak NVLink/RDMA bandwidth, and compute-SM preservation.
 
 ### Implementation
 
-A stage with independent branch B executes:
+Overlapping a collective on payload `A` with an independent compute branch `B` follows a strict event-ordered lifecycle:
 
 ```text
-main stream computes and packs payload A
-record A-ready on main
-communication stream waits for A-ready
-enqueue collective in identical communicator order on all ranks
-main computes B, which does not depend on collective output
-communication stream records collective-complete
-main waits for collective-complete before combine(A_result, B)
-reuse payload/workspace only after the last consumer completes
+main stream computes and packs contiguous payload A
+record event A_ready on main stream
+comm stream waits on A_ready
+comm stream enqueues collective in identical rank order across communicator
+main stream executes independent compute branch B
+comm stream records event collective_done
+main stream waits on collective_done before merging (A_reduced, B)
+release or reuse A's workspace only after final consumer kernel completes
 ```
 
-For EP, preserve routed token order, expert counts, padding, and inverse routing through dispatch → expert GEMM → combine. Pipeline chunks only through a supported owner that preserves the same collective sequence across ranks, including ranks with no local tokens. Reduced-bit paths pack quantized values and scales before transfer and reconstruct the supported reduction result afterwards. Use NCCL on CUDA, RCCL on ROCm, and the plugin's MCCL/process-group paths on MACA; their graph settings are not interchangeable. Current RCCL source lives in `rocm-systems/projects/rccl`.
+For EP `dispatch -> expert GEMM -> combine` pipelines, all ranks—including ranks receiving zero local routed tokens—must preserve identical collective ordering, expert token counts, padding metadata, and inverse-routing indices. When low-bit collective compression (such as INT8/FP8 Quick Reduce) is enabled, the sender packs quantized payloads and block scales prior to transmission and dequantizes the reduced sum before residual accumulation. Always pair CUDA with NCCL, ROCm with RCCL (`rocm-systems/projects/rccl`), and MACA with `vLLM-metax`'s matched MCCL/process-group stack without copying environment flags blindly across vendors.
 
 ## Results and Boundaries
 
-Overlap removes serial waiting for independent work; compatible packing avoids extra layout copies. Message-aware backend selection addresses latency-dominated versus bandwidth-dominated cases. Gains can disappear when communication slows GEMM, a late rank controls completion, or packing/quantization dominates. Low-bit transfer reduces bytes but changes numerical behavior. A communication-bandwidth improvement therefore does not automatically shorten the complete serving stage.
+- Structural outcomes: Overlapping collectives with genuinely independent branches removes serial link idle time, packing activations directly into communicator-compatible layouts eliminates intermediate transpose copies, and tuning backend protocols (such as Quick Reduce on ROCm or low-channel LL protocols for small decode tensors) lowers small-payload barrier latency.
+- Trade-offs and boundaries: Overlap gains vanish or turn negative whenever communication channels steal enough SMs/CUs or HBM bandwidth to slow concurrent GEMMs, when MoE straggler skew dominates barrier arrival time, or when pre-collective packing and quantization cost more than the saved link transfer. Reduced-precision collective transport lowers byte traffic but alters floating-point reduction accuracy and must be validated on model quality benchmarks. Faster isolated collective bandwidth therefore never guarantees a faster end-to-end serving iteration without full-step timing.
 
 ## References
 
-- [Current ROCm systems source](https://github.com/ROCm/rocm-systems/tree/f1b316f12c75430787032e99405834f59a026ae1/projects/rccl).
-- [AMD communication and Quick Reduce guidance](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/optimization/vllm-v1-optimization.html).
-- [MetaX communicator and all-to-all selection](https://github.com/MetaX-MACA/vLLM-metax/blob/cec91763dbe968fe4478fc066f57ecf5877c3965/vllm_metax/distributed/device_communicators/cuda_communicator.py).
-- [NCCL graph and rank-participation contracts](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html).
+- [ROCm RCCL source (`rocm-systems/projects/rccl`), commit f1b316f1](https://github.com/ROCm/rocm-systems/tree/f1b316f12c75430787032e99405834f59a026ae1/projects/rccl): ROCm collective algorithms, topology rings/trees, and CU channel usage.
+- [AMD ROCm vLLM V1 optimization guide](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/optimization/vllm-v1-optimization.html): Quick Reduce configuration and ROCm collective tuning for vLLM.
+- [vLLM-metax communicator (`cuda_communicator.py`), commit cec91763](https://github.com/MetaX-MACA/vLLM-metax/blob/cec91763dbe968fe4478fc066f57ecf5877c3965/vllm_metax/distributed/device_communicators/cuda_communicator.py): MACA `all-to-all` manager dispatch and base process-group routing.
+- [NCCL User Guide: CUDA Graph and Rank Participation Contracts](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html): communicator ordering and stream-event capture rules.

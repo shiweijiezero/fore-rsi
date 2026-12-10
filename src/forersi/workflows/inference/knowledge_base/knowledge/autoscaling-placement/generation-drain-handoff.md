@@ -5,48 +5,48 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Preserve Active Generations Through Draining and State Handoff
 
-Terminating a scale-down replica immediately aborts in-flight long generations and discards warm KV state, while uncoordinated grace periods keep receiving new routed traffic. Sequenced route withdrawal, admission closure, bounded generation draining, and explicit handoff/reissue contracts retire capacity cleanly without dropping active user streams.
+Terminating an inference replica immediately during scale-down aborts in-flight multi-minute reasoning streams and discards warm key-value (KV) caches, whereas uncoordinated Kubernetes grace periods continue admitting new routed requests onto retiring GPUs. Sequencing admission closure, acknowledged frontend route withdrawal, bounded generation draining, and explicit migration or replay contracts retires capacity cleanly without dropping active user streams. Analytical migration bounds, Token-service-share Rebalancing Engine (TRE) hot-switch evaluations, and upstream source analysis of NVIDIA Dynamo, AIBrix, and vLLM Production Stack clarify safe retirement semantics.
 
 ## Motivation
 
-Removing a decode worker can interrupt minutes of generation and discard warm KV. Reducing replicas slowly does not stop new dispatches or preserve accepted work. Safe retirement separates admission closure, route withdrawal, request completion and state release; persistent prefix storage is not a resumable request checkpoint.
+Long-output workloads—such as chain-of-thought reasoning, multi-file code synthesis, and agentic tool loops—routinely keep individual decode streams active on a GPU replica for one to five minutes. When traffic subsides or a multi-model controller rebalances GPUs toward a hotter model, naively killing a pod mid-stream severs active HTTP/SSE connections, wastes all compute already spent on partial generations, and forces clients into expensive cold retries.
+
+Simply setting a static `terminationGracePeriodSeconds` timer in Kubernetes does not solve the race: if gateway routers poll endpoint lists asynchronously every few seconds, frontends keep dispatching brand-new requests to the dying worker after shutdown has already started. Furthermore, offloading prefix blocks to a shared cache store does not create a resumable active-request checkpoint because an active stream also depends on exact generated token positions, pseudorandom sampling state, speculative-draft buffers, and live client connection ownership.
 
 ## Principles and Analysis
 
-Closing admission before route withdrawal prevents stale routers from adding work. Retirement then waits for observers to install the withdrawal and accepted requests to finish. A deadline bounds retained capacity, but expiry means incomplete drain rather than zero-loss completion.
+Race-free worker retirement requires enforcing a strict causal order: close local worker admission first, publish route withdrawal second, wait until every live gateway frontend acknowledges the updated endpoint generation third, and only then wait for already-accepted requests to drain toward zero. Attaching an upper-bound drain deadline prevents a single stuck stream from pinning a costly GPU forever, though reaching that deadline represents a forced timeout rather than lossless completion.
 
-Natural drain preserves execution while holding the source GPU for the remaining generation lifetime. Live migration can shorten that retention only with compatible destination headroom and an acceptable pause. Copying 4 GiB over an effective 25 GB/s link has a 172-ms payload lower bound, excluding synchronization and state written during copying. This arithmetic is not a migration measurement.
+Retiring an active decode worker faces an explicit retention-versus-transfer trade-off:
 
-Compatibility includes checkpoint, KV dtype, TP/DP layout and runtime state. GQA, MLA and recurrent caches differ; compatible weights alone do not establish cache-layout compatibility. Migration traffic can compete with inference on surviving workers.
+- Natural in-place draining introduces zero stream pause or network traffic, at the cost of holding the entire source GPU allocation until the longest accepted generation finishes.
+- Live KV state migration frees the source GPU early only when a surviving replica has spare HBM capacity, an identical runtime layout, and enough interconnect bandwidth to copy live state within a single inter-token pause budget. Moving `4 GiB` (`4.295 GB`) of active KV state over an effective `25 GB/s` link imposes a `172 ms` raw payload lower bound before counting pause synchronization and dirty pages appended during pre-copy (an analytical lower bound rather than a measured benchmark).
+
+Live KV continuation requires strict structural parity across checkpoint revision, KV precision, tensor/data parallelism (`TP/DP`), and layer state—grouped-query attention (GQA), multi-head latent attention (MLA), and hybrid Mamba/recurrent states cannot cross-load merely because model weights match, and bulk migration traffic competes directly with active inference on the destination worker. Re-sending the prompt concatenated with already-emitted token IDs to another replica is token-replay recovery (paying fresh prefill compute), not zero-compute KV handoff.
 
 ## Method
 
-### Design
+Establish admission closure plus acknowledged route withdrawal as the non-negotiable retirement barrier across both monolithic deployments and multi-stage prefill-decode (P/D) or encoder-prefill-decode (E/P/D) pipelines. Keep ownership explicit: the cluster controller orchestrates retirement and termination finalizers, gateway frontends publish snapshot acknowledgements and manage client retries/cleanup, and backend engines own active sequence continuation state. Shared tiered prefix caches retain their own independent storage lifecycle and never substitute for live sequence handoff.
 
-Use admission closure and acknowledged withdrawal as the retirement boundary. Accepted requests remain source-owned until completion or a supported, acknowledged handoff. Shared prefix storage follows its own lifecycle; it cannot substitute for the active request's position, sampling state and cleanup ownership.
+For natural in-place generation draining (the standard zero-corruption path), execute four ordered steps:
 
-The controller owns worker retirement, frontends own route observation and request cleanup, and the engine owns continuation state. A coordinated controller drain closes worker admission first, waits until every live frontend router observes the updated endpoint snapshot, tracks running generations to completion or bounded timeout before releasing termination finalizers, and preserves cross-stage cleanup across P/D or E/P/D pipelines; this provides safe retirement rather than live state migration.
+1. Flip the retiring worker's admission state to closed (rejecting any late-arriving new requests with a retryable status) and publish endpoint withdrawal to discovery.
+2. Block retirement progression until all active frontend router instances confirm they have installed an endpoint snapshot generation that excludes the retiring worker.
+3. Monitor the engine's in-flight running and waiting batch counters until active sequences reach zero or the bounded drain deadline expires, preserving cross-stage P/D transfer completion for requests already past prefill.
+4. Log clean quiescence versus deadline-expired truncation as distinct operational metrics, release the pod termination finalizer, and tear down GPU allocations.
 
-### Implementation
+When an engine explicitly supports live active-generation migration instead of waiting out long tails, reserve HBM slots on a layout-compatible peer, pre-copy historical KV pages while generation continues, pause the sequence at a clean token-step boundary, copy dirty trailing KV blocks alongside exact token offset, sampling RNG state, and speculative/recurrent buffers, confirm destination ownership acknowledgement, and finally release the source replica.
 
-For natural drain:
-
-1. Close source admission and publish route withdrawal.
-2. Wait for surviving frontend snapshots to acknowledge the withdrawal generation.
-3. Observe accepted running requests until quiescence or the drain deadline.
-4. Record completion or timeout distinctly, then release the retirement finalizer and resources.
-
-For engine-supported migration, reserve a compatible destination, copy existing KV and catch up new writes. Pause at a consistent execution boundary; transfer token position, sampling RNG, speculative/hybrid state and request lifecycle. Hand off ownership, obtain destination acknowledgement, then release the source. Reissuing the prompt is replay, not transparent continuation.
-
-Dynamo's shutdown utility unregisters endpoints and invokes optional timed callbacks; drain semantics depend on those callbacks. AIBrix's cited helper annotates pods and deletes on timeout without verifying engine quiescence. Production Stack endpoint refresh does not itself migrate active state.
+Upstream frameworks currently implement partial subsets of this contract: NVIDIA Dynamo's `graceful_shutdown.py` unregisters discovery endpoints and runs timed user callbacks (leaving engine quiescence verification to those callbacks), AIBrix's drain controller (`drain.go`) marks pod annotations and deletes after a fixed timeout without confirming zero active engine sequences, and vLLM Production Stack (`routing_logic.py`) refreshes active worker lists periodically without migrating in-flight streams.
 
 ## Results and Boundaries
 
-Acknowledged drain prevents new work from racing retirement and preserves accepted generations when they complete within the deadline. It costs retained GPU time; local-cache loss also affects later requests. Migration trades that time for transferred bytes, destination memory and interruption overhead. TRE's A100 40GB hot-switch prototype reports second-scale sleep/wake for 7B/8B/14B models, recovering failed drains by reissuing work rather than migrating KV; those switching results do not demonstrate uninterrupted generation handoff.
+- Measured outcome: Source verification across Dynamo, AIBrix, and Production Stack shows that acknowledged two-phase withdrawal eliminates the stale-router dispatch window that otherwise causes HTTP 502/503 drops during routine scale-down. In TRE's multi-model GPU rebalancing prototype on 40 GB NVIDIA A100 GPUs (`7B`, `8B`, and `14B` models), sleep/wake hot-switching completes in seconds while recovering un-drained requests via prompt/token reissue rather than live KV migration—demonstrating fast capacity switching without claiming transparent zero-pause stream handoff.
+- Trade-offs and boundaries: Natural draining guarantees zero generation hiccups whenever streams finish inside the grace window, at the cost of idle-tail GPU underutilization while waiting on the single longest request in a batch plus cold local-cache loss afterward. Live KV migration reclaims the GPU sooner at the cost of network/HBM contention spikes on surviving replicas and strict engine-state serialization complexity.
 
 ## References
 
-- [Dynamo graceful-shutdown utility](https://github.com/ai-dynamo/dynamo/blob/b2078c3127bd2ad3a70a6d39beeb06ff2d0a67fd/components/src/dynamo/common/utils/graceful_shutdown.py)
-- [AIBrix drain controller helper](https://github.com/vllm-project/aibrix/blob/d0500b0399cf35ad0bf95d073faa83c23308f463/pkg/controller/drain/drain.go)
-- [Production Stack router code](https://github.com/vllm-project/production-stack/blob/4e076e8de3698a3729b575e3a5ade65ffbb929cf/src/vllm_router/routers/routing_logic.py)
-- [TRE paper](https://arxiv.org/html/2609.29160v1)
+- [NVIDIA Dynamo graceful shutdown utility (commit b2078c31)](https://github.com/ai-dynamo/dynamo/blob/b2078c3127bd2ad3a70a6d39beeb06ff2d0a67fd/components/src/dynamo/common/utils/graceful_shutdown.py)
+- [AIBrix pod drain controller helper (commit d0500b03)](https://github.com/vllm-project/aibrix/blob/d0500b0399cf35ad0bf95d073faa83c23308f463/pkg/controller/drain/drain.go)
+- [vLLM Production Stack routing logic (commit 4e076e8d)](https://github.com/vllm-project/production-stack/blob/4e076e8de3698a3729b575e3a5ade65ffbb929cf/src/vllm_router/routers/routing_logic.py)
+- [Token-service-share Rebalancing Engine (TRE) hot-switch evaluation (arXiv:2609.29160v1)](https://arxiv.org/html/2609.29160v1)

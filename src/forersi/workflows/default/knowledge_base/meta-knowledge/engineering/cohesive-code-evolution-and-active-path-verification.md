@@ -5,32 +5,42 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Keep Multi-Generation Code Cohesive, Verify Active Execution, and Explain Changes in Plain Words
 
-As parallel branches stack improvements across generations, treat codebase clarity, active-path verification, and human-readable explanations as first-class deliverables alongside raw metric numbers. Read complete owning modules and untouched callers before editing, refactor overlapping logic by subtraction rather than piling on wrappers or silent fallbacks, confirm the new code path actually executes before full runs, and explain every proposal and result in plain language that a reader without specialist background can follow immediately.
+As parallel branches build on one another across generations, code clarity, verified fast-path execution, and plain-language explanations matter as much as raw metric numbers. Read complete owning modules and untouched callers before editing, simplify overlapping logic by subtraction rather than stacking wrappers or silent fallbacks, confirm the new code path actually executes before full runs, and open every proposal and summary in everyday words that a non-specialist reader can follow immediately.
 
 ## Motivation
 
-Two recurring habits quietly stall multi-hour exploration trees. First, agents read only a small diff hunk, add another flag, parallel dictionary, or outer wrapper around a parent branch's code, and guard uncertain edits with `try/except` blocks that fall back silently to the old path. Over several generations, the owning module turns into tangled spaghetti—or worse, a type or shape mismatch in an untouched caller triggers the silent fallback so the benchmark spends twenty minutes re-measuring the old code at a `0%` hit rate.
+In multi-hour exploration sessions, child branches inherit code already modified by one or more ancestors. Following the path of least resistance, an agent reads only a small `git diff` hunk, adds another boolean flag, parallel state dictionary, or outer wrapper function around the parent's code, and wraps uncertain calls in `try/except` blocks that fall back silently to the old implementation. Within three or four generations, the owning module fragments into overlapping branches that nobody can reason about cleanly. Worse, when an untouched upstream caller passes a wrapper object, non-contiguous view, or uninitialized field that violates the fast path's narrow check, the silent fallback catches the mismatch and runs the unmodified slow path—wasting twenty minutes of cluster compute measuring a `0%` hit rate.
 
-Second, node titles, summaries, and `record.md` openings collapse into dense chains of acronyms and internal parameter names. Human collaborators reviewing the run cannot tell what was actually slow, what changed, or why it helped without reverse-engineering source diffs line by line.
+Observable warning signs appear directly in repository diffs, evaluation logs, and node proposals:
+- Modules accumulate second or third dictionaries indexed by the same request or tensor ID, or wrap existing functions in nested `try/except` shims.
+- Full benchmarks return metric deltas within `<1%` noise despite large predicted speedups because the new code path never triggered under real caller inputs.
+- Node titles (`name`), summaries (`description`, `analysis_summary`), and `record.md` leads turn into dense walls of internal acronyms and flag names that a human collaborator without deep domain-optimization experience cannot parse without reading the raw code diff.
 
 ## Principles and Judgment
 
-1. Read complete responsibility units before editing. Inspect `git log` and parent `record.md` rationale, the entire target module, and all untouched upstream producers and downstream consumers (data types, wrapper objects, memory layout, and cross-request reset paths).
-2. Refactor by subtraction across generations. Whenever a new change overlaps prior branch edits or tempts a second parallel state map, collapse the lifecycle into one clean control flow in its true owning module and delete superseded branches and temporary scratch scripts. Never swallow invariant errors with silent `try/except` fallbacks.
-3. Prove active execution before spending full evaluation compute. A fast check must confirm not only that the process exits cleanly, but that the new code path actually fired (`hit_count > 0`, `fallback_count == 0`) with expected outputs on realistic inputs.
-4. Separate plain-language explanation from low-level technical detail. Open every title, summary, proposal, and knowledge entry in everyday words stating what is currently limiting performance or quality, what the change does, and why it helps—explaining domain terms briefly on first mention and placing exact function names, flags, and parameter tables in the technical section below.
+1. Complete responsibility units over diff hunks: `git diff` locates recent edits, not ownership boundaries. Reading `git log` rationale, the complete target module, and all untouched producers and consumers exposes object schemas, lifecycle resets, and edge paths before code runs.
+2. Evolution by subtraction: needing a parallel state map or outer shim signals that the abstraction does not match the lifecycle. Consolidating the state transition in its true owning module and deleting superseded branches keeps multi-generation code shorter, safer, and easier to synthesize. Errors in new logic should surface immediately during local checks rather than hiding behind silent fallbacks.
+3. Positive trigger verification versus "ran without crashing": an exit code of `0` only proves the program finished. A decisive pre-evaluation check proves both output equivalence and positive fast-path activation (`hit_count > 0` and `fallback_count == 0`) through the real caller entry point.
+4. Audience-aware plain language: titles, executive summaries, and proposal openings serve human decision-makers as well as teammates. Leading in plain everyday words—what is currently slow or broken, what is changing, and why it helps, explaining specialized terms briefly on first mention—makes the idea legible at a glance while keeping exact symbols, shapes, and flags in the technical subsections below.
 
 ## Practice
 
-1. Before coding on a child branch, run `git status` and `git diff` against `#0` and the parent checkout, read the full target files and their callers, and remove dead flags, unused helpers, or scratch files left from intermediate debugging.
-2. Add a temporary or lightweight counter check during pre-evaluation verification to confirm the modified branch triggers on real caller inputs and produces matching outputs, removing diagnostic noise before final promotion.
-3. Whenever a full run underperforms its pre-run quantitative expectation, check active-path hit counts and stage breakdowns first rather than guessing new thresholds blindly.
-4. Structure `description`, `analysis_summary`, and the opening paragraph of `record.md` around three plain sentences—problem, change, and verified effect—before listing symbol-level design notes.
+1. Inspect full context before coding:
+   - Check `git log -p -n 3` and parent `record.md` notes on the target files to preserve genuine historical invariants.
+   - Read the complete owning module and search repo-wide callers (`rg`) to verify exact argument types, state resets, and error cleanup paths, deleting dead flags or temporary scratch scripts left on the checkout.
+2. Run a minimal real-caller activation check (`<30s`) before queuing heavy evaluations:
+   - Invoke the modified path through its actual upstream caller on representative inputs.
+   - Verify `hit_count > 0`, `fallback_count == 0`, and numerical or behavioral parity against the unmodified path, removing temporary debug prints afterward.
+   - For example, before running a 20-minute serving benchmark on a new fused operator, run one real model-runner forward step and confirm the custom operator counter increments once per layer with matching output tensors.
+3. Diagnose prediction misses from counters first: if a full evaluation delivers `+0.5%` when bound math predicted `+12%`, inspect execution counters and stage timings before tuning thresholds or retiring the idea.
+4. Write layered human-friendly proposals and conclusions:
+   - Start `description`, `analysis_summary`, and `record.md` with two to three plain sentences explaining the bottleneck, the change, and the expected or measured effect in everyday terms.
+   - Place exact function signatures, flag names, memory budgets, and reproduction commands in the technical design section underneath, and prune outdated text whenever updating shared documents.
 
 ## Boundaries and Exceptions
 
-Do not refactor unrelated subsystems outside the active bottleneck scope just for style, and do not strip genuine historical platform, numerical, or boundary guards without checking `git log` to see what failure they prevented. Concise plain language never means omitting exact numbers or file paths; keep the top summary accessible to non-specialists and the technical body exact for engineers.
+Do not rewrite unrelated modules outside the active bottleneck scope merely for cosmetic style, and never delete historical platform, numerical, or concurrency guards without verifying in `git log` why they were added. When two backends or hardware paths legitimately coexist by task design (such as small-batch decode versus large-batch prefill), dispatch explicitly on a deterministic predicate (such as `token_count <= threshold`) rather than catching runtime exceptions.
 
 ## Examples and References
 
-On a multi-generation systems branch where a fast path checked `adapter is None` while the untouched caller always passed a default no-op adapter function, local unit tests using `None` passed while full benchmarks ran at a `0%` fast-path hit rate; inspecting the real caller and checking a one-line hit counter exposed the mismatch in ten seconds. Likewise, rewriting a proposal summary from an acronym chain into "Draft token generation previously scored all 248k vocabulary words every step; restricting draft scoring to the most common token prefix cuts memory reads per step by half while keeping target verification exact" lets any reader grasp the idea at a glance.
+In a multi-generation serving session, four sibling branches added layer-boundary fusion hooks checking `if boundary.input_adapter is None:`, unaware that the untouched upstream constructor initialized `input_adapter` to a default identity function; local synthetic unit tests passed `None` and reported `2x` speedups, while full server runs executed at a `0%` fusion hit rate until a caller-level counter audit exposed the identity function. In the same session, replacing jargon-packed node summaries with plain leads ("Each speculative step previously copied token lengths back to the CPU to pick the next graph; keeping length decisions on the GPU eliminates those CPU pauses across multi-step cycles") allowed human reviewers to compare branches immediately from the overview table.

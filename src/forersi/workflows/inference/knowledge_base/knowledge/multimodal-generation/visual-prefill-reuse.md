@@ -5,53 +5,69 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce Visual Prefill Through Encoder and KV Reuse
 
-Multi-turn queries over repeated images or video frames re-execute both ViT visual encoding and thousands of visual-token language prefill positions unless cached at both boundaries. Combining exact encoder embedding caches with selective contextual KV recomputation (such as VLCache) cuts repeated-media TTFT sharply while bounding accuracy drift on fine-grained visual tasks.
+Interactive visual assistants frequently answer multiple follow-up questions about the same high-resolution image or document page, yet standard prefix caching breaks whenever preceding system instructions or turn positions shift before the image tokens. Combining exact vision-encoder embedding caches with selective pre-RoPE visual KV recomputation (as in VLCache) slashes repeated-image time to first token (TTFT) while keeping accuracy loss tightly bounded. This entry is backed by upstream vLLM cache-manager source analysis, Qwen2.5-VL tokenization rules, and published VLCache benchmark evaluations.
 
 ## Motivation
 
-Repeated questions about one image repeat both visual encoding and decoder prefill. These are different reuse opportunities: the encoder embedding depends on image processing and encoder weights, whereas decoder KV also depends on preceding text and positions. VLCache saves contextual visual-prefill work through selective recomputation; it is not simply the exact encoder cache already available in engines.
+Imagine a user uploading a high-resolution architectural diagram, financial table, or multi-panel medical scan and asking five successive questions about it—or multiple enterprise workflows querying the same shared reference image under different system prompts. Each high-resolution image expands into thousands of visual tokens inside a vision-language model (VLM): first a vision transformer (ViT) and MLP projector encode raw pixels into visual embeddings, and then the multi-billion-parameter language decoder runs prefill attention across all of those visual token positions alongside the user's text prompt.
+
+Standard serving engines already optimize two partial cases that still hit a wall on general multi-turn or cross-prompt visual queries. First, an exact encoder embedding cache skips the ViT pass on a repeated image, yet for large language backbones (such as a 32B decoder processing 10,000 to 20,000 visual tokens), language-side prefill over the visual tokens still dominates TTFT even when ViT time drops to zero. Second, standard language prefix KV caching only hits when every single token preceding the image matches byte-for-byte; as soon as an image appears after a changed conversation turn, modified system instruction, or different few-shot prefix, exact prefix matching misses completely and recomputes all 20,000 visual KV states from scratch. That gap motivates decoupling exact position-independent encoder reuse from selective position-adjusted decoder KV reuse.
 
 ## Principles and Analysis
 
-Write the two quantities as `E(image)` and `KV_l(image, preceding_text, positions)`. An unchanged processed image can reuse `E` exactly. Reusing KV after the question or preceding instructions change is generally approximate, even with the same picture.
+Repeated visual processing spans two mathematically distinct state boundaries:
 
-Visual size amplifies the cost. Qwen2.5-VL uses 14-pixel spatial patches and merges four neighboring features, giving approximately `HW/784` language-side visual tokens. A 448×448 image yields 256; doubling both dimensions yields 1024. Processor framing and temporal grouping add model-specific details. Large visual prefixes make decoder-side reuse more valuable than an encoder hit alone.
+- Encoder output `E(image)`: depends solely on deterministic image preprocessing and vision-tower weights. Whenever the exact same processed image reappears under the same checkpoint revision, `E(image)` is bit-identical and can be reused losslessly regardless of surrounding text.
+- Layer-`l` decoder key-value states `KV_l(image, preceding_text, positions)`: under causal language-model attention, visual tokens attend to every preceding text token and receive position-dependent rotary position embeddings (RoPE). Changing the preceding text shifts both the visual tokens' absolute sequence offsets and their cross-attended prefix context, making blind reuse of raw post-RoPE visual KV states both positionally misaligned and contextually approximate.
+
+High-resolution tokenization magnifies why decoder-side KV reuse matters so much. In Qwen2.5-VL, the vision processor slices an image into 14x14-pixel patches and merges 2x2 neighboring patch features into one language-model token, producing roughly `(H * W) / 784` visual tokens (before frame padding or video temporal grouping): a modest 448x448 image yields 256 tokens, doubling resolution to 896x896 yields 1,024 tokens, and multi-page or high-DPI inputs easily reach 10,000–20,000 visual tokens against just 20–50 text question tokens.
+
+VLCache exploits two structural properties of transformer visual attention across layers: saving visual keys prior to applying RoPE allows exact re-rotation to new token offsets on a cache hit, and cross-token contextual drift from altered preceding text concentrates heavily in shallow layers and early visual token positions—meaning recomputing only a small calibrated fraction of visual tokens per layer recovers nearly full-recomputation attention fidelity.
 
 ## Method
 
+The serving runtime separates lossless exact-image embedding lookup from calibrated, partial contextual KV recomputation inside the language decoder.
+
 ### Design
 
-On the first image occurrence, store its embedding and per-layer visual KV before rotary position encoding. A later exact-image hit retrieves them, adjusts positional handling, and recomputes a selected prefix of visual tokens while reusing the rest. A small calibration set determines layer-dependent recomputation fractions, constrained not to increase with depth.
+When an unseen processed image enters the server, the runtime computes and caches its vision-encoder output `E(image)` together with each decoder layer's pre-RoPE visual key-value tensors (`K_pre_rope`, `V`). On a subsequent exact-image hit (keyed by processed image identity and model/adapter revision, not fuzzy perceptual similarity across different pictures), the engine skips the ViT entirely, binds `E(image)` into the current prompt layout, and runs a hybrid prefill pass across decoder layers.
 
-This is exact-image lookup with approximate cross-context state reuse, not similarity matching between different images. VLCache describes Tair KVCache Store and a SGLang integration but identifies no public author code repository. The existing vLLM encoder cache implements the exact embedding path, not this selective contextual-KV algorithm.
+In each layer `l`, only a calibrated prefix fraction `α_l` of visual tokens (such as 3%–10% on average, constrained offline so recomputation fractions are non-increasing with layer depth `α_1 >= α_2 >= ... >= α_L`) is recomputed fresh against the new preceding text context; the remaining `1 - α_l` visual tokens fetch their cached pre-RoPE keys and values, apply RoPE for their current sequence positions, and participate immediately in causal attention for downstream visual and text queries. Offline calibration selects `α_l` on a small held-out sample using unmodified released model weights. Upstream vLLM (`EncoderCacheManager`) currently implements the exact `E(image)` cache layer, whereas VLCache's paper prototypes selective pre-RoPE KV reuse on SGLang backed by Tair KVCache Store (without linking a public source repository).
 
 ### Implementation
 
-The selective path is:
+The two-tier lookup and selective layer-wise visual prefill execute as follows:
 
 ```text
-image = checkpoint_processor(input_image)
-entry = lookup_exact_image(image, encoder_and_model_revision)
-if entry is absent: encode image and compute/store pre-RoPE visual KV
-bind cached embedding into the current text-and-image sequence
-for decoder layer l:
-    m = calibrated_prefix_count(l, visual_token_count)
-    compute current-context KV for the first m visual tokens
-    reuse stored pre-RoPE KV for remaining visual tokens
-    apply current positional encoding; attend with fresh current queries
-return generated answer; retain the image entry for later requests
+processed_img = checkpoint_image_processor(raw_image)
+cache_key = exact_digest_or_id(processed_img, model_and_adapter_revision)
+entry = visual_store.lookup(cache_key)
+
+if entry is absent:
+    embedding = run_vision_encoder_and_projector(processed_img)
+    pre_rope_visual_kv = run_full_prefill_capturing_pre_rope_kv(text_tokens, embedding)
+    visual_store.insert(cache_key, embedding, pre_rope_visual_kv)
+    return generate_first_token()
+
+bind_visual_embeddings(text_tokens, entry.embedding)
+for layer_l in range(num_decoder_layers):
+    m = calibrated_recompute_count(layer_l, num_visual_tokens)
+    compute_fresh_kv(current_prefix_and_first_m_visual_tokens, layer_l)
+    load_cached_pre_rope_kv(entry.pre_rope_visual_kv[layer_l], start=m)
+    apply_current_positions_rope(all_visual_keys, current_visual_offsets)
+    attend_fresh_queries_against_combined_kv(layer_l)
+return generate_first_token()
 ```
 
-Use the released checkpoint and its processor together; calibration chooses reuse fractions rather than training new weights. The paper evaluates Qwen2.5-VL and Qwen3-VL. Encoder/tower adapters, image ordering, or processor changes alter the validity of the entry. BF16/FP16 does not make contextual KV reuse exact.
+The released checkpoint and exact companion image processor must stay paired; changing dynamic-resolution bounds, vision-tower LoRA adapters, or multi-image interleaving invalidates cached entries. Operating in BF16 or FP16 does not remove the underlying contextual approximation when preceding text changes.
 
 ## Results and Boundaries
 
-VLCache v1 measures repeated-image TTFT with 20 text tokens and up to 20K image tokens. On H20-3e, Qwen3-VL-8B and 32B reach reported maximum speedups of 1.88× and 3.94× at 20K image tokens. Dynamic recomputation averages 3.5% for the 8B model; mean benchmark accuracy is 74.49 versus 74.48 with full recomputation.
-
-Quality is not uniformly identical: Qwen2.5-VL-7B's dynamic 10% recomputation scores 64.72 versus 65.37 with full recomputation. Encoder hits remove ViT/projector work; selective KV reuse additionally removes visual decoder prefill, with cache storage and contextual approximation as costs. Small-font OCR and region-specific questions can be more sensitive than the aggregate score suggests.
+- Measured outcome: Evaluating repeated-image queries with 20 text tokens and up to 20,000 visual tokens on NVIDIA H20-3e GPUs, VLCache v1 reports peak TTFT speedups of 1.88x on Qwen3-VL-8B and 3.94x on Qwen3-VL-32B at 20K visual tokens. For Qwen3-VL-8B, dynamic selective recomputation refreshes an average of 3.5% of visual tokens while achieving 74.49 mean multimodal benchmark accuracy compared to 74.48 under full recomputation.
+- Trade-offs and boundaries: Contextual KV reuse is an approximation rather than a lossless equivalence: on Qwen2.5-VL-7B with a dynamic 10% recomputation budget, mean benchmark score slips from 65.37 (full recomputation) to 64.72, and dense small-font OCR or localized spatial-grounding questions sensitive to prompt-guided early visual attention can degrade more than aggregate suite averages indicate. Storing per-layer pre-RoPE visual KV tensors across thousands of tokens also consumes substantial DRAM or distributed KV-store capacity compared to caching compact encoder output embeddings `E(image)` alone.
 
 ## References
 
-- [VLCache, arXiv:2512.12977v1](https://arxiv.org/html/2512.12977v1): December 2025 method and experiments; no author code link identified in the paper.
-- [Qwen2.5-VL report, arXiv:2502.13923v1](https://arxiv.org/html/2502.13923v1): processor, spatial merging, training, and release links.
-- [vLLM encoder-cache owner](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/v1/core/encoder_cache_manager.py): source at commit `6849ca6`; exact embedding reuse is implemented.
+- [VLCache, arXiv:2512.12977v1](https://arxiv.org/html/2512.12977v1) (December 2025): layer-monotonic selective pre-RoPE visual KV recomputation and H20-3e evaluations on Qwen2.5-VL and Qwen3-VL (no public author repository linked in v1).
+- [Qwen2.5-VL Technical Report, arXiv:2502.13923v1](https://arxiv.org/html/2502.13923v1): 14-pixel patch extraction, 2x2 spatial token merging (`HW / 784`), and dynamic-resolution processing.
+- [vLLM `EncoderCacheManager` at `6849ca6`](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/v1/core/encoder_cache_manager.py): upstream exact vision-encoder embedding reuse implementation.

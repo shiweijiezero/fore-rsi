@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Match Tensor Parallelism, Custom Collectives, NUMA Pinning, and Async Streaming to Cluster Topology
 
-Multi-GPU parallelism, collective reduction kernels, CPU socket affinity, and HTTP/SSE detokenization must be specialized to the live host's physical interconnect (`nvidia-smi topo -m`) and deployment budget—eliminating unnecessary cross-GPU synchronizations when a model fits on fewer ranks, tailoring P2P reductions to NVLink versus PCIe, and keeping host streaming off the GPU launch path.
+Multi-GPU parallelism, collective reduction kernels, CPU socket affinity, and HTTP/SSE detokenization must match the live host's physical interconnect (`nvidia-smi topo -m`) and deployment budget. Eliminating unnecessary cross-GPU synchronizations when weights and target-context KV fit on fewer ranks, tailoring peer-to-peer (P2P) reductions to NVLink versus PCIe topology, and keeping host streaming off the GPU launch path prevent multi-millisecond communication stalls. Hardware topology modeling, upstream collective implementations, and multi-GPU serving benchmarks confirm that removing barriers and cross-socket CPU skew consistently outperforms blind `TP` scaling.
 
 ## Motivation
 
@@ -35,4 +35,6 @@ Switching an eligible two-GPU PCIe deployment from `TP=2` to `DP=2, TP=1` (or si
 
 ## References
 
-- Custom P2P all-reduce (`CustomAllReduce`), FlashInfer communication kernels, data-parallel router (`sglang_router`), and async detokenizer managers in SGLang and vLLM.
+- [vLLM CustomAllReduce P2P implementation](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/distributed/device_communicators/custom_all_reduce.py) and [SGLang custom all-reduce & detokenizer managers](https://github.com/sgl-project/sglang/tree/main/python/sglang/srt/distributed).
+- [FlashInfer communication kernels](https://docs.flashinfer.ai/) and [NCCL Topology and CUDA Graph User Guide](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html).
+- Related entries: [shape-aware TP collective selection](tp-collective-selection.md) and [NUMA-aware host placement](../host-streaming/rank-numa-placement.md).

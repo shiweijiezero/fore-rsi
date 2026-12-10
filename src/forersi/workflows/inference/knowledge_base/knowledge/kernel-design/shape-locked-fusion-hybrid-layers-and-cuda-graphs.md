@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Lock Kernel Tile Constants, Hybrid Layer Fusions, and CUDA Graph Buckets to the Target Model and Chip
 
-Specializing operator fusion boundaries, compile-time tensor dimensions, dual-regime MoE/recurrent dispatch, greedy output heads, and CUDA Graph batch buckets to one exact model and accelerator eliminates HBM round-trips, register-spilling portable tile grids, and host launch gaps across both single-stream decode and batched serving.
+General inference frameworks pay significant launch, padding, and memory-traffic overhead to stay portable across arbitrary hidden dimensions and batch sizes. Specializing operator fusion boundaries, compile-time tensor constants, dual-regime MoE/recurrent dispatch, greedy output heads, and CUDA Graph batch buckets to one exact model and accelerator eliminates HBM round-trips and host launch gaps across both single-stream decode and batched serving. Controlled cold-L2 CUDA Graph benchmarks and full-server evaluations also establish strict roofline and occupancy checks that separate genuine hardware wins from misleading eager-mode microbenchmark gains.
 
 ## Motivation
 
@@ -28,7 +28,9 @@ In a general inference engine, a single transformer or hybrid recurrent-MoE bloc
 3. Dual-regime MoE specialization: fuse router logits -> sigmoid/softmax -> group top-k -> weight normalization into one warp-level kernel for exact `(NUM_EXPERTS, TOP_K)`, dispatch `M <= threshold` to a padding-free token-centric MoE kernel (fusing `gate_up + SiLU_mul` and folding shared-expert output addition into the `down` reduction), and dispatch `M > threshold` to hardware-matched grouped GEMM.
 4. Greedy output head fast path: gate a specialized BF16 / tiled-argmax sampler path strictly on `temperature == 0` without penalties/logprobs, preserving the exact standard sampler for general requests.
 5. Exact-bucket CUDA Graphs: set `cuda_graph_bs` to cover the task's exact decode concurrencies and speculative multiples (e.g. `[1, 2, 4, 8, 16, 24, 32]`), eliminate `.item()` / dynamic allocations inside captured regions via pre-allocated static buffers, and reclaim freed VRAM from unused large graph buckets for KV cache capacity.
-6. Mandatory 1-GPU micro-verification: benchmark every custom kernel in a standalone 5–20s script on exact model shapes (`M = 1, 16, 512, 4096`) verifying `torch.isfinite`, BF16 numerical tolerance (`assert_close` / cosine similarity `> 0.9999`), and warm CUDA-event median speedup before server integration.
+6. Mandatory cold-L2 in-graph verification and roofline saturation check:
+   - Before rewriting a small-batch MoE or split-KV attention kernel, measure its sustained byte throughput against the GPU's real ECC-enabled HBM ceiling (accounting for hardware L2 deduplication of co-routed experts at `M = 2..16`). Once an existing kernel already reaches `85%-98%` of physical HBM bandwidth (or occupies only `4%-6%` of total step time), alternative scalar/transposed-MMA rewrites or splitting shared experts onto separate cuBLAS launches cannot yield meaningful end-to-end gains.
+   - Always benchmark custom kernels inside a captured CUDA Graph with a cold L2 flush (`40-96 MiB` scratch clear) on exact production shapes (`M = 1..32, 512, 4096`) and check `0 B` local-memory register spill plus board power-cap clock stability (`nvidia-smi` under sustained load). Eager-mode microbenchmarks—especially baselines containing `.clone()` allocations or warm L2 data—routinely report illusory `2.0x-2.5x` speedups on fusions whose extra shared-memory or register footprint halves SM occupancy and regresses full-server throughput.
 
 ## Results and Boundaries
 

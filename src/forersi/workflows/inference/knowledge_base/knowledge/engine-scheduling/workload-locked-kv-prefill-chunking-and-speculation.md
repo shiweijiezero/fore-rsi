@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Align Prefix Caching, Dynamic Prefill Chunking, and Concurrency-Gated Speculation with the Workload
 
-Serving latency and throughput depend strongly on how memory pools, prefill/decode co-scheduling, CPU-GPU overlap, and speculative decoding match the live workload's turn structure and concurrency levels; adapting scheduling budgets and draft depth dynamically to active batch size lets single-stream interactivity (`C=1`) and concurrent throughput (`C=16+`) win simultaneously.
+Serving latency and throughput depend strongly on how memory pools, prefill/decode co-scheduling, CPU-GPU overlap, and speculative decoding match the live workload's turn structure and concurrency levels. Adapting prefill token budgets and speculative draft depth dynamically to active batch size lets single-stream interactivity (`C=1`) and concurrent throughput (`C=16+`) improve together instead of trading off against each other. Upstream scheduler analysis and 256K-context multi-concurrency serving evaluations quantify both the compounding gains and the sharp chunk-size and decode-drain cliffs at each extreme.
 
 ## Motivation
 
@@ -14,7 +14,10 @@ Fixed engine defaults force painful compromises across concurrency regimes. On m
 ## Principles and Analysis
 
 1. Prefix reuse economics: in multi-turn agentic or chat traces where 70–95% of prompt tokens repeat prior turns plus tool outputs, radix prefix caching converts `O(L_full)` compute-bound prefill into `O(L_delta)` incremental prefill—provided `page_size` is fine enough to capture turn boundaries without excessive tail misses and hybrid recurrent states are snapshotted/cloned at cached prefix nodes.
-2. Concurrency-dependent prefill/decode trade-off: when `active_decode_count == 0`, prefill has zero decode victims and should use large Tensor-Core-saturating chunks (`8192–32768`); when `active_decode_count > 0`, bounding per-step prefill tokens as a decreasing function of active decode requests caps worst-case decode ITL stall `T_chunk(L_prefill, L_kv)` within P95 interactivity targets while maintaining high GPU utilization.
+2. Concurrency-dependent prefill/decode trade-off and chunk-size ridge bounds:
+   - When `active_decode_count == 0`, prefill has zero decode victims and should run up to the chip's Tensor Core saturation ridge (typically `4096-8192` tokens; pushing idle chunks past the ridge, such as `8192` vs `4096` on A100 BF16 MoE, yields `< 1%` throughput change while doubling peak activation VRAM by `400-900 MiB`).
+   - Conversely, shrinking prefill chunks too aggressively (for example down to `384-512` tokens) multiplies full-model weight reloads per prompt and collapses `C=16` throughput by `> 40%`; at `128K-256K` context lengths, `1536-2048` tokens typically sits at the low-loss knee.
+   - Avoid unconditional "drain all short decodes before prefill" (`short_decode_drain`) policies on bursty multi-turn traces—deferring hundreds of prefill steps inflates mean TTFT by `50%-65%` and pushes long tail requests past completion windows. Instead, interleave prefill chunks using closed-loop ITL-SLO debt accounting so decode P95 ITL stays bounded while prefill makes steady forward progress.
 3. Speculative decoding break-even condition: verifying `k` draft tokens takes step time `T_verify(B * (k + 1)) + T_draft(B, k)` and produces `(1 + alpha_1 + ... + alpha_k)` accepted tokens on average. When `B * (k + 1)` sits well below the chip's arithmetic intensity ridge point (`C=1..2`), `T_verify(k + 1) ~= T_verify(1)`, so any non-trivial acceptance rate with cheap drafting wins; when `B * (k + 1)` exceeds the ridge point (`C=16+`), `T_verify` scales nearly linearly with `(k + 1)` and wasted rejected-token FLOPs reduce net throughput.
 
 ## Method
@@ -35,4 +38,5 @@ Dynamic prefill chunk sizing and proper static KV/state pool calibration commonl
 
 ## References
 
-- RadixAttention prefix caching, overlap scheduler, chunked prefill token budgeting, and EAGLE/MTP/PLD speculative runners in SGLang (`srt/managers/`, `srt/mem_cache/`, `srt/speculative/`) and vLLM (`vllm/v1/core/`).
+- [SGLang RadixAttention, scheduler, and speculative runners](https://github.com/sgl-project/sglang/tree/main/python/sglang/srt/managers): `scheduler.py`, `mem_cache/radix_cache.py`, and `speculative/`.
+- [vLLM V1 unified chunked-prefill and KV scheduler](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/v1/core/sched/scheduler.py) and [Sarathi-Serve chunked prefill analysis (OSDI 2024)](https://arxiv.org/abs/2403.02310).

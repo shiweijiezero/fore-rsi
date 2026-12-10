@@ -5,51 +5,54 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce KV Reads Through Query-Aware Page Selection
 
-Unlike permanent token eviction—which discards context irreversibly when later turns ask about earlier details—query-aware page selection (such as Quest) retains the full KV cache while scoring compact page-level min/max metadata per step to read only top-k relevant pages during long-context decode.
+Permanent token-eviction policies shrink long-context memory traffic by discarding low-score tokens irreversibly, which breaks multi-turn conversations whenever a follow-up question asks about details dropped on an earlier turn. Query-aware page selection (such as Quest) retains the entire paged key-value (KV) cache in memory while scoring compact per-page min/max bounding boxes at each decode step to read only the top-k relevant pages. Published Quest benchmark evaluations and upstream cache-architecture analysis show up to 7.03x faster self-attention kernels and 1.74x to 2.23x end-to-end decode speedups at 32K context without permanent context loss.
 
 ## Motivation
 
-Reducing KV reads is different from reducing stored KV. A selector can retain all information and choose different pages for each query; an eviction method permanently removes entries from the active cache. The distinction determines whether a later question can recover information missed by an earlier one.
+During long-context autoregressive decoding (such as 32K to 128K tokens of code, logs, or books), generating each new token forces standard attention kernels to stream every historical K and V page out of GPU high-bandwidth memory (HBM), making decode inter-token latency heavily memory-bandwidth-bound. Even though softmax attention weights concentrate almost all probability mass on a few dozen tokens for any single query vector, which tokens matter shifts dynamically from step to step and across multi-turn user questions.
+
+Heuristic eviction schemes (such as heavy-hitter or sliding-window pruning) permanently delete unselected KV entries after prefill or early decode steps. Once an entry is evicted to save memory, any later turn asking for a needle-in-a-haystack fact buried in that region fails outright. The core challenge is separating KV read-bandwidth reduction from permanent KV deletion so each decode query touches only a small fraction of HBM bytes while keeping every historical page recoverable for future turns.
 
 ## Principles and Analysis
 
-[Quest, June 2024](https://arxiv.org/html/2406.10774v1) keeps the complete cache and adds minimum and maximum key values per dimension for each page. Given query `q`, page `p` receives the score bound
+Quest partitions the retained KV cache into fixed-size blocks of `S` tokens and maintains two summary metadata vectors per key page `p` and attention head: the coordinate-wise minimum `min_p(k_i)` and maximum `max_p(k_i)` across all tokens stored in that page. For a live decode query vector `q`, Quest computes a coordinate-wise upper bound on the maximum dot product achievable by any key inside page `p`:
 
-`U_p(q) = sum_i max(q_i min_p(k_i), q_i max_p(k_i))`.
+```text
+U_p(q) = sum_i max(q_i * min_p(k_i), q_i * max_p(k_i))
+```
 
-For any key in that page, its dot product with q cannot exceed this coordinate-wise bound. The extreme values may belong to different tokens, so the bound can be loose. Ranking bounds is not an exact top-token search and does not certify that omitted probability mass is small.
+Because `q_i * k_i <= max(q_i * min_p(k_i), q_i * max_p(k_i))` holds along every feature coordinate `i`, no individual key inside page `p` can have a true attention logit `q · k` exceeding `U_p(q)`. However, because the coordinate minima and maxima inside a page typically come from different tokens, `U_p(q)` is a conservative bounding-box estimate rather than an exact max-dot-product search, and ranking pages by `U_p(q)` provides approximate sparse attention without a formal bound on omitted softmax probability mass.
 
-If page size is `S`, context length `N`, and selected-page count `K`, approximate metadata-plus-KV traffic relative to a full K/V scan is `1/S + KS/N`, assuming equal element widths and ignoring selection/workspace traffic. For example, with `S=16`, `N=32768` and `K=128`, this is about 12.5%, not a prediction of 8× service speedup. Scoring, top-k, launch costs and non-attention layers remain.
+For page size `S`, total context length `N`, and selected page budget `K`, the HBM read traffic for min/max metadata plus selected K/V pages relative to a full K/V scan (assuming matching element precision and excluding workspace overhead) is approximately:
+
+```text
+traffic_ratio = 1 / S + (K * S) / N
+```
+
+At `S = 16`, `N = 32768`, and `K = 128` pages (a 2,048-token budget), `1/16 + 2048/32768 = 0.0625 + 0.0625 = 12.5%` of full KV read bytes. This 8x reduction in theoretical KV read volume does not translate into an 8x end-to-end model speedup because metadata scoring, top-k sorting, kernel launch overhead, dense early layers, and model weight projections (MLP and QKV GEMVs) remain unchanged.
 
 ## Method
 
-### Design
+Query-aware selection keeps the full paged K/V allocation intact alongside a lightweight `[num_pages, num_heads, head_dim]` min/max metadata table updated incrementally as tokens append. Because attention weights in the earliest transformer layers are diffuse rather than sharply sparse, Quest leaves the first two layers dense and applies page selection from layer 2 onward. Note that page budgets control HBM read bandwidth rather than HBM storage footprint; if unselected pages are offloaded to host DRAM instead of staying in HBM, selection misses incur PCIe fetch latency.
 
-Keep full paged K/V and a compact min/max summary for each key page. Update summaries as tokens arrive. Each decode query selects pages afresh, then the attention kernel reads their complete K/V. Selection belongs with attention execution; cache storage supplies page geometry and, if pages are offloaded, their retrieval.
+Within each sparse layer and head, decode execution proceeds in four steps:
 
-The reported Quest configuration leaves the first two layers dense because useful sparsity is weaker there. A page budget controls read traffic, not retained-cache capacity. Multi-fact aggregation can require more pages than a single passkey, and moving unselected pages out of HBM adds a separate fetch dependency.
+1. Append the newly generated token's key and value to the active page and update that page's coordinate-wise `min_p` and `max_p` vectors in place.
+2. Given current query `q`, evaluate `U_p(q)` across all pages by multiplying each coordinate `q_i` against `max_p(k_i)` when `q_i >= 0` and against `min_p(k_i)` when `q_i < 0`.
+3. Select the top-`K` page indices per head within the token budget and gather their valid token slots.
+4. Load full K and V vectors exclusively for those `K` pages, compute exact causal dot-product attention and softmax normalization over the selected subset, and accumulate weighted values.
 
-### Implementation
-
-For each sparse layer and attention head:
-
-1. Append the new key/value and update the containing page's coordinate-wise minima/maxima.
-2. For query `q`, compute each page's bound using maxima where `q_i >= 0` and minima where `q_i < 0`.
-3. Select the budgeted top-k page IDs, gather their valid token positions, and read only those K/V ranges.
-4. Compute query-key scores, apply the original causal mask, normalize over the selected tokens and accumulate values.
-
-The result is approximate attention over a query-dependent subset, not certified exact attention. The original Quest kernels implement scoring and selection; vLLM's paged geometry, LMCache's sparse segment retrieval, Dynamo KVBM and Mooncake transfers provide cache infrastructure rather than this scoring algorithm.
+Architecturally, query-time page scoring lives inside the attention kernel execution path (as in Quest's custom FlashInfer-based kernels). General serving cache layers—including vLLM's paged block tables and NIXL connectors, LMCache's multiprocess sparse segment retrieval, NVIDIA Dynamo's KV Block Manager (KVBM), and Mooncake's Transfer Engine—provide block storage and data-movement plumbing rather than per-step query bounding-box selection.
 
 ## Results and Boundaries
 
-At 32K context and a 2,048-token budget, Quest reports 7.03× self-attention acceleration over full-attention FlashInfer for Llama2-7B on an RTX 4090 with CUDA 12.2. Its end-to-end evaluation on an Ada 6000 at the same context/budget reports 1.74× speedup with FP16 weights and 2.23× with 4-bit weights over FlashInfer. Kernel and end-to-end results use different GPUs and should remain separate comparisons.
-
-The gain comes from avoiding most full-cache reads. Metadata scoring, top-k and non-attention layers remain; all K/V is retained, so this method does not inherently reduce HBM capacity. Because selection is repeated for each query, an earlier unselected page remains available for a later question.
+- Measured outcome: On Llama-2-7B at a 32K-token context length with a 2,048-token active budget (`S = 16`, `K = 128`), Quest benchmarks report a 7.03x self-attention kernel speedup over full-attention FlashInfer on an NVIDIA RTX 4090 (CUDA 12.2). In end-to-end decoding benchmarks on an NVIDIA RTX 6000 Ada at the same 32K context and 2,048-token budget, Quest achieves 1.74x higher decode speed with FP16 weights and 2.23x higher speed with 4-bit AWQ weights (where reduced weight traffic makes KV reads a larger share of step time); note that kernel and end-to-end figures were measured on distinct GPU SKUs.
+- Trade-offs and boundaries: Because all KV pages remain resident in HBM so later queries can attend to previously skipped spans, HBM capacity usage actually increases slightly by `2 / S` of key size (`~6.25%` of total KV at `S = 16`) for min/max summaries. Broad aggregation queries (such as counting every occurrence of an event across an entire document) require larger `K` budgets than single-fact passkey retrieval to avoid accuracy loss.
 
 ## References
 
-- [Quest, June 2024](https://arxiv.org/html/2406.10774v1)
-- [NIXL compatibility document](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/docs/features/nixl_connector_compatibility.md)
-- [MP blend retrieval](https://github.com/LMCache/LMCache/blob/4d69cdc43ac9bab9c0c1cd5cac380c480cb32224/docs/design/v1/multiprocess/modules/blend.md)
-- [KVBM onboarding](https://github.com/ai-dynamo/dynamo/blob/7708f041a965e35374af976ab8ad610b9537e3bc/lib/kvbm-engine/docs/onboarding.md)
-- [Transfer Engine](https://github.com/kvcache-ai/Mooncake/blob/342c8aeece6b4eefb76c6b8b31ccfac8dde07aa3/mooncake-transfer-engine/include/transfer_engine.h)
+- [Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference (June 2024)](https://arxiv.org/html/2406.10774v1)
+- [vLLM NIXL connector compatibility specification](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/docs/features/nixl_connector_compatibility.md)
+- [LMCache multiprocess blend and segment retrieval design](https://github.com/LMCache/LMCache/blob/4d69cdc43ac9bab9c0c1cd5cac380c480cb32224/docs/design/v1/multiprocess/modules/blend.md)
+- [NVIDIA Dynamo KVBM onboarding architecture](https://github.com/ai-dynamo/dynamo/blob/7708f041a965e35374af976ab8ad610b9537e3bc/lib/kvbm-engine/docs/onboarding.md)
+- [Mooncake Transfer Engine C++ interface](https://github.com/kvcache-ai/Mooncake/blob/342c8aeece6b4eefb76c6b8b31ccfac8dde07aa3/mooncake-transfer-engine/include/transfer_engine.h)

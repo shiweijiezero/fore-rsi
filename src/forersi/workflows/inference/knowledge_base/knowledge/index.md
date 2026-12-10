@@ -31,6 +31,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - [Remove Serial Draft Forwards with Parallel Blocks](speculative-decoding/parallel-block-drafting.md): Replace K sequential autoregressive draft steps with a single parallel block-prediction forward to remove serial auxiliary launch overhead.
 - [Avoid Neural Drafting by Reusing Suffix Continuations](speculative-decoding/suffix-reuse-drafting.md): Propose speculative draft spans from prompt and history suffix indexes to accelerate repetitive code and agentic workloads without auxiliary model memory or GPU draft forwards.
 - [Allocate Verification Nodes by Draft Path Confidence](speculative-decoding/tree-confidence-budget.md): Prune and expand speculative draft trees using cumulative path confidence so target verification concentrates node budget on survivable continuations.
+- [Capture Multi-Step Speculative Cycles on Device by Reusing Single-Row Draft Graphs Across Ragged Batches](speculative-decoding/device-cycle-graphs-and-ragged-draft-reuse.md): Eliminate per-step host syncs with full-cycle device graphs and in-register confidence gating while staging continuing rows into a single-row buffer to reuse `B=1` draft subgraphs across ragged batches.
+- [Prune Draft Output Vocabularies In-Place While Keeping Target Verification Heads Decoupled from Top-K](speculative-decoding/draft-vocab-pruning-and-l2-verify-boundaries.md): Cut multi-step draft output-head HBM reads by 60%-74% via zero-copy BPE prefix views with device fallback while keeping full-vocabulary target verification GEMMs decoupled from L2-resident Top-K filtering.
 
 ## Quantization
 
@@ -75,27 +77,28 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - [Match Tensor Parallelism, Custom Collectives, NUMA Pinning, and Async Streaming to Cluster Topology](parallelism-communication/topology-aware-collectives-and-host-streaming.md): Eliminate unnecessary tensor parallelism when weights and KV fit, adapt custom P2P reductions to NVLink versus PCIe root topology, pin worker NUMA affinity, and keep detokenization and SSE streaming off the GPU critical loop.
 - [Scale Long-Context Attention Through Query and KV Sharding](parallelism-communication/context-query-kv-sharding.md): Use causal-balanced query sharding for long-prompt prefill and distributed KV sharding with log-sum-exp output merging for memory-bound long-context decode.
-- [Balance Expert and Network Load: Topology-Aware Replica Placement](parallelism-communication/expert-topology-placement.md): Co-optimize MoE expert replica placement across rank compute load and physical NVLink-versus-RDMA link bandwidth rather than balancing token histograms alone.
+- [Balance Expert and Network Load Through Topology-Aware Replica Placement](parallelism-communication/expert-topology-placement.md): Co-optimize MoE expert replica placement across rank compute load and physical NVLink-versus-RDMA link bandwidth rather than balancing token histograms alone.
 - [Hide MoE Communication Through Microbatch and Block-Level Overlap](parallelism-communication/moe-dispatch-overlap.md): Overlap expert-parallel MoE dispatch and combine latency using dual-microbatch ping-pong scheduling or block-level producer-consumer completion signaling.
 - [Balance Pipeline Latency and Throughput Through Microbatching](parallelism-communication/pipeline-microbatch-balance.md): Balance pipeline-parallel stage partitions and in-flight microbatch counts to fill cross-node pipeline bubbles at high concurrency while bounding per-token queuing latency.
 - [Reduce TP Synchronization Through Shape-Aware Collective Selection](parallelism-communication/tp-collective-selection.md): Dispatch tensor-parallel reductions by payload size between graph-registered custom P2P kernels for small decode steps and high-bandwidth NCCL collectives for large prefill batches.
 
 ## Heterogeneous Hardware Execution
 
-- [Reduce Launch Overhead: Backend-Aware Graphs and Streams](heterogeneous-hardware/backend-graph-replay.md): Respect vendor-specific graph-capture constraints, stream-event joins, and static buffer lifetimes across CUDA, ROCm HIP, and MetaX MACA runtimes.
-- [Improve CDNA GEMM: Shape-Aware Tiles and Layouts](heterogeneous-hardware/cdna-gemm-tiling.md): Tune MFMA tile dimensions, preshuffled operand layouts, and LDS staging on AMD CDNA architectures by actual decode and per-expert token counts rather than reusing CUDA tile defaults.
-- [Reduce Collective Delays: Backend-Specific Algorithms and Compute Overlap](heterogeneous-hardware/collective-compute-overlap.md): Co-tune collective protocol selection and communication SM/CU channel usage across NCCL, RCCL, and MCCL so compute-communication overlap does not throttle concurrent GEMMs.
+- [Reduce Launch Overhead with Backend-Aware Graphs and Streams](heterogeneous-hardware/backend-graph-replay.md): Respect vendor-specific graph-capture constraints, stream-event joins, and static buffer lifetimes across CUDA, ROCm HIP, and MetaX MACA runtimes.
+- [Improve CDNA GEMM Efficiency with Shape-Aware Tiles and Layouts](heterogeneous-hardware/cdna-gemm-tiling.md): Tune MFMA tile dimensions, preshuffled operand layouts, and LDS staging on AMD CDNA architectures by actual decode and per-expert token counts rather than reusing CUDA tile defaults.
+- [Reduce Collective Delays Through Backend-Specific Algorithms and Compute Overlap](heterogeneous-hardware/collective-compute-overlap.md): Co-tune collective protocol selection and communication SM/CU channel usage across NCCL, RCCL, and MCCL so compute-communication overlap does not throttle concurrent GEMMs.
 - [Balance Capacity and Latency Through CPU/GPU Placement](heterogeneous-hardware/cpu-gpu-offload.md): Partition offloaded layers or expert shards by device compute and PCIe link bandwidth with asynchronous prefetching, distinguishing capacity expansion from latency optimization.
 - [Reduce MetaX INT8 Traffic Through Compatible Stage Fusion](heterogeneous-hardware/metax-int8-fusion.md): Fuse RMSNorm and dynamic per-token INT8 quantization into layouts compatible with MetaX mctlass and modular MoE kernels while preserving shard-wide reductions.
 
 ## Engine Token and Batch Scheduling
 
 - [Align Prefix Caching, Dynamic Prefill Chunking, and Concurrency-Gated Speculation with the Workload](engine-scheduling/workload-locked-kv-prefill-chunking-and-speculation.md): Match radix page granularity and static VRAM pools to multi-turn traces, adapt prefill chunking by live decode concurrency, preserve CPU-GPU overlap, and gate speculative draft depth by batch size.
+- [Expand Effective KV Capacity with Host-Pinned Embeddings, DMA Tiered Prefetch, and Recurrent-First State Restores](engine-scheduling/hybrid-tiered-cache-and-uva-embedding-offload.md): Reclaim HBM for KV pages by pinning untied input embeddings in NUMA-local host DRAM via UVA and pipeline recurrent-first host cache restores over hardware DMA copy engines without hugepage compaction stalls.
 - [Limit Decode Stalls Through Token-Budgeted Prefill Chunks](engine-scheduling/decode-prefill-budget.md): Size per-iteration chunked-prefill token budgets from active decode ITL slack so long prompts do not stall streaming generation or fragment compute.
 - [Avoid KV Thrashing Through Memory-Aware Batch Selection](engine-scheduling/kv-pressure-admission.md): Gate engine batch admission with KV watermark headroom and output-growth estimates to prevent mid-generation preemption and recomputation thrashing.
 - [Reduce MoE Weight Traffic Through Layered Prefill](engine-scheduling/moe-layered-prefill.md): Batch prefill tokens across layer groups in sparse MoE models so small ITL-bounded chunks do not repeatedly reload full expert weights from HBM.
-- [Improve SLO Attainment: Batch Sizing and Decode Cadence](engine-scheduling/slo-decode-cadence.md): Modulate per-request decode cadence and prefill admission by remaining TTFT and TPOT slack to maximize joint SLO goodput under mixed-priority load.
-- [Balance Token Service: Weighted Counters and Locality-Aware Deficits](engine-scheduling/token-fairness-counters.md): Account for heterogeneous prompt and decode cost using weighted token-service counters and bounded locality deficits rather than raw request counts.
+- [Improve SLO Attainment Through Slack-Aware Batch Sizing and Decode Cadence](engine-scheduling/slo-decode-cadence.md): Modulate per-request decode cadence and prefill admission by remaining TTFT and TPOT slack to maximize joint SLO goodput under mixed-priority load.
+- [Balance Token Service with Weighted Counters and Locality-Aware Deficits](engine-scheduling/token-fairness-counters.md): Account for heterogeneous prompt and decode cost using weighted token-service counters and bounded locality deficits rather than raw request counts.
 
 ## KV Cache Storage and Reuse
 
@@ -103,14 +106,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - [Choose KV Quantization or Storage Codecs for Compression](kv-cache/kv-compression-formats.md): Distinguish HBM-resident quantized KV layouts that cut decode bandwidth from transport/storage codecs that reduce offload bytes before expanding back in GPU memory.
 - [Reduce KV Reads Through Query-Aware Page Selection](kv-cache/kv-query-page-selection.md): Retain full long-context KV history while scoring compact per-page metadata bounds at each query step to skip irrelevant HBM page reads without irreversible eviction.
 - [Hide KV Loading Latency Through Tiered Prefetch](kv-cache/kv-tiered-prefetch.md): Overlap layerwise KV restores from host DRAM, NVMe, or remote pools with ongoing computation and bypass slow tiers when recomputation is faster.
-- [Reduce KV Transfer Overhead: Layouts, Registration, and Connectors](kv-cache/kv-transfer-layouts.md): Pre-register transfer buffers, coalesce contiguous KV page/layer layouts, and enforce completion fences to eliminate descriptor and copy bottlenecks in remote KV connectors.
+- [Reduce KV Transfer Overhead Through Coalesced Layouts and Pre-Registered Connectors](kv-cache/kv-transfer-layouts.md): Pre-register transfer buffers, coalesce contiguous KV page/layer layouts, and enforce completion fences to eliminate descriptor and copy bottlenecks in remote KV connectors.
 
 ## Request Routing and Admission Control
 
 - [Improve Goodput Through Predicted Deadline-Feasibility Admission](routing-admission/deadline-aware-admission.md): Gate overload arrivals against predicted TTFT and TPOT feasibility so infeasible work does not consume GPU capacity needed by SLO-achievable requests.
-- [Reduce Queueing: Predictive Routing and Dispatch Reservations](routing-admission/latency-predictive-routing.md): Route arrivals by predicted incremental prefill/decode latency and record immediate router-side in-flight reservations to prevent herd pileups between telemetry updates.
-- [Avoid Tenant Starvation: Fair Queues and Bounded Dispatch](routing-admission/tenant-fair-dispatch.md): Isolate multi-tenant bursts with per-flow token-weighted fair queues, bounded age promotion, and cancellation-aware reservation release.
-- [Reduce TTFT: Balance Prefix Reuse Against Queueing](routing-admission/ttft-cache-queue-balance.md): Balance prefix-cache hit savings against live replica queue delay so cache-affinity routing minimizes actual user-visible TTFT rather than raw hit rate.
+- [Reduce Queueing Delay with Predictive Routing and Dispatch Reservations](routing-admission/latency-predictive-routing.md): Route arrivals by predicted incremental prefill/decode latency and record immediate router-side in-flight reservations to prevent herd pileups between telemetry updates.
+- [Avoid Tenant Starvation with Per-Flow Fair Queues and Bounded Dispatch](routing-admission/tenant-fair-dispatch.md): Isolate multi-tenant bursts with per-flow token-weighted fair queues, bounded age promotion, and cancellation-aware reservation release.
+- [Reduce First-Token Latency by Balancing Prefix Reuse Against Queueing](routing-admission/ttft-cache-queue-balance.md): Balance prefix-cache hit savings against live replica queue delay so cache-affinity routing minimizes actual user-visible TTFT rather than raw hit rate.
 
 ## Disaggregated Serving Pipelines
 
@@ -130,10 +133,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Model Loading and Checkpoint Storage
 
-- [Balance Loading Speed and Memory: Mmap, Pinned Staging, Parallel I/O](model-loading-storage/loading-io-pipeline.md): Pipeline sequential shard reads into bounded pinned host ring buffers with async H2D copies instead of triggering random `mmap` page faults over network storage.
-- [Reduce Recovery Latency: Sleep/Wake and State Reuse](model-loading-storage/recovery-state-reuse.md): Use multi-level engine sleep/wake CPU offload or persistent device-memory managers to restore serving replicas in seconds without cold process restarts.
+- [Balance Checkpoint Loading Speed and Memory Across Mmap, Pinned Staging, and Parallel I/O](model-loading-storage/loading-io-pipeline.md): Pipeline sequential shard reads into bounded pinned host ring buffers with async H2D copies instead of triggering random `mmap` page faults over network storage.
+- [Reduce Replica Recovery Latency Through Sleep-Wake Offload and State Reuse](model-loading-storage/recovery-state-reuse.md): Use multi-level engine sleep/wake CPU offload or persistent device-memory managers to restore serving replicas in seconds without cold process restarts.
 - [Reduce Startup Cost Through Sharded Checkpoints and Pipelining](model-loading-storage/startup-sharded-checkpoints.md): Pre-partition checkpoints into target TP/EP rank shards and pipeline storage reads with tensor materialization to eliminate redundant multi-rank loading work.
-- [Reduce Weight-Loading Cost: Peer and Shared-Store Reuse](model-loading-storage/weight-peer-loading.md): Stream verified rank-compatible weight tensors from warm peer GPUs or shared memory stores over NVLink/RDMA to bypass shared-filesystem fan-out bottlenecks.
+- [Reduce Replica Weight-Loading Cost Through Peer Broadcast and Shared-Store Reuse](model-loading-storage/weight-peer-loading.md): Stream verified rank-compatible weight tensors from warm peer GPUs or shared memory stores over NVLink/RDMA to bypass shared-filesystem fan-out bottlenecks.
 
 ## Host Execution and Streaming Paths
 

@@ -5,56 +5,64 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Increase Expert Batch Utilization Through Attention-FFN Disaggregation
 
-Colocated MoE replicas duplicate bulky expert weights on every GPU—shrinking KV cache capacity—while feeding each expert sparse, underfilled token batches during decode. Attention-FFN disaggregation (AFD) separates KV-rich attention replicas from consolidated expert servers on high-bandwidth fabrics to enlarge both attention KV pools and expert GEMM batch sizes.
+Colocated mixture-of-experts replicas store bulky expert weights alongside attention caches on every GPU group—squeezing key-value cache capacity while feeding each expert tiny, memory-bound token batches during decode. Attention-FFN disaggregation separates key-value-rich attention replicas from consolidated expert servers across high-bandwidth fabrics to expand both resident decode concurrency and per-expert matrix batch sizes. This mechanism is backed by FastAFD GB200 NVL72 hardware benchmarks, MegaScale-Infer evaluations, and upstream FastAFD source analysis.
 
 ## Motivation
 
-Sparse MoE decode gives each expert only a fraction of the batch, while every colocated attention replica stores expert weights beside request-local KV. Attention–FFN disaggregation (AFD) aggregates tokens from several attention workers into larger expert batches and removes expert weights from attention-side memory. The objective is better expert weight amortization and more KV residency.
+In a large sparse mixture-of-experts (MoE) model—such as `Qwen3-235B-A22B`, which stores `235B` total parameters across `128` routed experts per layer while activating only `8` experts (`22B` parameters) per token—standard colocated deployments place both self-attention and feed-forward network (FFN) expert weights onto the same GPU group. That colocated layout creates a double penalty during autoregressive decode. First, reserving tens of gigabytes per GPU for static expert weights leaves little high-bandwidth memory (HBM) for the paged key-value (KV) cache, capping concurrent active requests (`B`). Second, routing those limited `B` tokens across `128` sparse experts leaves each expert with only a few tokens per step, forcing expert general matrix multiplications (GEMMs) deep into a low-utilization, memory-bandwidth-bound regime.
+
+Attention-FFN disaggregation (AFD) breaks this coupling by splitting GPUs into dedicated attention replicas (which hold zero MoE expert weights and dedicate nearly all free HBM to huge KV caches) and consolidated shared expert servers (which hold zero KV caches and aggregate routed tokens from multiple attention replicas into dense, compute-efficient expert batches).
 
 ## Principles and Analysis
 
-With `B` tokens, top-k routing, and `E` balanced experts, each expert sees approximately `B*k/E` tokens. At `B=256`, `k=8`, `E=128`, that is 16; aggregating four batches gives 64. Skew still makes the busiest expert a bottleneck.
+With `B` active decode tokens on an attention replica, `top-k` expert selection, and `E` uniformly loaded experts, each expert receives an average batch size of:
 
-Every MoE layer adds attention→dispatch→FFN→combine dependencies. Microbatches overlap attention for one batch with expert work and communication for another. The critical path depends on attention/expert balance, dispatch/combine, and synchronization. Increasing microbatch count can hide waiting while shrinking GEMMs and adding padding; throughput is not the serial time simply divided by the number of batches.
+```text
+tokens_per_expert ≈ B * k / E
+```
+
+For `B = 256`, `k = 8`, and `E = 128`, a standalone replica feeds only `16` tokens to each expert—well below the `64–128` row threshold needed to saturate modern Tensor Cores. Aggregating routed activations from `4` high-KV attention replicas into one consolidated expert pool raises the average load to `64` tokens per expert while simultaneously allowing each attention replica to grow `B` using the HBM freed from removing local expert weights. Note that real routing skew still makes the hottest expert in a layer pace group completion.
+
+Because every transformer block now crosses the network twice (`attention -> dispatch -> expert FFN -> combine`), running a single synchronous batch would leave attention GPUs idle during expert FFN execution and expert GPUs idle during attention. Pipelining `M` interleaved microbatches overlaps microbatch `1`'s expert FFN and dispatch/combine communication with microbatch `2`'s local attention. However, splitting a step into more microbatches divides `B` by `M`, shrinking per-microbatch GEMM shapes and adding bucket-padding overhead—so net throughput is governed by the balanced critical path across attention, network transfers, and expert compute rather than serial latency divided by `M`.
 
 ## Method
 
 ### Design
 
-FastAFD's coordinator produces aligned attention-group and expert-group plans. Dummy batches preserve collective order on inactive attention lanes, and a common dispatch bucket keeps communication/graph shapes compatible. Attention workers own KV pages and split prefill by token work, decode by request count. Expert workers run event-coordinated dispatch→expert→combine or a distinct persistent MegaMoE path.
+In FastAFD's architecture (built on the standalone `minisgl` runtime), a central coordinator (`afd_coordinator.py`) generates lockstep execution plans across multiple attention groups and a shared expert group:
 
-Completion retires KV pages and emits outputs only for real requests. FastAFD is an independent `minisgl` runtime whose cited scheduler requires naive KV caching. Stage-level E/P/D pipelines orchestrate request phases across instances rather than executing these per-layer attention-FFN exchanges. The design-space paper's vLLM PR #29772 is closed without a merge commit.
+- Attention workers (`afd_scheduler.py`) manage request-local KV caches (using a simplified contiguous/naive KV allocator in the cited prototype), balance prefill microbatches by token count, and balance decode microbatches by sequence count. Whenever an attention lane temporarily lacks live traffic, the coordinator injects dummy batches so cross-group collectives execute in identical order across all lanes, padding payloads to a shared dispatch capacity bucket for CUDA-graph compatibility.
+- Expert workers (`afd_expert_worker.py`) receive aggregated routed activations, run grouped expert FFNs, and return outputs via either an event-synchronized graph-compatible `dispatch -> expert -> combine` pipeline or a persistent kernel (`MegaMoE`) execution path.
+
+Keep per-layer AFD distinct from phase-level encoder-prefill-decode (E/P/D) disaggregation: E/P/D hands a request off once between prefill and decode engines, whereas AFD exchanges activations on every single MoE transformer layer (`2 * num_layers` network crossings per generated token), demanding ultra-low-latency NVLink/NVSwitch or tuned multi-rail RDMA fabrics. Also note ecosystem status: the AFD design-space study's upstream vLLM prototype (vLLM PR #29772) was closed without merging into mainline vLLM.
 
 ### Implementation
 
-One coordinated iteration is:
+One coordinated multi-lane AFD decode step executes as follows:
 
 ```text
-coordinator selects real batches and common dispatch capacity
-insert dummy batches for attention lanes with no real work
-attention workers allocate KV and form ordered microbatches
-for each layer and microbatch in the shared plan:
-    run attention with request-local KV
-    dispatch routed activations to expert workers
-    execute grouped expert FFNs while other attention work proceeds
-    combine expert outputs and signal completion before dependent use
-retire completed real requests and their pages; ignore dummy outputs
+coordinator gathers ready batch counts across attention groups and picks common dispatch bucket
+inject dummy placeholder batches on any idle attention lane to preserve collective symmetry
+attention workers allocate KV slots and partition active sequences into M ordered microbatches
+for each transformer layer l = 1 .. L and interleaved microbatch m = 1 .. M:
+    attention workers compute self-attention against resident request-local KV
+    dispatch routed token activations across NVLink/RDMA to consolidated expert workers
+    expert workers run grouped MoE FFN GEMMs while attention workers advance microbatch m'
+    combine expert outputs back to origin attention lanes and synchronize device events
+retire finished real requests and release their KV pages; discard dummy-lane outputs
 ```
 
-The nonpersistent path uses CUDA events and graph-compatible shapes; persistent MegaMoE uses its own execution path. Required assets are compatible MoE weights, not newly trained models. FastAFD evaluates FP8 Qwen3-235B-A22B and MiniMax-M2.5 on GB200 NVL72; BF16 MegaScale-Infer is a separate configuration.
+Both non-persistent CUDA-event/CUDA-graph execution and persistent `MegaMoE` kernels consume standard pretrained MoE checkpoints without retraining. In published evaluations, FastAFD benchmarks native FP8 `Qwen3-235B-A22B` and `MiniMax-M2.5` within a single NVIDIA GB200 NVL72 rack domain, whereas MegaScale-Infer evaluates BF16 MoE models across multi-node networks with `3` to `4` interleaved microbatches.
 
 ## Results and Boundaries
 
-FastAFD reports 1.35–1.45× per-GPU steady-state decode throughput over tuned colocated vLLM on one GB200 NVLink/NVSwitch domain. Qwen3-235B gives 1.41× at 8K context and 1.44× at 16K; MiniMax-M2.5 gives 1.45× and 1.35×. The FP8 runs use two microbatches and KV utilization near 0.85. All attention and FFN GPUs count in the denominator, including expert GPUs hosting no requests. Measurement begins after prefill and excludes online-arrival effects.
-
-Much of the benefit comes from larger attention-side KV capacity, not just faster expert kernels. MegaScale-Infer's three/four-microbatch choices depend on its different balance and communication costs. The B200 design-space study combines measured backend costs with AstraSim network modeling; its strict-SLO frontiers are modeled, not NVL72 service measurements. Per-layer communication, skew, dummy padding, and underfilled expert batches remain costs.
+- Measured outcomes: On one NVIDIA GB200 NVL72 NVLink/NVSwitch domain at ~`85%` KV cache utilization with `2` interleaved microbatches in FP8, FastAFD reports `1.35x–1.45x` higher per-GPU steady-state decode throughput than tuned colocated vLLM—specifically `1.41x` at `8K` context and `1.44x` at `16K` context on `Qwen3-235B-A22B`, and `1.45x` at `8K` and `1.35x` at `16K` on `MiniMax-M2.5`. Crucially, FastAFD normalizes throughput by total GPUs across both attention and FFN pools (counting expert GPUs that host zero requests directly), and measures post-prefill steady-state decoding rather than online dynamic-arrival traffic.
+- Trade-offs and boundaries: Much of AFD's per-GPU gain stems from unlocking larger KV batch sizes on attention GPUs by stripping away duplicated expert weights, not solely from faster expert GEMM tiles. At low request concurrency, per-layer `dispatch`/`combine` hops, dummy-lane padding, and expert routing skew add latency without filling expert batches. Finally, distinguish physical hardware measurements from simulator sweeps: the B200 AFD design-space study pairs measured kernel timings with AstraSim network simulation, so its strict-SLO Pareto curves are modeled projections rather than live NVL72 cluster runs.
 
 ## References
 
-- [FastAFD's technical report](https://haoailab.com/blogs/fastafd/)
-- [MegaScale-Infer paper](https://arxiv.org/html/2504.02263)
-- [design-space paper](https://arxiv.org/html/2605.28302v1)
-- [coordinator](https://github.com/hao-ai-lab/FastAFD/blob/3c7161949310b6d59d6b4cf9bf997a4935c8113b/python/minisgl/afd_coordinator.py)
-- [scheduler](https://github.com/hao-ai-lab/FastAFD/blob/3c7161949310b6d59d6b4cf9bf997a4935c8113b/python/minisgl/afd_scheduler.py)
-- [expert worker](https://github.com/hao-ai-lab/FastAFD/blob/3c7161949310b6d59d6b4cf9bf997a4935c8113b/python/minisgl/afd_expert_worker.py)
-- [vLLM PR #29772](https://github.com/vllm-project/vllm/pull/29772)
+- [FastAFD technical report](https://haoailab.com/blogs/fastafd/): GB200 NVL72 FP8 steady-state decode benchmarks on `Qwen3-235B-A22B` and `MiniMax-M2.5`.
+- [MegaScale-Infer (arXiv:2504.02263)](https://arxiv.org/html/2504.02263): multi-microbatch ping-pong AFD pipelining and custom M2N communication analysis.
+- [AFD design-space analysis (arXiv:2605.28302v1)](https://arxiv.org/html/2605.28302v1): B200 kernel profiling plus AstraSim interconnect design-space modeling.
+- FastAFD `minisgl` reference implementation, commit `3c716194`: [afd_coordinator.py](https://github.com/hao-ai-lab/FastAFD/blob/3c7161949310b6d59d6b4cf9bf997a4935c8113b/python/minisgl/afd_coordinator.py), [afd_scheduler.py](https://github.com/hao-ai-lab/FastAFD/blob/3c7161949310b6d59d6b4cf9bf997a4935c8113b/python/minisgl/afd_scheduler.py), and [afd_expert_worker.py](https://github.com/hao-ai-lab/FastAFD/blob/3c7161949310b6d59d6b4cf9bf997a4935c8113b/python/minisgl/afd_expert_worker.py).
+- [vLLM PR #29772](https://github.com/vllm-project/vllm/pull/29772): experimental AFD prototype PR (closed without merge).

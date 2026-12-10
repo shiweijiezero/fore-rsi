@@ -5,28 +5,37 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Trace Inner Root Causes in Primary Transcripts and Abstract General Workflow Mechanisms
 
-Because full Layer-1 runs are expensive and scarce (typically one to three runs per outer-loop task), Layer-2 workflow evolution (`rsi-default`) must diagnose bottlenecks directly from raw inner conversation transcripts, complete source modules, and raw evaluation outputs—then fix upstream causes through general owning-module hooks and clear working principles rather than static AST/regex linters, `DO NOT` prompt walls, or single-incident constants.
+Full Layer-1 task sessions are expensive and scarce, often allowing only one to three live inner runs per workflow-evolution session. Diagnose inner bottlenecks directly from raw conversation transcripts, complete source checkouts, and raw evaluation outputs, then resolve upstream causes through general owning-module mechanisms and concise working principles rather than static workspace linters or single-incident constants.
 
 ## Motivation
 
-When supervising or evolving a workflow from saved or live inner runs, reading only `report.md` summaries hides why progress stalled: whether `Explorer` skipped external literature search and spun on local parameter tweaks, whether fast paths ran at a `0%` hit rate due to unread callers, whether `Experimenter` burned half of wall-clock time on avoidable non-timed startup overhead, or whether truncated runs polluted `best_value`. Worse, a reactive outer loop often patches the literal symptom—adding a regex check for one function name, a hardcoded timeout constant, or a long list of forbidden tricks—which bloats prompts, constrains strong models on the next task, and leaves the underlying workflow gap unresolved.
+When an outer-loop supervisor reads only high-level `report.md` tables or waits passively for ten inner nodes to finish, the real reasons behind slow or stalled progress stay hidden. Summary tables cannot reveal whether `Explorer` agents skipped external literature search and spun on narrow parameter tweaks, whether new fast paths ran at a `0%` hit rate because untouched callers were never inspected, whether `Experimenter` burned half of wall-clock time on cold startup overhead, or whether timeout-truncated runs polluted `best_value`. Worse, reacting to a single inner bug by adding a workspace AST/regex linter, a hardcoded timeout threshold, or a long `DO NOT` wall bloats prompt tokens, constrains model judgment on different tasks, and leaves the underlying workflow design gap intact.
+
+Observable warning signs indicate immediately that upstream diagnosis or abstraction is off track:
+- Three or more inner nodes settle—or `30%` of the inner budget elapses—with zero verified `mature` breakthroughs while outer supervision merely logs "continuing to observe."
+- Candidate workflow diffs consist of custom regex/AST source scanners, hardcoded model/engine flags, or multi-paragraph cautionary checklists appended to old prompts.
+- Hardware utilization (`experiment_unit_seconds / (elapsed_seconds * total_units)`) sits low while `Explorer`s pile up unscreened or duplicate queue items—or conversely, GPUs sit idle waiting on under-provisioned `Explorer`/`Experimenter` quotas.
 
 ## Principles and Judgment
 
-1. Audit primary inner evidence early and skeptically. Inspect `runtime/harnesses/` conversation transcripts, `lineage.sqlite3`, full candidate checkouts, executed shared-harness scripts, and raw `artifacts/` as soon as `#0` and the first few inner branches settle. Treat multiple settled inner nodes or 30% elapsed budget with zero verified `mature` breakthroughs as an active workflow defect requiring immediate root-cause diagnosis.
-2. Abstract from concrete incidents up to general mechanisms. Ask what general information gap, role boundary, quota mismatch, or missing working principle caused intelligent models to behave suboptimally, and express the fix cleanly via `DefaultWorkflow` hooks (`effective_team_roles`, `explorer_quota_cap`, concise `validate_*` invariants, `extra_role_tools`), compact `.j2` block overrides with periodic rethink cues, or curated `knowledge_base/` entries.
-3. Keep prompts empowering and readable. Never hard-code one CLI harness's internal filename, one target engine's endpoint, magic percentages, or rigid recipe checklists into general workflow prompts, and keep all workflow records and knowledge entries written in plain everyday words.
+1. Primary-evidence root-cause tracing: raw `runtime/harnesses/` conversation transcripts, `lineage.sqlite3`, candidate `workspaces/`, `shared/` runner scripts, and raw `artifacts/` expose *why* intelligent models made suboptimal choices (missing context, mismatched role quotas, distorted rulers, or long-horizon local tunnel vision).
+2. Upward abstraction over incident patching: when an inner branch hits a specific failure `X`, ask what general workflow property `X` exemplifies. Express deterministic state invariants or team-sizing logic concisely in `DefaultWorkflow` hooks (`effective_team_roles`, `explorer_quota_cap`, `validate_*`, `extra_role_tools`), and express open-ended research and engineering habits as brief, plain-language rethink cues in `<step>.j2` prompts and curated `knowledge_base/` entries.
+3. Judgment boundary between healthy exploration and workflow failure: isolated negative experiments (`retired` nodes that cleanly falsify a bold hypothesis in minutes) are healthy research; repeated un-ablated multi-change failures, `0` external searches across hundreds of turns, unbanked partial wins, or `>40%` non-timed harness waiting are systemic workflow defects requiring immediate upstream intervention.
 
 ## Practice
 
-1. Map end-to-end wall-clock, token/USD spend, and hardware occupancy (`experiment_unit_seconds / (elapsed_seconds * total_units)`) across inner roles before editing a candidate workflow directory under `workspaces/<id>-<name>/`.
-2. Walk through the full `Coordinator -> Explorer -> Experimenter -> Checker -> Watchdog` cycle after designing a workflow change to confirm role quotas match physical hardware units and no new bottleneck or redundant check is introduced.
-3. Verify every candidate directory directly in Bash (`load_workflow_class_from_directory`, Jinja2 template rendering, `ruff`, and `ty`) before deploying or submitting `promote_candidate`.
+1. Audit `#0` and first-wave inner turns directly on disk:
+   - Query `lineage.sqlite3` and raw `artifacts/` to confirm `#0` completed the full workload without truncation or artificial numeric target caps.
+   - Read Turn-1+ transcripts across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside wall-clock, token/USD, and hardware-occupancy breakdowns.
+2. Design the smallest general upstream fix from a blank slate:
+   - Check `git log` and parent `record.md` rationale, then walk end-to-end through `Coordinator -> Explorer -> Experimenter -> Checker -> Watchdog` to confirm how each role behaves under the proposed change.
+   - For example, if inner `Explorer`s repeatedly queue 20-minute full benchmarks without checking callers while 2 `Experimenter`s bottleneck a 4-GPU pool, scale `Experimenter` quota to `4` in `effective_team_roles` and add a two-line live-turn cue in `exploration.j2` to verify real-caller hit counts before full runs—rather than writing a 300-line Python AST scanner.
+3. Verify locally in Bash before deploying: import the candidate directory via `load_workflow_class_from_directory`, render changed templates, run `ruff` and `ty`, and deploy via `.workflow-switch` or `resume --workflow`.
 
 ## Boundaries and Exceptions
 
-Domain-specialized workflows (such as `inference`) may include domain laws (such as Roofline bounds or output-token parity) in their own overlay templates and `knowledge_base/`, provided they state general principles rather than locking models into one model architecture's constants or one cluster's hostnames.
+Domain-specific workflows (such as `inference`) legitimately encode domain physics and invariants (such as Roofline bounds, warm-service cache resets, and output-token parity) in their overlay templates and `knowledge_base/`. Keep those domain rules architectural and model-agnostic rather than hard-coding one checkpoint's layer count, one benchmark's timeout constant, or one cluster's hostnames.
 
 ## Examples and References
 
-When an inner session spent four hours across twenty branches with only one web search and repeated 8-minute cold startups per run, adding static AST checks would have changed nothing; instead, rebalancing `Explorer`-to-`Experimenter` quotas to match physical hardware units and adding concise per-stage rethink cues on external literature research and non-timed harness turnaround addressed both bottlenecks cleanly across tasks.
+In a five-hour serving optimization run, primary transcript inspection revealed only `1` external web search across `4,164` agent turns and `485s` of untimed startup/warmup overhead on every `1,100s` evaluation; adding concise per-stage rethink cues for external literature/design-motivation study and `Experimenter`-owned non-timed harness compression resolved both blind spots generally without constraining kernel or scheduling creativity. Conversely, an earlier outer-loop candidate (`rsi-inference-r2`) that stacked workspace `ImportFrom` AST scanners and rigid token-reset thresholds added brittle maintenance overhead without improving frontier breakthrough depth and was superseded.
