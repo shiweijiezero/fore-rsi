@@ -312,6 +312,8 @@ async def verify_end_to_end(
             or "report" in adopted_leaf_report_json
             or not ref_wf.has_target_profile()
             or not ref_wf.has_experiment_runbook()
+            or not ref_wf.needs_target_profile_study()
+            or not ref_wf.needs_runbook_study()
             or not (ref_wf.shared_directory / "profiles" / "steady_state.md").is_file()
             or not ref_wf.knowledge_base.list_session("knowledge")
             or not ref_wf.knowledge_base.list_session("meta-knowledge")
@@ -323,13 +325,19 @@ async def verify_end_to_end(
 
         if format_status_with_duration("Mature", adopted_leaf, "mature", reused_label="Reused") != "Mature · Reused":
             raise AssertionError("Expected reused status label on adopted reference card.")
-        ref_report = write_task_report(ref_wf.exploration_pool, ref_task_sub.goal)
+        ref_report = write_task_report(
+            ref_wf.exploration_pool,
+            ref_task_sub.goal,
+            selecting_focuses=("explorer-2: CycleSuperGraph decode fusion",),
+        )
         ref_report_text = ref_report.read_text(encoding="utf-8")
+        ref_brief_text = ref_wf.frontier_brief_path.read_text(encoding="utf-8")
         if (
             "Coalesced Frontier" not in ref_report_text
             or ref_report_text.count(f"Reused {session_name} #{leaf_id}") != 1
+            or "explorer-2: CycleSuperGraph decode fusion" not in ref_brief_text
         ):
-            raise AssertionError("Adopted frontier node or single reused marker missing from `report.md`.")
+            raise AssertionError("Adopted frontier node, reused marker, or live focus missing from report/brief.")
 
         # Verify direct strongest-node `#0` continuation from a `retired` `valid`-measured node whose
         # live checkout was already reclaimed into `workspace.patch` (zero `#0` re-measurement).
@@ -436,6 +444,11 @@ async def verify_end_to_end(
         )
         if ref_resumed.reference_sessions != ref_runner.reference_sessions:
             raise AssertionError("Resumed WorkflowRunner did not reload persisted reference sessions.")
+        if (
+            ref_resumed.workflow.needs_target_profile_study()
+            or ref_resumed.workflow.needs_runbook_study()
+        ):
+            raise AssertionError("Same-session resume should not re-trigger reference study refresh.")
         if "--reference" not in WorkflowRunner.conflicting_new_session_options(
             ref_record_path,
             WorkflowConfig(workflow_name="inference", references=("other-session",)),

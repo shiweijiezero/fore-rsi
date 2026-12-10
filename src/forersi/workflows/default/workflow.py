@@ -148,6 +148,8 @@ class DefaultWorkflow(TaskPoolWorkflow):
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
         self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
+        self.reference_profile_needs_refresh = False
+        self.reference_runbook_needs_refresh = False
         self.initial_reference_resolved = asyncio.Event()
         if not self.reference_sessions or not self.exploration_pool.is_empty():
             self.initial_reference_resolved.set()
@@ -407,6 +409,20 @@ class DefaultWorkflow(TaskPoolWorkflow):
         except OSError:
             return False
 
+    def needs_target_profile_study(self) -> bool:
+        """Return whether `shared/target_profile.md` is absent or newly copied from `--reference`."""
+        return not self.has_target_profile() or self.reference_profile_needs_refresh
+
+    def needs_runbook_study(self) -> bool:
+        """Return whether `shared/experiment_runbook.md` is absent or newly copied from `--reference`."""
+        return not self.has_experiment_runbook() or self.reference_runbook_needs_refresh
+
+    def live_selecting_focuses(self) -> tuple[str, ...]:
+        """Return active Explorer pre-registration focus announcements for `frontier_brief.md`."""
+        if hasattr(self, "exploration"):
+            return self.exploration.live_selecting_focuses()
+        return ()
+
     def ensure_subflows_restored(self) -> None:
         """Restore subflow queues and group checkpoints once before mutating resumed subflows."""
         if self.reference_sessions and self.exploration_pool.is_empty():
@@ -421,7 +437,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 self.checker_pool.restore_from_checkpoint(self.checkpoint)
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
-            if not self.has_experiment_runbook() or self.experiments.has_runnable_team_work():
+            if not self.needs_runbook_study() or self.experiments.has_runnable_team_work():
                 self.experiments.request_team_update(None, self.task.current_task)
 
     async def activate_from_coordinator(self, *, force_search_slots: bool = False) -> None:

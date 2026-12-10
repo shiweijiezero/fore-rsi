@@ -562,6 +562,8 @@ def commit_reference_adoption(
         dest_session_dir=workflow.session_directory,
         reference_name=plan.nodes[0].reference.name,
     )
+    workflow.reference_profile_needs_refresh = workflow.has_target_profile()
+    workflow.reference_runbook_needs_refresh = workflow.has_experiment_runbook()
 
     logger.info(
         "Adopted {} mature node(s) ({}) from reference session '{}'.",

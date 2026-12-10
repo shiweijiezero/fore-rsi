@@ -569,12 +569,12 @@ class ExplorerPoolBase:
                 if not await self.workflow.agent_scheduler.reactivate_agent(existing):
                     await self.discard_slot_member(slot)
                 else:
-                    if self.baseline_initialized and not self.workflow.has_target_profile():
-                        await self.ensure_target_profile(existing)
+                    if self.baseline_initialized and self.workflow.needs_target_profile_study():
+                        await self.ensure_target_profile(existing, slot=slot)
                     return existing
             else:
-                if self.baseline_initialized and not self.workflow.has_target_profile():
-                    await self.ensure_target_profile(existing)
+                if self.baseline_initialized and self.workflow.needs_target_profile_study():
+                    await self.ensure_target_profile(existing, slot=slot)
                 return existing
 
         spawned = await self.workflow.agent_scheduler.create_agent(
@@ -589,23 +589,37 @@ class ExplorerPoolBase:
         slot.explorer_name = spawned.agent_name
         self.slots[spawned.agent_name] = slot
         self.workflow.save_checkpoint()
-        if self.baseline_initialized and not self.workflow.has_target_profile():
-            await self.ensure_target_profile(spawned)
+        if self.baseline_initialized and self.workflow.needs_target_profile_study():
+            await self.ensure_target_profile(spawned, slot=slot)
         return None if self.workflow.task.should_stop else spawned
 
-    async def ensure_target_profile(self, explorer: ExplorerAgent) -> None:
-        """Generate `shared/target_profile.md` once on the first entrant without blocking peers."""
+    async def ensure_target_profile(
+        self,
+        explorer: ExplorerAgent,
+        *,
+        slot: ExplorerSlot | None = None,
+    ) -> None:
+        """Generate or refresh `shared/target_profile.md` once on the first entrant without blocking peers."""
         if (
             self.workflow.task.should_stop
-            or self.workflow.has_target_profile()
+            or not self.workflow.needs_target_profile_study()
             or self.target_profile_attempted
         ):
             return
+        refresh_existing = self.workflow.reference_profile_needs_refresh
         self.target_profile_attempted = True
+        self.workflow.reference_profile_needs_refresh = False
+        if slot is not None and slot.session_dirty:
+            with suppress(OSError, RuntimeError):
+                await explorer.reset_conversation()
+            slot.session_dirty = False
         try:
             await explorer.study_framework(self.workflow.task.current_revision_file)
         except BaseException:
             if not self.workflow.has_target_profile():
+                self.target_profile_attempted = False
+            elif refresh_existing:
+                self.workflow.reference_profile_needs_refresh = True
                 self.target_profile_attempted = False
             raise
 
@@ -1185,6 +1199,21 @@ class ExplorerPoolBase:
         self.pending_implementation_feedback.clear()
         self.pending_continuation_parents.clear()
         self.requested_directions.clear()
+
+    def live_selecting_focuses(self) -> tuple[str, ...]:
+        """Return sorted `explorer-k: <focus>` strings for active slots with a live `working_focus`."""
+        focuses: list[str] = []
+        for slot in sorted(self.slots.values(), key=lambda s: explorer_sort_key(s.explorer_name)):
+            if (
+                slot.dormant
+                or slot.idle_search_state is not None
+                or slot.waiting_on_backpressure
+                or slot.stage != "select_direction"
+                or not slot.working_focus
+            ):
+                continue
+            focuses.append(f"{slot.explorer_name}: {slot.working_focus}")
+        return tuple(focuses)
 
     def selecting_peer_names(self, *, exclude: ExplorerAgent) -> list[str]:
         """Return sorted `explorer-k` labels (with live `working_focus`) actively in `select_direction`."""

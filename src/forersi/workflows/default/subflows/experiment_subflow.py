@@ -171,7 +171,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                             and (
                                 self.has_runnable_team_work()
                                 or (
-                                    not self.workflow.has_experiment_runbook()
+                                    self.workflow.needs_runbook_study()
                                     and not self.runbook_study_attempted
                                 )
                             )

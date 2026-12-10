@@ -264,6 +264,7 @@ async def submit_exploration_item(
         raise ToolError(str(error)) from error
     if slot is not None:
         slot.round_started_at = None
+        slot.working_focus = None
     explorer.workflow.pin_node_workflow(exploration_item_id)
     explorer.current_exploration_item_id = exploration_item_id
     with suppress(OSError, ValueError):
@@ -272,6 +273,7 @@ async def submit_exploration_item(
             revision.task_submission.goal,
             usage=explorer.workflow.cached_usage_summary,
             knowledge_base=explorer.workflow.knowledge_base,
+            selecting_focuses=explorer.workflow.live_selecting_focuses(),
         )
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {
@@ -297,6 +299,21 @@ async def announce_exploration_focus(
         slot = explorer.workflow.exploration.slot_for_explorer(explorer)
         if slot is not None:
             slot.working_focus = cleaned or None
+    revision = explorer.workflow.task.current_task
+    if revision is not None:
+        with suppress(OSError, ValueError):
+            write_frontier_brief(
+                explorer.workflow.exploration_pool,
+                revision.task_submission.goal,
+                usage=explorer.workflow.cached_usage_summary,
+                knowledge_base=explorer.workflow.knowledge_base,
+                selecting_focuses=explorer.workflow.live_selecting_focuses(),
+            )
+    active_branches = [
+        f"#{it.exploration_id} {it.name} ({it.explorer_name or 'unassigned'})"
+        for it in explorer.workflow.exploration_pool.list()
+        if it.status in ACTIVE_EXPLORATION_STATUSES and it.exploration_id != BASELINE_ID
+    ]
     return {
         "working_focus": cleaned,
         "selecting_peers": (
@@ -304,6 +321,7 @@ async def announce_exploration_focus(
             if hasattr(explorer.workflow, "exploration")
             else ""
         ),
+        "active_in_flight_branches": ", ".join(active_branches),
     }
 
 

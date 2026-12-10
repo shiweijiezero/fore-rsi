@@ -872,8 +872,11 @@ class ExplorationSubflow(ExplorerPoolBase):
                 assignment.required_parent_exploration_id,
             )
         finally:
+            had_focus = bool(slot.working_focus)
             slot.proposing_direction = False
             slot.working_focus = None
+            if had_focus:
+                self.workflow.request_report_refresh()
             explorer.current_exploration_item_id = None
             if pending_suggestion is not None and explorer.inbox:
                 notice_text = f"Consider this requested direction: {pending_suggestion}"

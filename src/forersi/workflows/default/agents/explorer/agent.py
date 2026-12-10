@@ -19,6 +19,7 @@ from forersi.agent_runtimes.tool_mcp import (
     register_agent_tool,
 )
 from forersi.config import AgentConfig
+from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.experiment_report import (
@@ -116,11 +117,15 @@ class ExplorerAgent(BaseAgent):
         return (self.current_exploration_item_id,) if self.current_exploration_item_id is not None else ()
 
     async def study_framework(self, task_file: Path) -> None:
-        """Distill task invariants, repository architecture, and hot paths into `shared/target_profile.md`.
+        """Distill or refresh task invariants, codebase architecture, and hot paths into `shared/target_profile.md`.
 
-        Called once by `ExplorationSubflow.ensure_target_profile` only when `target_profile.md`
-        does not yet exist on disk.
+        Called once by `ExplorationSubflow.ensure_target_profile` when `target_profile.md` is
+        absent or freshly inherited from an earlier `--reference` session.
         """
+        refresh_existing = self.workflow.has_target_profile()
+        baseline_workspace: str | None = None
+        with suppress(FileNotFoundError, KeyError):
+            baseline_workspace = self.workflow.exploration_pool.get(BASELINE_ID).code_workspace_path
         prompt = merge_prompts(
             [
                 self.workflow.render_role_prompt("common/user.j2"),
@@ -129,6 +134,8 @@ class ExplorerAgent(BaseAgent):
                     {
                         "task_file": task_file,
                         "shared_cache": self.workflow.shared_cache,
+                        "refresh_existing": refresh_existing,
+                        "baseline_workspace_path": baseline_workspace,
                     },
                 ),
             ]

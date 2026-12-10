@@ -483,6 +483,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
 
+    def live_selecting_focuses(self) -> tuple[str, ...]:
+        """Return live pre-registration focus announcements from active direction-selecting agents."""
+        return ()
+
     async def publish_task_reports(self) -> None:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
         while not self.shutting_down:
@@ -511,6 +515,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         def render_snapshot() -> SessionUsageSummary:
             items = self.exploration_pool.list()
+            focuses = self.live_selecting_focuses()
             usage = self.flush_usage(
                 active_seconds=self.task.elapsed_seconds,
                 items=items,
@@ -521,6 +526,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 outcome=effective_outcome,
                 usage=usage,
                 knowledge_base=self.knowledge_base,
+                selecting_focuses=focuses,
             )
             return usage
 

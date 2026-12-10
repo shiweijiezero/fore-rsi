@@ -79,6 +79,7 @@ def write_frontier_brief(
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
+    selecting_focuses: Sequence[str] = (),
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -326,7 +327,8 @@ def write_frontier_brief(
         lines.append("")
 
     active_items = [item for item in resolved_items if item.status in ACTIVE_EXPLORATION_STATUSES]
-    if active_items:
+    clean_focuses = [f.strip() for f in selecting_focuses if f and f.strip()]
+    if active_items or clean_focuses:
         lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
         lines.append("")
         for item in active_items[-MAX_FRONTIER_ACTIVE_ITEMS:]:
@@ -362,6 +364,9 @@ def write_frontier_brief(
                 f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note} — "
                 f"{compact_report_cell(item.description, max_chars=140)}"
             )
+        focus_tag = "选方向调研中" if is_zh else "selecting direction"
+        for focus_entry in clean_focuses:
+            lines.append(f"- [{focus_tag}] {compact_report_cell(focus_entry, max_chars=180)}")
         lines.append("")
 
     settled_items = [

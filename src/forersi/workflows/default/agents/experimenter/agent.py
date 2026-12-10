@@ -131,13 +131,14 @@ class ExperimenterAgent(BaseAgent):
     async def study_framework(self, task_file: Path) -> None:
         """Audit the evaluation setup, prepare shared host caches/environments, and write `experiment_runbook.md`.
 
-        Called once by `ExperimentSubflow.start_experimenter` only when `shared/experiment_runbook.md`
-        does not yet exist on disk.
+        Called once by `ExperimentSubflow.start_experimenter` when `shared/experiment_runbook.md`
+        is absent or freshly inherited from an earlier `--reference` session.
         """
         prompt = self.workflow.render_role_prompt("experimenter/study_framework.j2", {
             "task_file": task_file,
             "runbook_path": self.workflow.runbook_path,
             "shared_cache": self.workflow.shared_cache,
+            "refresh_existing": self.workflow.has_experiment_runbook(),
         })
         await self.run_unstructured_turn(prompt, step="study_framework")
         if not self.workflow.has_experiment_runbook() and not self.workflow.task.should_stop:

@@ -914,7 +914,7 @@ class ExperimenterPoolBase:
             return False
         if (revision := self.pending_team_revision) is not None:
             if (
-                not self.workflow.has_experiment_runbook()
+                self.workflow.needs_runbook_study()
                 and not self.runbook_study_attempted
             ):
                 return False
@@ -1000,19 +1000,26 @@ class ExperimenterPoolBase:
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name
             should_study_runbook = (
-                not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted
+                self.workflow.needs_runbook_study() and not self.runbook_study_attempted
             )
             if should_study_runbook:
+                refresh_existing = self.workflow.reference_runbook_needs_refresh
                 self.runbook_study_attempted = True
+                self.workflow.reference_runbook_needs_refresh = False
                 try:
                     if self.workflow.task.should_stop:
                         self.runbook_study_attempted = False
+                        if refresh_existing:
+                            self.workflow.reference_runbook_needs_refresh = True
                         await group.discard_member(member)
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
                     self.workflow.save_checkpoint()
                 except BaseException as error:
                     if not self.workflow.has_experiment_runbook():
+                        self.runbook_study_attempted = False
+                    elif refresh_existing:
+                        self.workflow.reference_runbook_needs_refresh = True
                         self.runbook_study_attempted = False
                     if extract_quota_errors(error):
                         failed_by_quota = True

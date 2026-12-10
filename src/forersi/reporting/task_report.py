@@ -83,6 +83,7 @@ def write_task_report(
     outcome: str | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
+    selecting_focuses: Sequence[str] = (),
 ) -> Path:
     """Render `report.md` and PNG progress charts from one `pool` and usage snapshot.
 
@@ -171,6 +172,7 @@ def write_task_report(
         items=items,
         usage=usage,
         knowledge_base=resolved_kb,
+        selecting_focuses=selecting_focuses,
     )
 
     needs_assets = bool(groups)
