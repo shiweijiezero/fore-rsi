@@ -70,6 +70,7 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 {% endif %}
 
 {% block domain_execution_rules %}{% endblock %}
+Step back before launching or reporting: inspect primary scripts and raw outputs directly (confirming full workload completion without timeout/error truncation rather than trusting summary lines alone), and whenever non-timed startup, compile, load, or warmup overhead drags turnaround, streamline the shared runner in `{{ shared_directory }}/` and `{{ runbook_path }}` safely without changing fixed task evaluation criteria.
 Settle every {% if is_menu %}claimed, returned, or deferred{% else %}assigned{% endif %} item in this turn:
 1. Return queued candidate (non-`#0`): `{{ return_fn }}(exploration_id=..., reason=..., retire=true)` to retire duplicates/falsified ideas, or `retire=false, resources_released=true` after cleaning up a pre-measurement build/startup fault.
 2. Defer on occupied capacity: `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` (if `required_units` exceeds `Resource inventory`, report via `{{ tool }}` with `measurements: []`, `resources_released: true`).

@@ -1553,6 +1553,10 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     quota_err, quota_delay = classify_turn_error(
         "explorers/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
     )
+    sub_quota_err, sub_quota_delay = classify_turn_error(
+        "explorers/explorer-1",
+        RuntimeError("Individual quota reached. Please upgrade your subscription"),
+    )
     rpm_substring_err, _ = classify_turn_error(
         "explorers/explorer-1", RuntimeError("Quota exceeded while fetching build.rpm")
     )
@@ -1590,6 +1594,8 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if (
         not isinstance(quota_err, AgentQuotaExhaustedError)
         or quota_delay != 0.0
+        or not isinstance(sub_quota_err, AgentQuotaExhaustedError)
+        or sub_quota_delay != 0.0
         or not isinstance(rpm_substring_err, AgentQuotaExhaustedError)
         or not isinstance(burst_err, AgentTransientTurnError)
         or burst_delay != 5.0
@@ -1609,6 +1615,12 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Turn error classification failed quota vs 404/model/port invariants.")
     if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
         raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
+    from pydantic import TypeAdapter
+
+    from forersi.workflow_runtimes.types import SingleLineText
+
+    if TypeAdapter(SingleLineText).validate_python("line 1\n  line\t2\r\nline 3") != "line 1 line 2 line 3":
+        raise AssertionError("Expected `SingleLineText` to collapse embedded line breaks into single spaces.")
     if os.name != "nt":
         from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
 

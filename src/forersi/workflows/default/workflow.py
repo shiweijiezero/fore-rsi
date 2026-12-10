@@ -415,6 +415,15 @@ class DefaultWorkflow(TaskPoolWorkflow):
             return stop.is_budget_limit
         return self.shutting_down
 
+    def active_required_roles(self) -> tuple[type[BaseAgent], ...]:
+        """Return required team roles (`Explorer`, `Checker`, plus `Experimenter` when configured)."""
+        revision = self.task.current_task
+        if revision is not None:
+            effective = self.effective_team_roles(revision.task_submission.agent_team.roles)
+            if any(alloc.quota != 0 for alloc in effective.get(ExperimenterAgent.role_name, ())):
+                return (*self.exploration_roles, ExperimenterAgent)
+        return self.exploration_roles
+
     def before_finish_operator_stop(self) -> None:
         """Restore checkpointed subflows before finalizing a terminal operator `TaskStop`."""
         self.ensure_subflows_restored()

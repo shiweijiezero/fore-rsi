@@ -4,16 +4,37 @@
 """Shared Pydantic string validation aliases used across workflow stores and MCP tool schemas.
 
 Consumed by `TaskSubmission`, `ExplorationPool`, `ExperimentReport`, `AgentScheduler`,
-and role MCP tool handlers so empty strings, whitespace-only values, and embedded control
-or line-break characters are rejected uniformly at schema validation boundaries.
+and role MCP tool handlers so empty strings, whitespace-only values, and non-whitespace
+control bytes are rejected uniformly while embedded line breaks normalize to single spaces.
 """
 
+import re
 from typing import Annotated
 
-from pydantic import StringConstraints
+from pydantic import BeforeValidator, StringConstraints
+
+__all__ = [
+    "RequiredText",
+    "SingleLineText",
+    "normalize_single_line_text",
+]
+
+LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\u2028\u2029]+\s*")
+
+
+def normalize_single_line_text(value: object) -> object:
+    """Collapse embedded line breaks, tabs, and Unicode line separators into single spaces."""
+    if isinstance(value, str):
+        return LINE_BREAK_WHITESPACE_RE.sub(" ", value).strip()
+    return value
+
 
 # Non-empty string stripped of leading and trailing whitespace.
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
-# Single-line `RequiredText` rejecting ASCII control bytes and Unicode line/paragraph separators (U+2028/U+2029).
-SingleLineText = Annotated[RequiredText, StringConstraints(pattern=r"^[^\x00-\x1f\x7f-\x9f  ]+$")]
+# Single-line `RequiredText` normalizing line breaks/tabs and rejecting remaining control bytes.
+SingleLineText = Annotated[
+    RequiredText,
+    BeforeValidator(normalize_single_line_text),
+    StringConstraints(pattern=r"^[^\x00-\x1f\x7f-\x9f  ]+$"),
+]

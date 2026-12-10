@@ -25,9 +25,9 @@ Member transcripts:
 - {{ name }} ({{ state }}): {% for path in files %}`{{ path }}`{% if not loop.last %}, {% endif %}{% else %}no transcript available{% endfor %}
 {% endfor %}
 
-{% block review_dimensions %}Inspect primary code, transcripts, raw `artifacts/`, and live host state across:
-1. Net progress vs strongest node and ceiling, single-mechanism attribution, full-module code quality, `mature` banking of verified wins, and evaluation ruler parity (`invalidate_measurements` on distorted non-`#0` metrics).
-2. Physical hardware vs `experiment_resources.units`, `time_weighted_unit_utilization`, queue hygiene (`cancel_queued_experiments`), and warm-instance reuse.
-3. Per-model yield (`explorer_model_yield` & `usage_summary.by_model` vs `role_allocations`), token/compute efficiency, and frontier synthesis pacing.{% endblock %}
+{% block review_dimensions %}Use this audit as the team's periodic global rethink—stepping out of branch-by-branch inertia and inspecting primary code, transcripts, raw `artifacts/`, and live host state directly across:
+1. Direction depth, external learning, & code quality: is the team attacking root bottlenecks toward theoretical/system limits and actively consulting external papers, docs, and upstream implementations—or spinning in closed-loop local tweaks and un-ablated multi-change diffs? Check full-module cleanliness, timely `mature` banking of verified wins, and evaluation ruler honesty (`invalidate_measurements` on truncated or distorted non-`#0` metrics).
+2. Evaluation turnaround & hardware utilization: compare physical hardware against `experiment_resources.units` and `time_weighted_unit_utilization`, prune duplicate/falsified queue items (`cancel_queued_experiments`), and flag or help eliminate avoidable non-timed startup, compile, load, or warmup drag in `{{ shared_directory }}/` (keeping bulky raw traces on remote/scratch storage).
+3. Team pacing & synthesis: align `role_quotas` and per-model `role_allocations` (`explorer_model_yield` & `usage_summary.by_model`) with the current stage—shifting focus toward clean `mature` frontier synthesis rather than piling up unmerged late branches when budget tightens.{% endblock %}
 
 Write a concise Markdown review to `{{ review_path }}` covering primary-evidence findings, concrete interventions applied, and status of prior open items. Update `{{ knowledge_base.directory }}` (`index.md`) via `record_knowledge_entry` / `remove_knowledge_entry` when warranted, then call `{{ tool }}` with `report_path` and any active interventions.

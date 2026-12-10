@@ -20,8 +20,8 @@ Workflow pool:
 {% if pool_items %}{% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`){% if item.experiment_summary %} — {{ item.experiment_summary }}{% endif %}
 {% endfor %}{% else %}- `(empty — initialize #0 via create_workflow_candidate)`
 {% endif %}{% block extra_supervise_context %}{% endblock %}
-1. Diagnose the wake reasons, any `Checker` rework notice, and inner primary files (`agent_conversations` transcripts, `lineage.sqlite3`, complete modules, and raw `artifacts/`).
-2. If an upstream workflow change is needed, fork via `{{ create_tool | default("create_workflow_candidate") }}` (or edit the active draft in place), verify in Bash, and deploy onto the inner session (rolling back immediately if post-switch progress or cost regresses).
+1. Step back and diagnose from primary evidence rather than summaries: inspect the wake reasons, any `Checker` rework notice, and inner primary files (`agent_conversations` transcripts, `lineage.sqlite3`, complete modules, and raw `artifacts/`)—checking whether inner agents genuinely understand the target's design motivation and external state of the art, keep code modules clean, and run honest, low-overhead evaluations without truncation bias.
+2. If an upstream workflow change is needed, fork via `{{ create_tool | default("create_workflow_candidate") }}` (or edit the active draft in place), keep workflow mechanisms and prompts general without hard-coding single-task recipes, verify in Bash, and deploy onto the inner session (rolling back immediately if post-switch progress or cost regresses).
 3. Update the active candidate's `record.md` (and optionally write a milestone review to `{{ review_path }}`), then call `{{ tool }}` (`active_inner_session`, `observing_candidate_id`, `next_check_after_seconds`) with:
    - `'observe'`: continue zero-LLM monitoring while inner runs execute;
    - `'retire_candidate'`: retire a falsified or superseded `candidate_id`;

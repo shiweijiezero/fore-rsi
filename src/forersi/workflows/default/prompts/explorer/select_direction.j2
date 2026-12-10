@@ -5,7 +5,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Select and register the highest-leverage next exploration node for `{{ task_file }}` without duplicating active or settled branches.
 
-{% block direction_strategy %}Focus on high-headroom architectural or algorithmic bottlenecks over the current strongest node per metric (consulting `{{ frontier_brief_path }}`, `{{ target_profile_path }}`, external literature, and upstream code), isolating one clear mechanism per cold branch or synthesizing complementary verified `mature` branches.{% endblock %}
+Step back and rethink before choosing: break out of local inertia from recent edits and look at the whole problem fresh—re-examine the target's core design motivation, check external papers, technical reports, or upstream implementations when local tweaks narrow, and refresh shared findings in `{{ shared_directory }}/` (or `{{ target_profile_path }}`) when `mature` advances shift the real bottleneck.
+{% block direction_strategy %}Target high-headroom structural, algorithmic, or system bottlenecks over the current strongest node per metric (`{{ frontier_brief_path }}`, `{{ target_profile_path }}`, external literature, and upstream code), isolating one clear idea per cold branch or synthesizing complementary verified `mature` branches.{% endblock %}
 
 {% if exploration_item is defined %}Assigned continuation parent: include `{{ exploration_item.exploration_id }}` ({{ exploration_item.name }}, `{{ exploration_item.status }}`, workspace `{{ exploration_item.code_workspace_path }}`, conclusion: {{ exploration_item.analysis_summary or 'see record' }} at `{{ exploration_record_path }}`) in `parent_exploration_ids` (additional parents must be `"0"` or `mature`), or call `report_no_viable_direction` if no worthwhile continuation builds on it.
 {% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}

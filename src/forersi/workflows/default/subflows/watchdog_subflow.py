@@ -122,7 +122,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                             )
                             target_size = desired_watchdog_count(workflow)
                             continue
-                        if scheduler.has_healthy_quota(workflow.exploration_roles):
+                        if scheduler.has_healthy_quota(workflow.active_required_roles()):
                             logger.warning(
                                 "Watchdog paused after model quota exhaustion while exploration continues: {}",
                                 quota_errors[0],
@@ -255,7 +255,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                         quota_errors[0],
                     )
                     continue
-                if scheduler.has_healthy_quota(workflow.exploration_roles):
+                if scheduler.has_healthy_quota(workflow.active_required_roles()):
                     logger.warning(
                         "Watchdog paused after model quota exhaustion while exploration continues: {}",
                         quota_errors[0],

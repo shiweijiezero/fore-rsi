@@ -753,7 +753,7 @@ class ExplorerPoolBase:
             if item.agent is not None
         ]
         if recovered and all(recovered) and scheduler.has_healthy_quota(
-            self.workflow.exploration_roles
+            self.workflow.active_required_roles()
         ):
             return quota_errors[0]
         return None
@@ -1292,6 +1292,9 @@ class ExplorerPoolBase:
             len(explorers), self.explorer_pool_quota()
         )
         self.wake_dispatcher()
+        if scheduler.exhausted_models and hasattr(self.workflow, "experiments"):
+            self.workflow.experiments.schedule_team_recovery()
+            self.workflow.experiments.dispatch_requested.set()
 
 
 def explorer_sort_key(explorer_name: str) -> tuple[int, int | str]:

@@ -157,18 +157,36 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     while not self.workflow.task.should_stop:
                         self.dispatch_requested.clear()
                         current_task = self.workflow.task.current_task
+                        experimenter_configured = current_task is not None and any(
+                            alloc.quota != 0
+                            for alloc in self.workflow.effective_team_roles(
+                                current_task.task_submission.agent_team.roles
+                            ).get(ExperimenterAgent.role_name, ())
+                        )
+                        if (
+                            experimenter_configured
+                            and not self.workflow.agent_scheduler.has_healthy_role_quota(
+                                ExperimenterAgent
+                            )
+                            and (
+                                self.has_runnable_team_work()
+                                or (
+                                    not self.workflow.has_experiment_runbook()
+                                    and not self.runbook_study_attempted
+                                )
+                            )
+                        ):
+                            self.workflow.shutting_down = True
+                            raise AgentQuotaExhaustedError(
+                                "Model quota or billing limit reached for all configured Experimenter models."
+                            )
                         if (
                             current_task is not None
                             and self.pending_team_revision is None
                             and not self.members
                             and not self.starting_groups
                             and self.has_runnable_team_work()
-                            and any(
-                                alloc.quota != 0
-                                for alloc in self.workflow.effective_team_roles(
-                                    current_task.task_submission.agent_team.roles
-                                ).get(ExperimenterAgent.role_name, ())
-                            )
+                            and experimenter_configured
                         ):
                             self.pending_team_revision = current_task
                             self.prepared_team_revision = None

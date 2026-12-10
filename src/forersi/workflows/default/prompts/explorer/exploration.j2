@@ -27,7 +27,8 @@ Continue stage {{ exploration_item.prior_stage_durations | length + 1 }} on this
 Implement and locally verify your changes inside `{{ exploration_item.code_workspace_path }}` (pre-provisioned from your primary parent checkout).
 {% endif %}
 {% if exploration_item.exploration_id != "0" %}
-{% block implementation_and_eval_guidance %}Verify modified components locally (correctness, positive trigger coverage, and standalone performance where applicable) before queuing expensive runs, and match evaluation depth to cost (`evaluation_mode="screen"` for fast `reference` screens progressing via `advance_experiment` to `"full"` `valid` runs, `"full"` directly for cheap evaluations or verified syntheses, or `has_experiment=false` for pure diagnostic/tooling work; `Experimenter` owns the shared evaluation runner, concrete commands, and resource leases).{% endblock %}
+Before editing, inspect complete owning modules, untouched callers/consumers, and `git log` / parent rationale so your change integrates cleanly at the right boundary—deleting superseded paths and temporary scratch files rather than stacking patches or leaving workspace clutter.
+{% block implementation_and_eval_guidance %}Run fast lightweight checks directly (locally or on target hosts without tying up heavy evaluation resources, keeping bulky raw data on remote/scratch storage) to verify correctness, active execution of your new path, and component behavior before queuing expensive runs. Match evaluation depth to cost (`evaluation_mode="screen"` for fast `reference` screens advancing via `advance_experiment` to `"full"` `valid` runs, `"full"` directly for cheap evaluations or verified syntheses, or `has_experiment=false` for diagnostic/tooling work; `Experimenter` owns the shared evaluation runner, concrete commands, and resource leases).{% endblock %}
 {% endif %}
 
 Submit in two steps (no JSON-escaped Markdown):

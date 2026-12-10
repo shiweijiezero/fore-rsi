@@ -91,6 +91,8 @@ QUOTA_EXHAUSTED_RE = re.compile(
     r"|out of credits"
     r"|out of extra usage"
     r"|usage[_ ]limit[_ ]reached"
+    r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
+    r"|upgrade your (?:subscription|plan)"
     r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
     r"|exhausted your capacity"
     r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
@@ -100,7 +102,8 @@ QUOTA_EXHAUSTED_RE = re.compile(
 )
 
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
-    r"quota[_ ]exceeded|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
+    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
     re.IGNORECASE,
 )
 
