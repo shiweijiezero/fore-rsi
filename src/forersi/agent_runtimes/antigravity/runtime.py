@@ -33,6 +33,7 @@ from forersi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     sanitize_conversation_scope,
 )
+from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -172,6 +173,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.completed_step_cancelled = False
         self.failure: str | None = None
         self.last_recorded_cost_usd: float | None = None
+        self.cost_by_conversation: dict[str, float] | None = None
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
@@ -281,14 +283,23 @@ class AntigravityAgentRuntime(AgentRuntime):
     # -------------------------------------------------------------------------
 
     @staticmethod
-    def agy_environment() -> dict[str, str]:
-        """Return clean `os.environ` with ForeRSI's token-budget auto-compaction default."""
+    def agy_environment(
+        *,
+        model: str | None = None,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+    ) -> dict[str, str]:
+        """Return clean `os.environ` with ForeRSI's model-clamped token-budget auto-compaction default."""
         environment = {
             key: value
             for key, value in os.environ.items()
             if not key.startswith("ANTIGRAVITY_")
         }
-        compact_tokens = AgentConfig.CONTEXT_WINDOW_TOKENS * AgentConfig.AUTO_COMPACT_PERCENT // 100
+        effective_window = (
+            resolve_model_context_window(model, target=context_window_tokens)
+            or context_window_tokens
+        )
+        compact_tokens = effective_window * auto_compact_percent // 100
         environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
         return environment
 
@@ -361,9 +372,14 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring compaction, status reporting, and hooks."""
-        compact_tokens = (
-            self.agent_config.context_window_tokens * self.agent_config.auto_compact_percent // 100
+        effective_window = (
+            resolve_model_context_window(
+                self.agent_config.model,
+                target=self.agent_config.context_window_tokens,
+            )
+            or self.agent_config.context_window_tokens
         )
+        compact_tokens = effective_window * self.agent_config.auto_compact_percent // 100
         environment = {
             "HERDR_AGENT": self.harness_name,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
@@ -606,7 +622,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             return stashed
 
     async def activate_conversation(self, scope: str) -> bool:
-        """Restore `.scope-<scope>.id` into `.id` so `agy` resumes `--resume <uuid>`."""
+        """Restore `.scope-<scope>.id` into `.id` so `agy` resumes `--conversation=<uuid>`."""
         safe = sanitize_conversation_scope(scope)
         async with self.lifecycle, self.message_lock:
             scope_file = self.get_agent_file_path(f".scope-{safe}.id")
@@ -1825,15 +1841,45 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 )
 
     def record_status_cost(self, total_usd: float) -> None:
-        """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""
+        """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
         amount = round(max(0.0, total_usd), 6)
-        if amount <= 0 or amount == self.last_recorded_cost_usd:
+        if amount <= 0:
             return
-        self.last_recorded_cost_usd = amount
         cost_path = self.get_agent_file_path(".cost.json")
+        if self.cost_by_conversation is None:
+            loaded: dict[str, float] = {}
+            if cost_path.is_file():
+                with suppress(OSError, ValueError):
+                    raw = json.loads(cost_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        by_conv = raw.get("by_conversation")
+                        if isinstance(by_conv, dict):
+                            for k, v in by_conv.items():
+                                if isinstance(k, str) and isinstance(v, (int, float)) and v > 0:
+                                    loaded[k] = round(float(v), 6)
+                        elif isinstance(raw.get("amount"), (int, float)) and raw["amount"] > 0:
+                            seed_key = self.conversation_id or "_prior"
+                            loaded[seed_key] = round(float(raw["amount"]), 6)
+            self.cost_by_conversation = loaded
+        conv_key = (self.native_session_id() or self.conversation_id or "_active").lower()
+        prior = self.cost_by_conversation.get(conv_key, 0.0)
+        if amount <= prior and self.last_recorded_cost_usd is not None:
+            return
+        self.cost_by_conversation[conv_key] = max(prior, amount)
+        total_amount = round(sum(self.cost_by_conversation.values()), 6)
+        if total_amount == self.last_recorded_cost_usd:
+            return
+        self.last_recorded_cost_usd = total_amount
         write_private_text(
             cost_path,
-            json.dumps({"amount": amount, "currency": "USD"}) + "\n",
+            json.dumps(
+                {
+                    "amount": total_amount,
+                    "currency": "USD",
+                    "by_conversation": self.cost_by_conversation,
+                }
+            )
+            + "\n",
         )
 
     def ensure_mcp_server_name(self) -> str:

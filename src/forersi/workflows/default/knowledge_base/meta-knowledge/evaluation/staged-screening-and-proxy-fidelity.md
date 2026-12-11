@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Screen Hypotheses with Fast Slices While Guarding Against Proxy Drift
+# Screen Hypotheses Progressively Without Double-Boot Overhead or Proxy Drift
 
-When full task evaluation is expensive relative to implementing or formulating a hypothesis, validate new ideas in stages: start with a fast, representative slice or controlled probe (`reference` status) to catch crashes, regressions, and dead ends cheaply, then promote promising candidates in place (`advance_experiment`) to full task evaluation (`valid` status). Pair fast screening with explicit checks that the proxy workload preserves the governing mechanism so speed never comes at the expense of truth.
+When full task evaluation is expensive relative to implementing or formulating a hypothesis, validate new ideas progressively: run cheap offline or standalone module probes (`reference` status) before heavy startups, and inside heavy service or simulation runs execute a short post-warmup screening gate that aborts clear losers early while promoting survivors seamlessly into the full `valid` suite within the same warm process (reserving multi-turn `advance_experiment` stages for cases that need code edits between stages). Pair fast screening with explicit checks that the proxy workload preserves the governing mechanism so speed never comes at the expense of truth.
 
 ## Motivation
 
@@ -29,7 +29,7 @@ Keep the epistemic boundary strict: `reference` measurements decide whether an i
 1. Eliminate non-measurement overhead first: reuse native host virtual environments, persistent compiler/JIT caches, shared repository worktrees, and already-loaded warm services (resetting request or state caches between conditions when apples-to-apples) before cutting measurement fidelity.
 2. For an unscreened mechanism, local algorithm change, or empirical sensitivity question, specify the smallest decisive `reference` check that exercises realistic shapes, distributions, and correctness checks—testing one clear hypothesis rather than a Cartesian grid of parameters.
 3. Verify numerical parity, error rates, and quality invariants alongside speed or loss on the fast slice so broken shortcuts (such as silently dropped tokens, truncated iterations, or relaxed tolerances) are rejected immediately.
-4. When a `reference` slice demonstrates a clear gain beyond noise, promote the same exploration item in place via `advance_experiment` (or combine compatible verified checkouts first) to run full `valid` evaluation against baseline `#0`. When a slice cleanly falsifies the mechanism, retire the branch and record why it failed without spending full-suite budget.
+4. Avoid double-boot penalties on heavy services: once a slow-booting service or simulator is warmed up, run a short post-warmup screening window inside that same live process—stopping clearly regressed runs immediately (`reference` status) to release hardware, while resetting runtime state and continuing clean winners directly into full `valid` evaluation without a second cold startup. Use separate `advance_experiment` stages when analyzing a standalone diagnostic probe or refining code between stages.
 
 ## Boundaries and Exceptions
 
@@ -37,4 +37,4 @@ Skip extra slice stages and run the full `valid` evaluation directly in three si
 
 ## Examples and References
 
-When testing a fused attention-projection kernel in a serving engine whose full three-workload benchmark takes 18 minutes, running a 45-second standalone parity and shape-matched latency check followed by a 2-minute single-concurrency slice catches shape-padding regressions in under 3 minutes; once the slice confirms a 19% throughput gain with identical outputs, advancing the node in place to the 18-minute `valid` suite confirms the task-wide improvement cleanly. Conversely, in a distributed PDE solver where communication overlap only activates across 8 ranks on large grids, testing on 1 rank with a tiny grid hides network contention entirely and must instead be screened on a short multi-rank step window at target grid dimensions.
+When testing a fused attention-projection kernel in a serving engine whose cold boot takes 3 minutes and full multi-workload benchmark takes 15 minutes, running a 20-second standalone parity and shape-matched latency check first catches shape-padding bugs without booting the server; once booted and warmed up, checking a 60-second short window inside the same live server aborts regressions early while letting a +19% winner reset runtime caches and proceed straight through the 15-minute `valid` suite without paying a second 3-minute boot. Conversely, in a distributed PDE solver where communication overlap only activates across 8 ranks on large grids, testing on 1 rank with a tiny grid hides network contention entirely and must instead be screened on a short multi-rank step window at target grid dimensions.

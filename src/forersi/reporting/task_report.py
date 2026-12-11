@@ -156,9 +156,7 @@ def write_task_report(
             }
         )
 
-    is_evolving = outcome is None or any(
-        item.status in ACTIVE_EXPLORATION_STATUSES for item in items
-    )
+    is_evolving = outcome is None
     baseline_name = (
         items[baseline_index].name
         if baseline_index is not None and 0 <= baseline_index < len(items)
@@ -464,6 +462,8 @@ def build_condition_tables(
             for g in ordered
             for eid in g["results"]  # type: ignore[union-attr]
         }
+        if not measured_ids:
+            continue
         rows = [
             item
             for item in explorations
@@ -596,7 +596,11 @@ def build_efficiency_cost_context(
     if usage.by_node:
         names_by_id = {
             str(entry["id"]): (
-                ("基线" if is_zh else "Baseline")
+                (
+                    str(entry.get("name") or "")
+                    if str(entry.get("name") or "").strip().lower() not in ("", "baseline", "基线")
+                    else ("基线" if is_zh else "Baseline")
+                )
                 if entry.get("is_baseline")
                 else str(entry.get("name") or "")
             )

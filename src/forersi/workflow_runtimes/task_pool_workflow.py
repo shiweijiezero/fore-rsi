@@ -487,6 +487,28 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Return live pre-registration focus announcements from active direction-selecting agents."""
         return ()
 
+    async def refresh_frontier_brief(self) -> None:
+        """Refresh `explorations/frontier_brief.md` serialized under `report_lock`."""
+        from forersi.reporting.frontier_brief import write_frontier_brief
+
+        if self.storage_abandoned:
+            return
+        revision = self.task.current_task
+        if revision is None:
+            return
+        async with self.report_lock:
+            focuses = self.live_selecting_focuses()
+            with suppress(OSError, ValueError):
+                await asyncio.to_thread(
+                    write_frontier_brief,
+                    self.exploration_pool,
+                    revision.task_submission.goal,
+                    outcome=self.report_outcome,
+                    usage=self.cached_usage_summary,
+                    knowledge_base=self.knowledge_base,
+                    selecting_focuses=focuses,
+                )
+
     async def publish_task_reports(self) -> None:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
         while not self.shutting_down:

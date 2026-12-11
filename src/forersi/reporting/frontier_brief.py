@@ -1028,7 +1028,12 @@ def render_knowledge_digest_lines(
             )
         if len(entries) > len(shown):
             omitted = len(entries) - len(shown)
-            idx_rel = knowledge_base.session_index_path(kind).relative_to(session_directory).as_posix()
+            idx_path = knowledge_base.session_index_path(kind)
+            idx_rel = (
+                idx_path.relative_to(session_directory).as_posix()
+                if idx_path.is_relative_to(session_directory)
+                else str(idx_path)
+            )
             out.append(
                 f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
                 if is_zh

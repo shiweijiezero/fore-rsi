@@ -71,17 +71,49 @@ class SupervisionTurnDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_supervision_turn"
 
-    action: SupervisionAction
-    report_path: str | None = None
-    next_check_after_seconds: int = 600
-    wake_after_inner_events: int = 1
-    active_inner_session: str | None = None
-    observing_candidate_id: str | None = None
-    candidate_id: str | None = None
-    analysis_summary: str | None = None
-    experiment_summary: str | None = None
-    measurements: list[ExperimentMetricResult] = Field(default_factory=list)
-    confirmed_stop_condition: str | None = None
+    action: SupervisionAction = Field(
+        description="Turn outcome: 'observe', 'retire_candidate', 'promote_candidate', or 'finish'."
+    )
+    report_path: str | None = Field(
+        default=None,
+        description="Absolute path of the supervision Markdown review written for this turn, if any.",
+    )
+    next_check_after_seconds: int = Field(
+        default=600,
+        description="Maximum zero-token sleep interval in seconds (`>= 10`) when `action='observe'`.",
+    )
+    wake_after_inner_events: int = Field(
+        default=1,
+        description="Number of settled inner nodes or Watchdog audits (`>= 1`) triggering early wakeup.",
+    )
+    active_inner_session: str | None = Field(
+        default=None,
+        description="Inner session name or directory monitored by `InnerSessionMonitor`.",
+    )
+    observing_candidate_id: str | None = Field(
+        default=None,
+        description="Candidate workflow `#ID` currently deployed onto `active_inner_session`.",
+    )
+    candidate_id: str | None = Field(
+        default=None,
+        description="Target candidate workflow `#ID` for `retire_candidate` or `promote_candidate`.",
+    )
+    analysis_summary: str | None = Field(
+        default=None,
+        description="Causal mechanism and empirical summary for `retire_candidate`, `promote_candidate`, or `finish`.",
+    )
+    experiment_summary: str | None = Field(
+        default=None,
+        description="Short single-line empirical outcome label recorded on the candidate node.",
+    )
+    measurements: list[ExperimentMetricResult] = Field(
+        default_factory=list,
+        description="Quantitative inner-run metrics recorded when settling `candidate_id`.",
+    )
+    confirmed_stop_condition: str | None = Field(
+        default=None,
+        description="Exact string from `constraints.stop_conditions` when `action='finish'` satisfies one.",
+    )
 
 
 def verify_workflow_directory(workflow_dir: Path) -> type[BaseWorkflow]:
@@ -427,6 +459,7 @@ def commit_supervision_turn(
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
 
+    resolved_obs = clean_obs
     if clean_obs is not None:
         obs_item = require_candidate_item(workflow, clean_obs)
         sup_cfg = supervisor.agent_runtime.agent_config
@@ -436,9 +469,8 @@ def commit_supervision_turn(
                 clean_inner,
                 register_managed=True,
             )
-        workflow.checkpoint.observing_candidate_id = (
-            None if obs_item.status == "mature" else clean_obs
-        )
+        resolved_obs = None if obs_item.status in ("mature", "retired") else clean_obs
+        workflow.checkpoint.observing_candidate_id = resolved_obs
         if obs_item.status == "exploring":
             workflow.exploration_pool.update(
                 clean_obs,
@@ -462,7 +494,7 @@ def commit_supervision_turn(
         update={
             "report_path": published_str,
             "active_inner_session": clean_inner,
-            "observing_candidate_id": clean_obs,
+            "observing_candidate_id": resolved_obs,
             "candidate_id": clean_cid,
             "analysis_summary": raw.analysis_summary.strip() if raw.analysis_summary else None,
             "experiment_summary": raw.experiment_summary.strip() if raw.experiment_summary else None,

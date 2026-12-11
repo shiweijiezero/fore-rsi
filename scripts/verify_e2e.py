@@ -6007,6 +6007,29 @@ async def verify_directory_workflow_and_live_switching() -> None:
             task_revision_number=1,
             record_entry="# Node #3\n",
         )
+        trunc_report_json = inner_pool.item_file(trunc_id, "experiment_report.json")
+        write_private_text(
+            trunc_report_json,
+            json.dumps(
+                {
+                    "exploration_id": trunc_id,
+                    "experiment_commands": ["bash bench.sh"],
+                    "resources_released": True,
+                    "measurements": [
+                        m.model_dump(mode="json")
+                        for m in inner_pool.get(trunc_id).measurements
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        inner_pool.update(
+            trunc_id,
+            status="mature",
+            experiment_duration_seconds=600,
+            experiment_unit_seconds=1200,
+        )
         before_cat = {
             (str(r["condition"]), str(r["metric"])): r for r in inner_pool.comparison_catalog()
         }
@@ -6022,19 +6045,105 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "330s grace cutoff dropped 5/16 heavy sessions",
         )
         purged_item = inner_pool.get(trunc_id)
+        rewritten_json = json.loads(trunc_report_json.read_text(encoding="utf-8"))
         after_cat = {
             (str(r["condition"]), str(r["metric"])): r for r in inner_pool.comparison_catalog()
         }
         if (
             invalidated_conds != ["c16"]
+            or purged_item.status != "retired"
+            or purged_item.total_experiment_unit_seconds() != 1200
             or purged_item.adopted_conditions
             or any(m.status != "failed" or m.value is not None for m in purged_item.measurements)
+            or any(
+                row.get("status") != "failed" or row.get("value") is not None
+                for row in rewritten_json.get("measurements", ())
+            )
             or not all("[invalidated " in (m.evidence or "") for m in purged_item.measurements)
             or after_cat[("c16", "p95_interactivity")].get("best_value") != 116.0
             or after_cat[("c16", "p95_interactivity")].get("best_reference_value") is not None
         ):
             raise AssertionError(
-                f"Expected `invalidate_measurements` to rewrite distorted valid/reference rows to failed (value=None) and heal catalog: {purged_item}, {after_cat}"
+                f"Expected `invalidate_measurements` to rewrite SQLite + experiment_report.json, demote zero-valid mature node, and heal catalog: {purged_item}, {rewritten_json}, {after_cat}"
+            )
+
+        from forersi.workflows.default.workflow import DefaultWorkflow
+        from forersi.workflows.rsi_default.subflows.supervision_subflow import (
+            resolve_supervision_wait_bounds,
+        )
+
+        bp_wf = DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"), inner_live_dir.parent / "bp-check"
+        )
+        bp_sub = bp_wf.exploration = bp_wf.exploration if hasattr(bp_wf, "exploration") else None
+        from forersi.workflows.default.subflows.exploration_subflow import (
+            ExplorationSubflow,
+            ExplorerSlot,
+        )
+
+        bp_sub = ExplorationSubflow(bp_wf, "bp-ws")
+        bp_wf.exploration = bp_sub
+        bp_sub.baseline_settled = True
+        bp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Baseline zero",
+                description="Baseline",
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="#0\n",
+        )
+        authored_cid = bp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Authored branch",
+                description="Authored by explorer-1",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                explorer_name="explorer-1",
+                experiment_result="done",
+            ),
+            task_revision_number=1,
+            record_entry="#1\n",
+        )
+        s1 = ExplorerSlot(explorer_name="explorer-1", explorer=object())  # type: ignore[arg-type]
+        s1.stage = "implement"
+        s1.item_id = "99"
+        s2 = ExplorerSlot(explorer_name="explorer-2", explorer=object())  # type: ignore[arg-type]
+        s2.waiting_on_backpressure = True
+        bp_sub.slots = {"explorer-1": s1, "explorer-2": s2}
+        bp_sub.ready_to_conclude.append(authored_cid)
+        bp_sub.can_start_new_direction = lambda: False  # type: ignore[method-assign]
+        if bp_sub.wake_idle_search_slots() or not s2.waiting_on_backpressure:
+            raise AssertionError(
+                "Backpressure non-author slot must NOT wake into a busy-spin when only live peer's conclusion is ready."
+            )
+        bp_sub.ready_to_conclude.clear()
+        bp_wf.exploration_pool.update(authored_cid, experiment_result=None)
+        bp_sub.enqueue_fast_fix_implementation(authored_cid, feedback="Fix symbol")
+        if (
+            bp_sub.pop_fast_fix_implementation(preferred_explorer="explorer-2") is not None
+            or not s2.waiting_on_backpressure
+        ):
+            raise AssertionError("Non-author slot stole live author's fast-bounced item.")
+        s1.stage = "select_direction"
+        s1.item_id = None
+        s1.waiting_on_backpressure = True
+        if not bp_sub.wake_idle_search_slots() or s1.waiting_on_backpressure or not s2.waiting_on_backpressure:
+            raise AssertionError("Expected parked live author (`explorer-1`) alone to wake for its fast-bounce.")
+        if bp_sub.pop_fast_fix_implementation(preferred_explorer="explorer-1") != (
+            authored_cid,
+            "Fix symbol",
+        ):
+            raise AssertionError("Live author failed to claim its own fast-bounced item.")
+
+        sup_timeout, sup_routine = resolve_supervision_wait_bounds(
+            outer_wf,
+            outer_wf.task.current_task,  # type: ignore[arg-type]
+            requested_seconds=1200,
+        )
+        if sup_timeout != 1200.0 or sup_routine != 15.0:
+            raise AssertionError(
+                f"Expected `resolve_supervision_wait_bounds` to honor requested 1200s with 15s debounce, got {(sup_timeout, sup_routine)}"
             )
 
         # Verify `build_inner_session_context` returns ground-truth paths, metric table, and live transcripts

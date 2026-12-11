@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -343,6 +343,11 @@ def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
                 )
                 continue
             now = monotonic()
+            prior_elapsed = (
+                max(0.0, time() - saved.pid_created_at)
+                if saved.pid_created_at is not None
+                else 0.0
+            )
             adopted_item = subflow.exploration_pool.get(item_id)
             adopted_note = saved.note or "Re-attached running process on session resume"
             claimed_units.update(leased_now)
@@ -350,7 +355,7 @@ def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
                 owner,
                 leased_now,
                 RunningExperiment(
-                    started_at=now,
+                    started_at=now - prior_elapsed,
                     next_check_at=now + MIN_CHECK_INTERVAL_SECONDS,
                     note=adopted_note,
                     pid=saved.pid,

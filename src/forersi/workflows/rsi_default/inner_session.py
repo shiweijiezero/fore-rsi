@@ -347,7 +347,7 @@ def capture_inner_snapshot(output_dir: Path, session_ref: str) -> InnerSessionSn
                 if eid:
                     failed_attempts += pool.archived_attempt_count(eid, name=item.name)
 
-    wd_count = len(WatchdogReports(session_dir).list())
+    wd_count = len(WatchdogReports(session_dir).published_names())
     return InnerSessionSnapshot(
         session_name=session_name,
         session_directory=str(session_dir),

@@ -653,22 +653,24 @@ def time_weighted_unit_utilization(
     *,
     items: Sequence[ExplorationItem] | None = None,
     now: float | None = None,
+    exclude_in_flight_id: str | None = None,
 ) -> tuple[int, int, float | None]:
     """Compute `(settled_unit_seconds, total_unit_seconds_with_in_flight, utilization_ratio)`.
 
-    Counts both completed `total_experiment_seconds * required_units` and elapsed unit-seconds on
-    currently `running` or `cleanup_pending` leases so long multi-GPU runs never look idle while
-    still in flight.
+    Counts both completed `total_experiment_unit_seconds()` and elapsed unit-seconds on currently
+    `running` or `cleanup_pending` leases so multi-GPU runs never under-count or double-count.
     """
     resolved_now = monotonic() if now is None else now
     in_flight_unit_seconds = 0.0
-    for entry in subflow.entries.values():
+    for item_id, entry in subflow.entries.items():
+        if item_id == exclude_in_flight_id:
+            continue
         if entry.started_at is not None and entry.phase in ("running", "cleanup_pending"):
             held = len(entry.claimed_units(subflow.resource_units))
             in_flight_unit_seconds += max(0.0, resolved_now - entry.started_at) * max(1, held)
     resolved_items = items if items is not None else subflow.exploration_pool.list()
     settled_unit_seconds = sum(
-        it.total_experiment_seconds() * max(1, it.required_units)
+        it.total_experiment_unit_seconds()
         for it in resolved_items
         if it.total_experiment_seconds() > 0
     )

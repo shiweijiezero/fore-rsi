@@ -3,6 +3,7 @@
 
 """Typed submission model and live team control handler for `WatchdogAgent`."""
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -35,10 +36,12 @@ class WatchdogReportSubmission(BaseModel):
     (`{"Explorer": [{"harness": "codex", "model": "gpt-5.4", "effort": "high", "quota": 4}, ...]}`)
     to adjust exact per-model `(harness, model, effort, quota, max_subagents)` allocations across
     `Explorer`, `Checker`, or `Experimenter` (including setting an unproductive model's `quota` to
-    `0`), optional `experiment_resource_units` (`{"slot-1": "...", ...}`) to align logical
-    measurement units with verified physical capacity, and optional `next_review_after_seconds`
-    (`>= 60`) / `wake_after_settled_nodes` (`>= 1`) to set your own next audit timer and
-    settled-node wakeup condition matched to the live task pace.
+    `0`, while honoring any `[Fixed]` / `[固定]` task quotas), optional `experiment_resource_units`
+    (`{"slot-1": "...", ...}`) to align logical measurement units with verified physical capacity
+    (preserving any `[Fixed]` / `[固定]` concurrent unit cap and keeping in-flight leased unit IDs
+    intact while replacing free/unavailable device targets within the cap), and optional
+    `next_review_after_seconds` (`>= 60`) / `wake_after_settled_nodes` (`>= 1`) to set your own
+    next audit timer and settled-node wakeup condition matched to the live task pace.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -112,9 +115,16 @@ async def commit_watchdog_report(
             if affected:
                 invalidated[item_id] = affected
         if invalidated:
-            reclaim_retired_workspaces(
+            protected = (
+                workflow.exploration.active_continuation_parent_ids()
+                if hasattr(workflow, "exploration")
+                else ()
+            )
+            await asyncio.to_thread(
+                reclaim_retired_workspaces,
                 workflow.exploration_pool,
                 workflow.workspaces_directory,
+                protected_parent_ids=protected,
                 shared_cache=workflow.shared_cache,
             )
     cancelled: list[str] = []

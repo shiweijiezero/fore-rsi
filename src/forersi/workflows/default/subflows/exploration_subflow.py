@@ -23,10 +23,7 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.base_agent import (
-    AgentTransientTurnError,
-    first_recoverable_fault,
-)
+from forersi.workflow_runtimes.base_agent import AgentTransientTurnError
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -186,10 +183,6 @@ class ExplorationSubflow(ExplorerPoolBase):
 
             if not self.workflow.task.should_stop and (paused := self.paused_errors()):
                 raise paused[0]
-        except BaseException as error:
-            if first_recoverable_fault(error) is not None:
-                self.workflow.shutting_down = True
-            raise
         finally:
             for watcher in tuple(self.in_flight_experiments.values()):
                 if not watcher.done():
@@ -257,36 +250,10 @@ class ExplorationSubflow(ExplorerPoolBase):
 
     def pop_ready_conclusion(self, *, preferred_explorer: str | None = None) -> str | None:
         """Pop the next conclude-ready item, keeping authored nodes on their live author's warm session."""
-        if not self.ready_to_conclude:
-            return None
-        if self.ready_to_conclude[0] == BASELINE_ID and self.can_conclude_item(BASELINE_ID):
-            return self.ready_to_conclude.popleft()
-        pool = self.workflow.exploration_pool
-        if preferred_explorer:
-            for idx, cand_id in enumerate(self.ready_to_conclude):
-                if not self.can_conclude_item(cand_id):
-                    continue
-                with suppress(FileNotFoundError, KeyError):
-                    if pool.get(cand_id).explorer_name == preferred_explorer:
-                        del self.ready_to_conclude[idx]
-                        return cand_id
-        for idx, alt_id in enumerate(self.ready_to_conclude):
-            if not self.can_conclude_item(alt_id):
-                continue
-            with suppress(FileNotFoundError, KeyError):
-                author = pool.get(alt_id).explorer_name
-                if author and author != preferred_explorer:
-                    author_slot = self.slots.get(author)
-                    if (
-                        author_slot is not None
-                        and not author_slot.dormant
-                        and author_slot.paused_error is None
-                        and author_slot.explorer is not None
-                    ):
-                        continue
-            del self.ready_to_conclude[idx]
-            return alt_id
-        return None
+        cand_id = self.next_claimable_conclusion_id(preferred_explorer, excluded_ids=set())
+        if cand_id is not None:
+            self.ready_to_conclude.remove(cand_id)
+        return cand_id
 
     def can_implement_deferred_item(self, item_id: str) -> bool:
         """Return True when `item_id` is an unstarted `exploring` candidate unbound to any active slot."""
@@ -360,57 +327,34 @@ class ExplorationSubflow(ExplorerPoolBase):
         *,
         preferred_explorer: str | None = None,
     ) -> tuple[str, str] | None:
-        """Pop the next fast-bounced item and its feedback, preferring `preferred_explorer`."""
-        if not self.has_fast_fix_implementations():
+        """Pop the next fast-bounced item and its feedback, keeping authored nodes on their live author."""
+        cand_id = self.next_claimable_implementation_id(
+            preferred_explorer,
+            excluded_ids=set(),
+            fast_fix_only=True,
+        )
+        if cand_id is None:
             return None
-        pool = self.workflow.exploration_pool
-        if preferred_explorer:
-            for idx, cand_id in enumerate(self.pending_implementation_items):
-                if cand_id not in self.pending_implementation_feedback:
-                    continue
-                if not self.can_implement_deferred_item(cand_id):
-                    self.pending_implementation_feedback.pop(cand_id, None)
-                    continue
-                with suppress(FileNotFoundError, KeyError):
-                    if pool.get(cand_id).explorer_name == preferred_explorer:
-                        del self.pending_implementation_items[idx]
-                        fb = self.pending_implementation_feedback.pop(cand_id)
-                        return cand_id, fb
-        for idx, alt_id in enumerate(tuple(self.pending_implementation_items)):
-            if alt_id not in self.pending_implementation_feedback:
-                continue
-            if not self.can_implement_deferred_item(alt_id):
-                self.pending_implementation_items.remove(alt_id)
-                self.pending_implementation_feedback.pop(alt_id, None)
-                continue
-            self.pending_implementation_items.remove(alt_id)
-            fb = self.pending_implementation_feedback.pop(alt_id)
-            return alt_id, fb
-        return None
+        self.pending_implementation_items.remove(cand_id)
+        fb = self.pending_implementation_feedback.pop(cand_id)
+        return cand_id, fb
 
     def pop_pending_implementation(
         self,
         *,
         preferred_explorer: str | None = None,
     ) -> tuple[str, str | None] | None:
-        """Pop `(item_id, feedback)` for the next deferred proposal, preferring `preferred_explorer`."""
-        if not self.pending_implementation_items:
+        """Pop `(item_id, feedback)` for the next deferred proposal, keeping authored nodes on their live author."""
+        self.has_pending_implementations()
+        cand_id = self.next_claimable_implementation_id(
+            preferred_explorer,
+            excluded_ids=set(),
+            fast_fix_only=False,
+        )
+        if cand_id is None:
             return None
-        if preferred_explorer:
-            pool = self.workflow.exploration_pool
-            for idx, cand_id in enumerate(self.pending_implementation_items):
-                if not self.can_implement_deferred_item(cand_id):
-                    continue
-                with suppress(FileNotFoundError, KeyError):
-                    if pool.get(cand_id).explorer_name == preferred_explorer:
-                        del self.pending_implementation_items[idx]
-                        return cand_id, self.pending_implementation_feedback.pop(cand_id, None)
-        while self.pending_implementation_items:
-            alt_id = self.pending_implementation_items.popleft()
-            fb = self.pending_implementation_feedback.pop(alt_id, None)
-            if self.can_implement_deferred_item(alt_id):
-                return alt_id, fb
-        return None
+        self.pending_implementation_items.remove(cand_id)
+        return cand_id, self.pending_implementation_feedback.pop(cand_id, None)
 
     async def activate_or_reset_for_node(self, explorer: ExplorerAgent, item_id: str) -> bool:
         """Resume `explorer`'s stashed `node-<item_id>` conversation when present, else clean reset."""
@@ -587,16 +531,33 @@ class ExplorationSubflow(ExplorerPoolBase):
                         self.wake_dispatcher()
                     case NoViableDirectionFound(search_state=search_state):
                         slot.reset_round_counters()
-                        has_conclusions = any(
-                            self.can_conclude_item(cid) for cid in self.ready_to_conclude
+                        has_conclusions = (
+                            self.next_claimable_conclusion_id(
+                                slot.explorer_name, excluded_ids=set()
+                            )
+                            is not None
+                        )
+                        has_fast_fix = (
+                            self.next_claimable_implementation_id(
+                                slot.explorer_name,
+                                excluded_ids=set(),
+                                fast_fix_only=True,
+                            )
+                            is not None
                         )
                         can_open = self.can_start_new_direction()
-                        if has_conclusions or (
+                        has_deferred_impl = (
                             can_open
-                            and (
-                                self.has_pending_implementations()
-                                or self.has_claimable_round_assignment()
+                            and self.next_claimable_implementation_id(
+                                slot.explorer_name,
+                                excluded_ids=set(),
+                                fast_fix_only=False,
                             )
+                            is not None
+                        )
+                        if has_conclusions or has_fast_fix or (
+                            can_open
+                            and (has_deferred_impl or self.has_claimable_round_assignment())
                         ):
                             slot.begin_round(self.claim_next_round_assignment())
                             self.workflow.save_checkpoint()
@@ -851,6 +812,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             return None
 
         explorer.current_exploration_item_id = None
+        explorer.refresh_system_prompt()
         slot.begin_round(assignment)
         slot.fresh_node_session = True
         self.workflow.save_checkpoint()
@@ -1168,13 +1130,9 @@ class ExplorationSubflow(ExplorerPoolBase):
 
         reason = review["reason"]
         if not review["approved"]:
-            if review.get("invalidate_measurements") and not is_baseline:
+            if review.get("invalidate_measurements"):
                 pool.invalidate_measurements(exploration_item_id, reason)
-                reclaim_retired_workspaces(
-                    pool,
-                    self.workflow.workspaces_directory,
-                    shared_cache=self.workflow.shared_cache,
-                )
+                await self.reclaim_workspaces_if_needed()
             heading = (
                 "Baseline #0 publication rejected — revise #0"
                 if is_baseline
@@ -1248,6 +1206,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         ):
             self.startup_audit_requested = True
             self.settled_since_watchdog = 0
+            self.workflow.save_checkpoint()
             self.workflow.request_watchdog_review(
                 f"Early first-wave check ({self.settled_candidates_total} settled candidate nodes): "
                 "verify live physical hardware vs experiment_resources.units vs Experimenter quota, "
@@ -1259,9 +1218,12 @@ class ExplorationSubflow(ExplorerPoolBase):
         if target is not None and self.settled_since_watchdog >= target:
             self.workflow.watchdog_wake_settled_target = None
             self.settled_since_watchdog = 0
+            self.workflow.save_checkpoint()
             self.workflow.request_watchdog_review(
                 f"Watchdog-scheduled condition reached ({target} newly settled candidate node(s))."
             )
+        else:
+            self.workflow.save_checkpoint()
 
     async def ensure_candidate_workspace_provisioned(self, exploration_item_id: str) -> None:
         """Populate an empty candidate `code_workspace_path` from its primary parent checkout."""
@@ -1375,8 +1337,15 @@ class ExplorationSubflow(ExplorerPoolBase):
         exploration_item_id: str,
         reason: str,
     ) -> None:
-        """Finalize `exploration_item_id` (`mature` for `#0`, `retired` otherwise) and reset counters."""
-        status = "mature" if exploration_item_id == BASELINE_ID else "retired"
+        """Finalize `exploration_item_id` (`mature` for verified/unmeasured `#0`, `retired` otherwise)."""
+        status = "retired"
+        if exploration_item_id == BASELINE_ID:
+            with suppress(FileNotFoundError, KeyError):
+                base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+                if not base_item.experiment_spec or any(
+                    m.status == "valid" for m in base_item.measurements
+                ):
+                    status = "mature"
         self.workflow.exploration_pool.update(
             exploration_item_id,
             status=status,

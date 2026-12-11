@@ -5,8 +5,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 {% if is_finish %}Audit `Supervisor`'s request to conclude the RSI workflow session (`action='finish'`) for task revision {{ revision }} (`{{ task_file }}`).{% else %}Audit candidate workflow `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`) for `mature` promotion against task revision {{ revision }} (`{{ task_file }}`).{% endif %}
 
-- Active inner session: `{{ active_inner_session or "none" }}`
-{% if baseline_path %}- Baseline `#0` workflow directory: `{{ baseline_path }}`
+- Active inner session: `{{ active_inner_session or "none" }}`{% if output_directory is defined and output_directory %} (output root: `{{ output_directory }}`){% endif %}
+{% if managed_inner_sessions is defined and managed_inner_sessions %}- Managed inner sessions: `{{ managed_inner_sessions | list | tojson }}`
+{% endif %}{% if candidate_inner_sessions is defined and candidate_inner_sessions %}- Candidate inner-session bindings (`#id -> [sessions]`): `{{ candidate_inner_sessions | tojson }}`
+{% endif %}{% if baseline_path %}- Baseline `#0` workflow directory: `{{ baseline_path }}`
 {% endif %}{% if stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
 {% endif %}{% if confirmed_stop_condition %}- Proposed `confirmed_stop_condition`: `{{ confirmed_stop_condition }}`
 {% endif %}{% if analysis_summary %}- `Supervisor` analysis summary: {{ analysis_summary }}

@@ -100,7 +100,9 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "experiment_commands",
         "estimated_seconds",
         "prior_stage_durations",
+        "prior_stage_unit_durations",
         "experiment_duration_seconds",
+        "experiment_unit_seconds",
         "required_units",
         "target_metrics",
         "experiment_summary",
@@ -117,12 +119,14 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "workflow_source",
     }
 )
-ADDITIVE_MODEL_COLUMNS: tuple[str, ...] = (
-    "explorer_model",
-    "checker_model",
-    "experimenter_model",
-    "workflow_source",
-)
+ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "explorer_model": "TEXT",
+    "checker_model": "TEXT",
+    "experimenter_model": "TEXT",
+    "workflow_source": "TEXT",
+    "prior_stage_unit_durations": "TEXT NOT NULL DEFAULT '[]'",
+    "experiment_unit_seconds": "INTEGER",
+}
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
     branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
@@ -136,7 +140,9 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
+    prior_stage_unit_durations=:prior_stage_unit_durations,
     experiment_duration_seconds=:experiment_duration_seconds,
+    experiment_unit_seconds=:experiment_unit_seconds,
     required_units=:required_units, target_metrics=:target_metrics,
     experiment_result=:experiment_result, experiment_summary=:experiment_summary,
     measurements=:measurements, analysis_summary=:analysis_summary,
@@ -291,10 +297,19 @@ class ExplorationItem(ExplorationSubmission):
         default_factory=list,
         description="Completed exploratory stage durations (in seconds) archived before the current stage.",
     )
+    prior_stage_unit_durations: list[int] = Field(
+        default_factory=list,
+        description="Completed exploratory stage resource-unit-seconds archived before the current stage.",
+    )
     experiment_duration_seconds: int | None = Field(
         default=None,
         ge=0,
         description="Measured wall-clock duration in seconds of the latest completed experiment run.",
+    )
+    experiment_unit_seconds: int | None = Field(
+        default=None,
+        ge=0,
+        description="Measured resource-unit-seconds (`wall_seconds * leased_units`) of the latest completed run.",
     )
     experiment_result: RequiredText | None = Field(
         default=None, description="The Experimenter's report for this evaluation."
@@ -321,6 +336,8 @@ class ExplorationItem(ExplorationSubmission):
         Consumed by `submit_next_action` and reporting views so Explorers only adopt
         workload conditions backed exclusively by valid measurements.
         """
+        if not self.experiment_result:
+            return []
         valid: dict[str, bool] = {}
         for measurement in self.measurements:
             condition = measurement.condition
@@ -332,6 +349,27 @@ class ExplorationItem(ExplorationSubmission):
         return sum(s for s in self.prior_stage_durations if s > 0) + (
             self.experiment_duration_seconds or 0
         )
+
+    def total_experiment_unit_seconds(self) -> int:
+        """Return cumulative measured resource-unit-seconds across all completed stages."""
+        unit_scale = max(1, self.required_units)
+        prior_units = 0
+        for idx, stage_secs in enumerate(self.prior_stage_durations):
+            stage_unit_secs = (
+                self.prior_stage_unit_durations[idx]
+                if idx < len(self.prior_stage_unit_durations)
+                else 0
+            )
+            if stage_unit_secs > 0:
+                prior_units += stage_unit_secs
+            elif stage_secs > 0:
+                prior_units += stage_secs * unit_scale
+        latest_units = (
+            self.experiment_unit_seconds
+            if self.experiment_unit_seconds is not None
+            else (self.experiment_duration_seconds or 0) * unit_scale
+        )
+        return prior_units + max(0, latest_units)
 
     def node_duration_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return total active session seconds spent on this node (start -> settle or live clock).
@@ -528,7 +566,8 @@ class ExplorationPool:
                     completed_at_seconds, evaluation_step, prior_stage_evaluations,
                     parent_exploration_ids, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
-                    experiment_duration_seconds, required_units, target_metrics, experiment_result,
+                    prior_stage_unit_durations, experiment_duration_seconds,
+                    experiment_unit_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, explorer_model, checker_name, checker_model,
                     experimenter_name, experimenter_model, workflow_source)
@@ -537,7 +576,8 @@ class ExplorationPool:
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
                            :parent_exploration_ids, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
-                           :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
+                           :prior_stage_unit_durations, :experiment_duration_seconds,
+                           :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
                            :workgroup_name, :explorer_name, :explorer_model, :checker_name, :checker_model,
                            :experimenter_name, :experimenter_model, :workflow_source)""",
@@ -800,6 +840,7 @@ class ExplorationPool:
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
+                "experiment_unit_seconds": None,
                 "measured_at_seconds": None,
                 "completed_at_seconds": None,
                 "evaluation_step": None,
@@ -884,7 +925,25 @@ class ExplorationPool:
                 if had_experiment
                 else 0
             )
+            stage_unit_seconds = (
+                (
+                    item.experiment_unit_seconds
+                    if item.experiment_unit_seconds is not None
+                    else stage_seconds * max(1, item.required_units)
+                )
+                if had_experiment
+                else 0
+            )
             stage_number = len(item.prior_stage_durations) + 1
+            padded_prior_units = [
+                *item.prior_stage_unit_durations,
+                *(
+                    item.prior_stage_durations[i] * max(1, item.required_units)
+                    for i in range(
+                        len(item.prior_stage_unit_durations), len(item.prior_stage_durations)
+                    )
+                ),
+            ]
             prior_evals = list(item.prior_stage_evaluations)
             if had_experiment and item.measurements:
                 prior_evals.append(
@@ -902,10 +961,12 @@ class ExplorationPool:
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
+                "experiment_unit_seconds": None,
                 "measured_at_seconds": None,
                 "completed_at_seconds": None,
                 "evaluation_step": None,
                 "prior_stage_durations": [*item.prior_stage_durations, stage_seconds],
+                "prior_stage_unit_durations": [*padded_prior_units, stage_unit_seconds],
                 "prior_stage_evaluations": prior_evals,
                 "experiment_result": None,
                 "experiment_summary": None,
@@ -1030,7 +1091,7 @@ class ExplorationPool:
                         )
                         tag = f"[invalidated {row.status} ({prior_val}): {clean_reason}]"
                         ev = row.evidence or ""
-                        new_ev = ev if "[invalidated " in ev else f"{ev} {tag}".strip()
+                        new_ev = ev if tag in ev else f"{ev} {tag}".strip()
                         rewritten.append(
                             row.model_copy(
                                 update={
@@ -1064,10 +1125,24 @@ class ExplorationPool:
             remaining_adopted = [
                 c for c in item.adopted_conditions if c not in affected_set
             ]
+            new_status = item.status
+            new_stop_reason = item.branch_stop_reason
+            if (
+                exploration_id != BASELINE_ID
+                and item.status == "mature"
+                and bool(new_measurements)
+                and not remaining_adopted
+                and not any(m.status == "valid" for m in new_measurements)
+            ):
+                new_status = "retired"
+                if not new_stop_reason:
+                    new_stop_reason = f"Demoted after all valid measurements were invalidated: {clean_reason}"
             updated = ExplorationItem.model_validate(
                 {
                     **item.model_dump(),
                     "exploration_id": exploration_id,
+                    "status": new_status,
+                    "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
                     "prior_stage_evaluations": new_prior_evals,
                     "adopted_conditions": remaining_adopted,
@@ -1076,6 +1151,39 @@ class ExplorationPool:
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
+            if active_changed:
+                report_json = directory / EXPERIMENT_REPORT_FILENAME
+                if report_json.is_file():
+                    with suppress(OSError, ValueError):
+                        before_json = report_json.read_text(encoding="utf-8")
+                        parsed_json = json.loads(before_json)
+                        if isinstance(parsed_json, dict):
+                            parsed_json["measurements"] = [
+                                m.model_dump(mode="json") for m in new_measurements
+                            ]
+                            after_json = json.dumps(parsed_json, indent=2, ensure_ascii=False) + "\n"
+                            if after_json != before_json:
+                                write_private_text(report_json, after_json)
+                                undo.callback(write_private_text, report_json, before_json)
+            if prior_changed:
+                stage_by_num = {rec.stage: rec.measurements for rec in new_prior_evals}
+                for stage_num, stage_rows in stage_by_num.items():
+                    for stage_file in sorted(
+                        directory.glob(f"experiment_report.stage-{stage_num}-*.json")
+                    ):
+                        with suppress(OSError, ValueError):
+                            before_stage = stage_file.read_text(encoding="utf-8")
+                            parsed_stage = json.loads(before_stage)
+                            if isinstance(parsed_stage, dict):
+                                parsed_stage["measurements"] = [
+                                    m.model_dump(mode="json") for m in stage_rows
+                                ]
+                                after_stage = (
+                                    json.dumps(parsed_stage, indent=2, ensure_ascii=False) + "\n"
+                                )
+                                if after_stage != before_stage:
+                                    write_private_text(stage_file, after_stage)
+                                    undo.callback(write_private_text, stage_file, before_stage)
             cond_txt = ", ".join(f"`{c}`" for c in affected_conditions)
             self.append_record_file(
                 directory / EXPLORATION_RECORD_FILENAME,
@@ -1143,10 +1251,22 @@ class ExplorationPool:
                     seen.add(key)
                     ordered_keys.append(key)
 
-            settled_non_base_indices = [
+            def completion_order_key(idx: int) -> tuple[int, float, int]:
+                it = items[idx]
+                if it.completed_at_seconds is not None:
+                    return (0, float(it.completed_at_seconds), idx)
+                if it.measured_at_seconds is not None:
+                    return (0, float(it.measured_at_seconds), idx)
+                if it.evaluation_step is not None:
+                    return (1, float(it.evaluation_step), idx)
+                return (2, float(idx), idx)
+
+            settled_session_non_base_indices = [
                 idx
                 for idx, item in enumerate(items)
-                if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired")
+                if item.exploration_id != BASELINE_ID
+                and item.reused_from is None
+                and item.status in ("mature", "retired")
             ]
             status_by_id = {
                 item.exploration_id: item.status
@@ -1178,12 +1298,13 @@ class ExplorationPool:
                     ):
                         best_obs = obs
 
-                # Track any final-stage `status == "reference"` observation on a `#0`-anchored
-                # comparison key that strictly exceeds both `#0` and the strongest `valid` node
-                # so partial-sweep or screen near-winners stay visible and retain their checkouts
-                # until a full `valid` evaluation matches or surpasses them.
+                # Track any final-stage `status == "reference"` observation that strictly exceeds
+                # `#0` and the strongest `valid` node (or leads all `"reference"` observations when
+                # no `"valid"` anchor exists yet) so fast-screen winners stay visible and keep
+                # their checkouts until a full `valid` evaluation matches or surpasses them.
                 best_ref_obs: Observation | None = None
                 best_ref_oriented: float | None = None
+                valid_floor: float | None = None
                 if resolved is not None:
                     base_oriented = (
                         resolved.value if direction == "higher" else -resolved.value
@@ -1193,25 +1314,27 @@ class ExplorationPool:
                         if best_oriented is not None
                         else base_oriented
                     )
-                    for obs in observations:
-                        if (
-                            obs.exploration_id == BASELINE_ID
-                            or obs.measurement.status != "reference"
-                            or obs.measurement.value is None
-                            or status_by_id.get(obs.exploration_id) == "rejected"
-                        ):
-                            continue
-                        val = obs.measurement.value
-                        oriented = val if direction == "higher" else -val
-                        if oriented <= valid_floor:
-                            continue
-                        if (
-                            best_ref_obs is None
-                            or best_ref_oriented is None
-                            or oriented > best_ref_oriented
-                        ):
-                            best_ref_obs = obs
-                            best_ref_oriented = oriented
+                elif best_oriented is not None:
+                    valid_floor = best_oriented
+                for obs in observations:
+                    if (
+                        obs.exploration_id == BASELINE_ID
+                        or obs.measurement.status != "reference"
+                        or obs.measurement.value is None
+                        or status_by_id.get(obs.exploration_id) == "rejected"
+                    ):
+                        continue
+                    val = obs.measurement.value
+                    oriented = val if direction == "higher" else -val
+                    if valid_floor is not None and oriented <= valid_floor:
+                        continue
+                    if (
+                        best_ref_obs is None
+                        or best_ref_oriented is None
+                        or oriented > best_ref_oriented
+                    ):
+                        best_ref_obs = obs
+                        best_ref_oriented = oriented
 
                 best_value = (
                     best_obs.measurement.value
@@ -1247,11 +1370,20 @@ class ExplorationPool:
                     best_ref_vs_baseline = format_improvement_percent(
                         ref_change / abs(resolved.value) * 100.0
                     )
-                settled_since_best = (
-                    sum(1 for idx in settled_non_base_indices if idx > best_obs.index)
-                    if best_obs is not None
-                    else 0
-                )
+                if best_obs is None:
+                    settled_since_best = 0
+                elif (
+                    best_obs.exploration_id == BASELINE_ID
+                    or items[best_obs.index].reused_from is not None
+                ):
+                    settled_since_best = len(settled_session_non_base_indices)
+                else:
+                    best_key = completion_order_key(best_obs.index)
+                    settled_since_best = sum(
+                        1
+                        for idx in settled_session_non_base_indices
+                        if idx != best_obs.index and completion_order_key(idx) > best_key
+                    )
                 row: dict[str, object] = {
                     "condition": condition,
                     "metric": metric,
@@ -1526,7 +1658,9 @@ class ExplorationPool:
                 experiment_commands TEXT NOT NULL DEFAULT '[]',
                 estimated_seconds INTEGER,
                 prior_stage_durations TEXT NOT NULL DEFAULT '[]',
+                prior_stage_unit_durations TEXT NOT NULL DEFAULT '[]',
                 experiment_duration_seconds INTEGER,
+                experiment_unit_seconds INTEGER,
                 required_units INTEGER NOT NULL DEFAULT 1,
                 target_metrics TEXT NOT NULL DEFAULT '[]',
                 experiment_summary TEXT,
@@ -1546,9 +1680,9 @@ class ExplorationPool:
                 row["name"]
                 for row in database.execute("PRAGMA table_info(explorations)").fetchall()
             }
-            for col_name in ADDITIVE_MODEL_COLUMNS:
+            for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
                 if col_name not in existing_cols:
-                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} TEXT")
+                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
             validate_exploration_schema(database)
             database.execute("""CREATE TABLE IF NOT EXISTS session_progress (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1630,7 +1764,7 @@ def validate_exploration_schema(database: sqlite3.Connection) -> None:
         row["name"]
         for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }
-    required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_MODEL_COLUMNS)
+    required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
     if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
 
@@ -1771,7 +1905,11 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
         "estimated_seconds": item.estimated_seconds,
         "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
+        "prior_stage_unit_durations": json.dumps(
+            item.prior_stage_unit_durations, ensure_ascii=False
+        ),
         "experiment_duration_seconds": item.experiment_duration_seconds,
+        "experiment_unit_seconds": item.experiment_unit_seconds,
         "required_units": item.required_units,
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
@@ -1800,6 +1938,7 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
         "parent_exploration_ids",
         "experiment_commands",
         "prior_stage_durations",
+        "prior_stage_unit_durations",
         "prior_stage_evaluations",
         "target_metrics",
         "measurements",

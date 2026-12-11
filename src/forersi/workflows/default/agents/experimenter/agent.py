@@ -134,12 +134,20 @@ class ExperimenterAgent(BaseAgent):
         Called once by `ExperimentSubflow.start_experimenter` when `shared/experiment_runbook.md`
         is absent or freshly inherited from an earlier `--reference` session.
         """
-        prompt = self.workflow.render_role_prompt("experimenter/study_framework.j2", {
-            "task_file": task_file,
-            "runbook_path": self.workflow.runbook_path,
-            "shared_cache": self.workflow.shared_cache,
-            "refresh_existing": self.workflow.has_experiment_runbook(),
-        })
+        prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "experimenter/study_framework.j2",
+                    {
+                        "task_file": task_file,
+                        "runbook_path": self.workflow.runbook_path,
+                        "shared_cache": self.workflow.shared_cache,
+                        "refresh_existing": self.workflow.has_experiment_runbook(),
+                    },
+                ),
+            ]
+        )
         await self.run_unstructured_turn(prompt, step="study_framework")
         if not self.workflow.has_experiment_runbook() and not self.workflow.task.should_stop:
             await self.run_unstructured_turn(
@@ -314,49 +322,57 @@ class ExperimenterAgent(BaseAgent):
             for m in menu_entries
             if isinstance(item := m["exploration_item"], ExplorationItem)
         }
-        current_prompt = self.workflow.render_role_prompt("experimenter/run_experiment.j2", {
-            "task_file": self.workflow.task.current_revision_file,
-            "runbook_path": self.workflow.runbook_path,
-            "shared_cache": self.workflow.shared_cache,
-            "menu_mode": menu_mode,
-            "menu_entries": menu_entries,
-            "wave_index": wave_index,
-            "wave_size": wave_size,
-            "wave_peers": list(wave_peers),
-            "artifacts_directory": primary["artifacts_directory"],
-            "exploration_item": primary["exploration_item"],
-            "ancestor_ids": primary["ancestor_ids"],
-            "exploration_record_path": primary["exploration_record_path"],
-            "report_path": primary["report_path"],
-            "report_markdown_path": primary["report_markdown_path"],
-            "resource_grant": primary.get("resource_grant", ""),
-            "leased_units": primary.get("leased_units", []),
-            "node_spend": primary.get("node_spend"),
-            "resumed_interrupted": primary.get("resumed_interrupted", False),
-            "interrupted_note": primary.get("interrupted_note"),
-            "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
-            "inventory": team.resource_units,
-            "free_units": list(free_now),
-            "allocations": resource_assignments(team),
-            "warm_context": describe_member_warm_state(team, self),
-            "warm_resources": describe_warm_units(team),
-            "active_experiments": [
-                run
-                for run in describe_member_runs(team, self)
-                if str(run["exploration_id"]) not in assigned_id_set
-            ],
-            "peer_active_experiments": describe_peer_runs(team, self),
-            "queued_experiments": [
-                q
-                for q in queued_experiment_summaries(team, self)
-                if str(q["exploration_id"]) not in (assigned_id_set | menu_id_set)
-            ],
-            "comparison_catalog": exploration_pool.comparison_catalog(),
-            "tool": report_tool,
-            "track_tool": track_tool,
-            "claim_tool": claim_tool,
-            "return_tool": return_tool,
-        })
+        current_prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "experimenter/run_experiment.j2",
+                    {
+                        "task_file": self.workflow.task.current_revision_file,
+                        "runbook_path": self.workflow.runbook_path,
+                        "shared_cache": self.workflow.shared_cache,
+                        "menu_mode": menu_mode,
+                        "menu_entries": menu_entries,
+                        "wave_index": wave_index,
+                        "wave_size": wave_size,
+                        "wave_peers": list(wave_peers),
+                        "artifacts_directory": primary["artifacts_directory"],
+                        "exploration_item": primary["exploration_item"],
+                        "ancestor_ids": primary["ancestor_ids"],
+                        "exploration_record_path": primary["exploration_record_path"],
+                        "report_path": primary["report_path"],
+                        "report_markdown_path": primary["report_markdown_path"],
+                        "resource_grant": primary.get("resource_grant", ""),
+                        "leased_units": primary.get("leased_units", []),
+                        "node_spend": primary.get("node_spend"),
+                        "resumed_interrupted": primary.get("resumed_interrupted", False),
+                        "interrupted_note": primary.get("interrupted_note"),
+                        "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
+                        "inventory": team.resource_units,
+                        "free_units": list(free_now),
+                        "allocations": resource_assignments(team),
+                        "warm_context": describe_member_warm_state(team, self),
+                        "warm_resources": describe_warm_units(team),
+                        "active_experiments": [
+                            run
+                            for run in describe_member_runs(team, self)
+                            if str(run["exploration_id"]) not in assigned_id_set
+                        ],
+                        "peer_active_experiments": describe_peer_runs(team, self),
+                        "queued_experiments": [
+                            q
+                            for q in queued_experiment_summaries(team, self)
+                            if str(q["exploration_id"]) not in (assigned_id_set | menu_id_set)
+                        ],
+                        "comparison_catalog": exploration_pool.comparison_catalog(),
+                        "tool": report_tool,
+                        "track_tool": track_tool,
+                        "claim_tool": claim_tool,
+                        "return_tool": return_tool,
+                    },
+                ),
+            ]
+        )
 
         def unsettled_ids() -> list[str]:
             owned_targets = [*dict.fromkeys((*(eid for eid, _ in assignments), *self.turn_claimed_ids))]

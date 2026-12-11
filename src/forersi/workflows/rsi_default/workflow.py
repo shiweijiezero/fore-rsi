@@ -317,20 +317,38 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
         return None
 
     def sync_inner_session_candidate_bindings(self) -> None:
-        """Bind any active or managed inner sessions running `<session>/workspaces/<id>-*` to `#ID`."""
+        """Bind any active, managed, or sibling inner sessions running `<session>/workspaces/<id>-*` to `#ID`."""
         refs: list[str] = []
         if self.checkpoint.active_inner_session:
             refs.append(self.checkpoint.active_inner_session)
         for item in self.checkpoint.managed_inner_sessions:
             if item not in refs:
                 refs.append(item)
+        out_root = self.session_directory.parent.resolve()
+        self_resolved = self.session_directory.resolve()
+        with suppress(OSError):
+            for child in sorted(out_root.iterdir()):
+                if not child.is_dir() or child.resolve() == self_resolved:
+                    continue
+                if (
+                    child / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+                ).is_file() and child.name not in refs:
+                    refs.append(child.name)
         for ref in refs:
             snap = self.inner_monitor.snapshot(ref)
             if snap is None or not snap.exists:
                 continue
+            matched_cid: str | None = None
             for wf_path in (snap.active_workflow_dir, snap.workflow_spec):
                 if (cid := self.match_candidate_id_for_workflow_path(wf_path)) is not None:
-                    self.record_candidate_inner_session(cid, snap.session_name)
+                    matched_cid = cid
+                    self.record_candidate_inner_session(
+                        cid,
+                        snap.session_name,
+                        register_managed=True,
+                    )
+            if matched_cid is not None and not self.checkpoint.active_inner_session:
+                self.checkpoint.active_inner_session = snap.session_name
 
     # ------------------------------------------------------------------
     # Top-level lifecycle, standby/resume activation, and report publishing
@@ -455,12 +473,7 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
                 if exc is not None:
                     raise exc
         finally:
-            if (
-                self.task.recorded_stop is not None
-                or self.stop_requested.is_set()
-                or self.operator_pause_reason is not None
-            ):
-                await self.stop_managed_inner_sessions()
+            await self.stop_managed_inner_sessions()
 
         if self.task.recorded_stop is not None or self.operator_pause_reason is not None:
             self.report_outcome = (
@@ -731,6 +744,8 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
             )
             group.retired_records[member_name] = tuple(Path(p) for p in paths)
         self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
+        self.sync_inner_session_candidate_bindings()
+        self.refresh_combined_budget_usage()
 
     def save_checkpoint(self) -> None:
         """Persist `RsiCheckpoint` and active task runtime to disk."""

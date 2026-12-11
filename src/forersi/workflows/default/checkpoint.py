@@ -70,6 +70,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     explorer_name: str
     dormant: bool = False
     idle_search: bool = False
+    session_dirty: bool = False
     needs_entry_reset: bool = False
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
@@ -110,6 +111,11 @@ class DefaultWorkflowCheckpoint(BaseModel):
     coordinator_name: str | None = None
     baseline_settled: bool = False
     baseline_attempts: int = 0
+    reference_profile_needs_refresh: bool = False
+    reference_runbook_needs_refresh: bool = False
+    watchdog_next_interval_seconds: float | None = None
+    watchdog_wake_settled_target: int | None = None
+    settled_since_watchdog: int = 0
     watchdog_pool_agents: dict[str, int] = Field(default_factory=dict)
     checker_pool_agents: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
@@ -194,7 +200,7 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
         ):
             known_explorers.add(agent_name)
             checkpoint.explorer_pool_slots.append(
-                ExplorerSlotCheckpoint(explorer_name=agent_name)
+                ExplorerSlotCheckpoint(explorer_name=agent_name, session_dirty=True)
             )
 
     for wd_name, saved_num in list(checkpoint.watchdog_pool_agents.items()):

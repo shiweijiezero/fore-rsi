@@ -6,5 +6,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_experimenter_guidance %}
 
 Inference execution:
-- Point model and compiler caches at `{{ inference_cache_dir }}` (or shared remote host storage), isolate device visibility, NUMA binding, and ports per run, check both free accelerators and host `MemAvailable` before placing runs across hosts, reuse warm servers across sequential concurrencies when candidate code is unchanged (resetting runtime caches between conditions), confirm zero request errors and output-token parity vs `#0` for `"valid"`, and terminate all server/worker processes before `resources_released: true`.
+- Point model and compiler caches at `{{ inference_cache_dir }}` (or shared remote host storage), isolate device visibility, NUMA binding, and ports per run, check both free accelerators and host `MemAvailable` before placing runs across hosts, reuse warm servers across sequential concurrencies when candidate code is unchanged (resetting runtime caches between conditions), confirm full non-truncated request and output-token completion vs `#0` (zero request errors, zero grace-period cancellations) for `"valid"`, and terminate all server/worker processes before `resources_released: true`.
 {% endblock %}

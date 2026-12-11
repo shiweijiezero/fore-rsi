@@ -340,26 +340,21 @@ def resolve_supervision_wait_bounds(
     *,
     requested_seconds: int,
 ) -> tuple[float, float]:
-    """Compute `(timeout_seconds, min_routine_interval_seconds)` balanced for cost and responsiveness.
+    """Compute `(timeout_seconds, min_routine_interval_seconds)` honoring Supervisor's schedule.
 
     Urgent lifecycle events (`overlay_rolled_back`, `overlay_rejected`, inner session stop, or
-    operator steering) bypass `min_routine_interval_seconds` and wake in `0s`. Routine inner events are coalesced across `min_routine_interval_seconds` (`240s` on `<= 2h`
-    budgets, `360s` on longer runs), and `timeout_seconds` scales down near `time_budget` expiry so
-    final `mature` settlement is never skipped mid-sleep.
+    operator steering) bypass `min_routine_interval_seconds` and wake in `0s`. Routine inner events
+    (`baseline_settled`, `settled_items`, `watchdog_reports_count`) use a brief `15s` burst-coalesce
+    window so `wake_after_inner_events` fires promptly without clamping `Supervisor`'s chosen
+    `next_check_after_seconds`, while scaling down near `time_budget` expiry.
     """
     timeout_s = max(10.0, float(requested_seconds))
-    team_interval = revision.task_submission.agent_team.watchdog_interval_seconds
-    if team_interval is not None and team_interval >= 300:
-        timeout_s = min(timeout_s, float(team_interval))
-
+    min_routine_s = 15.0
     time_budget = revision.task_submission.constraints.time_budget
-    min_routine_s = (
-        240.0 if (time_budget is not None and time_budget <= 7200) else 360.0
-    )
     if time_budget is not None and time_budget > 0:
         remaining = max(0.0, float(time_budget) - workflow.task.elapsed_seconds)
         if 0.0 < remaining <= 1200.0:
             timeout_s = min(timeout_s, max(60.0, remaining * 0.5))
-            min_routine_s = min(min_routine_s, max(60.0, remaining * 0.25))
+            min_routine_s = min(min_routine_s, max(10.0, remaining * 0.1))
 
     return timeout_s, min(min_routine_s, timeout_s)

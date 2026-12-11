@@ -221,6 +221,7 @@ class ExplorerSlot:
         """Populate slot fields from a reconciled `ExplorerSlotCheckpoint`."""
         self.stage = cp.stage
         self.item_id = cp.item_id
+        self.session_dirty = cp.session_dirty
         self.needs_entry_reset = cp.needs_entry_reset
         self.suggested_direction = cp.suggested_direction
         self.required_parent_exploration_id = cp.required_parent_exploration_id
@@ -241,6 +242,7 @@ class ExplorerSlot:
             explorer_name=self.explorer_name,
             dormant=self.dormant,
             idle_search=self.idle_search_state is not None,
+            session_dirty=self.session_dirty,
             needs_entry_reset=self.needs_entry_reset,
             finish_review_attempts=self.finish_review_attempts,
             rounds_without_progress=self.rounds_without_progress,
@@ -426,24 +428,48 @@ class ExplorerPoolBase:
             slot.driver_task.add_done_callback(lambda done_task: self.wake_dispatcher())
 
         # Stage 3: Wake dormant slots first, then open new `explorer-k` members in `explorers`.
-        conclude_ready_count = sum(
-            1 for cid in self.ready_to_conclude if self.can_conclude_item(cid)
-        )
-        has_conclusions = conclude_ready_count > 0
-        unclaimed_conclusions = self.unclaimed_ready_conclusions(conclude_ready_count)
+        claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
         can_open = self.can_start_new_direction()
-        has_fast_fixes = self.has_fast_fix_implementations()
-        fast_fix_count = len(self.pending_implementation_feedback) if has_fast_fixes else 0
-        has_pending_implementations = self.has_pending_implementations()
+        self.has_fast_fix_implementations()
+        self.has_pending_implementations()
         has_pending_continuations = self.has_continuation_parents()
+        waiting_authors = self.waiting_author_names()
+        dormant_candidates = sorted(
+            (s for s in self.slots.values() if s.dormant),
+            key=lambda s: (
+                0 if s.explorer_name in waiting_authors else 1,
+                explorer_sort_key(s.explorer_name),
+            ),
+        )
+        has_dormant_claimable = any(
+            self.next_claimable_conclusion_id(
+                s.explorer_name, excluded_ids=claimed_conclude_ids
+            )
+            is not None
+            or self.next_claimable_implementation_id(
+                s.explorer_name,
+                excluded_ids=claimed_impl_ids,
+                fast_fix_only=not can_open,
+            )
+            is not None
+            for s in dormant_candidates
+        )
+        has_new_slot_claimable = (
+            self.next_claimable_conclusion_id(None, excluded_ids=claimed_conclude_ids) is not None
+            or self.next_claimable_implementation_id(
+                None,
+                excluded_ids=claimed_impl_ids,
+                fast_fix_only=not can_open,
+            )
+            is not None
+        )
         search_open = (
-            (has_conclusions if can_open else unclaimed_conclusions > 0)
-            or has_fast_fixes
+            has_dormant_claimable
+            or has_new_slot_claimable
             or (
                 can_open
                 and (
-                    has_pending_implementations
-                    or has_pending_continuations
+                    has_pending_continuations
                     or bool(self.requested_directions)
                     or not self.has_idle_search_slots()
                 )
@@ -454,41 +480,74 @@ class ExplorerPoolBase:
                 self.workflow.save_checkpoint()
             return
 
-        priority2_demand = (
-            len(self.pending_implementation_items)
-            + len(self.pending_continuation_parents)
-            + len(self.requested_directions)
+        unclaimed_conclude_total = sum(
+            1
+            for cid in self.ready_to_conclude
+            if cid not in claimed_conclude_ids
+            and self.can_conclude_item(cid)
+            and (
+                not self.is_item_reserved_for_other_live_author(cid, None)
+                or any(
+                    self.next_claimable_conclusion_id(
+                        s.explorer_name, excluded_ids=claimed_conclude_ids
+                    )
+                    == cid
+                    for s in dormant_candidates
+                )
+            )
+        )
+        unclaimed_impl_total = sum(
+            1
+            for cid in self.pending_implementation_items
+            if cid not in claimed_impl_ids
+            and (can_open or cid in self.pending_implementation_feedback)
+            and self.can_implement_deferred_item(cid)
+            and (
+                not self.is_item_reserved_for_other_live_author(cid, None)
+                or any(
+                    self.next_claimable_implementation_id(
+                        s.explorer_name,
+                        excluded_ids=claimed_impl_ids,
+                        fast_fix_only=not can_open,
+                    )
+                    == cid
+                    for s in dormant_candidates
+                )
+            )
+        )
+        priority2_demand = unclaimed_impl_total + (
+            len(self.pending_continuation_parents) + len(self.requested_directions)
             if can_open
-            else fast_fix_count
+            else 0
         )
         target_count = (
             max(
                 1,
-                len(active_slots)
-                + (conclude_ready_count if can_open else unclaimed_conclusions)
-                + priority2_demand,
+                len(active_slots) + unclaimed_conclude_total + priority2_demand,
             )
             if quota == "unlimited"
             else quota
         )
-        waiting_authors = self.waiting_author_names()
-        dormant_candidates = sorted(
-            (s for s in self.slots.values() if s.dormant),
-            key=lambda s: (
-                0 if s.explorer_name in waiting_authors else 1,
-                explorer_sort_key(s.explorer_name),
-            ),
-        )
-        unclaimed_implementations = (
-            len(self.pending_implementation_items) if can_open else fast_fix_count
-        )
         while len(active_slots) < target_count and not self.workflow.task.should_stop:
+            cand_name = dormant_candidates[0].explorer_name if dormant_candidates else None
+            claim_conclude = self.next_claimable_conclusion_id(
+                cand_name, excluded_ids=claimed_conclude_ids
+            )
+            claim_impl = (
+                None
+                if claim_conclude is not None
+                else self.next_claimable_implementation_id(
+                    cand_name,
+                    excluded_ids=claimed_impl_ids,
+                    fast_fix_only=not can_open,
+                )
+            )
             if not can_open:
-                if unclaimed_conclusions <= 0 and unclaimed_implementations <= 0:
+                if claim_conclude is None and claim_impl is None:
                     break
             elif (
-                not has_conclusions
-                and not self.has_pending_implementations()
+                claim_conclude is None
+                and claim_impl is None
                 and not self.has_continuation_parents()
                 and not self.requested_directions
                 and self.has_idle_search_slots()
@@ -503,17 +562,13 @@ class ExplorerPoolBase:
                 slot = await self.allocate_new_slot()
                 if slot is None:
                     break
-            if not can_open:
-                if unclaimed_conclusions > 0:
-                    unclaimed_conclusions -= 1
-                elif unclaimed_implementations > 0:
-                    unclaimed_implementations -= 1
+            if claim_conclude is not None:
+                claimed_conclude_ids.add(claim_conclude)
                 assignment = NewExplorationRound()
-            elif unclaimed_conclusions > 0:
-                unclaimed_conclusions = max(0, unclaimed_conclusions - 1)
+            elif claim_impl is not None:
+                claimed_impl_ids.add(claim_impl)
                 assignment = NewExplorationRound()
-            elif unclaimed_implementations > 0:
-                unclaimed_implementations -= 1
+            elif not can_open:
                 assignment = NewExplorationRound()
             else:
                 assignment = self.claim_next_round_assignment(
@@ -615,6 +670,9 @@ class ExplorerPoolBase:
             slot.session_dirty = False
         try:
             await explorer.study_framework(self.workflow.task.current_revision_file)
+            if slot is not None:
+                slot.session_dirty = True
+                self.workflow.save_checkpoint()
         except BaseException:
             if not self.workflow.has_target_profile():
                 self.target_profile_attempted = False
@@ -804,38 +862,137 @@ class ExplorerPoolBase:
         self.workflow.save_checkpoint()
         self.wake_dispatcher()
 
-    def unclaimed_ready_conclusions(self, conclude_ready_count: int) -> int:
-        """Return ready conclusions exceeding free non-parked slots poised at `select_direction`."""
-        free_selecting = sum(
-            1
-            for s in self.slots.values()
-            if not s.dormant
-            and s.stage == "select_direction"
-            and s.item_id is None
-            and s.direction_feedback is None
-            and not s.proposing_direction
-            and s.idle_search_state is None
-            and not s.waiting_on_backpressure
-            and s.paused_error is None
+    def is_item_reserved_for_other_live_author(
+        self,
+        item_id: str,
+        claimer_explorer_name: str | None = None,
+    ) -> bool:
+        """Return True when `item_id` belongs to a different active non-dormant `ExplorerSlot`."""
+        if item_id == BASELINE_ID:
+            return False
+        with suppress(FileNotFoundError, KeyError):
+            author = self.workflow.exploration_pool.get(item_id).explorer_name
+            if author and author != claimer_explorer_name:
+                author_slot = self.slots.get(author)
+                if (
+                    author_slot is not None
+                    and not author_slot.dormant
+                    and author_slot.paused_error is None
+                    and author_slot.explorer is not None
+                ):
+                    return True
+        return False
+
+    def next_claimable_conclusion_id(
+        self,
+        claimer_explorer_name: str | None,
+        *,
+        excluded_ids: set[str],
+    ) -> str | None:
+        """Return the next conclude-ready item ID claimable by `claimer_explorer_name`."""
+        if not self.ready_to_conclude:
+            return None
+        if (
+            self.ready_to_conclude[0] == BASELINE_ID
+            and BASELINE_ID not in excluded_ids
+            and self.can_conclude_item(BASELINE_ID)
+        ):
+            return BASELINE_ID
+        pool = self.workflow.exploration_pool
+        if claimer_explorer_name:
+            for cand_id in self.ready_to_conclude:
+                if cand_id in excluded_ids or not self.can_conclude_item(cand_id):
+                    continue
+                with suppress(FileNotFoundError, KeyError):
+                    if pool.get(cand_id).explorer_name == claimer_explorer_name:
+                        return cand_id
+        for alt_id in self.ready_to_conclude:
+            if alt_id in excluded_ids or not self.can_conclude_item(alt_id):
+                continue
+            if self.is_item_reserved_for_other_live_author(alt_id, claimer_explorer_name):
+                continue
+            return alt_id
+        return None
+
+    def next_claimable_implementation_id(
+        self,
+        claimer_explorer_name: str | None,
+        *,
+        excluded_ids: set[str],
+        fast_fix_only: bool,
+    ) -> str | None:
+        """Return the next fast-fix or deferred implementation ID claimable by `claimer_explorer_name`."""
+        if not self.pending_implementation_items:
+            return None
+        if fast_fix_only and not self.has_fast_fix_implementations():
+            return None
+        pool = self.workflow.exploration_pool
+        if claimer_explorer_name:
+            for cand_id in self.pending_implementation_items:
+                if cand_id in excluded_ids:
+                    continue
+                if fast_fix_only and cand_id not in self.pending_implementation_feedback:
+                    continue
+                if not self.can_implement_deferred_item(cand_id):
+                    continue
+                with suppress(FileNotFoundError, KeyError):
+                    if pool.get(cand_id).explorer_name == claimer_explorer_name:
+                        return cand_id
+        for alt_id in self.pending_implementation_items:
+            if alt_id in excluded_ids:
+                continue
+            if fast_fix_only and alt_id not in self.pending_implementation_feedback:
+                continue
+            if not self.can_implement_deferred_item(alt_id):
+                continue
+            if self.is_item_reserved_for_other_live_author(alt_id, claimer_explorer_name):
+                continue
+            return alt_id
+        return None
+
+    def preclaim_poised_slot_queues(self) -> tuple[set[str], set[str]]:
+        """Reserve conclusion and pending-implementation items already poised on free active slots."""
+        claimed_conclude_ids: set[str] = set()
+        claimed_impl_ids: set[str] = set()
+        can_open = self.can_start_new_direction()
+        poised_slots = sorted(
+            (
+                s
+                for s in self.slots.values()
+                if not s.dormant
+                and s.stage == "select_direction"
+                and s.item_id is None
+                and s.direction_feedback is None
+                and not s.proposing_direction
+                and s.idle_search_state is None
+                and not s.waiting_on_backpressure
+                and s.paused_error is None
+            ),
+            key=lambda s: explorer_sort_key(s.explorer_name),
         )
-        return max(0, conclude_ready_count - free_selecting)
+        for slot in poised_slots:
+            cid = self.next_claimable_conclusion_id(
+                slot.explorer_name, excluded_ids=claimed_conclude_ids
+            )
+            if cid is not None:
+                claimed_conclude_ids.add(cid)
+                continue
+            iid = self.next_claimable_implementation_id(
+                slot.explorer_name,
+                excluded_ids=claimed_impl_ids,
+                fast_fix_only=not can_open,
+            )
+            if iid is not None:
+                claimed_impl_ids.add(iid)
+        return claimed_conclude_ids, claimed_impl_ids
 
     def wake_idle_search_slots(self) -> bool:
-        """Wake parked slots when `ready_to_conclude`, frontier state, backpressure, or directions change."""
+        """Wake parked slots when claimable `ready_to_conclude`, fast-fixes, frontier, or backpressure change."""
         woke_any = False
-        conclude_ready_count = sum(
-            1 for cid in self.ready_to_conclude if self.can_conclude_item(cid)
-        )
-        has_conclusions = conclude_ready_count > 0
-        unclaimed_conclusions = self.unclaimed_ready_conclusions(conclude_ready_count)
         can_open = self.can_start_new_direction()
-        has_fast_fixes = self.has_fast_fix_implementations()
-        fast_fix_count = len(self.pending_implementation_feedback) if has_fast_fixes else 0
-        unclaimed_implementations = (
-            len(self.pending_implementation_items)
-            if (can_open and self.has_pending_implementations())
-            else fast_fix_count
-        )
+        self.has_fast_fix_implementations()
+        self.has_pending_implementations()
+        claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
         current = self.current_search_state()
         waiting_authors = self.waiting_author_names()
         ordered_slots = sorted(
@@ -847,63 +1004,84 @@ class ExplorerPoolBase:
         )
 
         for slot in ordered_slots:
-            can_wake_for_conclude = has_conclusions if can_open else unclaimed_conclusions > 0
-            can_wake_for_fast_fix = has_fast_fixes and (can_open or unclaimed_implementations > 0)
+            if not slot.waiting_on_backpressure and slot.idle_search_state is None:
+                continue
+            claim_conclude = self.next_claimable_conclusion_id(
+                slot.explorer_name, excluded_ids=claimed_conclude_ids
+            )
+            claim_fast_fix = (
+                None
+                if claim_conclude is not None
+                else self.next_claimable_implementation_id(
+                    slot.explorer_name,
+                    excluded_ids=claimed_impl_ids,
+                    fast_fix_only=True,
+                )
+            )
+            claim_deferred_impl = (
+                self.next_claimable_implementation_id(
+                    slot.explorer_name,
+                    excluded_ids=claimed_impl_ids,
+                    fast_fix_only=False,
+                )
+                if (can_open and claim_conclude is None and claim_fast_fix is None)
+                else None
+            )
             if slot.waiting_on_backpressure and (
-                can_wake_for_conclude or can_wake_for_fast_fix or can_open
+                claim_conclude is not None
+                or claim_fast_fix is not None
+                or can_open
             ):
                 slot.waiting_on_backpressure = False
-                if not can_open:
-                    if unclaimed_conclusions > 0:
-                        unclaimed_conclusions -= 1
-                    elif unclaimed_implementations > 0:
-                        unclaimed_implementations -= 1
+                if claim_conclude is not None:
+                    claimed_conclude_ids.add(claim_conclude)
                     slot.begin_round(NewExplorationRound())
-                elif unclaimed_conclusions > 0:
-                    unclaimed_conclusions = max(0, unclaimed_conclusions - 1)
+                elif claim_fast_fix is not None:
+                    claimed_impl_ids.add(claim_fast_fix)
                     slot.begin_round(NewExplorationRound())
-                elif unclaimed_implementations > 0:
-                    unclaimed_implementations -= 1
+                elif claim_deferred_impl is not None:
+                    claimed_impl_ids.add(claim_deferred_impl)
                     slot.begin_round(NewExplorationRound())
-                else:
+                elif can_open:
                     slot.begin_round(
                         self.claim_next_round_assignment(
                             ignore_pending_implementations=True,
                         )
                     )
+                else:
+                    slot.begin_round(NewExplorationRound())
                 woke_any = True
                 continue
             if slot.idle_search_state is not None and (
-                can_wake_for_conclude
-                or can_wake_for_fast_fix
+                claim_conclude is not None
+                or claim_fast_fix is not None
                 or (
                     can_open
                     and (
-                        self.has_pending_implementations()
+                        claim_deferred_impl is not None
                         or self.has_claimable_round_assignment()
                         or slot.idle_search_state != current
                     )
                 )
             ):
                 slot.idle_search_state = None
-                if not can_open:
-                    if unclaimed_conclusions > 0:
-                        unclaimed_conclusions -= 1
-                    elif unclaimed_implementations > 0:
-                        unclaimed_implementations -= 1
+                if claim_conclude is not None:
+                    claimed_conclude_ids.add(claim_conclude)
                     slot.begin_round(NewExplorationRound())
-                elif unclaimed_conclusions > 0:
-                    unclaimed_conclusions = max(0, unclaimed_conclusions - 1)
+                elif claim_fast_fix is not None:
+                    claimed_impl_ids.add(claim_fast_fix)
                     slot.begin_round(NewExplorationRound())
-                elif unclaimed_implementations > 0:
-                    unclaimed_implementations -= 1
+                elif claim_deferred_impl is not None:
+                    claimed_impl_ids.add(claim_deferred_impl)
                     slot.begin_round(NewExplorationRound())
-                else:
+                elif can_open:
                     slot.begin_round(
                         self.claim_next_round_assignment(
                             ignore_pending_implementations=True,
                         )
                     )
+                else:
+                    slot.begin_round(NewExplorationRound())
                 woke_any = True
         return woke_any
 
@@ -977,6 +1155,7 @@ class ExplorerPoolBase:
         self.requested_directions = deque(checkpoint.requested_directions)
         self.baseline_settled = checkpoint.baseline_settled
         self.baseline_attempts = checkpoint.baseline_attempts
+        self.settled_since_watchdog = checkpoint.settled_since_watchdog
         self.ready_to_conclude = deque(dict.fromkeys(checkpoint.pending_conclusion_items))
 
         items_by_id = {
@@ -1130,6 +1309,8 @@ class ExplorerPoolBase:
         for cp in reconciled_slots:
             slot = ExplorerSlot(explorer_name=cp.explorer_name)
             slot.apply_checkpoint(cp)
+            if slot.stage == "select_direction" and slot.item_id is None:
+                slot.session_dirty = True
             slot.needs_entry_reset = cp.needs_entry_reset or (
                 cp.explorer_name in rebound_slot_names
             )

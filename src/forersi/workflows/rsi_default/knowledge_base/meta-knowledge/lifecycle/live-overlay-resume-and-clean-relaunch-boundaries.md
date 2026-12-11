@@ -29,7 +29,7 @@ Choose among the three deployment boundaries using two criteria—whether the in
 1. Check ruler health and hook scope before deploying:
    - Inspect `#0` measurements in `<inner>/explorations/lineage.sqlite3` and raw `artifacts/` to verify full workload completion, and diff `<candidate-dir>` against `#0` (`diff -ru`) to confirm whether changes stay within `DefaultWorkflow` overlay hooks.
 2. Execute the matched deployment and verify activation immediately:
-   - For a live hot-switch, write the absolute candidate directory path to `<inner>/runtime/.workflow-switch` and read `<inner>/runtime/active_workflow.json` to confirm `"status": "active"` (with zero `last_error`).
+   - For a live hot-switch, write the absolute candidate directory path to `<inner>/runtime/.workflow-switch` and read `<inner>/runtime/active_workflow.json` to confirm `"status": "active"` (with `"error": null`).
    - For a structural reload or clean relaunch, confirm `<inner>/runtime/workflow.json` transitions to `"state": "running"` with `"workflow_spec"` pointing to the candidate directory.
 3. Sleep at zero idle tokens and evaluate causally:
    - Set `next_check_after_seconds` to match one inner evaluation wave (`InnerSessionMonitor` wakes immediately in `0s` on overlay rollback faults or inner session stops).

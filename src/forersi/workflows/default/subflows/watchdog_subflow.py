@@ -5,9 +5,9 @@
 
 Deterministic stall/PID/overrun tracking runs continuously in Python background watchers;
 `run_watchdog_subflow` wakes `1..W` `WatchdogAgent` members inside the `watchdogs` pool only when
-subflows flag structural anomalies, milestone thresholds are reached, or active pool state changed
-across `effective_watchdog_interval_seconds`—resetting conversations before each audit wave and
-skipping blind sweeps when zero pool activity occurred.
+subflows flag structural anomalies, milestone conditions are reached, or active pool state changed
+across `effective_watchdog_interval_seconds`—preserving continuous auto-compacted conversations
+across audit waves and skipping blind sweeps when zero pool activity occurred.
 """
 
 import asyncio
@@ -45,7 +45,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         [Watchdog enabled] --> ensure `watchdogs` pool up to `min(quota, 3)`
             --> wait until early anomaly/milestone wake (after `min_cooldown`) or `interval`
             +-- zero pool changes & no wake reasons --> extend `last_review_at` without LLM call
-            +-- anomaly / milestone / active delta  --> reset conversations & run `1..W` shard audits
+            +-- anomaly / milestone / active delta  --> run `1..W` shard audits on persistent sessions
             +-- role disabled or quota shrunk       --> park surplus/all `watchdogs` members dormant
     """
     scheduler = workflow.agent_scheduler
@@ -195,6 +195,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         workflow.watchdog_wake_settled_target = None
         if hasattr(workflow, "exploration"):
             workflow.exploration.settled_since_watchdog = 0
+        workflow.save_checkpoint()
 
         active_watchdogs = [
             m

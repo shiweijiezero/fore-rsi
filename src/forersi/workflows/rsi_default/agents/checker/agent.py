@@ -87,9 +87,23 @@ class CheckerAgent(BaseAgent):
                 )
                 record_path = (item_dir / candidate.exploration_record_path).resolve()
 
+            self.workflow.sync_inner_session_candidate_bindings()
+            cand_sessions = (
+                tuple(
+                    self.workflow.checkpoint.candidate_inner_sessions.get(
+                        candidate.exploration_id, ()
+                    )
+                )
+                if candidate is not None and candidate.exploration_id is not None
+                else ()
+            )
+            primary_inner = (
+                self.workflow.checkpoint.active_inner_session
+                or (cand_sessions[-1] if cand_sessions else None)
+            )
             inner_context = build_inner_session_context(
                 self.workflow.session_directory.parent,
-                self.workflow.checkpoint.active_inner_session,
+                primary_inner,
             )
             context = {
                 "revision": revision.revision_number,
@@ -102,7 +116,12 @@ class CheckerAgent(BaseAgent):
                 "proposed_measurements": list(decision.measurements),
                 "confirmed_stop_condition": decision.confirmed_stop_condition,
                 "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
-                "active_inner_session": self.workflow.checkpoint.active_inner_session,
+                "active_inner_session": primary_inner,
+                "output_directory": self.workflow.session_directory.parent.resolve(),
+                "managed_inner_sessions": tuple(self.workflow.checkpoint.managed_inner_sessions),
+                "candidate_inner_sessions": dict(
+                    self.workflow.checkpoint.candidate_inner_sessions
+                ),
                 "inner_snapshot": inner_snapshot.to_dict() if inner_snapshot is not None else None,
                 "inner_context": inner_context,
                 "baseline_path": self.workflow.baseline_workspace_path(),

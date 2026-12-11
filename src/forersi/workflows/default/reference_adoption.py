@@ -10,7 +10,7 @@ an older `#0`, and reconstructing reclaimed checkouts from archived `workspace.p
 adopted directly into the new pool, verified by `Checker` before any node is committed:
 
     Explorer calls `submit_reference_adoption(nodes=[...], knowledge_sessions=[...], rationale=...)`
-        --> `plan_reference_adoption()` validates `#0` root, `mature` checkouts, & projected DAG
+        --> `plan_reference_adoption()` validates root ancestry, verified checkouts, & projected DAG
         --> Checker inspects compatibility & frontier selection (`submit_reference_check`)
             +-- approved & non-empty `nodes` --> `commit_reference_adoption()` clones checkouts,
             |                                    reuses `shared/` study docs (`target_profile.md`,
@@ -137,6 +137,7 @@ class PlannedReferenceNode:
     source_item: ExplorationItem
     source_item_dir: Path
     source_workspace: Path
+    original_workspace: Path | None = None
     patch_path: Path | None = None
 
 
@@ -162,8 +163,8 @@ def plan_reference_adoption(
     """Validate `submission` against `workflow.reference_sessions` and build a projected DAG plan.
 
     Called by `submit_reference_adoption` before waking `CheckerAgent.review_reference_adoption`.
-    Raises `ValueError` with actionable diagnostics when a session name, node status, baseline `#0`
-    inclusion, or source checkout is invalid.
+    Raises `ValueError` with actionable diagnostics when a session name, node status, root-ancestor
+    projection, or source checkout is invalid.
     """
     ref_by_name = {ref.name: ref for ref in workflow.reference_sessions}
     if not ref_by_name:
@@ -195,8 +196,8 @@ def plan_reference_adoption(
             rationale=submission.rationale,
         )
 
-    # Stage 1: Require all adopted pool nodes to come from one reference session with baseline `#0`
-    # so all imported measurements share a single, self-consistent `#0` comparison basis.
+    # Stage 1: Require all adopted pool nodes to come from one reference session with a common root
+    # so all imported measurements share a single, self-consistent comparison basis.
     node_sessions = {entry.session for entry in submission.nodes}
     for session_name in node_sessions:
         if session_name not in ref_by_name:
@@ -346,6 +347,11 @@ def plan_reference_adoption(
                 source_item=item,
                 source_item_dir=ref_pool.item_directory(old_id, item.name),
                 source_workspace=src_ws,
+                original_workspace=(
+                    Path(item.code_workspace_path).resolve()
+                    if item.code_workspace_path
+                    else src_ws
+                ),
                 patch_path=patch_path,
             )
         )
@@ -464,7 +470,7 @@ def commit_reference_adoption(
                 src_item.measurements,
                 new_id_map=new_id_map,
                 source_item_dir=node.source_item_dir,
-                source_workspace=node.source_workspace,
+                source_workspace=node.original_workspace or node.source_workspace,
                 dest_item_dir=target_dir,
                 dest_workspace=dest_ws,
             )
@@ -493,12 +499,15 @@ def commit_reference_adoption(
 
             # Reset `estimated_seconds`, `prior_stage_durations`, and `experiment_duration_seconds`
             # so `sum_experiment_compute` attributes 0s of prior-session GPU time to this session.
+            cond_validity: dict[str, bool] = {}
+            for m in remapped_measurements:
+                cond_validity[m.condition] = (
+                    cond_validity.get(m.condition, True) and m.status == "valid"
+                )
             adopted_conds = (
                 list(src_item.adopted_conditions)
                 if src_item.adopted_conditions
-                else list(
-                    dict.fromkeys(m.condition for m in remapped_measurements if m.status == "valid")
-                )
+                else [cond for cond, all_valid in cond_validity.items() if all_valid]
             )
             adopted_targets = (
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
@@ -517,7 +526,9 @@ def commit_reference_adoption(
                 experiment_commands=src_item.experiment_commands,
                 estimated_seconds=None,
                 prior_stage_durations=[],
+                prior_stage_unit_durations=[],
                 experiment_duration_seconds=None,
+                experiment_unit_seconds=None,
                 required_units=src_item.required_units,
                 target_metrics=adopted_targets,
                 experiment_result=src_item.experiment_result or "succeeded",

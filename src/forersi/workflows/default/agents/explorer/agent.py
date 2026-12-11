@@ -95,18 +95,25 @@ class ExplorerAgent(BaseAgent):
                 register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
             ],
         )
-        self.system_prompt = merge_prompts(
+        self.refresh_system_prompt()
+
+    def refresh_system_prompt(self) -> None:
+        """Synchronize `system_prompt` with the active workflow or overlay when unbound to a node."""
+        if self.current_exploration_item_id is not None:
+            return
+        rendered = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
-                workflow.render_role_prompt(
+                self.workflow.render_role_prompt("common/system.j2"),
+                self.workflow.render_role_prompt(
                     "explorer/system.j2",
                     {
-                        "exploration_database": workflow.exploration_pool.database_path.resolve(),
-                        "shared_cache": workflow.shared_cache,
+                        "exploration_database": self.workflow.exploration_pool.database_path.resolve(),
+                        "shared_cache": self.workflow.shared_cache,
                     },
                 ),
             ]
         )
+        self.update_system_prompt(rendered)
 
     # ------------------------------------------------------------------
     # Target-profile bootstrap and per-round exploration steps
@@ -159,6 +166,8 @@ class ExplorerAgent(BaseAgent):
         Called on the lead `Explorer` in `explorers` by `initialize_empty_pool`.
         """
         self.workspaces_directory.mkdir(parents=True, exist_ok=True)
+        self.current_exploration_item_id = None
+        self.refresh_system_prompt()
         self.staged_reference_adoption = None
         can_adopt = allow_reference_adoption and bool(self.workflow.reference_sessions)
         alternatives = (submit_reference_adoption,) if can_adopt else ()
@@ -331,10 +340,22 @@ class ExplorerAgent(BaseAgent):
                 node_spend=self.workflow.node_spend_telemetry(exploration_item_id),
             )
         pinned_node_id = exploration_item_id if step != "select_direction" else None
-        prompt = self.workflow.render_role_prompt(
+        step_prompt = self.workflow.render_role_prompt(
             f"explorer/{step}.j2",
             context,
             exploration_id=pinned_node_id,
+        )
+        prompt = (
+            merge_prompts(
+                [
+                    self.workflow.render_role_prompt(
+                        "common/user.j2", exploration_id=pinned_node_id
+                    ),
+                    step_prompt,
+                ]
+            )
+            if step in ("prepare_baseline", "select_direction", "exploration")
+            else step_prompt
         )
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)

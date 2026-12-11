@@ -11,7 +11,7 @@ directly to the Explorer LLM; candidate workspace claim and reclamation policies
 """
 
 from collections.abc import Mapping
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -21,7 +21,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
 from forersi.reporting import BASELINE_ID
-from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     validate_local_evidence,
@@ -101,7 +100,7 @@ async def submit_exploration_item(
     Write the proposal/baseline Markdown directly to your assigned `record` `.md` file (and for
     `#0`, write the baseline `experiment_spec` Markdown to your assigned `spec` `.md` file when a
     baseline benchmark applies), then pass `name` (concise plain-language phrase without cryptic
-    abbreviations, <= 28 Chinese or <= 64 English chars), `description` (2-3 plain-language bullets),
+    abbreviations, <= 32 Chinese or <= 64 English chars), `description` (2-3 plain-language bullets),
     `parent_exploration_ids`, `code_workspace_path` (absolute path for `#0`, or `null` to
     auto-allocate `<session>/workspaces/<id>-<name>`), `required_units` (minimum units required by
     one candidate instance—`1` for single-device deliverables; `Experimenter` dynamically claims
@@ -267,14 +266,7 @@ async def submit_exploration_item(
         slot.working_focus = None
     explorer.workflow.pin_node_workflow(exploration_item_id)
     explorer.current_exploration_item_id = exploration_item_id
-    with suppress(OSError, ValueError):
-        write_frontier_brief(
-            exploration_pool,
-            revision.task_submission.goal,
-            usage=explorer.workflow.cached_usage_summary,
-            knowledge_base=explorer.workflow.knowledge_base,
-            selecting_focuses=explorer.workflow.live_selecting_focuses(),
-        )
+    await explorer.workflow.refresh_frontier_brief()
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {
         "exploration_id": exploration_item_id,
@@ -299,16 +291,7 @@ async def announce_exploration_focus(
         slot = explorer.workflow.exploration.slot_for_explorer(explorer)
         if slot is not None:
             slot.working_focus = cleaned or None
-    revision = explorer.workflow.task.current_task
-    if revision is not None:
-        with suppress(OSError, ValueError):
-            write_frontier_brief(
-                explorer.workflow.exploration_pool,
-                revision.task_submission.goal,
-                usage=explorer.workflow.cached_usage_summary,
-                knowledge_base=explorer.workflow.knowledge_base,
-                selecting_focuses=explorer.workflow.live_selecting_focuses(),
-            )
+    await explorer.workflow.refresh_frontier_brief()
     active_branches = [
         f"#{it.exploration_id} {it.name} ({it.explorer_name or 'unassigned'})"
         for it in explorer.workflow.exploration_pool.list()

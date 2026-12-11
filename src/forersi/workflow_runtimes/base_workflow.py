@@ -344,16 +344,28 @@ class BaseWorkflow(ABC):
         from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
         from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            reclaim_retired_workspaces,
+        )
 
-        task = Task(session_directory)
+        task = Task(session_directory, auto_start_clock=False)
         if task.current_task is None:
             return
         stop = task.record_operator_stop(reason.strip())
         pool = ExplorationPool(session_directory)
         for item in pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
+                baseline_ok = not item.experiment_spec or any(
+                    m.status == "valid" for m in item.measurements
+                )
+                status = (
+                    "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
+                )
                 pool.update(item.exploration_id, status=status, branch_stop_reason=stop.reason)
+        reclaim_retired_workspaces(
+            pool,
+            session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
+        )
         record_path = (
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         )
@@ -406,13 +418,44 @@ class BaseWorkflow(ABC):
             }
             self.cached_usage_summary = saved
         if self.resume:
-            # Snapshot any pre-existing member transcripts lacking a watermark before the first
-            # resumed turn executes, preventing pre-upgrade or pre-crash spend from bleeding onto new nodes.
+            # Snapshot any pre-existing member transcripts lacking or exceeding a saved watermark
+            # before the first resumed turn executes, preventing pre-crash spend from bleeding onto new nodes.
             live_baseline = self.collect_usage()
             for member in live_baseline.members:
                 wm_key = f"{member.workgroup}/{member.agent}/{member.harness}"
-                if wm_key not in self.member_usage_watermarks:
-                    self.member_usage_watermarks[wm_key] = member.usage
+                existing_wm = self.member_usage_watermarks.get(wm_key)
+                if (
+                    existing_wm is None
+                    or member.usage.total_tokens > existing_wm.total_tokens
+                    or member.usage.cost_usd > existing_wm.cost_usd
+                ):
+                    self.member_usage_watermarks[wm_key] = (
+                        member.usage
+                        if existing_wm is None
+                        else TokenUsage(
+                            turns=max(existing_wm.turns, member.usage.turns),
+                            input_tokens=max(existing_wm.input_tokens, member.usage.input_tokens),
+                            cache_read_tokens=max(
+                                existing_wm.cache_read_tokens, member.usage.cache_read_tokens
+                            ),
+                            cache_write_tokens=max(
+                                existing_wm.cache_write_tokens, member.usage.cache_write_tokens
+                            ),
+                            output_tokens=max(
+                                existing_wm.output_tokens, member.usage.output_tokens
+                            ),
+                            total_tokens=max(existing_wm.total_tokens, member.usage.total_tokens),
+                            cost_usd=round(
+                                max(existing_wm.cost_usd, member.usage.cost_usd), 6
+                            ),
+                            priced_tokens=max(
+                                existing_wm.priced_tokens, member.usage.priced_tokens
+                            ),
+                            unpriced_tokens=max(
+                                existing_wm.unpriced_tokens, member.usage.unpriced_tokens
+                            ),
+                        )
+                    )
 
     def record_member_turn_usage(
         self,
@@ -464,6 +507,16 @@ class BaseWorkflow(ABC):
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
             delta = matched.usage.subtract(previous)
+            live_active = self.task.elapsed_seconds
+            resolved_active = (
+                live_active
+                if live_active > 0
+                else (
+                    self.cached_usage_summary.active_seconds
+                    if self.cached_usage_summary is not None
+                    else None
+                )
+            )
             if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
                 if wm_key not in self.member_usage_watermarks:
                     self.member_usage_watermarks[wm_key] = matched.usage
@@ -471,11 +524,7 @@ class BaseWorkflow(ABC):
                     tuple(self.cached_member_usages.values()),
                     by_node=self.by_node_usage,
                     member_watermarks=self.member_usage_watermarks,
-                    active_seconds=(
-                        self.cached_usage_summary.active_seconds
-                        if self.cached_usage_summary is not None
-                        else None
-                    ),
+                    active_seconds=resolved_active,
                     experiment_seconds=(
                         self.cached_usage_summary.experiment_seconds
                         if self.cached_usage_summary is not None
@@ -500,11 +549,7 @@ class BaseWorkflow(ABC):
                 tuple(self.cached_member_usages.values()),
                 by_node=self.by_node_usage,
                 member_watermarks=self.member_usage_watermarks,
-                active_seconds=(
-                    self.cached_usage_summary.active_seconds
-                    if self.cached_usage_summary is not None
-                    else None
-                ),
+                active_seconds=resolved_active,
                 experiment_seconds=(
                     self.cached_usage_summary.experiment_seconds
                     if self.cached_usage_summary is not None
@@ -577,14 +622,19 @@ class BaseWorkflow(ABC):
                     by_model=merged_by_model,
                 )
 
+            live_active = self.task.elapsed_seconds
             updated = build_session_usage_summary(
                 tuple(self.cached_member_usages.values()),
                 by_node=self.by_node_usage,
                 member_watermarks=self.member_usage_watermarks,
                 active_seconds=(
-                    self.cached_usage_summary.active_seconds
-                    if self.cached_usage_summary is not None
-                    else None
+                    live_active
+                    if live_active > 0
+                    else (
+                        self.cached_usage_summary.active_seconds
+                        if self.cached_usage_summary is not None
+                        else None
+                    )
                 ),
                 experiment_seconds=(
                     self.cached_usage_summary.experiment_seconds

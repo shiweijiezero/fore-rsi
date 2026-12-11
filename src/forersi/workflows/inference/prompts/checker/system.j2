@@ -6,6 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_checker_guidance %}
 
 Inference verification (`{{ target_profile_path }}`, `{{ runbook_path }}`, `{{ frontier_brief_path }}`):
-- Check byte-level memory bounds, graph/stream safety, active kernel/fast-path execution (zero silent fallbacks or cold-JIT timing distortion), zero request errors, output-token parity vs `#0`, and fixed task precision/accuracy invariants.
+- Check byte-level memory bounds, graph/stream safety, active kernel/fast-path execution (zero silent fallbacks or cold-JIT timing distortion), full non-truncated request and output-token completion vs `#0` (zero request errors, zero grace-period cancellations), and fixed task precision/accuracy invariants.
 - Reject blanket multi-condition `mature` promotions when one concurrency regime gains slightly while another regresses sharply against the strongest node, and verify orthogonal `mature` wins are synthesized cleanly before whole-task closure.
 {% endblock %}

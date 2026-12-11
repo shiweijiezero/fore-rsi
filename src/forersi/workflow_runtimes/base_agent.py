@@ -809,8 +809,8 @@ class BaseAgent:
                                          +-- queued     --> set_state(RUNNING)
         """
         if mode == "queue":
-            await self.agent_runtime.wait_for_operator_turn()
             await self.refresh_tools_if_needed()
+            await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
             raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
         if mode == "steer" and self.state != AgentState.RUNNING:

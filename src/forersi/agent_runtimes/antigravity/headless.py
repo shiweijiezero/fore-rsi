@@ -205,7 +205,14 @@ def build_agy_headless_command(
         str(runtime.settings_file.resolve()),
         *resolve_agy_model_args(runtime.agent_config.model, runtime.agent_config.effort),
     ]
-    env = {**runtime.agy_environment(), **runtime.launch_environment()}
+    env = {
+        **runtime.agy_environment(
+            model=runtime.agent_config.model,
+            context_window_tokens=runtime.agent_config.context_window_tokens,
+            auto_compact_percent=runtime.agent_config.auto_compact_percent,
+        ),
+        **runtime.launch_environment(),
+    }
     if os.name == "nt" and (runner_dir := env.get(RUNNER_DIR_ENV, "").strip()):
         current_path = env.get("PATH", "")
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}

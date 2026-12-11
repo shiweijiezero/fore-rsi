@@ -91,7 +91,7 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                     subflow.baseline_initialized = True
                     await activate_initial_slot(subflow, slot)
                 else:
-                    await subflow.ensure_target_profile(explorer)
+                    await subflow.ensure_target_profile(explorer, slot=slot)
                     if workflow.task.should_stop:
                         return
                     slot.enter_conclude(BASELINE_ID)

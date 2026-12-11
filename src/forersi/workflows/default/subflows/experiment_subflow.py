@@ -4,15 +4,15 @@
 """Coordinate the Experimenter team, menu self-selection, and experiment report settlement.
 
 When the task enables `Experimenter` allocations, `ExperimentSubflow` reuses an existing
-`shared/experiment_runbook.md` (or prepares one once on the first resident `Experimenter`),
-starts resident `Experimenter`s from clean zero-context conversations up to the configured
-quota, tracks each queued or active run in a single cohesive `ExperimentEntry` inside
-`self.entries`, delegates shared-pool exclusivity and warm lineage tracking to
-`experiment_leases.py` and checkpoint/fault recovery to `experiment_recovery.py`, settles
-mandatory `#0` and resumed interrupted runs first, and wakes idle `Experimenter`s to inspect the
-full pending candidate menu and atomically claim or return queued items themselves.
-When `Experimenter` is omitted, entries use `mode="external"` and wait for operator reports
-relayed via the Coordinator.
+`shared/experiment_runbook.md` (or prepares or refreshes one once on the first resident
+`Experimenter`), starts resident `Experimenter`s from clean zero-context conversations up to the
+configured quota, tracks each queued or active run in a single cohesive `ExperimentEntry` inside
+`self.entries`, delegates worker-pool lifecycle and dispatch to `experimenter_pool.py`, shared-pool
+exclusivity and warm lineage tracking to `experiment_leases.py`, and checkpoint/fault recovery to
+`experiment_recovery.py`, settles mandatory `#0` and resumed interrupted runs first, and wakes idle
+`Experimenter`s to inspect the full pending candidate menu and atomically claim or return queued
+items themselves. When `Experimenter` is omitted, entries use `mode="external"` and wait for
+operator reports relayed via the Coordinator.
 """
 
 import asyncio
@@ -185,7 +185,13 @@ class ExperimentSubflow(ExperimenterPoolBase):
                             and self.pending_team_revision is None
                             and not self.members
                             and not self.starting_groups
-                            and self.has_runnable_team_work()
+                            and (
+                                self.has_runnable_team_work()
+                                or (
+                                    self.workflow.needs_runbook_study()
+                                    and not self.runbook_study_attempted
+                                )
+                            )
                             and experimenter_configured
                         ):
                             self.pending_team_revision = current_task
@@ -1039,6 +1045,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 and resolved_estimate >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
                 else DEFAULT_CHECK_INTERVAL_SECONDS
             )
+            early_check_scheduled = True
 
         next_check_at = now if pid_exited else now + interval
         current_lease = entry.leased_units
@@ -1201,6 +1208,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         backoff_until = 0.0 if waiting_on_peer_lease else now + EXTERNAL_CAPACITY_BACKOFF_SECONDS
 
         had_running = entry.running is not None
+        had_leased = bool(entry.leased_units)
         healthy_peers = [
             m
             for m in self.members
@@ -1235,8 +1243,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
             record_entry=str(pool_updates["record_entry"]),
         )
         member.turn_settled_ids.add(exploration_id)
-        if had_running:
-            unblock_satisfied_deferrals(self, exclude_item_id=exploration_id)
+        if had_running or had_leased:
+            unblock_satisfied_deferrals(self, released_owner=member, exclude_item_id=exploration_id)
         self.workflow.save_checkpoint()
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
@@ -1297,12 +1305,19 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         stop_reason = self.workflow.task.stop_reason
         status = "experimenting"
+        item = self.exploration_pool.get(exploration_item_id)
         if report.resources_released:
             if stop_reason is not None:
-                status = "mature" if exploration_item_id == BASELINE_ID else "retired"
+                baseline_ok = not item.experiment_spec or any(
+                    m.status == "valid" for m in report.measurements
+                )
+                status = (
+                    "mature"
+                    if exploration_item_id == BASELINE_ID and baseline_ok
+                    else "retired"
+                )
             else:
                 status = "exploring"
-        item = self.exploration_pool.get(exploration_item_id)
         final_commands = report.experiment_commands or item.experiment_commands
         final_estimate = (
             report.estimated_seconds
@@ -1339,7 +1354,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "estimated_seconds": final_estimate,
         }
         if measured_seconds is not None:
+            leased_count = max(item.required_units, len(held_units))
             duration_fields["experiment_duration_seconds"] = measured_seconds
+            duration_fields["experiment_unit_seconds"] = measured_seconds * max(1, leased_count)
         self.exploration_pool.update(
             exploration_item_id,
             changes=duration_fields,
@@ -1388,7 +1405,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 and elapsed >= 600.0
                 and now_mono - self.last_low_utilization_alert_at >= 900.0
             ):
-                _, _, ratio = time_weighted_unit_utilization(self, now=now_mono)
+                _, _, ratio = time_weighted_unit_utilization(
+                    self,
+                    now=now_mono,
+                    exclude_in_flight_id=exploration_item_id,
+                )
                 if ratio is not None and ratio < 0.40:
                     self.last_low_utilization_alert_at = now_mono
                     self.workflow.request_watchdog_review(
@@ -1543,7 +1564,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 self.exploration_pool.append_record(
                     item_id, "\nStopped before measurement started.\n"
                 )
-                status = "mature" if item_id == BASELINE_ID else "retired"
+                baseline_ok = not item.experiment_spec or any(
+                    m.status == "valid" for m in item.measurements
+                )
+                status = (
+                    "mature" if item_id == BASELINE_ID and baseline_ok else "retired"
+                )
                 self.exploration_pool.update(
                     item_id,
                     status=status,
@@ -1574,7 +1600,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
             return False
         try:
             item = self.exploration_pool.get(clean_id)
-        except KeyError:
+        except (FileNotFoundError, KeyError):
             return False
         if item.status != "queued_for_experiment":
             return False

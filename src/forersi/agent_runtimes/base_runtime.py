@@ -720,6 +720,8 @@ class AgentRuntime(ABC):
                 raise RuntimeError("This runtime was closed and cannot reconnect.")
             if self.workspace_id is None or not self.has_saved_conversation():
                 return False
+            was_dormant = self.dormant
+            was_live_pane = self.has_live_pane_process()
             async with self.message_lock:
                 await self.release_runtime(fast=True)
             await self.open_runtime(
@@ -728,7 +730,17 @@ class AgentRuntime(ABC):
                 is_entry=self.is_entry_pane,
                 focus_pane=False,
                 system_prompt=self.system_prompt_text,
+                dormant=was_dormant,
             )
+            if (
+                was_live_pane
+                and not was_dormant
+                and not self.is_entry_pane
+                and get_pane_activation_manager(self.terminal_session_name).is_pane_viewed(
+                    self.pane_id
+                )
+            ):
+                await self.attach_live_pane_runtime()
             return True
 
     @classmethod

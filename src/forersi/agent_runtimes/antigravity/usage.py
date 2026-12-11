@@ -9,6 +9,7 @@ import json
 import re
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -68,7 +69,9 @@ def collect_agy_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is None or parsed[2] not in ("id", "history-ids"):
+        if parsed is None or parsed[2] is None:
+            continue
+        if parsed[2] not in ("id", "history-ids") and not parsed[2].endswith(".id"):
             continue
         workgroup, agent, _ = parsed
         discovered.setdefault((workgroup, agent), encode_member_stem(workgroup, agent))
@@ -133,11 +136,13 @@ def collect_single_agy_member(
         return None
 
     role = infer_role_name(agent, role_lookup)
+    scope_files = tuple(sorted(agy_dir.glob(f"{member_stem}.scope-*.id")))
     cache_key = (
         "agy",
         entry,
         stat_sig(entry),
         stat_sig(history_file),
+        tuple((sf, stat_sig(sf)) for sf in scope_files),
         stat_sig(cost_file),
         tuple((cid, stat_sig(tp)) for cid, tp in root_sources),
         tuple((sid, stat_sig(tp)) for sid, tp in sub_sources),
@@ -293,7 +298,7 @@ def build_agy_member_usage(
 
 
 def read_agy_member_ids(entry: Path) -> tuple[str, list[str]]:
-    """Read `(active_conv_id, history_conv_ids)` for an Antigravity member."""
+    """Read `(active_conv_id, history_and_stashed_conv_ids)` for an Antigravity member."""
     try:
         conv_id = entry.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -307,6 +312,11 @@ def read_agy_member_ids(entry: Path) -> tuple[str, list[str]]:
         ]
     except OSError:
         history_cids = []
+    for scope_file in sorted(entry.parent.glob(f"{entry.stem}.scope-*.id")):
+        with suppress(OSError):
+            stashed_cid = scope_file.read_text(encoding="utf-8", errors="replace").strip()
+            if stashed_cid and stashed_cid not in history_cids:
+                history_cids.append(stashed_cid)
     return (conv_id, history_cids)
 
 

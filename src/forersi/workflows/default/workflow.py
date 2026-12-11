@@ -383,7 +383,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
         for exp_name in self.checkpoint.experimenter_pool_agents:
             paused.add((EXPERIMENTERS_WORKGROUP_NAME, exp_name))
         for slot in self.checkpoint.explorer_pool_slots:
-            if slot.explorer_name:
+            if slot.explorer_name and not slot.dormant:
                 paused.add((EXPLORERS_WORKGROUP_NAME, slot.explorer_name))
         return paused
 
@@ -437,7 +437,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 self.checker_pool.restore_from_checkpoint(self.checkpoint)
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
-            if not self.needs_runbook_study() or self.experiments.has_runnable_team_work():
+            if self.needs_runbook_study() or self.experiments.has_runnable_team_work():
                 self.experiments.request_team_update(None, self.task.current_task)
 
     async def activate_from_coordinator(self, *, force_search_slots: bool = False) -> None:
@@ -474,7 +474,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
     @classmethod
     def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user clicks `Terminate` (`finish`)."""
-        task = Task(session_directory)
+        task = Task(session_directory, auto_start_clock=False)
         if task.current_task is None:
             return
         stop = task.record_operator_stop(reason.strip())
@@ -484,23 +484,32 @@ class DefaultWorkflow(TaskPoolWorkflow):
         for item in pool.list():
             if item.exploration_id is None:
                 continue
+            baseline_ok = not item.experiment_spec or any(
+                m.status == "valid" for m in item.measurements
+            )
+            target_status = (
+                "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
+            )
             if item.status == "experimenting" or item.exploration_id in interrupted_ids:
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
                 pool.update(
                     item.exploration_id,
-                    status=status,
+                    status=target_status,
                     cleanup_pending=True,
                     branch_stop_reason=stop.reason,
                 )
             elif item.status in ACTIVE_EXPLORATION_STATUSES:
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
                 pool.update(
                     item.exploration_id,
-                    status=status,
+                    status=target_status,
                     branch_stop_reason=stop.reason,
                 )
         updated_ckpt = checkpoint.model_copy(
             update={
+                "reference_profile_needs_refresh": False,
+                "reference_runbook_needs_refresh": False,
+                "watchdog_next_interval_seconds": None,
+                "watchdog_wake_settled_target": None,
+                "settled_since_watchdog": 0,
                 "explorer_pool_slots": [],
                 "pending_conclusion_items": [],
                 "pending_implementation_items": [],
@@ -523,6 +532,10 @@ class DefaultWorkflow(TaskPoolWorkflow):
     def prepare_resumed_identities(self) -> None:
         """Load `checkpoint.json` and restore sequence counters, Coordinator name, and transcripts."""
         self.checkpoint = load_checkpoint(self.session_directory)
+        self.reference_profile_needs_refresh = self.checkpoint.reference_profile_needs_refresh
+        self.reference_runbook_needs_refresh = self.checkpoint.reference_runbook_needs_refresh
+        self.watchdog_next_interval_seconds = self.checkpoint.watchdog_next_interval_seconds
+        self.watchdog_wake_settled_target = self.checkpoint.watchdog_wake_settled_target
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
             self.workgroups.global_workgroup.saved_agent_names[
@@ -609,6 +622,10 @@ class DefaultWorkflow(TaskPoolWorkflow):
                     "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
                         CoordinatorAgent.role_name, self.checkpoint.coordinator_name
                     ),
+                    "reference_profile_needs_refresh": self.reference_profile_needs_refresh,
+                    "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
+                    "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
+                    "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
                     "watchdog_pool_agents": watchdog_agents,
                     "pending_agent_inboxes": pending_inboxes,
                     "retired_records": retired_records,
@@ -624,6 +641,11 @@ class DefaultWorkflow(TaskPoolWorkflow):
             ),
             baseline_settled=self.exploration.baseline_settled,
             baseline_attempts=self.exploration.baseline_attempts,
+            reference_profile_needs_refresh=self.reference_profile_needs_refresh,
+            reference_runbook_needs_refresh=self.reference_runbook_needs_refresh,
+            watchdog_next_interval_seconds=self.watchdog_next_interval_seconds,
+            watchdog_wake_settled_target=self.watchdog_wake_settled_target,
+            settled_since_watchdog=self.exploration.settled_since_watchdog,
             watchdog_pool_agents=watchdog_agents,
             checker_pool_agents=(
                 self.checker_pool.snapshot_agent_names()
@@ -697,6 +719,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
             if hasattr(self, "exploration"):
                 self.exploration.settled_since_watchdog = 0
             scheduled["wake_after_settled_nodes"] = wake_after_settled_nodes
+        self.save_checkpoint()
         return scheduled
 
     async def deliver_agent_notice(
@@ -883,6 +906,23 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 raise ValueError(
                     "experiment_resource_units must contain at least one non-empty unit ID and description."
                 )
+            if hasattr(self, "experiments"):
+                active_leased_ids = sorted(
+                    {
+                        unit
+                        for entry in self.experiments.entries.values()
+                        if entry.phase in ("launching", "running", "cleanup_pending")
+                        for unit in entry.leased_units
+                    }
+                    - set(clean_units)
+                )
+                if active_leased_ids:
+                    raise ValueError(
+                        "Cannot remove or rename resource unit ID(s) currently leased by active "
+                        f"experiments ({', '.join(active_leased_ids)}); keep in-flight unit IDs "
+                        "present (you may update their descriptions or replace free unit IDs) until "
+                        "their active runs settle."
+                    )
             updated_exp_res = updated_resources.experiment_resources.model_copy(
                 update={"units": clean_units}
             )
@@ -1573,7 +1613,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 secs = item.total_experiment_seconds()
                 if secs > 0:
                     wall_secs += secs
-                    unit_secs += secs * max(1, item.required_units)
+                    unit_secs += item.total_experiment_unit_seconds()
             self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
         _, pool_wall, pool_unit = self.cached_compute_totals
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
@@ -1747,7 +1787,14 @@ class DefaultWorkflow(TaskPoolWorkflow):
         for item in self.exploration_pool.list():
             if item.status in ("pending_confirmation", "approved", "exploring"):
                 assert item.exploration_id is not None
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
+                baseline_ok = not item.experiment_spec or any(
+                    m.status == "valid" for m in item.measurements
+                )
+                status = (
+                    "mature"
+                    if item.exploration_id == BASELINE_ID and baseline_ok
+                    else "retired"
+                )
                 self.exploration_pool.update(
                     item.exploration_id, status=status, branch_stop_reason=reason,
                 )
