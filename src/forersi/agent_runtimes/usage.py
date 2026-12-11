@@ -501,10 +501,10 @@ def sum_experiment_compute(
     unit_seconds = 0
     if items is not None:
         for item in items:
-            item_secs = sum(item.prior_stage_durations) + (item.experiment_duration_seconds or 0)
+            item_secs = item.total_experiment_seconds()
             if item_secs > 0:
                 wall_seconds += item_secs
-                unit_seconds += item_secs * max(1, item.required_units)
+                unit_seconds += item.total_experiment_unit_seconds()
     if saved is not None:
         wall_seconds = max(wall_seconds, saved.experiment_seconds)
         unit_seconds = max(unit_seconds, saved.experiment_unit_seconds)

@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Read only the task declaration and primary files needed for this turn in parallel, complete the step, and submit through the active MCP tool.
+{% if shared_docs is defined %}{% set shared_entries = shared_docs.list_entries() %}{% if shared_entries %}Shared session files (read relevant files directly by path):
+{% for entry in shared_entries[:16] %}- `{{ entry.path }}` — {{ entry.title }}{% if entry.summary %}: {{ entry.summary }}{% endif %}
+{% endfor %}{% endif %}{% endif %}

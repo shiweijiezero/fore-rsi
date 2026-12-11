@@ -26,12 +26,6 @@ if TYPE_CHECKING:
         ReasoningEffort,
         WorkflowConfig,
     )
-    from forersi.rsi_workflows.default.preflight import (
-        preflight_workflow_directory,
-    )
-    from forersi.rsi_workflows.default.workflow import DefaultRsiWorkflow
-    from forersi.task_workflows.default.workflow import DefaultWorkflow
-    from forersi.task_workflows.inference.workflow import InferenceWorkflow
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -56,11 +50,14 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
     from forersi.workflow_runtimes.run_state import WorkflowState
-    from forersi.workflow_runtimes.trajectory_digest import (
-        build_trajectory_digest,
-        inspect_session_trajectories,
+    from forersi.workflow_runtimes.task_pool_workflow import (
+        BaseCoordinatorAgent,
+        TaskPoolWorkflow,
     )
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
+    from forersi.workflows.default.workflow import DefaultWorkflow
+    from forersi.workflows.inference.workflow import InferenceWorkflow
+    from forersi.workflows.rsi_default.workflow import RsiDefaultWorkflow
 
 LAZY_EXPORTS = {
     "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
@@ -70,12 +67,12 @@ LAZY_EXPORTS = {
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
-    "DefaultRsiWorkflow": "forersi.rsi_workflows.default.workflow:DefaultRsiWorkflow",
-    "DefaultWorkflow": "forersi.task_workflows.default.workflow:DefaultWorkflow",
+    "DefaultWorkflow": "forersi.workflows.default.workflow:DefaultWorkflow",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
-    "InferenceWorkflow": "forersi.task_workflows.inference.workflow:InferenceWorkflow",
+    "InferenceWorkflow": "forersi.workflows.inference.workflow:InferenceWorkflow",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
@@ -84,19 +81,18 @@ LAZY_EXPORTS = {
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReasoningEffort": "forersi.config:ReasoningEffort",
+    "RsiDefaultWorkflow": "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow",
     "SessionUsageSummary": "forersi.agent_runtimes.usage:SessionUsageSummary",
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
+    "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
-    "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
-    "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.workflow_runtimes.loader:load_workflow_class_from_directory",
-    "preflight_workflow_directory": "forersi.rsi_workflows.default.preflight:preflight_workflow_directory",
     "record_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "forersi.agent_runtimes.tool_mcp:register_agent_tool",
     "remove_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:remove_knowledge_entry",
@@ -112,8 +108,8 @@ __all__ = [
     "AgentState",
     "AgentTool",
     "BaseAgent",
+    "BaseCoordinatorAgent",
     "BaseWorkflow",
-    "DefaultRsiWorkflow",
     "DefaultWorkflow",
     "ExpectedToolCalls",
     "InboxMessage",
@@ -126,19 +122,18 @@ __all__ = [
     "PricingTier",
     "Quota",
     "ReasoningEffort",
+    "RsiDefaultWorkflow",
     "SessionUsageSummary",
     "SharedCache",
+    "TaskPoolWorkflow",
     "TokenUsage",
     "WorkflowConfig",
     "WorkflowState",
     "Workgroup",
     "Workgroups",
-    "build_trajectory_digest",
     "collect_session_usage",
-    "inspect_session_trajectories",
     "knowledge_template_path",
     "load_workflow_class_from_directory",
-    "preflight_workflow_directory",
     "record_knowledge_entry",
     "register_agent_tool",
     "remove_knowledge_entry",

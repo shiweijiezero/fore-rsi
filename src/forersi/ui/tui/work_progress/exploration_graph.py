@@ -43,13 +43,18 @@ from .i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
+    COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
+    GainTier,
     NodeInnerSession,
+    classify_measurement_gain,
     compact_metric_unit,
     compact_model_badge,
+    measurement_parent_gains,
+    resolve_node_display_color,
     resolve_node_role_model,
 )
 
@@ -345,11 +350,22 @@ class ExplorationGraph(CanvasPanScrollView):
         )
         watchdog_height = 3 if is_mini else max(4, round(WATCHDOG_CARD_HEIGHT * scale))
         row_gap = 1 if scale <= 1 else max(1, round(ROW_GAP * scale))
-        by_id = {item.exploration_id: item for item in items}
+        by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
         statuses: dict[str, DisplayStatus] = {
             key: self.app.display_status(item) for key, item in by_id.items()
         }
-        styles = {key: STATUS_STYLES[status] for key, status in statuses.items()}
+        styles = {
+            key: (
+                STATUS_STYLES[status][0],
+                resolve_node_display_color(
+                    by_id.get(key),
+                    status,
+                    baselines=self.app.baselines,
+                    items_by_id=by_id,
+                ),
+            )
+            for key, status in statuses.items()
+        }
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
@@ -1117,6 +1133,9 @@ class ExplorationGraph(CanvasPanScrollView):
         is_baseline = item.exploration_id == BASELINE_ID
 
         if valid_measured:
+            items_by_id = {
+                it.exploration_id: it for it in self.app.items if it.exploration_id is not None
+            }
             chosen = select_card_measurements(
                 valid_measured,
                 self.app.baselines,
@@ -1131,10 +1150,30 @@ class ExplorationGraph(CanvasPanScrollView):
                         measurement, self.app.baselines.get(comparison_key(measurement))
                     )
                 )
+                tier: GainTier = (
+                    "neutral"
+                    if is_baseline
+                    else classify_measurement_gain(
+                        item,
+                        measurement,
+                        baselines=self.app.baselines,
+                        items_by_id=items_by_id,
+                    )
+                )
+                if gain is None and not is_baseline:
+                    p_gains = measurement_parent_gains(
+                        item,
+                        measurement,
+                        baselines=self.app.baselines,
+                        items_by_id=items_by_id,
+                    )
+                    if p_gains:
+                        gain = min(p_gains)
                 if gain is not None:
                     text, style = format_scored_metric_row(
                         measurement,
                         gain,
+                        tier=tier,
                         multi_condition=multi_condition,
                         language=language,
                         inner_width=inner_width,
@@ -1793,25 +1832,37 @@ def format_scored_metric_row(
     measurement: ExperimentMetricResult,
     gain: float,
     *,
+    tier: GainTier | None = None,
     multi_condition: bool,
     language: UiLanguage,
     inner_width: int = INNER_WIDTH,
 ) -> tuple[str, str]:
-    """Build `<cond> <metric> <value unit> (<change>)` with value first and parenthesized change."""
-    if gain > 0.05:
+    """Build `<cond> <metric> <value unit> (<change>)` differentiating parent vs baseline-only gains."""
+    resolved_tier: GainTier = (
+        tier
+        if tier is not None
+        else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
+    )
+    if resolved_tier == "parent":
         style = f"bold {COLOR_GREEN}"
+    elif resolved_tier in ("baseline_only", "parent_only"):
+        style = COLOR_LIME
+    elif resolved_tier == "regressed":
+        style = COLOR_ROSE
+    else:
+        style = "dim"
+
+    if gain > 0.05:
         if measurement.direction == "lower":
             change = f"(↓{format_improvement_percent(abs(gain)).lstrip('+')})"
         else:
             change = f"({format_improvement_percent(gain)})"
     elif gain < -0.05:
-        style = COLOR_ROSE
         if measurement.direction == "lower":
             change = f"(↑{format_improvement_percent(abs(gain)).lstrip('+')})"
         else:
             change = f"({format_improvement_percent(gain)})"
     else:
-        style = "dim"
         change = "(0%)"
 
     full_tag, short_metric = format_metric_tag(
@@ -1935,7 +1986,7 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         status_style = "dim"
     elif card.color == "default":
         status_style = "bold" if (card.selected or spinner is not None) else ""
-    elif card.selected or spinner is not None or card.color in (COLOR_GREEN, COLOR_LAVENDER):
+    elif card.selected or spinner is not None or card.color in (COLOR_GREEN, COLOR_LIME, COLOR_LAVENDER):
         status_style = f"bold {card.color}"
     else:
         status_style = card.color

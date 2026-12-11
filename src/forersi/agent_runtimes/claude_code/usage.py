@@ -45,7 +45,9 @@ def collect_claude_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is not None and parsed[2] in ("session", "history-sessions"):
+        if parsed is not None and parsed[2] is not None and (
+            parsed[2] in ("session", "history-sessions") or parsed[2].endswith(".session")
+        ):
             ext = parsed[2]
             stem = entry.name[: -(len(ext) + 1)]
             stems[stem] = (parsed[0], parsed[1])
@@ -103,6 +105,12 @@ def collect_single_claude_member(
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
             if isinstance(raw_binding, dict):
                 bindings.append(raw_binding)
+    scope_entries = tuple(sorted(claude_dir.glob(f"{member_stem}.scope-*.session")))
+    for scope_entry in scope_entries:
+        with suppress(OSError, ValueError):
+            raw_scope = json.loads(scope_entry.read_text(encoding="utf-8"))
+            if isinstance(raw_scope, dict):
+                bindings.append(raw_scope)
 
     agent_proj_dir = claude_dir / "projects" / "agents" / member_stem
     seen_root_paths: set[Path] = set()
@@ -147,6 +155,7 @@ def collect_single_claude_member(
         entry,
         stat_sig(entry),
         stat_sig(history_entry),
+        tuple((sf, stat_sig(sf)) for sf in scope_entries),
         tuple((p, stat_sig(p)) for p in root_transcripts),
         tuple((p, stat_sig(p)) for p in subagent_transcripts),
         role,

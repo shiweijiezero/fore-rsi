@@ -490,6 +490,7 @@ class AgentScheduler:
                 cfg = agent.agent_runtime.agent_config
                 exhausted_pair = (canonical_harness_name(cfg.harness), cfg.model)
 
+            newly_exhausted = exhausted_pair not in self.exhausted_models
             self.exhausted_models.add(exhausted_pair)
             quotas_mutated = False
             for role, role_quotas in self.quotas.items():
@@ -523,7 +524,7 @@ class AgentScheduler:
                             ]
                         quotas_mutated = True
 
-            if quotas_mutated:
+            if newly_exhausted or quotas_mutated:
                 self.quota_changed.set()
                 self.quota_changed = asyncio.Event()
             self.scheduler_condition.notify_all()

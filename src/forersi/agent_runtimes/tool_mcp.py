@@ -9,7 +9,12 @@ import asyncio
 import json
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from contextlib import (
+    AbstractContextManager,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import dataclass, field
 from functools import cache, partial, update_wrapper
 from inspect import signature
@@ -200,13 +205,30 @@ def register_agent_tool(
     registered_tool: Any = partial(tool, **dependencies)
     update_wrapper(registered_tool, tool)
     public = signature(tool)
+    tool_globals = getattr(tool, "__globals__", None)
+    exposed_parameters = []
+    resolved_annotations: dict[str, Any] = {}
+    for parameter in public.parameters.values():
+        if parameter.name in dependencies:
+            continue
+        ann = parameter.annotation
+        if isinstance(ann, str) and isinstance(tool_globals, dict):
+            with suppress(Exception):
+                ann = eval(ann, tool_globals)
+        exposed_parameters.append(parameter.replace(annotation=ann))
+        if ann is not public.empty:
+            resolved_annotations[parameter.name] = ann
+    return_ann = public.return_annotation
+    if isinstance(return_ann, str) and isinstance(tool_globals, dict):
+        with suppress(Exception):
+            return_ann = eval(return_ann, tool_globals)
+    if return_ann is not public.empty:
+        resolved_annotations["return"] = return_ann
     registered_tool.__signature__ = public.replace(
-        parameters=[
-            parameter
-            for parameter in public.parameters.values()
-            if parameter.name not in dependencies
-        ]
+        parameters=exposed_parameters,
+        return_annotation=return_ann,
     )
+    registered_tool.__annotations__ = resolved_annotations
     return cast(AgentTool, registered_tool)
 
 

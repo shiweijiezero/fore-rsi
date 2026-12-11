@@ -599,7 +599,11 @@ class CodexAgentRuntime(AgentRuntime):
                 settings.extend(["-c", f"log_dir={json.dumps(log_dir)}"])
             try:
                 await server.start(executable, settings, codex_home=home)
+                seen_thread_ids: set[str] = set()
                 for *_, thread_id in threads:
+                    if thread_id in seen_thread_ids:
+                        continue
+                    seen_thread_ids.add(thread_id)
                     try:
                         await server.request("thread/delete", {"threadId": thread_id})
                     except CodexAppServerError as error:

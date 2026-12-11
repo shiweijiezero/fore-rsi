@@ -1,0 +1,33 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Audit live progress against task revision {{ revision }} (`{{ task_file }}`).{% if shard_focus is defined and shard_focus %}
+Assigned audit shard: {{ shard_focus }}
+{% endif %}{% if wake_reasons|default([]) %}
+
+Wake reason(s) — investigate these first:
+{% for reason in wake_reasons %}- {{ reason }}
+{% endfor %}{% endif %}
+Session state & primary paths:
+- Overview & frontier: `{{ frontier_brief_path }}`, `{{ overview_report_path }}`, SQLite `{{ pool.database_path.resolve() }}`, item records `{{ pool.directory.resolve() }}/<id>-<slug>/`, candidate `workspaces/<id>-<slug>/`, and shared docs `{{ target_profile_path }}` / `{{ runbook_path }}` (`{{ shared_directory }}`).
+{% if comparison_catalog is defined and comparison_catalog %}- Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
+{% endif %}{% if team_configuration is defined and team_configuration %}- Configured team quotas & resource units: {{ team_configuration | tojson }}
+{% endif %}- Live experiment runtime: {{ experiment_runtime | tojson }}
+- Session token, cost, & compute telemetry: {{ usage_summary | tojson }}
+{% if budget_status is defined and budget_status %}- Configured task budget status: {{ budget_status | tojson }}
+{% endif %}{% if reports %}- Previous review: `{{ reports[-1] }}`
+{% endif %}- Knowledge base (`{{ knowledge_base.directory }}`): {% if knowledge_base.active_session_index_path("knowledge") %}session knowledge `{{ knowledge_base.active_session_index_path("knowledge") }}`; {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}session meta-knowledge `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`; {% endif %}built-in indexes {% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %}`{{ idx }}`{% if not loop.last or knowledge_base.active_builtin_index_paths("knowledge") %}, {% endif %}{% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %}`{{ idx }}`{% if not loop.last %}, {% endif %}{% endfor %}.
+{% block extra_review_sources %}{% endblock %}
+Member transcripts:
+{% for name, (state, files) in members.items() %}
+- {{ name }} ({{ state }}): {% for path in files %}`{{ path }}`{% if not loop.last %}, {% endif %}{% else %}no transcript available{% endfor %}
+{% endfor %}
+
+{% block review_dimensions %}Use this audit as the team's periodic global rethink—stepping out of branch-by-branch inertia and inspecting primary code, transcripts, raw `artifacts/`, and live host state directly (focusing on structural diagnosis, ruler/profile integrity, synthesis, and quota balance rather than micromanaging per-worker device/timestamp assignments):
+1. Direction depth, external learning, & code quality: is the team attacking high-share bottlenecks toward theoretical/system limits via external literature/upstream research and hands-on real-sample probes—or spinning in closed-loop tweaks and un-ablated multi-change bundles? Check full-module cleanliness, `{{ target_profile_path }}` freshness as `mature` breakthroughs shift bottlenecks, timely `mature` banking of single-mechanism wins, and evaluation ruler honesty (`invalidate_measurements` on truncated or distorted non-`#0` metrics).
+2. Evaluation turnaround & hardware utilization: inspect `{{ runbook_path }}` and `{{ shared_directory }}/` to ensure non-timed startup, compile, load, and warmup drag have been compressed upfront and progressive warm-instance evaluation is running smoothly (keeping bulky traces on remote/scratch storage); compare physical hardware against `experiment_resources.units` and `time_weighted_unit_utilization` (swapping unavailable devices dynamically within `{{ task_file }}`'s `[Fixed]` / `[固定]` concurrent unit cap rather than expanding past it), and prune duplicate or falsified queue items (`cancel_queued_experiments`).
+3. Team pacing & single-trunk synthesis: align `role_quotas` and per-model `role_allocations` (`explorer_model_yield` & `usage_summary.by_model`) with hardware capacity and yield while respecting any `[Fixed]` / `[固定]` role or model caps in `{{ task_file }}`—requesting immediate synthesis whenever two or more complementary `mature` leaves remain unmerged so the session maintains a converged trunk rather than a late pile of divergent leaves.{% endblock %}
+
+Write a concise, plain-language Markdown review to `{{ review_path }}` that a non-specialist reader can follow easily—covering primary-evidence findings, concrete interventions applied, and status of prior open items. Keep `{{ knowledge_base.directory }}` (`index.md`) clean, readable, and free of jargon piles via `record_knowledge_entry` / `remove_knowledge_entry` when warranted, then call `{{ tool }}` with `report_path` and any active interventions.

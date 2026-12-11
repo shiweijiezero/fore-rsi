@@ -43,12 +43,14 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
+    COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
-    STATUS_STYLES,
     DisplayStatus,
+    classify_measurement_gain,
     compact_metric_unit,
     compact_model_badge,
+    resolve_node_display_color,
     resolve_node_role_model,
 )
 
@@ -268,14 +270,20 @@ def render_overview_measurements(
                         best_col_gain = g
                 obs_by_item.append((key, item_map, best_col_gain))
 
+            items_by_id = {
+                it.exploration_id: it for it in items if it.exploration_id is not None
+            }
             for item in row_items:
                 eid = item.exploration_id or ""
                 status = app.display_status(item)
                 muted_row = eid == BASELINE_ID or status in ("retired", "rejected")
+                node_color = resolve_node_display_color(
+                    item, status, baselines=app.baselines, items_by_id=items_by_id
+                )
                 id_color: str | None = (
                     None
                     if muted_row
-                    else (COLOR_GREEN if status == "mature" else COLOR_BLUE)
+                    else (node_color if node_color != "default" else COLOR_BLUE)
                 )
                 click = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
                 node_cell = Text(no_wrap=True)
@@ -354,14 +362,18 @@ def format_overview_metric_cell(
     if gain is None:
         return Text(val_str, style=COLOR_SKY, no_wrap=True)
 
-    # A child that sits above `#0` solely by inheriting a stronger parent, while regressing
-    # relative to its own measured ancestor(s), renders muted instead of green.
-    regressed_vs_ancestor = False
-    ancestor_values: list[float] = []
-    for parent_ctrl in measurement.parents:
-        if parent_ctrl.exploration_id != BASELINE_ID:
-            ancestor_values.append(parent_ctrl.value)
-    if item_map:
+    items_by_id = {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
+    item_obj = items_by_id.get(exploration_id)
+    tier = (
+        classify_measurement_gain(
+            item_obj, measurement, baselines=app.baselines, items_by_id=items_by_id
+        )
+        if item_obj is not None
+        else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
+    )
+    if item_obj is None and item_map and gain > 0.05:
         for ancestor_id in observation.ancestor_ids:
             if ancestor_id == BASELINE_ID:
                 continue
@@ -371,29 +383,27 @@ def format_overview_metric_cell(
                 and anc_obs.measurement.status == "valid"
                 and anc_obs.measurement.value is not None
             ):
-                ancestor_values.append(anc_obs.measurement.value)
-    for anc_val in ancestor_values:
-        anc_gain = relative_improvement_percent(measurement, anc_val)
-        if anc_gain is not None and anc_gain < -0.05:
-            regressed_vs_ancestor = True
-            break
+                anc_gain = relative_improvement_percent(measurement, anc_obs.measurement.value)
+                if anc_gain is not None and anc_gain <= 0.05:
+                    tier = "baseline_only"
+                    break
 
     is_winner = (
         best_col_gain is not None
-        and not regressed_vs_ancestor
+        and tier == "parent"
         and abs(gain - best_col_gain) < 1e-6
     )
     gain_label = format_improvement_percent(gain)
-    if gain > 0.05:
-        if regressed_vs_ancestor:
-            return Text.assemble(
-                (val_str, "dim"),
-                (f" ({gain_label})", "dim"),
-                no_wrap=True,
-            )
+    if tier == "parent":
         return Text.assemble(
             (val_str, "bold" if is_winner else ""),
             (f" ({gain_label})", f"bold {COLOR_GREEN}" if is_winner else COLOR_GREEN),
+            no_wrap=True,
+        )
+    if tier in ("baseline_only", "parent_only"):
+        return Text.assemble(
+            (val_str, ""),
+            (f" ({gain_label})", COLOR_LIME),
             no_wrap=True,
         )
     if gain < -0.05:
@@ -403,7 +413,7 @@ def format_overview_metric_cell(
             no_wrap=True,
         )
     return Text.assemble(
-        (val_str, "dim" if regressed_vs_ancestor else ""),
+        (val_str, ""),
         (" (0%)", "dim"),
         no_wrap=True,
     )
@@ -479,11 +489,16 @@ def append_overview_branch_rows(
 ) -> None:
     """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
     app = details.app
+    items_by_id = {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
         status = app.display_status(item)
-        _, color = STATUS_STYLES[status]
+        color = resolve_node_display_color(
+            item, status, baselines=app.baselines, items_by_id=items_by_id
+        )
         glyph = STATUS_GLYPHS.get(status, "◦")
         muted = status in ("retired", "rejected")
         target_tab = (

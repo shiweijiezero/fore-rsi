@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,7 +39,6 @@ __all__ = [
     "provision_workspace_checkout",
     "prune_git_common_dir",
     "prune_git_worktrees",
-    "read_bounded_markdown",
     "reclaim_retired_workspaces",
     "remove_provisioned_workspace",
     "resolve_git_common_dir",
@@ -46,6 +46,7 @@ __all__ = [
 ]
 
 MAX_ARCHIVED_DIFF_BYTES = 512 * 1024
+IGNORED_MANIFEST_SUFFIXES = (".pyc", ".pyo", ".so", ".o", ".a")
 SKIPPED_ARCHIVE_DIRS = frozenset(
     {
         ".git",
@@ -287,7 +288,7 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
 
 
 @contextmanager
-def acquire_git_worktree_lock(common_dir: Path) -> Iterator[None]:
+def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
     """Serialize `git worktree` mutations per `common_dir` across threads and OS processes."""
     key = str(common_dir.resolve())
     with GIT_WORKTREE_GUARD:
@@ -368,6 +369,14 @@ def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
     return candidate
 
 
+def safe_regular_checkout_file(root: Path, rel_str: str) -> Path | None:
+    """Return `root / rel_str` when every hop is symlink-free and ends at a regular file."""
+    target = safe_checkout_entry(root, rel_str)
+    if target is None or target.is_symlink() or not target.is_file():
+        return None
+    return target
+
+
 def has_symlinks_or_git(root: Path) -> bool:
     """Return True if `root` contains symlinks or nested `.git` markers requiring `copytree`."""
     with suppress(OSError):
@@ -416,6 +425,9 @@ def reclaim_retired_workspaces(
     if not items:
         return []
 
+    items_by_id = {
+        item.exploration_id: item for item in items if item.exploration_id is not None
+    }
     protected_ids = (
         set(protected_parent_ids) | {BASELINE_ID} | frontier_leader_exploration_ids(pool)
     )
@@ -469,7 +481,23 @@ def reclaim_retired_workspaces(
         item_dir = pool.item_directory(item.exploration_id, item.name)
         patch_file = item_dir / "workspace.patch"
         if item_dir.is_dir() and not patch_file.exists():
-            archive_retired_workspace(resolved, patch_file)
+            base_checkout: Path | None = None
+            if not (resolved / ".git").exists():
+                candidate_parent_ids = list(item.parent_exploration_ids)
+                if item.exploration_id != BASELINE_ID and BASELINE_ID not in candidate_parent_ids:
+                    candidate_parent_ids.append(BASELINE_ID)
+                for pid in candidate_parent_ids:
+                    parent_item = items_by_id.get(pid)
+                    if parent_item is None or not parent_item.code_workspace_path:
+                        continue
+                    raw_parent = Path(parent_item.code_workspace_path)
+                    if raw_parent.is_symlink() or not raw_parent.is_dir():
+                        continue
+                    resolved_parent = raw_parent.resolve()
+                    if not same_directory(resolved, resolved_parent):
+                        base_checkout = resolved_parent
+                        break
+            archive_retired_workspace(resolved, patch_file, base_checkout=base_checkout)
         if (resolved / ".git").is_file():
             pruned_git = True
         remove_directory_tree(resolved, ignore_errors=True)
@@ -484,8 +512,13 @@ def reclaim_retired_workspaces(
     return reclaimed
 
 
-def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
-    """Archive tracked diffs and untracked UTF-8 source files from `checkout` into `patch_file`."""
+def archive_retired_workspace(
+    checkout: Path,
+    patch_file: Path,
+    *,
+    base_checkout: Path | None = None,
+) -> None:
+    """Archive workspace diffs (`git diff` or parent-relative non-Git unified diffs) into `patch_file`."""
     with suppress(OSError, subprocess.SubprocessError):
         checkout_root = checkout.resolve()
         status_header = ""
@@ -563,19 +596,78 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
                         continue
                     with suppress(UnicodeDecodeError):
                         untracked_rel_paths.append(raw_entry.decode("utf-8"))
-        else:
-            for dirpath, dirnames, filenames in os.walk(checkout_root, followlinks=False):
-                current_dir = Path(dirpath)
-                dirnames[:] = sorted(
-                    name
-                    for name in dirnames
-                    if name not in SKIPPED_ARCHIVE_DIRS and not (current_dir / name).is_symlink()
-                )
-                for filename in sorted(filenames):
-                    candidate = current_dir / filename
-                    if candidate.is_symlink():
+        elif (
+            base_checkout is not None
+            and not base_checkout.is_symlink()
+            and base_checkout.is_dir()
+            and not same_directory(checkout_root, base_checkout.resolve())
+        ):
+            base_root = base_checkout.resolve()
+            base_files = set(list_workspace_relative_paths(base_root))
+            cur_files = set(list_workspace_relative_paths(checkout_root))
+            status_lines: list[str] = []
+            parent_diffs: list[str] = []
+            for rel_str in sorted(base_files | cur_files):
+                in_base = rel_str in base_files
+                in_cur = rel_str in cur_files
+                if in_base and not in_cur:
+                    old_entry = read_utf8_archive_file(base_root, rel_str)
+                    if old_entry is None:
                         continue
-                    untracked_rel_paths.append(candidate.relative_to(checkout_root).as_posix())
+                    old_text, old_exec = old_entry
+                    status_lines.append(f"D  {rel_str}")
+                    parent_diffs.append(
+                        format_deleted_file_diff(rel_str, old_text, executable=old_exec)
+                    )
+                elif not in_base and in_cur:
+                    status_lines.append(f"A  {rel_str}")
+                    untracked_rel_paths.append(rel_str)
+                else:
+                    old_path = safe_regular_checkout_file(base_root, rel_str)
+                    new_path = safe_regular_checkout_file(checkout_root, rel_str)
+                    if old_path is None or new_path is None:
+                        continue
+                    try:
+                        old_st = old_path.stat()
+                        new_st = new_path.stat()
+                        old_exec = os.name != "nt" and bool(old_st.st_mode & 0o111)
+                        new_exec = os.name != "nt" and bool(new_st.st_mode & 0o111)
+                        if (
+                            old_st.st_size == new_st.st_size
+                            and old_exec == new_exec
+                            and old_st.st_size <= MAX_ARCHIVED_DIFF_BYTES
+                            and old_path.read_bytes() == new_path.read_bytes()
+                        ):
+                            continue
+                    except OSError:
+                        continue
+                    old_entry = read_utf8_archive_file(base_root, rel_str)
+                    new_entry = read_utf8_archive_file(checkout_root, rel_str)
+                    if old_entry is None or new_entry is None:
+                        continue
+                    old_text, old_exec = old_entry
+                    new_text, new_exec = new_entry
+                    if old_text == new_text and old_exec == new_exec:
+                        continue
+                    status_lines.append(f"M  {rel_str}")
+                    parent_diffs.append(
+                        format_modified_file_diff(
+                            rel_str,
+                            old_text,
+                            new_text,
+                            old_executable=old_exec,
+                            new_executable=new_exec,
+                        )
+                    )
+            if status_lines:
+                status_header = "# workspace diff vs parent\n" + "\n".join(status_lines) + "\n"
+                budget_bytes += len(status_header.encode("utf-8"))
+            if parent_diffs:
+                joined_parent = "".join(parent_diffs)
+                diff_blocks.append(joined_parent)
+                budget_bytes += len(joined_parent.encode("utf-8"))
+        else:
+            untracked_rel_paths.extend(list_workspace_relative_paths(checkout_root))
 
         truncation_marker = "\n# [truncated]\n"
         reserved_bytes = (1 if status_header else 0) + len(truncation_marker.encode("utf-8"))
@@ -595,33 +687,19 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
             if budget_bytes + reserved_bytes >= MAX_ARCHIVED_DIFF_BYTES:
                 truncated_early = True
                 break
-            parts = rel_str.split("/")
-            if not rel_str or any(part in ("", ".", "..") for part in parts):
-                continue
-            cur = checkout_root
-            has_symlink = False
-            for part in parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    has_symlink = True
-                    break
-            if has_symlink or not cur.is_file():
+            cur = safe_regular_checkout_file(checkout_root, rel_str)
+            if cur is None:
                 continue
             try:
-                st = cur.stat()
-                if st.st_size > MAX_ARCHIVED_DIFF_BYTES:
+                if cur.stat().st_size > MAX_ARCHIVED_DIFF_BYTES:
                     truncated_early = True
                     continue
-                raw = cur.read_bytes()
             except OSError:
                 continue
-            if b"\x00" in raw:
+            entry_data = read_utf8_archive_file(checkout_root, rel_str)
+            if entry_data is None:
                 continue
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            executable = os.name != "nt" and bool(st.st_mode & 0o111)
+            text, executable = entry_data
             patch_entry = format_untracked_file_diff(rel_str, text, executable=executable)
             entry_bytes = len(patch_entry.encode("utf-8"))
             if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
@@ -769,49 +847,12 @@ def commit_dirty_git_checkout(checkout: Path, commit_message: str) -> None:
         )
 
 
-def read_bounded_markdown(path: Path | None, *, max_chars: int = 8_000) -> str | None:
-    """Read a regular UTF-8 file up to `max_chars`, preserving head and tail when truncated."""
-    if path is None or max_chars <= 0:
-        return None
-    head_budget = max(200, max_chars // 3)
-    tail_budget = max(200, max_chars - head_budget)
-    try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        file_size = path.stat().st_size
-        max_full_bytes = max(65_536, max_chars * 8)
-        if file_size > max_full_bytes:
-            head_bytes = (head_budget + 256) * 4
-            tail_bytes = (tail_budget + 256) * 4
-            with path.open("rb") as fh:
-                raw_head = fh.read(head_bytes)
-                fh.seek(max(0, file_size - tail_bytes))
-                raw_tail = fh.read(tail_bytes)
-            head_txt = raw_head.decode("utf-8", errors="replace").lstrip()[:head_budget].rstrip()
-            tail_txt = raw_tail.decode("utf-8", errors="replace").rstrip()[-tail_budget:].lstrip()
-            if not head_txt and not tail_txt:
-                return None
-            approx_omitted = max(
-                1, file_size - len(head_txt.encode("utf-8")) - len(tail_txt.encode("utf-8"))
-            )
-            return (
-                f"{head_txt}\n\n"
-                f"... [truncated ~{approx_omitted} bytes; inspect `{path}` on disk if needed] ...\n\n"
-                f"{tail_txt}"
-            )
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-    if not text:
-        return None
-    if len(text) <= max_chars:
-        return text
-    omitted = max(0, len(text) - head_budget - tail_budget)
-    return (
-        f"{text[:head_budget].rstrip()}\n\n"
-        f"... [truncated {omitted} chars; inspect `{path}` on disk if needed] ...\n\n"
-        f"{text[-tail_budget:].lstrip()}"
-    )
+def is_ignored_workspace_rel_path(rel_str: str) -> bool:
+    """Return True if `rel_str` is empty, unsafe, cached/compiled artifact noise, or inside `.git`."""
+    if not rel_str or rel_str.endswith(IGNORED_MANIFEST_SUFFIXES):
+        return True
+    parts = rel_str.split("/")
+    return any(part in ("", ".", "..") or part in SKIPPED_ARCHIVE_DIRS for part in parts)
 
 
 def same_directory(left: Path, right: Path) -> bool:
@@ -827,6 +868,50 @@ def same_directory(left: Path, right: Path) -> bool:
 def inside_directory(path: Path, directory: Path) -> bool:
     """Return True if `directory` is an ancestor of `path` (by string or `samefile` identity)."""
     return any(same_directory(parent, directory) for parent in path.parents)
+
+
+def list_workspace_relative_paths(root: Path, *, max_files: int | None = None) -> list[str]:
+    """Return sorted non-symlink relative POSIX file paths under `root`, excluding archive/artifact noise."""
+    rel_paths: list[str] = []
+    with suppress(OSError):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name not in SKIPPED_ARCHIVE_DIRS and not (current_dir / name).is_symlink()
+            )
+            for filename in sorted(filenames):
+                if max_files is not None and len(rel_paths) >= max_files:
+                    return rel_paths
+                candidate = current_dir / filename
+                if candidate.is_symlink():
+                    continue
+                rel = candidate.relative_to(root).as_posix()
+                if not is_ignored_workspace_rel_path(rel):
+                    rel_paths.append(rel)
+    return rel_paths
+
+
+def read_utf8_archive_file(root: Path, rel_str: str) -> tuple[str, bool] | None:
+    """Read `root / rel_str` as `(utf8_text, is_executable)` when bounded, non-binary, and non-symlink."""
+    target = safe_regular_checkout_file(root, rel_str)
+    if target is None:
+        return None
+    try:
+        st = target.stat()
+        if st.st_size > MAX_ARCHIVED_DIFF_BYTES:
+            return None
+        raw = target.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text, (os.name != "nt" and bool(st.st_mode & 0o111))
 
 
 def split_git_diff_blocks(tracked_diff: str) -> list[str]:
@@ -859,6 +944,82 @@ def format_untracked_file_diff(rel_posix: str, text: str, *, executable: bool = 
     if not has_trailing_newline:
         body += "\\ No newline at end of file\n"
     return f"{header}--- /dev/null\n+++ {b_path}\n@@ -0,0 +{count_spec} @@\n{body}"
+
+
+def format_deleted_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:
+    """Format a `git apply`-compatible unified deleted-file diff for `rel_posix`."""
+    mode = "100755" if executable else "100644"
+    a_path = format_git_patch_path("a", rel_posix)
+    b_path = format_git_patch_path("b", rel_posix)
+    header = f"diff --git {a_path} {b_path}\ndeleted file mode {mode}\n"
+    normalized = text.replace("\r\n", "\n")
+    if not normalized:
+        return header
+    has_trailing_newline = normalized.endswith("\n")
+    lines = normalized[:-1].split("\n") if has_trailing_newline else normalized.split("\n")
+    count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
+    body = "".join(f"-{line}\n" for line in lines)
+    if not has_trailing_newline:
+        body += "\\ No newline at end of file\n"
+    return f"{header}--- {a_path}\n+++ /dev/null\n@@ -{count_spec} +0,0 @@\n{body}"
+
+
+def format_modified_file_diff(
+    rel_posix: str,
+    old_text: str,
+    new_text: str,
+    *,
+    old_executable: bool = False,
+    new_executable: bool = False,
+) -> str:
+    """Format a `git apply`-compatible unified modified-file diff for `rel_posix`."""
+    a_path = format_git_patch_path("a", rel_posix)
+    b_path = format_git_patch_path("b", rel_posix)
+    header = f"diff --git {a_path} {b_path}\n"
+    if old_executable != new_executable:
+        old_mode = "100755" if old_executable else "100644"
+        new_mode = "100755" if new_executable else "100644"
+        header += f"old mode {old_mode}\nnew mode {new_mode}\n"
+    old_norm = old_text.replace("\r\n", "\n")
+    new_norm = new_text.replace("\r\n", "\n")
+    if old_norm == new_norm:
+        return header
+    old_has_nl = old_norm.endswith("\n")
+    new_has_nl = new_norm.endswith("\n")
+    old_lines = (
+        [f"{ln}\n" for ln in (old_norm[:-1].split("\n") if old_has_nl else old_norm.split("\n"))]
+        if old_norm
+        else []
+    )
+    new_lines = (
+        [f"{ln}\n" for ln in (new_norm[:-1].split("\n") if new_has_nl else new_norm.split("\n"))]
+        if new_norm
+        else []
+    )
+    hunks = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=a_path,
+            tofile=b_path,
+            lineterm="\n",
+        )
+    )
+    if not hunks:
+        return header
+    if not old_has_nl or not new_has_nl:
+        adjusted: list[str] = []
+        for idx, line in enumerate(hunks):
+            adjusted.append(line)
+            is_last = idx == len(hunks) - 1
+            if not old_has_nl and line.startswith("-") and not line.startswith("--- "):
+                next_is_plus = not is_last and hunks[idx + 1].startswith("+")
+                if is_last or next_is_plus:
+                    adjusted.append("\\ No newline at end of file\n")
+            elif not new_has_nl and line.startswith("+") and not line.startswith("+++ ") and is_last:
+                adjusted.append("\\ No newline at end of file\n")
+        hunks = adjusted
+    return header + "".join(hunks)
 
 
 def format_git_patch_path(prefix: str, rel_posix: str) -> str:

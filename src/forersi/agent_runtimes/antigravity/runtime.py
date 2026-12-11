@@ -33,6 +33,7 @@ from forersi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     sanitize_conversation_scope,
 )
+from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -48,7 +49,7 @@ from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal
 
-from .acp import check_auth_method, extract_user_request, format_tool_label
+from .acp import check_auth_method
 from .ephemeral import delete_agy_conversations, run_agy_ephemeral_subagent
 from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
 from .native_status import (
@@ -58,6 +59,7 @@ from .native_status import (
     status_line_settings,
 )
 from .record_file import agy_member_conversations_dir, bind_agy_member_conversations
+from .transcript_view import decode_transcript_arg
 from .usage import (
     AGY_SUBAGENT_CREATED_RE,
     discover_agy_descendant_ids,
@@ -171,6 +173,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.completed_step_cancelled = False
         self.failure: str | None = None
         self.last_recorded_cost_usd: float | None = None
+        self.cost_by_conversation: dict[str, float] | None = None
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
@@ -280,14 +283,23 @@ class AntigravityAgentRuntime(AgentRuntime):
     # -------------------------------------------------------------------------
 
     @staticmethod
-    def agy_environment() -> dict[str, str]:
-        """Return clean `os.environ` with ForeRSI's token-budget auto-compaction default."""
+    def agy_environment(
+        *,
+        model: str | None = None,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+    ) -> dict[str, str]:
+        """Return clean `os.environ` with ForeRSI's model-clamped token-budget auto-compaction default."""
         environment = {
             key: value
             for key, value in os.environ.items()
             if not key.startswith("ANTIGRAVITY_")
         }
-        compact_tokens = AgentConfig.CONTEXT_WINDOW_TOKENS * AgentConfig.AUTO_COMPACT_PERCENT // 100
+        effective_window = (
+            resolve_model_context_window(model, target=context_window_tokens)
+            or context_window_tokens
+        )
+        compact_tokens = effective_window * auto_compact_percent // 100
         environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
         return environment
 
@@ -360,9 +372,14 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring compaction, status reporting, and hooks."""
-        compact_tokens = (
-            self.agent_config.context_window_tokens * self.agent_config.auto_compact_percent // 100
+        effective_window = (
+            resolve_model_context_window(
+                self.agent_config.model,
+                target=self.agent_config.context_window_tokens,
+            )
+            or self.agent_config.context_window_tokens
         )
+        compact_tokens = effective_window * self.agent_config.auto_compact_percent // 100
         environment = {
             "HERDR_AGENT": self.harness_name,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
@@ -605,7 +622,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             return stashed
 
     async def activate_conversation(self, scope: str) -> bool:
-        """Restore `.scope-<scope>.id` into `.id` so `agy` resumes `--resume <uuid>`."""
+        """Restore `.scope-<scope>.id` into `.id` so `agy` resumes `--conversation=<uuid>`."""
         safe = sanitize_conversation_scope(scope)
         async with self.lifecycle, self.message_lock:
             scope_file = self.get_agent_file_path(f".scope-{safe}.id")
@@ -1824,15 +1841,45 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 )
 
     def record_status_cost(self, total_usd: float) -> None:
-        """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""
+        """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
         amount = round(max(0.0, total_usd), 6)
-        if amount <= 0 or amount == self.last_recorded_cost_usd:
+        if amount <= 0:
             return
-        self.last_recorded_cost_usd = amount
         cost_path = self.get_agent_file_path(".cost.json")
+        if self.cost_by_conversation is None:
+            loaded: dict[str, float] = {}
+            if cost_path.is_file():
+                with suppress(OSError, ValueError):
+                    raw = json.loads(cost_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        by_conv = raw.get("by_conversation")
+                        if isinstance(by_conv, dict):
+                            for k, v in by_conv.items():
+                                if isinstance(k, str) and isinstance(v, (int, float)) and v > 0:
+                                    loaded[k] = round(float(v), 6)
+                        elif isinstance(raw.get("amount"), (int, float)) and raw["amount"] > 0:
+                            seed_key = self.conversation_id or "_prior"
+                            loaded[seed_key] = round(float(raw["amount"]), 6)
+            self.cost_by_conversation = loaded
+        conv_key = (self.native_session_id() or self.conversation_id or "_active").lower()
+        prior = self.cost_by_conversation.get(conv_key, 0.0)
+        if amount <= prior and self.last_recorded_cost_usd is not None:
+            return
+        self.cost_by_conversation[conv_key] = max(prior, amount)
+        total_amount = round(sum(self.cost_by_conversation.values()), 6)
+        if total_amount == self.last_recorded_cost_usd:
+            return
+        self.last_recorded_cost_usd = total_amount
         write_private_text(
             cost_path,
-            json.dumps({"amount": amount, "currency": "USD"}) + "\n",
+            json.dumps(
+                {
+                    "amount": total_amount,
+                    "currency": "USD",
+                    "by_conversation": self.cost_by_conversation,
+                }
+            )
+            + "\n",
         )
 
     def ensure_mcp_server_name(self) -> str:
@@ -1964,222 +2011,3 @@ def sanitize_composer_prompt(message: str) -> str:
     if stripped.startswith(("/", "@")):
         return " " + stripped
     return message
-
-
-def format_native_transcript(
-    conversation_id: str,
-    *,
-    server_name: str = "",
-    agy_dir: Path | None = None,
-    member_stem: str | None = None,
-) -> str:
-    """Reconstruct chronological user prompts, thoughts, detailed tool steps, and responses."""
-    tp = find_agy_transcript(conversation_id, agy_dir=agy_dir, member_stem=member_stem)
-    candidates = [tp] if tp is not None else []
-    for transcript_path in candidates:
-        if transcript_path is None or not transcript_path.is_file():
-            continue
-        try:
-            raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        blocks: list[str] = []
-        tool_group: list[str] = []
-        for raw_line in raw_lines:
-            stripped_line = raw_line.strip()
-            if not stripped_line:
-                continue
-            try:
-                entry = json.loads(stripped_line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            entry_type = entry.get("type")
-            if entry_type == "USER_INPUT":
-                raw_content = entry.get("content")
-                if isinstance(raw_content, str) and (prompt := extract_user_request(raw_content)):
-                    if tool_group:
-                        blocks.append("\n".join(tool_group))
-                        tool_group.clear()
-                    prompt_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
-                    if prompt_lines:
-                        head = prompt_lines[0][:140]
-                        extra = (
-                            f" \x1b[2m(+{len(prompt_lines) - 1} lines)\x1b[0m"
-                            if len(prompt_lines) > 1
-                            else ""
-                        )
-                        blocks.append(f"\x1b[1;36m❯ {head}\x1b[0m{extra}")
-            elif entry_type == "PLANNER_RESPONSE":
-                raw_thinking = entry.get("thinking")
-                raw_content = entry.get("content")
-                has_content = isinstance(raw_content, str) and bool(raw_content.strip())
-                if (
-                    isinstance(raw_thinking, str)
-                    and not has_content
-                    and (thought := extract_thinking_headline(raw_thinking))
-                ):
-                    tool_group.append(f"  \x1b[2;3m· {thought}\x1b[0m")
-                tool_calls = entry.get("tool_calls")
-                if isinstance(tool_calls, list):
-                    for call in tool_calls:
-                        if isinstance(call, dict) and (
-                            bullet := format_transcript_tool_call(call, server_name=server_name)
-                        ):
-                            tool_group.append(bullet)
-                if has_content:
-                    if tool_group:
-                        blocks.append("\n".join(tool_group))
-                        tool_group.clear()
-                    assert isinstance(raw_content, str)
-                    blocks.append(raw_content.strip())
-        if tool_group:
-            blocks.append("\n".join(tool_group))
-            tool_group.clear()
-        if blocks:
-            return "\n\n".join(blocks)
-    return ""
-
-
-def extract_thinking_headline(raw_thinking: str) -> str:
-    """Return a concise single-line progress thought from an `agy` `thinking` block."""
-    candidates = [
-        line.strip(" -*#\t>")
-        for line in raw_thinking.splitlines()
-        if line.strip(" -*#\t>")
-    ]
-    if not candidates:
-        return ""
-    chosen = candidates[-1]
-    return chosen if len(chosen) <= 120 else chosen[:119].rstrip() + "…"
-
-
-def format_transcript_tool_call(call: dict[str, object], *, server_name: str = "") -> str:
-    """Render one `transcript.jsonl` tool call as a single-line ANSI bullet with target context."""
-    raw_name = str(call.get("name") or "").strip()
-    args = call.get("args") if isinstance(call.get("args"), dict) else {}
-    assert isinstance(args, dict)
-
-    if raw_name == "update_focus":
-        focus = decode_transcript_arg(str(args.get("focus") or ""))
-        if focus:
-            return f"  \x1b[36m◆ {focus}\x1b[0m"
-    if raw_name == "update_steps":
-        return ""
-    if raw_name == "call_mcp_tool":
-        mcp_tool = decode_transcript_arg(str(args.get("ToolName") or ""))
-        label = mcp_tool or format_tool_label(raw_name, mcp_server_name=server_name)
-        detail = summarize_mcp_arguments(args.get("Arguments"))
-        suffix = f" \x1b[2m{detail}\x1b[0m" if detail else ""
-        return f"  \x1b[35m• {label}\x1b[0m{suffix}"
-    if raw_name in ("read_file", "edit_file", "write_file", "view_file_outline"):
-        target = compact_transcript_path(decode_transcript_arg(str(args.get("Path") or "")))
-        start = args.get("StartLine")
-        end = args.get("EndLine")
-        span = ""
-        if start is not None and end is not None:
-            span = f":{decode_transcript_arg(str(start))}-{decode_transcript_arg(str(end))}"
-        elif start is not None:
-            span = f":{decode_transcript_arg(str(start))}"
-        verb_color = "33" if raw_name in ("edit_file", "write_file") else "32"
-        detail = f" \x1b[2m{target}{span}\x1b[0m" if target else ""
-        return f"  \x1b[{verb_color}m• {raw_name}\x1b[0m{detail}"
-    if raw_name == "run_command":
-        summary = decode_transcript_arg(str(args.get("toolSummary") or ""))
-        cmd = " ".join(decode_transcript_arg(str(args.get("CommandLine") or "")).split())
-        if len(cmd) > 76:
-            cmd = cmd[:75].rstrip() + "…"
-        title = summary or "run_command"
-        cmd_hint = f" \x1b[2m$ {cmd}\x1b[0m" if cmd else ""
-        return f"  \x1b[34m• {title}\x1b[0m{cmd_hint}"
-    if raw_name in ("grep_search", "find_by_name", "list_dir"):
-        query = (
-            decode_transcript_arg(str(args.get("Query") or ""))
-            or decode_transcript_arg(str(args.get("Pattern") or ""))
-        )
-        scope = compact_transcript_path(
-            decode_transcript_arg(
-                str(
-                    args.get("SearchPath")
-                    or args.get("SearchDirectory")
-                    or args.get("DirectoryPath")
-                    or ""
-                )
-            )
-        )
-        parts = [part for part in (f"{query!r}" if query else "", scope) if part]
-        detail = f" \x1b[2m{' in '.join(parts)}\x1b[0m" if parts else ""
-        return f"  \x1b[32m• {raw_name}\x1b[0m{detail}"
-    if raw_name == "invoke_subagent":
-        role = decode_transcript_arg(str(args.get("Role") or args.get("TypeName") or "subagent"))
-        brief = " ".join(decode_transcript_arg(str(args.get("Prompt") or "")).split())[:72]
-        suffix = f" \x1b[2m{brief}…\x1b[0m" if brief else ""
-        return f"  \x1b[35m• subagent [{role}]\x1b[0m{suffix}"
-
-    raw_summary = args.get("toolSummary")
-    summary = decode_transcript_arg(raw_summary) if isinstance(raw_summary, str) else ""
-    if not summary and raw_name:
-        summary = format_tool_label(raw_name, mcp_server_name=server_name)
-    return f"  • {summary}" if summary else ""
-
-
-def compact_transcript_path(raw_path: str) -> str:
-    """Shorten absolute workspace paths to readable relative or last-3-segment labels."""
-    cleaned = raw_path.strip()
-    if not cleaned:
-        return ""
-    try:
-        path = Path(cleaned)
-        cwd = Path.cwd()
-        if path.is_absolute() and path.is_relative_to(cwd):
-            rel = path.relative_to(cwd).as_posix()
-            return rel if len(rel) <= 72 else "…/" + "/".join(path.parts[-3:])
-        if len(path.parts) > 3:
-            return "…/" + "/".join(path.parts[-3:])
-    except OSError:
-        pass
-    return cleaned if len(cleaned) <= 72 else "…" + cleaned[-71:]
-
-
-def summarize_mcp_arguments(raw_args: object) -> str:
-    """Extract compact high-signal fields (`exploration_id`, `state`, `title`, `publish`) from MCP args."""
-    parsed: object = raw_args
-    if isinstance(raw_args, str):
-        unwrapped = decode_transcript_arg(raw_args)
-        if unwrapped.startswith("{"):
-            with suppress(json.JSONDecodeError):
-                parsed = json.loads(unwrapped)
-    if not isinstance(parsed, dict):
-        return ""
-    highlights: list[str] = []
-    for key in (
-        "exploration_id",
-        "parent_exploration_ids",
-        "title",
-        "state",
-        "status",
-        "decision",
-        "publish",
-        "mode",
-    ):
-        if key in parsed and parsed[key] not in (None, "", [], {}):
-            val = str(parsed[key])
-            if len(val) > 36:
-                val = val[:35] + "…"
-            short_key = "id" if key == "exploration_id" else ("parents" if key == "parent_exploration_ids" else key)
-            highlights.append(f"{short_key}={val}")
-    return ", ".join(highlights[:4])
-
-
-def decode_transcript_arg(value: str) -> str:
-    """Unwrap a JSON-encoded string argument from `transcript.jsonl` `tool_calls[].args`."""
-    stripped = value.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        try:
-            decoded = json.loads(stripped)
-            if isinstance(decoded, str):
-                return decoded.strip()
-        except json.JSONDecodeError:
-            return stripped[1:-1].strip()
-    return stripped

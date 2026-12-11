@@ -8,17 +8,19 @@ import inspect
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, TypeVar, overload
 
 import httpx2
 from loguru import logger
+from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticUndefined
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes import (
@@ -89,6 +91,8 @@ QUOTA_EXHAUSTED_RE = re.compile(
     r"|out of credits"
     r"|out of extra usage"
     r"|usage[_ ]limit[_ ]reached"
+    r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
+    r"|upgrade your (?:subscription|plan)"
     r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
     r"|exhausted your capacity"
     r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
@@ -98,7 +102,8 @@ QUOTA_EXHAUSTED_RE = re.compile(
 )
 
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
-    r"quota[_ ]exceeded|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
+    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
     re.IGNORECASE,
 )
 
@@ -208,20 +213,95 @@ class StepToolCalls:
         )
 
 
+StepModelT = TypeVar("StepModelT", bound=BaseModel)
+type StepModelValidator[T: BaseModel] = Callable[[T], T | None | Awaitable[T | None]]
+
+
+def step_model_tool_name(model_cls: type[BaseModel]) -> str:
+    """Resolve the MCP tool name declared on `model_cls.tool_name` (or snake_case fallback)."""
+    declared = getattr(model_cls, "tool_name", None)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", model_cls.__name__).lower()
+
+
+def build_step_submission_tool(agent: "BaseAgent", model_cls: type[BaseModel]) -> AgentTool:
+    """Build an MCP `AgentTool` directly from a Pydantic `BaseModel` schema for `BaseAgent.ask`."""
+    tool_name = step_model_tool_name(model_cls)
+    parameters: list[inspect.Parameter] = []
+    annotations: dict[str, Any] = {}
+    factory_fields: set[str] = set()
+    for field_name, field_info in model_cls.model_fields.items():
+        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
+        if field_info.is_required():
+            default = inspect.Parameter.empty
+        elif field_info.default_factory is not None:
+            factory_fields.add(field_name)
+            default = None
+            annotation = annotation | None
+        else:
+            default = None if field_info.default is PydanticUndefined else field_info.default
+        parameters.append(
+            inspect.Parameter(
+                field_name,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=default,
+                annotation=annotation,
+            )
+        )
+        annotations[field_name] = annotation
+    annotations["return"] = dict[str, object]
+
+    async def submit_step_model(**kwargs: Any) -> dict[str, object]:
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        agent.require_tool_submission(tool_name)
+        payload = {
+            key: value
+            for key, value in kwargs.items()
+            if not (key in factory_fields and value is None)
+        }
+        try:
+            parsed = model_cls.model_validate(payload)
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+        validator = agent.active_step_validators.get(model_cls)
+        if validator is not None:
+            try:
+                outcome = validator(parsed)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+            except ToolError:
+                raise
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            if isinstance(outcome, model_cls):
+                parsed = outcome
+        agent.active_step_result = parsed
+        return {"ok": True}
+
+    tool_fn: Any = submit_step_model
+    tool_fn.__name__ = tool_name
+    tool_fn.__qualname__ = tool_name
+    tool_fn.__doc__ = inspect.getdoc(model_cls) or f"Submit `{model_cls.__name__}`."
+    tool_fn.__annotations__ = annotations
+    tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
+    return submit_step_model
+
+
 class BaseAgent:
     """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
 
-    Subclasses set `role_name`, bind role-specific MCP tools with `register_agent_tool`,
-    assign `self.system_prompt` in `__init__`, and drive turns natively through `AgentRuntime`
-    (`request_submission()` or `send_message()`).
+    Subclasses set `role_name`, declare typed step schemas in `step_models` (consumed via `ask()`)
+    or bind multi-call MCP tools with `register_agent_tool`, assign `self.system_prompt` in
+    `__init__`, and drive turns natively through `AgentRuntime`.
     """
 
     role_name: ClassVar[str]
+    step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
-    DEFAULT_CONVERSATION_RESET_TOKENS: ClassVar[int] = 90_000
-    CONTINUOUS_CONVERSATION_RESET_TOKENS: ClassVar[int] = 180_000
 
     def __init__(
         self,
@@ -231,6 +311,7 @@ class BaseAgent:
         *,
         workflow: "BaseWorkflow",
         tools: Sequence[AgentTool] = (),
+        step_models: Sequence[type[BaseModel]] = (),
     ) -> None:
         """Construct the agent and register its observed role MCP tools."""
         self.agent_name = agent_name
@@ -249,9 +330,17 @@ class BaseAgent:
         )
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
+        self.registered_step_models: dict[type[BaseModel], str] = {}
+        self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
+        self.active_step_result: BaseModel | None = None
         self.subagent_condition = asyncio.Condition()
         self.active_ephemeral_subagents = 0
         bound_tools = list(tools)
+        for model_cls in dict.fromkeys((*self.step_models, *step_models)):
+            t_name = step_model_tool_name(model_cls)
+            self.registered_step_models[model_cls] = t_name
+            if not any(existing.__name__ == t_name for existing in bound_tools):
+                bound_tools.append(build_step_submission_tool(self, model_cls))
         if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(list_team_members, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
@@ -343,7 +432,7 @@ class BaseAgent:
         return limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
 
     @asynccontextmanager
-    async def acquire_subagent_slot(self) -> AsyncIterator[None]:
+    async def acquire_subagent_slot(self) -> AsyncGenerator[None]:
         """Enforce `max_subagents` dynamically across concurrent `delegate_subagent` calls."""
         async with self.subagent_condition:
             while True:
@@ -374,6 +463,73 @@ class BaseAgent:
     # ------------------------------------------------------------------
     # Core workflow turn execution and step-tool submission loop
     # ------------------------------------------------------------------
+
+    @overload
+    async def ask(
+        self,
+        prompt: str,
+        response_model: type[StepModelT],
+        *,
+        step: str | None = None,
+        validate: StepModelValidator[StepModelT] | None = None,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+        allow_incomplete: Literal[False] = False,
+    ) -> StepModelT: ...
+
+    @overload
+    async def ask(
+        self,
+        prompt: str,
+        response_model: type[StepModelT],
+        *,
+        step: str | None = None,
+        validate: StepModelValidator[StepModelT] | None = None,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+        allow_incomplete: Literal[True],
+    ) -> StepModelT | None: ...
+
+    async def ask(
+        self,
+        prompt: str,
+        response_model: type[StepModelT],
+        *,
+        step: str | None = None,
+        validate: StepModelValidator[StepModelT] | None = None,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+        allow_incomplete: bool = False,
+    ) -> StepModelT | None:
+        """Request and return a validated `response_model` instance submitted through its MCP tool."""
+        tool_name = self.registered_step_models.get(response_model)
+        if tool_name is None:
+            raise ValueError(
+                f"Declare `{response_model.__name__}` in `{type(self).__name__}.step_models` before calling `ask()`."
+            )
+        expected = ExpectedToolCalls(
+            step=step or tool_name,
+            tools=frozenset({tool_name}),
+        )
+        self.active_step_result = None
+        if validate is not None:
+            self.active_step_validators[response_model] = validate
+        try:
+            submitted = await self.request_submission(
+                prompt,
+                expected,
+                max_attempts=max_attempts,
+                retry_prompt=retry_prompt,
+            )
+            result = self.active_step_result
+            if submitted and isinstance(result, response_model):
+                return result
+            if allow_incomplete:
+                return None
+            raise RuntimeError(f"{self.agent_name} failed to complete `{tool_name}`.")
+        finally:
+            self.active_step_validators.pop(response_model, None)
+            self.active_step_result = None
 
     async def request_submission(
         self,
@@ -653,6 +809,7 @@ class BaseAgent:
                                          +-- queued     --> set_state(RUNNING)
         """
         if mode == "queue":
+            await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
             raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
@@ -823,7 +980,7 @@ class BaseAgent:
         return stashed
 
     async def activate_conversation(self, scope: str) -> bool:
-        """Restore a stashed native conversation for `scope`, rotating cleanly if bloated."""
+        """Restore a stashed native conversation for `scope` without wiping prior in-node history."""
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
@@ -833,11 +990,6 @@ class BaseAgent:
         activated = await self.agent_runtime.activate_conversation(scope)
         if not activated:
             return False
-        if await self.reset_conversation_if_bloated(
-            max_prompt_tokens=self.CONTINUOUS_CONVERSATION_RESET_TOKENS,
-            continuous=True,
-        ):
-            return False
         self.base_workflow.publish_agent_states()
         return True
 
@@ -846,56 +998,29 @@ class BaseAgent:
         if not self.agent_runtime.closed:
             self.agent_runtime.release_stashed_conversation(scope)
 
-    async def reset_conversation_if_bloated(
-        self,
-        *,
-        max_prompt_tokens: int = DEFAULT_CONVERSATION_RESET_TOKENS,
-        continuous: bool = False,
-    ) -> bool:
-        """Archive and reset this member's native conversation at a clean boundary when bloated.
-
-        Called between completed exploration rounds and drained experiment waves so stale
-        multi-hundred-thousand-token transcripts do not accumulate across independent units of work
-        while preserving `self.inbox` and cumulative session usage. Also rotates cleanly when
-        hot-mounted `extra_role_tools` require native CLI `tools/list` re-discovery.
-        """
+    async def refresh_tools_if_needed(self) -> bool:
+        """Reconnect the live CLI in place when `extra_role_tools` changed, preserving conversation history."""
+        if not self.pending_tool_refresh:
+            return False
+        self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
             or self.agent_runtime.closed
+            or self.agent_runtime.dormant
         ):
-            self.pending_tool_refresh = False
             return False
-        if self.pending_tool_refresh:
-            reset = await self.reset_conversation()
-            if reset:
+        if not self.agent_runtime.has_saved_conversation():
+            return False
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            reconnected = await self.agent_runtime.reconnect(initial_state=self.state.value)
+            if reconnected:
                 logger.info(
-                    "{} reset native conversation at clean boundary to refresh hot-mounted MCP tools",
+                    "{} reconnected in place to refresh MCP tools while preserving conversation",
                     self.get_full_name(),
                 )
-            return reset
-        custom_limit = self.base_workflow.role_conversation_reset_tokens(
-            self.role_name, continuous=continuous
-        )
-        effective_limit = (
-            custom_limit
-            if isinstance(custom_limit, int)
-            and not isinstance(custom_limit, bool)
-            and custom_limit > 0
-            else max_prompt_tokens
-        )
-        prompt_tokens = self.latest_prompt_tokens()
-        if prompt_tokens < effective_limit:
-            return False
-        reset = await self.reset_conversation()
-        if reset:
-            logger.info(
-                "{} reset native conversation at clean boundary (prior prompt={} tokens, limit={})",
-                self.get_full_name(),
-                prompt_tokens,
-                effective_limit,
-            )
-        return reset
+            return reconnected
+        return False
 
     async def park_in_place(self) -> None:
         """Retire the agent from active scheduling while keeping its terminal pane open.

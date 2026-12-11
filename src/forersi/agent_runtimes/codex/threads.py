@@ -174,6 +174,10 @@ def restore_member_thread(workflow: Path, record: Path, thread_id: str) -> bool:
             )
         t_id, t_home, t_sqlite, t_log = target
         index.execute(
+            "DELETE FROM codex_thread_history WHERE workflow = ? AND member = ? AND thread_id = ?",
+            (str(workflow), record.name, t_id),
+        )
+        index.execute(
             "INSERT INTO codex_threads "
             "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
             "VALUES (?, ?, ?, ?, ?, ?)",

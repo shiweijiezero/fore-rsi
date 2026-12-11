@@ -111,14 +111,14 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 工作流运行 [SGLang 吞吐优化任务](tasks/task-workflows/inference-optimization/sglang-throughput_zh.md)：
+在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 工作流运行 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)：
 
 ```bash
 forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
 以上参数均可按需调整，省略时使用默认值：

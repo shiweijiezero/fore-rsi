@@ -141,28 +141,28 @@ When an earlier session has gone through many iterations and you want a clean ne
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-round1 sglang-exp-alt \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, the lead `Explorer` in `explorers` and a `Checker` from `checkers` evaluate whether a referenced session's nodes were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they can seed `#0` directly from the strongest verified node (automatically reconstructing reclaimed checkouts from `workspace.patch` when needed) and selectively adopt complementary `mature` frontier nodes, reusable `shared/` profile and runbook docs, and applicable `knowledge_base/` entries directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
 
 ### Supervise, refine, and reuse workflow directories
 
-Use the built-in `--workflow rsi-default` RSI workflow (`Coordinator`, `Supervisor`, `Checker`) either to design an initial `v1` workflow from scratch or to supervise and refine an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Supervisor` serves as unified workflow architect and inner-session lead—inspecting raw inner transcripts and artifacts, refactoring candidate directories (`workspaces/<id>-<name>/`), running `<3s` `forersi.preflight_workflow_directory` checks with automatic archival under `explorations/<id>-<name>/archive/rev-<k>/` (`save_workflow_candidate`), and operating inner sessions directly via native Bash commands and runtime control files—while `Checker` wakes lazily in a fresh context to independently verify `mature` promotions (`promote_candidate`) and session completion (`finish`):
+Use the built-in `--workflow rsi-default` RSI workflow (`Coordinator`, `Supervisor`, `Checker`) either to design an initial `v1` workflow from scratch or to supervise and refine an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Supervisor` serves as unified workflow architect and inner-session lead—inspecting raw inner transcripts and artifacts directly, editing candidate directories (`workspaces/<id>-<name>/`), verifying them in Bash, and operating inner sessions directly via native CLI and runtime control files—while `Checker` wakes lazily in a fresh context to independently verify `mature` promotions (`promote_candidate`) and session completion (`finish`):
 
 ```bash
 # Run Layer-2 RSI workflow supervision and refinement
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/rsi-workflows/rsi-inference.md
+  --task tasks/rsi-default/rsi-inference.md
 
 # Run any resulting mature candidate workflow directory directly on new tasks
 forersi --session sglang-next \
   --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 - Directory-first reuse: Any directory containing `workflow.py` (plus optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/` template overrides, and `knowledge_base/` entries) loads out of the box via `--workflow <dir>` without wrapper manifests, and can serve as `#0` for subsequent RSI workflow rounds.

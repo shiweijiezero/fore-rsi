@@ -42,9 +42,9 @@ DYNAMIC_MODULE_SEQ = itertools.count(1)
 SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 BUILTIN_WORKFLOWS = {
-    "default": "forersi.task_workflows.default.workflow:DefaultWorkflow",
-    "inference": "forersi.task_workflows.inference.workflow:InferenceWorkflow",
-    "rsi-default": "forersi.rsi_workflows.default.workflow:DefaultRsiWorkflow",
+    "default": "forersi.workflows.default.workflow:DefaultWorkflow",
+    "inference": "forersi.workflows.inference.workflow:InferenceWorkflow",
+    "rsi-default": "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow",
 }
 BUILTIN_STANDBY_SUPPORT = {
     "default": True,

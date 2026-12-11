@@ -126,7 +126,8 @@
 | {{ '方案' if is_zh else 'Exploration' }} |{% for group in chunk %} {{ markdown_cell(group.metric_label if condition_tables | length > 1 else group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} |{% endfor %}
 | --- |{% for group in chunk %} ---: |{% endfor %}
 {% for item in cond_table.rows -%}
-| {{ report_link('#' ~ item.id ~ ' ' ~ (('基线' if is_zh else 'Baseline') if item.is_baseline else item.name), item.progress_url) }} |{% for group in chunk %}{% set result = group.results.get(item.id) %} {{ measured_cell(group, item, result) }} |{% endfor %}
+{% set base_title = item.name if (item.name and item.name | lower != 'baseline' and item.name != '基线') else ('基线' if is_zh else 'Baseline') -%}
+| {{ report_link('#' ~ item.id ~ ' ' ~ (base_title if item.is_baseline else item.name), item.progress_url) }} |{% for group in chunk %}{% set result = group.results.get(item.id) %} {{ measured_cell(group, item, result) }} |{% endfor %}
 {% endfor %}
 {% endfor -%}
 {% endfor -%}

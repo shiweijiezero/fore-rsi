@@ -39,11 +39,13 @@ from .i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
+    COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
-    STATUS_STYLES,
+    classify_measurement_gain,
     compact_metric_unit,
     resolve_node_agent_role,
+    resolve_node_display_color,
     resolve_node_role_model,
 )
 
@@ -68,9 +70,17 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
 
     # Section 1: Outcome, adoption, or blocker callouts inside a quiet vertical rail.
     callout = Text()
+    items_by_id = {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
+    node_color = resolve_node_display_color(
+        item, app.display_status(item), baselines=app.baselines, items_by_id=items_by_id
+    )
     if item.analysis_summary:
         summary_style = (
-            f"bold {COLOR_GREEN}" if item.adopted_conditions else f"bold {COLOR_BLUE}"
+            f"bold {node_color}"
+            if item.adopted_conditions and node_color in (COLOR_GREEN, COLOR_LIME)
+            else (f"bold {COLOR_GREEN}" if item.adopted_conditions else f"bold {COLOR_BLUE}")
         )
         append_meta_line(
             callout,
@@ -187,7 +197,12 @@ def render_node_header_block(
     """Build the 2-line node banner: `#ID  Title · Status` + team & metadata subtitle."""
     app = details.app
     status = app.display_status(item)
-    _, color = STATUS_STYLES[status]
+    items_by_id = {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
+    color = resolve_node_display_color(
+        item, status, baselines=app.baselines, items_by_id=items_by_id
+    )
     glyph = STATUS_GLYPHS.get(status, "◦")
     status_style = (
         "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
@@ -545,8 +560,16 @@ def format_reference_comparison_cell(
         return Text(f"({ref_str})", style="dim", no_wrap=True)
     gain_label = format_improvement_percent(gain)
     if gain > 0.05:
+        has_non_base_parent = any(p != BASELINE_ID for p in item.parent_exploration_ids)
+        if pid == BASELINE_ID and has_non_base_parent:
+            tier = classify_measurement_gain(
+                item, result, baselines=app.baselines, items_by_id=items_by_id
+            )
+            pos_style = f"bold {COLOR_GREEN}" if tier == "parent" else COLOR_LIME
+        else:
+            pos_style = f"bold {COLOR_GREEN}"
         return Text.assemble(
-            (gain_label, f"bold {COLOR_GREEN}"),
+            (gain_label, pos_style),
             (f" ({ref_str})", "dim"),
             no_wrap=True,
         )
