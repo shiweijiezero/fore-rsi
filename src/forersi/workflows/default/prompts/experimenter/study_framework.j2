@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-{% if refresh_existing | default(false) %}An inherited runbook and shared scripts from `--reference` already exist at `{{ runbook_path }}` / `{{ shared_directory }}/`: reuse what still holds, verify live host/device/RAM availability against `{{ task_file }}`, provision this session's isolated directories, locks, and warm caches upfront, and upgrade any slow startup/warmup or sequential harness bottlenecks before Wave 1 arrives.
+{% if refresh_existing | default(false) %}An inherited runbook and shared scripts from `--reference` already exist at `{{ runbook_path }}` / `{{ shared_directory }}/`: reuse verified host facts and timings that still hold, check the `knowledge_base` indexes below for newly available evaluation/warm-reuse tools not yet wired into the inherited scripts, isolate this session's directories/locks/caches upfront, and upgrade startup, fidelity-gating, early-stop, or sequential-condition bottlenecks before Wave 1 arrives.
 
 {% endif %}Read `{{ task_file }}`{% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %}, `{{ idx }}`{% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %}, `{{ idx }}`{% endfor %}{% if knowledge_base.active_session_index_path("knowledge") %}, `{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}, `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}, inspect the available hosts and evaluation environment, prepare shared warm state, and write `{{ runbook_path }}` for all Experimenter teammates:
 

@@ -67,7 +67,7 @@ Wire the bundled companion scripts directly into `<session>/shared/` (and sync t
    - When hot-rebinding, query `stats` right after `verify`: if `dead_symbols` is non-empty (`call_counts == 0`), roll back and bounce the dead-branch edit immediately without running traffic benchmarks.
 
 4. Abort hopeless trajectories early without statistical bias, and confirm winners on a clean boot:
-   - Partition long benchmark streams into `H` equal request/time blocks (for example `12` blocks of `25 s` in a `300 s` window) and feed paired candidate vs `#0` (or strongest-node) block throughputs/latencies into `fast_eval_gates.py check-stream`:
+   - Partition long benchmark streams into `H` equal time or request blocks (for example `12` blocks of `25 s` in a `300 s` window—sampling live generation-token counters from `--enable-metrics` `/metrics` or periodic decode-throughput lines in `server.log` whenever the client benchmark tool buffers its JSON report until exit) and feed paired candidate vs `#0` (or strongest-node) block metrics into `fast_eval_gates.py check-stream`:
      ```bash
      python3 "$GATE_PY" check-stream \
        --candidate "191.2,193.0,190.4,192.1,191.6,192.5" \
