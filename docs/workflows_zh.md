@@ -95,7 +95,7 @@ forersi --session sglang-throughput \
 
 - 模型、芯片与负载画像：未从 `--reference` 直接继承时，首名 `Explorer` 解析模型 `config.json` 与引擎核心路径生成 `shared/target_profile.md`（各层张量尺寸、显存分布、框架动态开销与算力带宽上限），首名 `Experimenter` 实测硬件型号、`nvidia-smi topo -m` 互连拓扑、NUMA 亲和性与启动耗时生成 `shared/experiment_runbook.md`；团队在运行中沉淀的性能拆解（`shared/profiles/`）与微基准脚本（`shared/benchmarks/`）均可在 `Work progress` 的「消息空间」直接查阅。
 - 内置推理知识库（`forersi/workflows/inference/knowledge_base/`）：内置涵盖注意力与循环状态、MoE、投机解码、量化、算子融合、CUDA Graph、集合通信、调度、KV 缓存与剖析仿真等 18 个分类的领域知识与推理方法经验，成员按需检索 `index.md` 并通过 `record_knowledge_entry` 持续补充实测结论。
-- 分级快筛与热服务复用：`Experimenter` 持久化复用 `HF_HOME`、`TRITON_CACHE_DIR`、`TORCHINDUCTOR_CACHE_DIR` 与 `FLASHINFER_WORKSPACE_BASE`；算子改动先跑几秒到几十秒的独立脚本验证数值精度与加速比（记为 `reference`），完整评测在同一热服务实例上通过 `/flush_cache` 连续测完多档并发，严格核对零报错与输出长度一致性，并持续把互补的 `mature` 分支合并为一套可交付代码。
+- 分级快筛与热服务复用：`Experimenter` 在 `<cache-dir>/workflows/inference/` 下持久化复用编译与 FX 图缓存（`HF_HOME`、`TRITON_CACHE_DIR`、`TORCHINDUCTOR_CACHE_DIR`、`TORCHINDUCTOR_FX_GRAPH_CACHE=1`、`FLASHINFER_WORKSPACE_BASE`、`VLLM_CACHE_ROOT`），通过 GPU IPC 常驻权重守护进程或主机内存 PageCache 预热消除重启读盘，并裁掉冗余启动全表预编译与快筛阶段未命中的图尺寸桶；局部算子与逻辑改动先经几秒到二十秒的独立微基准或进程内方法热重绑与静态图重捕快筛（记为 `reference`），先过确定性解码与 Teacher-Forced 概率偏移无损校验再跑多档并发流量，在干净服务实例上核验完整请求与输出 Token 数量无截断后晋级 `mature`，并持续把互补分支合并为一套可交付代码。
 
 ## 内置 `rsi-default` 工作流与目录加载
 

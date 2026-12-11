@@ -20,3 +20,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## Inference Profiling and Evaluation Integrity
 
 - [Attribute Steady-State Regimes, Reuse Warm Servers, and Enforce Output Parity](evaluation/steady-state-attribution-warm-reuse-and-anti-gaming.md): Separate cold startup from steady-state prefill and decode, profile without breaking CUDA graphs, reuse persistent compiler caches and warm servers via cache flush, and verify output and accuracy parity against benchmark gaming.
+- [Accelerate Inference Experiment Turnaround Through Tiered Reloads, Startup Pruning, and Early Gates](evaluation/tiered-reload-fast-startup-and-early-gates.md): Cut candidate verification time via persistent JIT/FX caches, disabled eager precompile sweeps, GPU IPC weight daemons or PageCache pre-warming, trimmed screening graph buckets, CPU-overlapped builds, in-process hot-rebinding, 2s teacher-forced fidelity probes, and clean-boot valid confirmation.

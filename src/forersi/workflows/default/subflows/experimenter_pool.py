@@ -92,6 +92,7 @@ class ExperimenterPoolBase:
     retiring_in_flight: set[ExperimenterAgent]
     starting_groups: set[asyncio.Task[object]]
     runbook_study_attempted: bool
+    runbook_study_in_progress: bool
     cleanup_in_progress: bool
     last_cleanup_attempt_at: float
     consecutive_team_failures: int
@@ -348,28 +349,38 @@ class ExperimenterPoolBase:
             and not self.workflow.task.should_stop
         ):
             batch_size = 1 if self.dormant_members else (team_size - len(self.members))
-            outcomes = await asyncio.gather(
-                *(self.start_experimenter() for _ in range(batch_size)),
-                return_exceptions=True,
-            )
+            pending: set[asyncio.Task[ExperimenterAgent | None]] = {
+                asyncio.create_task(self.start_experimenter())
+                for _ in range(batch_size)
+            }
             started_any = False
             quota_exhausted: list[AgentQuotaExhaustedError] = []
             cancelled_error: asyncio.CancelledError | None = None
             fatal_error: BaseException | None = None
-            for outcome in outcomes:
-                if isinstance(outcome, asyncio.CancelledError):
-                    if cancelled_error is None:
-                        cancelled_error = outcome
-                elif isinstance(outcome, BaseException):
-                    if q_errs := extract_quota_errors(outcome):
-                        quota_exhausted.extend(q_errs)
-                    elif fatal_error is None:
-                        fatal_error = outcome
-                elif outcome is not None:
-                    self.members.append(outcome)
-                    started_any = True
-            if started_any:
-                self.workflow.save_checkpoint()
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for finished in done:
+                        if finished.cancelled():
+                            if cancelled_error is None:
+                                cancelled_error = asyncio.CancelledError()
+                        elif (exc := finished.exception()) is not None:
+                            if q_errs := extract_quota_errors(exc):
+                                quota_exhausted.extend(q_errs)
+                            elif fatal_error is None:
+                                fatal_error = exc
+                        elif (outcome := finished.result()) is not None:
+                            self.members.append(outcome)
+                            started_any = True
+                            self.workflow.save_checkpoint()
+                            self.dispatch_requested.set()
+            except asyncio.CancelledError:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise
             if cancelled_error is not None:
                 raise cancelled_error
             if fatal_error is not None:
@@ -908,8 +919,10 @@ class ExperimenterPoolBase:
     @property
     def can_start_measurements(self) -> bool:
         """Return True when resident Experimenters may start new queued measurements."""
-        if self.workflow.task.should_stop or any(
-            e.mode == "external" for e in self.entries.values()
+        if (
+            self.workflow.task.should_stop
+            or self.runbook_study_in_progress
+            or any(e.mode == "external" for e in self.entries.values())
         ):
             return False
         if (revision := self.pending_team_revision) is not None:
@@ -943,8 +956,12 @@ class ExperimenterPoolBase:
         return self.workflow.workgroups.ensure(workgroup_name)
 
     def snapshot_agent_names(self) -> list[str]:
-        """Return active, dormant, and saved `experimenters` member names for `checkpoint.json`."""
+        """Return active, dormant, starting, and saved `experimenters` member names for `checkpoint.json`."""
         seen: list[str] = [member.agent_name for member in (*self.members, *self.dormant_members)]
+        if group := self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME):
+            for live_name in group.agents:
+                if live_name not in seen:
+                    seen.append(live_name)
         for pending in self.saved_experimenter_names:
             if pending not in seen:
                 seen.append(pending)
@@ -1000,26 +1017,26 @@ class ExperimenterPoolBase:
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name
             should_study_runbook = (
-                self.workflow.needs_runbook_study() and not self.runbook_study_attempted
+                self.workflow.needs_runbook_study()
+                and not self.runbook_study_attempted
+                and not self.runbook_study_in_progress
             )
             if should_study_runbook:
-                refresh_existing = self.workflow.reference_runbook_needs_refresh
                 self.runbook_study_attempted = True
-                self.workflow.reference_runbook_needs_refresh = False
+                self.runbook_study_in_progress = True
                 try:
                     if self.workflow.task.should_stop:
                         self.runbook_study_attempted = False
-                        if refresh_existing:
-                            self.workflow.reference_runbook_needs_refresh = True
                         await group.discard_member(member)
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
+                    self.workflow.reference_runbook_needs_refresh = False
                     self.workflow.save_checkpoint()
                 except BaseException as error:
-                    if not self.workflow.has_experiment_runbook():
-                        self.runbook_study_attempted = False
-                    elif refresh_existing:
-                        self.workflow.reference_runbook_needs_refresh = True
+                    if (
+                        not self.workflow.has_experiment_runbook()
+                        or self.workflow.reference_runbook_needs_refresh
+                    ):
                         self.runbook_study_attempted = False
                     if extract_quota_errors(error):
                         failed_by_quota = True
@@ -1030,6 +1047,9 @@ class ExperimenterPoolBase:
                             group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
                     await group.discard_member(member)
                     raise
+                finally:
+                    self.runbook_study_in_progress = False
+                    self.dispatch_requested.set()
             return member
 
         launch = asyncio.create_task(create_and_seed())

@@ -128,6 +128,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.retiring_in_flight: set[ExperimenterAgent] = set()
         self.starting_groups: set[asyncio.Task[object]] = set()
         self.runbook_study_attempted = False
+        self.runbook_study_in_progress = False
         self.cleanup_in_progress = False
         self.last_cleanup_attempt_at = 0.0
         self.consecutive_team_failures = 0

@@ -68,6 +68,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Compilation and Graph Runtime
 
+- [Hot-Rebind Resident Worker Code and Recapture Static Graphs Without Reloading Weights](compiler-runtime/in-process-hot-rebinding-and-graph-recapture.md): Classify edits across live host-read, graphed by-value, and static-buffer by-address bindings to hot-swap Python/Triton/C++ callables, resize request pools in place, verify invocation counts, and selectively recapture CUDA or ACL graphs without reloading resident weights.
+- [Prune Eager Startup Precompilation, Persist FX/JIT Caches, and Trim Screening Graph Buckets](compiler-runtime/startup-precompile-and-graph-bucket-pruning.md): Eliminate exhaustive startup kernel precompile sweeps, isolate concurrent extension builds over persistent FX/Inductor/Triton caches, and restrict screening CUDA Graph buckets or use dummy weights for sub-15s non-weight startup.
 - [Balance Compilation Cost with Targeted Shape Specialization](compiler-runtime/compile-cost-specialization.md): Specialize compiled kernels selectively on high-frequency decode token counts while keeping dynamic symbolic compilation for variable-length prefill.
 - [Balance Custom Kernel Control and Compiler-Visible Fusion](compiler-runtime/custom-op-fusion.md): Register custom native kernels with exact fake-tensor shapes, mutability schemas, and compiler pattern passes so opaque boundaries do not break surrounding fusions or graph capture.
 - [Reuse Graph Memory Through Lifetime-Aware Pooling](compiler-runtime/graph-lifetime-pooling.md): Share CUDA Graph workspace memory pools across batch buckets with explicit output-tensor lifetime tracking to maximize remaining VRAM for KV caches.
@@ -134,7 +136,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## Model Loading and Checkpoint Storage
 
 - [Balance Checkpoint Loading Speed and Memory Across Mmap, Pinned Staging, and Parallel I/O](model-loading-storage/loading-io-pipeline.md): Pipeline sequential shard reads into bounded pinned host ring buffers with async H2D copies instead of triggering random `mmap` page faults over network storage.
-- [Reduce Replica Recovery Latency Through Sleep-Wake Offload and State Reuse](model-loading-storage/recovery-state-reuse.md): Use multi-level engine sleep/wake CPU offload or persistent device-memory managers to restore serving replicas in seconds without cold process restarts.
+- [Reduce Replica Recovery Latency Through Sleep-Wake Offload and State Reuse](model-loading-storage/recovery-state-reuse.md): Use zero-copy GPU IPC weight-cache daemons, multi-level sleep/wake offload, and host-RAM PageCache pre-warming to cut serving engine restarts from minutes to seconds.
 - [Reduce Startup Cost Through Sharded Checkpoints and Pipelining](model-loading-storage/startup-sharded-checkpoints.md): Pre-partition checkpoints into target TP/EP rank shards and pipeline storage reads with tensor materialization to eliminate redundant multi-rank loading work.
 - [Reduce Replica Weight-Loading Cost Through Peer Broadcast and Shared-Store Reuse](model-loading-storage/weight-peer-loading.md): Stream verified rank-compatible weight tensors from warm peer GPUs or shared memory stores over NVLink/RDMA to bypass shared-filesystem fan-out bottlenecks.
 

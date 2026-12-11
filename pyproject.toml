@@ -70,7 +70,17 @@ include = ["forersi", "forersi.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"*" = ["prompts/**/*.j2", "knowledge_base/**/*.md"]
+"*" = [
+    "prompts/**/*.j2",
+    "knowledge_base/**/*.md",
+    "knowledge_base/**/*.py",
+    "knowledge_base/**/*.sh",
+    "knowledge_base/**/*.json",
+    "knowledge_base/**/*.patch",
+    "knowledge_base/**/*.cu",
+    "knowledge_base/**/*.cuh",
+    "knowledge_base/**/*.cpp",
+]
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
 "forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
