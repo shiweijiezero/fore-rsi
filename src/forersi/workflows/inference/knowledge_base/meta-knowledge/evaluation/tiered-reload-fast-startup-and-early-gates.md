@@ -34,7 +34,7 @@ Route every candidate to the cheapest sound verification tier according to what 
 
 ## Practice
 
-Wire the bundled companion scripts directly into `<session>/shared/` during `Experimenter.study_framework` and document the wrapper commands in `shared/experiment_runbook.md`:
+Wire the bundled companion scripts directly into `<session>/shared/` (and sync them to the remote accelerator host's shared `scripts/` directory when evaluating over SSH) during `Experimenter.study_framework`, documenting the wrapper commands in `shared/experiment_runbook.md`:
 
 1. Pre-warm caches, prune startup sweeps, and start weight residency once per host:
    - Export all persistent compiler/FX caches under `<cache-dir>/workflows/inference/` (isolating per-worker `TORCH_EXTENSIONS_DIR` build folders) and set `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0`, `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1`, `FLASHINFER_DISABLE_VERSION_CHECK=1`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1` as detailed in [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md).

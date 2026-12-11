@@ -4,5 +4,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "default/experimenter/check_experiments.j2" %}
 {% block domain_status_checks %}
-Verify leased accelerators are clear of lingering server/worker processes before setting `resources_released: true`, reset runtime caches when advancing a warm server to its next condition, and check `artifacts/` for full non-truncated request and output-token completion vs `#0` (zero request errors, zero grace-period cancellations).
+Clear per-item benchmark drivers and any crashed, incompatible, or idle shared-cluster server processes before setting `resources_released: true` (retaining healthy shared warm weight daemons or rolled-back standby servers only when compatible `Pending queue menu` runs are waiting), reset runtime caches when advancing a warm server across conditions, check streaming block trajectories to abort clear regressions early, and verify full non-truncated request and output-token completion vs `#0` (zero request errors, zero grace-period cancellations) before recording `"valid"`.
 {% endblock %}

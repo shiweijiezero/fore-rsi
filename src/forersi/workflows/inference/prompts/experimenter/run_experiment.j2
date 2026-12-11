@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "default/experimenter/run_experiment.j2" %}
-{% block extra_run_context %}Inference compiler/weight cache: `{{ inference_cache_dir }}`
+{% block extra_run_context %}Inference compiler/weight cache: `{{ inference_cache_dir }}` | Bundled inference tools: `{{ inference_kb_dir }}`
 {% endblock %}
-{% block domain_execution_rules %}Check both free accelerators and per-host `MemAvailable` alongside `peer_active_experiments` and shared locks before placing runs (recording `host`, devices, and port in `claim_experiment` / `track_experiment`, and deferring via `state="waiting_for_capacity"` if devices or host RAM are saturated). Reuse persistent caches under `{{ inference_cache_dir }}` and run the shared harness in `{{ shared_directory }}/`, warming compilation/graphs outside timed windows and verifying full non-truncated request and output-token completion vs `#0` (zero request errors, zero grace-period cancellations) before recording `"valid"`.
+{% block domain_execution_rules %}Check free accelerators, per-host `MemAvailable`, `peer_active_experiments`, and shared locks before placing runs (recording `host`, devices, port, and any reusable warm server/daemon state in `claim_experiment` / `track_experiment` `note`, or deferring via `state="waiting_for_capacity"` when saturated). Compile/import-check candidate C++/CUDA/Python changes on CPU before claiming GPUs, screen localized edits fast (`status="reference"`) via 1-GPU harnesses, trimmed graph buckets, or resident hot-rebinding + 2s fidelity gate before full sweeps, and confirm `"valid"` promotions on clean cached boots (parallelizing concurrencies across spare free GPUs when host RAM allows, or reusing one warm boot via cache flush) with full non-truncated request and output-token parity vs `#0`.
 {% endblock %}

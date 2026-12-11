@@ -114,7 +114,12 @@ def patch_scheduler_module(module: ModuleType) -> None:
     def wrapped_set_internal_state(self: Any, recv_req: Any) -> Any:
         server_args_dict = getattr(recv_req, "server_args", None)
         if isinstance(server_args_dict, dict) and CONTROL_KEY in server_args_dict:
-            cmd_file = Path(str(server_args_dict[CONTROL_KEY]))
+            raw_ref = server_args_dict[CONTROL_KEY]
+            if isinstance(raw_ref, (int, float)):
+                hot_dir = Path(os.environ.get("FORERSI_SGLANG_HOT_DIR", "/tmp/forersi_sglang_hot"))
+                cmd_file = hot_dir / f"forersi_hot_cmd_{int(raw_ref)}.json"
+            else:
+                cmd_file = Path(str(raw_ref))
             return execute_worker_command(self, recv_req, cmd_file)
         return original_handler(self, recv_req)
 
@@ -160,10 +165,16 @@ def make_state_response(recv_req: Any, ok: bool, info: dict[str, Any]) -> Any:
     """Construct SGLang's `SetInternalStateReqOutput` across upstream SGLang versions."""
     from sglang.srt.managers.io_struct import SetInternalStateReqOutput
 
-    try:
-        return SetInternalStateReqOutput(updated=ok, server_args=info)
-    except TypeError:
-        return SetInternalStateReqOutput(updated=ok, message=json.dumps(info))
+    for kwargs in (
+        {"updated": ok, "server_args": info},
+        {"updated": ok, "message": json.dumps(info)},
+        {"updated": ok},
+    ):
+        try:
+            return SetInternalStateReqOutput(**kwargs)
+        except TypeError:
+            continue
+    return SetInternalStateReqOutput(updated=ok)
 
 
 def apply_hot_policy(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -262,12 +273,28 @@ def apply_hot_code(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
-    """Release existing SGLang CUDA Graph pools and recapture decode, prefill, and draft graphs."""
+    """Release existing SGLang CUDA Graph pools and recapture target, draft, and supergraph runners."""
     if model_runner is None:
         return False
+    import gc
+
+    import torch
     from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
         drop_elastic_cuda_graph_state,
     )
+
+    draft_worker = getattr(scheduler, "draft_worker", None)
+    if draft_worker is not None:
+        if getattr(draft_worker, "_cycle_supergraph_runner", None) is not None:
+            super_runner = draft_worker._cycle_supergraph_runner
+            draft_worker._cycle_supergraph_runner = None
+            del super_runner
+        if isinstance(getattr(draft_worker, "_conf_states", None), dict):
+            draft_worker._conf_states.clear()
+        inner_draft = getattr(draft_worker, "_draft_worker", None) or draft_worker
+        for attr in ("cuda_graph_runner", "cuda_graph_runner_for_draft_extend"):
+            if getattr(inner_draft, attr, None) is not None:
+                setattr(inner_draft, attr, None)
 
     eager = getattr(model_runner, "eager_runner", None)
     prefill = getattr(model_runner, "prefill_cuda_graph_runner", None)
@@ -279,21 +306,27 @@ def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
     if decode is not None and decode is not eager:
         drop_elastic_cuda_graph_state(decode_runner=decode, eager_runner=eager)
         model_runner.decode_cuda_graph_runner = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
-    if had_prefill:
-        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-            capture_prefill_graph,
-        )
+    with torch.no_grad():
+        if had_prefill:
+            from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                capture_prefill_graph,
+            )
 
-        model_runner.prefill_cuda_graph_runner = capture_prefill_graph(
-            model_runner=model_runner,
-            eager_runner=eager,
-        ).runner
+            model_runner.prefill_cuda_graph_runner = capture_prefill_graph(
+                model_runner=model_runner,
+                eager_runner=eager,
+            ).runner
 
-    model_runner.init_decode_cuda_graph()
-    draft_worker = getattr(scheduler, "draft_worker", None)
-    if draft_worker is not None and hasattr(draft_worker, "_capture_cuda_graphs"):
-        draft_worker._capture_cuda_graphs()
+        model_runner.init_decode_cuda_graph()
+        if draft_worker is not None:
+            if hasattr(draft_worker, "init_cuda_graphs"):
+                draft_worker.init_cuda_graphs()
+            elif hasattr(draft_worker, "_capture_cuda_graphs"):
+                draft_worker._capture_cuda_graphs()
     return True
 
 
@@ -399,7 +432,8 @@ def send_sglang_command(
 ) -> dict[str, Any]:
     """Dispatch a command JSON to all SGLang TP ranks via `POST /set_internal_state`."""
     scratch_dir.mkdir(parents=True, exist_ok=True)
-    nonce = time.time_ns()
+    # Keep nonce within 47-bit integer range so JSON int/float server_args schemas validate cleanly.
+    nonce = int(time.time_ns() & 0x7FFF_FFFF_FFFF)
     cmd_file = scratch_dir / f"forersi_hot_cmd_{nonce}.json"
     status_file = scratch_dir / f"forersi_hot_status_{nonce}.json"
     cmd_file.write_text(
@@ -409,7 +443,7 @@ def send_sglang_command(
     headers = {"Content-Type": "application/json"}
     if admin_api_key:
         headers["Authorization"] = f"Bearer {admin_api_key}"
-    body = json.dumps({"server_args": {CONTROL_KEY: str(cmd_file)}}).encode("utf-8")
+    body = json.dumps({"server_args": {CONTROL_KEY: nonce}}).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/set_internal_state",
         data=body,
@@ -423,8 +457,16 @@ def send_sglang_command(
         status = (
             json.loads(status_file.read_text(encoding="utf-8"))
             if status_file.is_file()
-            else {"ok": False, "error": "Worker hook did not write status_file; check FORERSI_SGLANG_HOT_HOOK=1"}
+            else {
+                "ok": False,
+                "error": (
+                    "Worker hook did not write status_file; check FORERSI_SGLANG_HOT_HOOK=1 "
+                    f"and FORERSI_SGLANG_HOT_DIR={scratch_dir}"
+                ),
+            }
         )
+        if isinstance(http_reply, list) and (not http_reply or not all(http_reply)):
+            status["ok"] = False
         status["http_reply"] = http_reply
         return status
     finally:
@@ -440,6 +482,7 @@ def write_sitecustomize_hook(hook_dir: Path) -> Path:
         "import os, sys\n"
         f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\n"
         "if os.environ.get('FORERSI_SGLANG_HOT_HOOK') == '1':\n"
+        f"    os.environ.setdefault('FORERSI_SGLANG_HOT_DIR', {str(hook_dir)!r})\n"
         "    import sglang_hot_hook\n"
         "    sglang_hot_hook.install_sglang_worker_hook()\n",
         encoding="utf-8",
@@ -455,10 +498,11 @@ def main(argv: list[str] | None = None) -> int:
     p_inst = sub.add_parser("install-hook", help="Write sitecustomize.py into --hook-dir")
     p_inst.add_argument("--hook-dir", type=Path, required=True)
 
+    default_scratch = Path(os.environ.get("FORERSI_SGLANG_HOT_DIR", "/tmp/forersi_sglang_hot"))
     for name in ("ping", "stats", "reset-counts", "rollback", "commit"):
         p = sub.add_parser(name)
         p.add_argument("--url", default="http://127.0.0.1:30000")
-        p.add_argument("--scratch-dir", type=Path, default=Path("/tmp/forersi_sglang_hot"))
+        p.add_argument("--scratch-dir", type=Path, default=default_scratch)
         p.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
         if name == "rollback":
             p.add_argument("--all", action="store_true")
@@ -467,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pol.add_argument("--url", default="http://127.0.0.1:30000")
     p_pol.add_argument("--updates-json", required=True, help='JSON dict, e.g. \'{"chunked_prefill_size": 8192}\'')
     p_pol.add_argument("--recapture-graphs", action="store_true")
-    p_pol.add_argument("--scratch-dir", type=Path, default=Path("/tmp/forersi_sglang_hot"))
+    p_pol.add_argument("--scratch-dir", type=Path, default=default_scratch)
     p_pol.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
 
     p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
@@ -475,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--base-dir", type=Path, required=True)
     p_app.add_argument("--candidate-dir", type=Path, required=True)
     p_app.add_argument("--no-recapture", action="store_true")
-    p_app.add_argument("--scratch-dir", type=Path, default=Path("/tmp/forersi_sglang_hot"))
+    p_app.add_argument("--scratch-dir", type=Path, default=default_scratch)
     p_app.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
 
     args = parser.parse_args(argv)

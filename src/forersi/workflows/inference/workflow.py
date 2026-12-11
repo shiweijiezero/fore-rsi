@@ -70,4 +70,5 @@ class InferenceWorkflow(DefaultWorkflow):
         return {
             **super().extra_prompt_context(),
             "inference_cache_dir": cache_dir,
+            "inference_kb_dir": KNOWLEDGE_BASE_DIR.resolve(),
         }
