@@ -192,7 +192,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             # Skip timer sweeps when no exploration node changed status or measurements,
             # unless leased experiments have run completely unchanged past a long stall horizon.
             has_leased_units = hasattr(workflow, "experiments") and any(
-                workflow.experiments.active_units_by_item.values()
+                entry.leased_units for entry in workflow.experiments.entries.values()
             )
             stall_horizon = max(3600.0, effective_interval * 2.0)
             if not has_leased_units or (loop.time() - last_actual_review_at) < stall_horizon:

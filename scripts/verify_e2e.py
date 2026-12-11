@@ -12033,6 +12033,40 @@ async def verify_checker_pool_and_subagents() -> None:
             )
         sub_wf.exploration.requested_directions.clear()
 
+        # Verify `run_watchdog_subflow` zero-change timer skip with active leased experiment entries:
+        # when no exploration node changed status/measurements and no wake reason fired, timer expiry
+        # skips the LLM audit cleanly without self-waking or crashing on leased entries.
+        from forersi.workflows.default.subflows.watchdog_subflow import (
+            run_watchdog_subflow,
+        )
+
+        wd_wg.agents[wd1.agent_name] = wd1
+        sub_wf.consume_watchdog_wake_reasons()
+        sub_wf.watchdog_next_interval_seconds = 0.01
+        wd_audit_calls = 0
+
+        async def unexpected_watchdog_audit(*_args: Any, **_kwargs: Any) -> bool:
+            nonlocal wd_audit_calls
+            wd_audit_calls += 1
+            return True
+
+        orig_review_progress = wd1.review_progress
+        wd1.review_progress = unexpected_watchdog_audit  # type: ignore[method-assign]
+        wd_task = asyncio.create_task(run_watchdog_subflow(sub_wf, "ws-sub"))
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            wd_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await wd_task
+            wd1.review_progress = orig_review_progress  # type: ignore[method-assign]
+            sub_wf.watchdog_next_interval_seconds = None
+            wd_wg.agents.pop(wd1.agent_name, None)
+        if wd_audit_calls != 0:
+            raise AssertionError(
+                f"Expected zero-change Watchdog timer tick to skip LLM audit, got {wd_audit_calls} calls"
+            )
+
         # Verify:
         # (d) Flexible AI-decided `role_allocations` rebalancing via `Watchdog`, parent-relative
         #     workspace change manifests (Git + non-Git CoW, zero inline unified diff hunks), and
