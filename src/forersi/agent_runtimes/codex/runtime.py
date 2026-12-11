@@ -74,7 +74,6 @@ class CodexAgentRuntime(AgentRuntime):
 
     harness_name = "codex"
     supports_ephemeral_subagent = True
-    can_attach_pane_mid_turn = True
     NON_INTERACTIVE_SETTINGS = (
         "-c",
         "features.default_mode_request_user_input=false",

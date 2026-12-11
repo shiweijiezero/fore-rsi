@@ -133,13 +133,14 @@ async def verify_end_to_end(
             ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
         )
         post_panes = json.loads(post_panes_res.stdout)["result"]["panes"]
-        if not any(
-            str(p.get("managed_key") or "").startswith("preview-")
+        managed_keys = [str(p.get("managed_key") or "") for p in post_panes if p.get("managed_key")]
+        if len(managed_keys) != len(set(managed_keys)) or not any(
+            str(p.get("managed_key") or "").startswith("forersi.agent/")
             and dict(p.get("tokens", ())).get("forersi_state") == "paused"
             for p in post_panes
         ):
             raise AssertionError(
-                f"Expected stopped session to keep paused transcript panes in sidebar: {post_panes}"
+                f"Expected stopped session to keep unique canonical paused panes in sidebar: {post_panes}"
             )
         await verify_outputs_and_tui(session_dir)
         await verify_dormant_pane_and_persistent_ipc(session_name, workspace_id, output_dir)
@@ -12416,6 +12417,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         selected = app.selected
         original_width, original_height = graph.canvas_width, graph.canvas_height
+        wrapped_reports = [Path(f"watchdog-1-review-{idx}.md") for idx in range(1, 7)]
+        graph.show_items(app.items, app.selected, frozenset(), wrapped_reports)
+        wrapped_text = str(graph.canvas_surface.render())
+        if (
+            graph.canvas_width > original_width
+            or "Watchdog #6" not in wrapped_text
+            or "─╮" not in wrapped_text
+            or "╰─►" not in wrapped_text
+        ):
+            raise AssertionError(
+                f"Expected wrapped Watchdog chain to stay within DAG width ({graph.canvas_width} vs {original_width}) "
+                f"with row-wrap connector:\n{wrapped_text}"
+            )
+        graph.show_items(app.items, app.selected, frozenset(), app.report_paths)
         zoom_out = app.query_one("#graph-zoom-out", Button)
         zoom_in = app.query_one("#graph-zoom-in", Button)
         zoom_reset = app.query_one("#graph-zoom-reset", Button)

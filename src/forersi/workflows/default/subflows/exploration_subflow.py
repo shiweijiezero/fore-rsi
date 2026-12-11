@@ -864,15 +864,29 @@ class ExplorationSubflow(ExplorerPoolBase):
                 slot.rounds_without_progress = 0
                 return NewExplorationRound()
             if explorer.reported_no_viable_direction:
-                self.consecutive_no_direction_count += 1
-                if (
-                    self.consecutive_no_direction_count >= 3
-                    and self.consecutive_no_direction_count % 3 == 0
-                ):
-                    self.workflow.request_watchdog_review(
-                        f"{self.consecutive_no_direction_count} consecutive Explorers reported no "
-                        "viable direction; audit whether the frontier is saturated or stuck in local optima."
-                    )
+                has_in_flight = any(
+                    it.exploration_id != BASELINE_ID
+                    and it.status
+                    in {
+                        "exploring",
+                        "pending_confirmation",
+                        "approved",
+                        "queued_for_experiment",
+                        "experimenting",
+                    }
+                    for it in self.workflow.exploration_pool.list()
+                )
+                if not has_in_flight:
+                    self.consecutive_no_direction_count += 1
+                    if (
+                        self.consecutive_no_direction_count >= 3
+                        and self.consecutive_no_direction_count % 3 == 0
+                    ):
+                        self.workflow.request_watchdog_review(
+                            f"{self.consecutive_no_direction_count} consecutive Explorers reported no "
+                            "viable direction with zero in-flight candidates; audit whether the "
+                            "frontier is saturated or stuck in local optima."
+                        )
             return NoViableDirectionFound(state_before_propose)
 
         self.consecutive_no_direction_count = 0

@@ -218,9 +218,6 @@ class BaseWorkflow(ABC):
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
-        from forersi.agent_runtimes.base_runtime import AgentRuntime
-
-        self.standby_viewer_runtimes: list[AgentRuntime] = []
         self.standby_started_at: float = time.monotonic()
         self.standby_last_client_check: float = 0.0
         self.standby_saw_terminal_server: bool = False
@@ -289,23 +286,6 @@ class BaseWorkflow(ABC):
                 auto_compact_percent=saved_team.effective_auto_compact_percent,
             )
         return configs
-
-    async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
-        """Close standby viewer runtimes, preserving dormant panes in place when resuming live work."""
-        if not self.standby_viewer_runtimes:
-            return
-        runtimes = list(self.standby_viewer_runtimes)
-        self.standby_viewer_runtimes.clear()
-        if preserve_panes:
-            await asyncio.gather(
-                *(rt.handoff_to_dormant() for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
-        else:
-            await asyncio.gather(
-                *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
 
     async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
         """Return `True` when an unactivated standby host loses all attached terminal clients."""
@@ -444,7 +424,6 @@ class BaseWorkflow(ABC):
                             output_tokens=max(
                                 existing_wm.output_tokens, member.usage.output_tokens
                             ),
-                            total_tokens=max(existing_wm.total_tokens, member.usage.total_tokens),
                             cost_usd=round(
                                 max(existing_wm.cost_usd, member.usage.cost_usd), 6
                             ),
@@ -877,7 +856,6 @@ class BaseWorkflow(ABC):
         finally:
             self.shutting_down = True
             self.flush_pending_usage()
-            await self.release_standby_viewer_runtimes(preserve_panes=False)
             final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
             if final_paused:
                 self.publish_agent_states(paused_all=True)
@@ -939,6 +917,7 @@ class BaseWorkflow(ABC):
                 self.session_directory,
                 workspace_id,
                 paused_members=paused_set,
+                role_configs=self.saved_standby_role_configs(),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)

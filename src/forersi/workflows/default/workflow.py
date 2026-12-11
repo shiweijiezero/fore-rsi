@@ -359,7 +359,6 @@ class DefaultWorkflow(TaskPoolWorkflow):
                         )
             if self.was_activated or paused_by_fault:
                 self.finalize_progress(completed=completed, task_stop=task_stop)
-            await self.release_standby_viewer_runtimes(preserve_panes=False)
             if self.stop_requested.is_set():
                 # Give `ToolMcpHost` time to flush the `stop_workflow` HTTP reply to the Coordinator CLI.
                 await asyncio.sleep(0.25)
