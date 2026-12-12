@@ -660,24 +660,22 @@ class AntigravityAgentRuntime(AgentRuntime):
                         run_agy_headless_turn_loop(self)
                     )
                 self.changed.notify_all()
-                if preempt_proc is None:
-                    return
+            else:
+                if (
+                    self.closed
+                    or self.terminal_id is None
+                    or not self.status_ready
+                    or not self.mcp_ready
+                ):
+                    raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
+                if mode == "steer" and not self.workflow_turn_active:
+                    raise RuntimeError("Antigravity member has no active workflow turn to steer.")
+                if mode == "queue":
+                    self.failure = None
+                (self.steers if mode == "steer" else self.queue).append(message)
+                self.changed.notify_all()
         if preempt_proc is not None:
             await terminate_ephemeral_tree(preempt_proc, preempt_job)  # type: ignore[arg-type]
-            return
-            if (
-                self.closed
-                or self.terminal_id is None
-                or not self.status_ready
-                or not self.mcp_ready
-            ):
-                raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
-            if mode == "steer" and not self.workflow_turn_active:
-                raise RuntimeError("Antigravity member has no active workflow turn to steer.")
-            if mode == "queue":
-                self.failure = None
-            (self.steers if mode == "steer" else self.queue).append(message)
-            self.changed.notify_all()
 
     def drain_unconsumed_steers(self) -> list[str]:
         """Return and clear any steers deferred when a headless turn finished its step first."""
