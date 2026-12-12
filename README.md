@@ -7,7 +7,7 @@
 
 <p align="center">A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
-<p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a></p>
+<p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a></p>
 
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 

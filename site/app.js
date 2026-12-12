@@ -26,6 +26,7 @@
   })();
 
   let installKey = "uv";
+  let stageMode = "video"; // "video" | "interactive"
   let scenarioIdx = 0;
   let upperTab = "dag"; // "dag" | "team"
   let lowerTab = "overview"; // "overview" | "node" | "knowledge" | "cost"
@@ -105,28 +106,83 @@
     });
 
     renderScenarioTabs();
+    syncStageMode();
     renderWorkbench();
     renderQuickstart();
   }
 
+  function syncStageMode() {
+    const L = COPY[lang];
+    const vidStage = document.getElementById("video-stage");
+    const tuiStage = document.getElementById("tui-interactive");
+    const vidEl = document.getElementById("hero-video");
+    const hintEl = document.getElementById("wb-hint-text");
+    const toggleBtn = document.getElementById("video-toggle");
+
+    const targetSrc = lang === "zh" ? "assets/walkthrough_zh.mp4" : "assets/walkthrough.mp4";
+    if (vidEl && vidEl.getAttribute("src") !== targetSrc) {
+      const prevTime = vidEl.currentTime || 0;
+      const wasPaused = vidEl.paused;
+      vidEl.setAttribute("src", targetSrc);
+      vidEl.currentTime = prevTime;
+      if (!wasPaused && stageMode === "video") {
+        vidEl.play().catch(function () {});
+      }
+    }
+
+    if (stageMode === "video") {
+      vidStage.hidden = false;
+      tuiStage.hidden = true;
+      hintEl.textContent = L.vidHint;
+      if (vidEl && vidEl.paused) {
+        vidEl.play().catch(function () {});
+      }
+      if (toggleBtn && vidEl) {
+        toggleBtn.textContent = vidEl.paused ? L.vPlay : L.vPause;
+      }
+    } else {
+      vidStage.hidden = true;
+      tuiStage.hidden = false;
+      hintEl.textContent = L.wbHint;
+      if (vidEl && !vidEl.paused) {
+        vidEl.pause();
+      }
+    }
+  }
+
   function renderScenarioTabs() {
+    const L = COPY[lang];
     const wrap = document.getElementById("scenario-tabs");
-    wrap.innerHTML = SCENARIOS.map(function (sc, idx) {
+    const vidBtn =
+      '<button type="button" class="sc-tab' + (stageMode === "video" ? " active" : "") + '" data-mode="video">' +
+        esc(L.vidTab) +
+      "</button>";
+    const scBtns = SCENARIOS.map(function (sc, idx) {
+      const isAct = stageMode === "interactive" && idx === scenarioIdx;
       return (
-        '<button type="button" class="sc-tab' + (idx === scenarioIdx ? " active" : "") + '" data-sidx="' + idx + '">' +
+        '<button type="button" class="sc-tab' + (isAct ? " active" : "") + '" data-sidx="' + idx + '">' +
           esc(sc.tab[lang]) +
         "</button>"
       );
     }).join("");
+    wrap.innerHTML = vidBtn + scBtns;
 
     wrap.querySelectorAll(".sc-tab").forEach(function (btn) {
       btn.addEventListener("click", function () {
         userInteracted = true;
+        if (btn.getAttribute("data-mode") === "video") {
+          stageMode = "video";
+          renderScenarioTabs();
+          syncStageMode();
+          return;
+        }
+        stageMode = "interactive";
         scenarioIdx = Number(btn.getAttribute("data-sidx"));
         selectedNodeId = SCENARIOS[scenarioIdx].defaultNode;
         upperTab = "dag";
         lowerTab = "overview";
         renderScenarioTabs();
+        syncStageMode();
         renderWorkbench();
       });
     });
@@ -471,7 +527,41 @@
     userInteracted = true;
   });
 
-  // Gentle auto-cycle across views every 6.5s until visitor touches the workbench
+  // Video chapter scrubbing & live chapter highlight
+  (function () {
+    const vidEl = document.getElementById("hero-video");
+    const toggleBtn = document.getElementById("video-toggle");
+    const chaps = Array.prototype.slice.call(document.querySelectorAll("#video-chapters .v-chap"));
+    if (!vidEl || !toggleBtn) return;
+
+    chaps.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        vidEl.currentTime = Number(btn.getAttribute("data-vtime")) || 0;
+        vidEl.play().catch(function () {});
+        toggleBtn.textContent = COPY[lang].vPause;
+      });
+    });
+
+    toggleBtn.addEventListener("click", function () {
+      if (vidEl.paused) {
+        vidEl.play().catch(function () {});
+        toggleBtn.textContent = COPY[lang].vPause;
+      } else {
+        vidEl.pause();
+        toggleBtn.textContent = COPY[lang].vPlay;
+      }
+    });
+
+    vidEl.addEventListener("timeupdate", function () {
+      const t = vidEl.currentTime || 0;
+      const activeIdx = t < 5.8 ? 0 : (t < 15.4 ? 1 : (t < 22.4 ? 2 : 3));
+      chaps.forEach(function (b, idx) {
+        b.classList.toggle("active", idx === activeIdx);
+      });
+    });
+  })();
+
+  // Gentle auto-cycle across views every 6.5s when in interactive mode until visitor interacts
   const AUTO_STATES = [
     { upper: "dag", lower: "overview" },
     { upper: "dag", lower: "node" },
@@ -479,7 +569,7 @@
   ];
   let autoStep = 0;
   setInterval(function () {
-    if (userInteracted) return;
+    if (userInteracted || stageMode !== "interactive") return;
     autoStep = (autoStep + 1) % AUTO_STATES.length;
     upperTab = AUTO_STATES[autoStep].upper;
     lowerTab = AUTO_STATES[autoStep].lower;
