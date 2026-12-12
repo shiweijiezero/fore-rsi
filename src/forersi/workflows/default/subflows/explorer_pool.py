@@ -873,11 +873,7 @@ class ExplorerPoolBase:
                     and author_slot.paused_error is None
                     and author_slot.explorer is not None
                 ):
-                    return not (
-                        author_slot.stage == "implement"
-                        and author_slot.item_id is not None
-                        and author_slot.item_id != item_id
-                    )
+                    return True
         return False
 
     def next_claimable_conclusion_id(
