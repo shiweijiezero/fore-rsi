@@ -84,6 +84,6 @@ git push origin vX.Y.Z
 
 `release.yaml` verifies that `vX.Y.Z` matches `pyproject.toml` and points to a commit on `main`, builds and verifies every artifact in clean rooms, and publishes to PyPI via keyless OIDC Trusted Publishing alongside the GitHub Release.
 
-## Project Homepage (`pages.yaml`)
+## Project Homepage and Documentation Site (`pages.yaml`)
 
-[.github/workflows/pages.yaml](../.github/workflows/pages.yaml) publishes the zero-build static homepage in [site/](../site/) directly to GitHub Pages whenever changes under `site/` or `pages.yaml` land on `main` (or on manual `workflow_dispatch`).
+[.github/workflows/pages.yaml](../.github/workflows/pages.yaml) runs [scripts/build_site.py](../scripts/build_site.py) (`uv run --isolated --no-project --with markdown python scripts/build_site.py --out _site`) to assemble [site/](../site/) and render all paired English and Chinese Markdown guides and task templates into `_site/docs/`, then publishes `_site/` to GitHub Pages on `main` pushes or `workflow_dispatch`.

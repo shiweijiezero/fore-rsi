@@ -37,7 +37,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         <a href="#how-it-works" data-i18n="navHow">How it works</a>
         <a href="#roles-workflows" data-i18n="navRoles">Roles &amp; workflows</a>
         <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/README.md" id="nav-docs" target="_blank" rel="noopener" data-i18n="navDocs">Documentation</a>
+        <a href="./docs/" id="nav-docs" data-i18n="navDocs">Documentation</a>
       </nav>
 
       <div class="nav-right">
@@ -69,19 +69,21 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <path d="M3.5 8h9M8.5 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </a>
-            <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md" id="hero-guide-link" target="_blank" rel="noopener" class="btn-cta-secondary" data-i18n="btnGuide">User Guide</a>
+            <a href="./docs/guide/" id="hero-guide-link" class="btn-cta-secondary" data-i18n="btnGuide">User Guide</a>
           </div>
 
-          <!-- Sculpted Tactile Install Capsule -->
-          <div class="install-shell">
+          <!-- Sculpted Fixed-Width Install Capsule (zero width bounce) -->
+          <div class="install-shell" id="install-shell">
             <div class="install-methods" role="tablist" aria-label="Install method">
               <button type="button" class="im-btn active" data-im="uv">uv</button>
               <button type="button" class="im-btn" data-im="pip">pip</button>
-              <button type="button" class="im-btn" data-im="src" data-i18n="imSource">source</button>
+              <button type="button" class="im-btn im-src" data-im="src" data-i18n="imSource">source</button>
             </div>
             <div class="install-command">
-              <span class="prompt">$</span>
-              <code id="hero-cmd">uv tool install --python 3.13 forersi</code>
+              <span class="install-cmd-text">
+                <span class="prompt">$</span>
+                <code id="hero-cmd">uv tool install --python 3.13 forersi</code>
+              </span>
               <button type="button" class="copy-btn" id="hero-copy" data-i18n="copy">Copy</button>
             </div>
           </div>
@@ -93,11 +95,28 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <div class="scenario-track" id="scenario-tabs" role="tablist" aria-label="Example sessions"></div>
             <span class="scenario-hint">
               <span class="hint-dot"></span>
-              <span data-i18n="wbHint">Click any node or tab to inspect</span>
+              <span id="wb-hint-text" data-i18n="vidHint">28s end-to-end walkthrough · click any tab to inspect interactively</span>
             </span>
           </div>
 
-          <div class="tui-window">
+          <!-- Smooth HD Video Walkthrough Mode -->
+          <div class="video-stage" id="video-stage">
+            <div class="video-frame">
+              <video id="hero-video" src="assets/walkthrough.mp4" autoplay loop muted playsinline preload="metadata"></video>
+            </div>
+            <div class="video-bar">
+              <div class="video-chapters" id="video-chapters">
+                <button type="button" class="v-chap active" data-vtime="0" data-i18n="vCh1">1. Terminal launch</button>
+                <button type="button" class="v-chap" data-vtime="6.0" data-i18n="vCh2">2. Parallel exploration</button>
+                <button type="button" class="v-chap" data-vtime="15.5" data-i18n="vCh3">3. Trunk synthesis</button>
+                <button type="button" class="v-chap" data-vtime="22.5" data-i18n="vCh4">4. Team &amp; knowledge</button>
+              </div>
+              <button type="button" class="copy-btn video-toggle" id="video-toggle" data-i18n="vPause">Pause</button>
+            </div>
+          </div>
+
+          <!-- Interactive Workspace Inspector Mode -->
+          <div class="tui-window" id="tui-interactive" hidden>
             <!-- Left ForeRSI Terminal Sidebar -->
             <aside class="tui-sidebar">
               <div class="sb-logo">
@@ -562,34 +581,34 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </p>
 
             <div class="doc-cards">
-              <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md" id="link-guide" target="_blank" rel="noopener" class="doc-card">
+              <a href="./docs/guide/" id="link-guide" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d1Title">User Guide</strong>
-                  <span class="doc-arrow">↗</span>
+                  <span class="doc-arrow">→</span>
                 </div>
                 <span data-i18n="d1Desc">Writing effective task files, steering a live team, and reading reports.</span>
               </a>
 
-              <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/cli.md" id="link-cli" target="_blank" rel="noopener" class="doc-card">
+              <a href="./docs/cli/" id="link-cli" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d2Title">CLI Reference</strong>
-                  <span class="doc-arrow">↗</span>
+                  <span class="doc-arrow">→</span>
                 </div>
                 <span data-i18n="d2Desc">Commands, role model overrides, status tables, and session storage layout.</span>
               </a>
 
-              <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/workflows.md" id="link-wf" target="_blank" rel="noopener" class="doc-card">
+              <a href="./docs/workflows/" id="link-wf" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d3Title">Custom Workflows</strong>
-                  <span class="doc-arrow">↗</span>
+                  <span class="doc-arrow">→</span>
                 </div>
                 <span data-i18n="d3Desc">Python SDK, custom roles, step schemas, and validation hooks.</span>
               </a>
 
-              <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/tasks/README.md" id="link-tasks" target="_blank" rel="noopener" class="doc-card">
+              <a href="./docs/tasks/" id="link-tasks" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d4Title">Example Tasks</strong>
-                  <span class="doc-arrow">↗</span>
+                  <span class="doc-arrow">→</span>
                 </div>
                 <span data-i18n="d4Desc">10-minute laptop CPU quickstart, SGLang inference, and workflow RSI templates.</span>
               </a>
@@ -638,17 +657,17 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
       <div class="footer-col">
         <h4 data-i18n="footColDocs">Documentation</h4>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/README.md" id="foot-docs" target="_blank" rel="noopener" data-i18n="navDocs">Documentation</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md" id="foot-guide" target="_blank" rel="noopener" data-i18n="d1Title">User Guide</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/cli.md" id="foot-cli" target="_blank" rel="noopener" data-i18n="d2Title">CLI Reference</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/docs/workflows.md" id="foot-wf" target="_blank" rel="noopener" data-i18n="d3Title">Custom Workflows</a>
+        <a href="./docs/" id="foot-docs" data-i18n="navDocs">Documentation</a>
+        <a href="./docs/guide/" id="foot-guide" data-i18n="d1Title">User Guide</a>
+        <a href="./docs/cli/" id="foot-cli" data-i18n="d2Title">CLI Reference</a>
+        <a href="./docs/workflows/" id="foot-wf" data-i18n="d3Title">Custom Workflows</a>
       </div>
 
       <div class="footer-col">
         <h4 data-i18n="footColProj">Project</h4>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/tasks/README.md" id="foot-tasks" target="_blank" rel="noopener" data-i18n="footTasks">Example Tasks</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/CONTRIBUTING.md" id="foot-contrib" target="_blank" rel="noopener" data-i18n="footContrib">Contributing</a>
+        <a href="./docs/tasks/" id="foot-tasks" data-i18n="footTasks">Example Tasks</a>
+        <a href="./docs/contributing/" id="foot-contrib" data-i18n="footContrib">Contributing</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/issues" target="_blank" rel="noopener" data-i18n="footIssues">Issues &amp; Discussions</a>
       </div>
     </div>

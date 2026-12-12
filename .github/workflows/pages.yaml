@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #
-# Publishes the static project homepage in site/ to GitHub Pages on main pushes.
+# Builds the static homepage and bilingual documentation portal into _site/ and
+# publishes it to GitHub Pages on main pushes.
 
 name: Pages
 
@@ -11,6 +12,13 @@ on:
       - main
     paths:
       - "site/**"
+      - "docs/**"
+      - "tasks/**"
+      - "README.md"
+      - "README_zh.md"
+      - "CONTRIBUTING.md"
+      - "CONTRIBUTING_zh.md"
+      - "scripts/build_site.py"
       - ".github/workflows/pages.yaml"
   workflow_dispatch:
 
@@ -25,7 +33,7 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy homepage
+    name: Build and deploy site
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -34,11 +42,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Build homepage and documentation portal
+        run: |
+          uv run --isolated --no-project --python 3.13 --with markdown \
+            python scripts/build_site.py --out _site
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment

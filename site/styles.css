@@ -162,6 +162,8 @@ body {
   background: #ffffff;
   border: 1px solid var(--line);
   color: var(--ink-2);
+  min-width: 84px;
+  justify-content: center;
 }
 
 .btn-subtle:hover {
@@ -262,16 +264,16 @@ body {
   border-color: #94a3b8;
 }
 
-/* Sculpted Tactile Install Capsule */
+/* Sculpted Fixed-Width Install Capsule (zero width bounce across uv / pip / source / copy) */
 .install-shell {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  width: min(100%, 584px);
   padding: 4px;
   border-radius: 12px;
   background: #f1f5f9;
   border: 1px solid var(--line);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-  max-width: 100%;
 }
 
 .install-methods {
@@ -279,6 +281,7 @@ body {
   align-items: center;
   gap: 2px;
   padding-right: 6px;
+  flex-shrink: 0;
 }
 
 .im-btn {
@@ -288,11 +291,16 @@ body {
   border-radius: 8px;
   font-family: var(--mono);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--ink-3);
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.14s;
+  text-align: center;
+  transition: background-color 0.14s, color 0.14s, box-shadow 0.14s;
+}
+
+.im-btn.im-src {
+  min-width: 74px;
 }
 
 .im-btn:hover {
@@ -302,13 +310,14 @@ body {
 .im-btn.active {
   background: #ffffff;
   color: var(--ink);
-  font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.05);
 }
 
 .install-command {
+  flex: 1;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   background: #ffffff;
   border: 1px solid #e2e8f0;
@@ -317,11 +326,20 @@ body {
   min-width: 0;
 }
 
+.install-cmd-text {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .prompt {
   font-family: var(--mono);
   font-size: 13px;
   color: #94a3b8;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .install-command code {
@@ -333,6 +351,10 @@ body {
 }
 
 .copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 66px;
   height: 27px;
   padding: 0 11px;
   border-radius: 6px;
@@ -344,7 +366,7 @@ body {
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
-  transition: all 0.14s;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
 }
 
 .copy-btn:hover {
@@ -386,10 +408,10 @@ body {
   padding: 6px 14px;
   font-family: var(--sans);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--ink-2);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: background-color 0.15s, color 0.15s, box-shadow 0.15s;
 }
 
 .sc-tab:hover {
@@ -400,7 +422,6 @@ body {
 .sc-tab.active {
   background: #ffffff;
   color: var(--ink);
-  font-weight: 600;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.06);
 }
 
@@ -418,6 +439,75 @@ body {
   height: 6px;
   border-radius: 50%;
   background: var(--brand);
+}
+
+/* Video Walkthrough Stage */
+.video-stage {
+  border: 1px solid #dbe3ef;
+  border-radius: 11px;
+  overflow: hidden;
+  background: #ffffff;
+  box-shadow: 0 4px 16px -4px rgba(15, 23, 42, 0.05);
+}
+
+.video-stage[hidden],
+.tui-window[hidden] {
+  display: none !important;
+}
+
+.video-frame {
+  width: 100%;
+  background: #ffffff;
+  line-height: 0;
+}
+
+.video-frame video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1280 / 740;
+  background: #ffffff;
+}
+
+.video-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: #f8fafc;
+  border-top: 1px solid var(--line);
+}
+
+.video-chapters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.v-chap {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 5px 11px;
+  font-family: var(--sans);
+  font-size: 12.2px;
+  font-weight: 600;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.v-chap:hover {
+  color: var(--ink);
+  background: #ffffff;
+}
+
+.v-chap.active {
+  color: var(--brand-hover);
+  background: #eff6ff;
+  border-color: #bfdbfe;
 }
 
 .tui-window {
@@ -593,6 +683,7 @@ body {
   font-family: var(--sans);
   font-size: 12.5px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   padding: 8px 10px 7px;
   cursor: pointer;
   white-space: nowrap;
@@ -636,7 +727,7 @@ body {
 .tui-detail {
   padding: 16px 18px 18px;
   background: #ffffff;
-  min-height: 204px;
+  min-height: 236px;
   min-width: 0;
 }
 
@@ -1481,10 +1572,10 @@ body {
   color: var(--ink-2);
   font-family: var(--sans);
   font-size: 12.8px;
-  font-weight: 500;
+  font-weight: 600;
   padding: 6px 12px;
   cursor: pointer;
-  transition: all 0.14s;
+  transition: background-color 0.14s, color 0.14s, box-shadow 0.14s;
 }
 
 .q-tab:hover {
@@ -1494,7 +1585,6 @@ body {
 
 .q-tab.active {
   color: var(--ink);
-  font-weight: 600;
   background: #ffffff;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.05);
 }
@@ -1522,6 +1612,7 @@ body {
 .qs-pre {
   margin: 0;
   padding: 16px 18px;
+  min-height: 224px;
   font-family: var(--mono);
   font-size: 12.8px;
   line-height: 1.68;
