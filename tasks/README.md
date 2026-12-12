@@ -2,7 +2,7 @@
 
 English | [简体中文](README_zh.md)
 
-Maintained task definitions that you can pass directly to `forersi` with `--task`, or copy and adapt to your hardware and target repository. Start with the zero-GPU Kaggle CPU quickstart to experience a full multi-agent loop on any laptop in 10 minutes, or launch the GPU inference and RSI workflow tasks on your cluster.
+Maintained task definitions that you can pass directly to `forersi` with `--task`, or copy and adapt to your hardware and target repository. Each inference task follows the `inference` workflow thesis—one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase—by locking exact model weights and precision, target silicon and cluster experiment capacity, and concrete workload concurrencies.
 
 ## Run an example task
 
@@ -19,12 +19,6 @@ forersi --session sglang-throughput \
 Customize or omit `--harness` (`pi`, `codex`, `claude`, or `agy`; `pi` by default) and `--model` (backend default when omitted). ForeRSI verifies your agent CLI installation and credentials, opens the workspace, sends the task file to the Coordinator, and starts the team automatically. To customize GPU counts, model paths, or time budgets for your cluster, either edit a copy of the Markdown file before launching or tell the Coordinator in chat after startup.
 
 To write a new task for your own codebase, see [Write a task](../docs/guide.md#write-a-task) in the User Guide.
-
-## Quickstart task: Kaggle on local CPU
-
-| Task | Target and hardware | Team and budget |
-| --- | --- | --- |
-| [Kaggle House Prices Regression (CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold out-of-fold `cv_log_rmse` and locked anti-leakage `holdout_log_rmse` on Kaggle `house-prices-advanced-regression-techniques` (`train.csv` / `test.csv`), delivering a leak-free pipeline and verified `submission.csv` on any laptop CPU (up to 4 threads, zero GPU) | 2 Explorers, elastic Checker pool, 1 Experimenter, 1 Watchdog · 10 minutes |
 
 ## Task workflows: inference optimization
 

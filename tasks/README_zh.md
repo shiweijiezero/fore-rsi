@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-本目录提供可直接通过 `--task` 运行的任务文件，你也可以复制后按自己的硬件环境和代码仓库修改。想在普通笔记本上快速体验完整闭环，可先运行零 GPU 的本机 CPU Kaggle 入门任务；在 GPU 集群上则可直接启动推理优化或工作流演进任务。
+本目录提供可直接通过 `--task` 运行的任务文件，你也可以复制后按自己的硬件环境和代码仓库修改。其中推理优化任务针对特定模型、特定芯片和特定并发负载深度定制推理代码，在任务文件中明确锁定目标模型与精度、实验硬件范围及评测工况。
 
 ## 运行示例
 
@@ -19,12 +19,6 @@ forersi --session sglang-throughput \
 `--harness`（可选 `pi`、`codex`、`claude` 或 `agy`，默认 `pi`）和 `--model`（默认使用所选后端配置的模型）可按需调整或省略。ForeRSI 会自动准备对应的 Agent CLI、检查登录状态，打开工作区后把任务文件交给 Coordinator 启动团队。若需改成你所在集群的 GPU 数量、权重路径或时间预算，可在启动前修改任务文件副本，或在启动后直接在 Coordinator 窗格里交代。
 
 为自己的项目编写任务文件的方法与模板见用户指南中的[编写任务说明](../docs/guide_zh.md#编写任务说明)。
-
-## 快速上手：本机 CPU 跑 Kaggle
-
-| 任务 | 目标与硬件范围 | 团队配置与预算 |
-| --- | --- | --- |
-| [Kaggle 房价回归预测（本机 CPU）](kaggle/house-prices-cpu_zh.md) | 针对 Kaggle `house-prices-advanced-regression-techniques`（`train.csv` / `test.csv`），在冻结独立留出集防数据穿越的前提下同时降低 5 折 `cv_log_rmse` 与 `holdout_log_rmse`；仅需本机 CPU（最多 4 线程、零 GPU），产出零泄漏特征建模代码与可直接上传的 `submission.csv` | 2 Explorer、弹性 Checker 池、1 Experimenter、1 Watchdog · 10 分钟 |
 
 ## 任务工作流：推理优化
 

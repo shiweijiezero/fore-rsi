@@ -15,10 +15,6 @@ ForeRSI organizes multiple agents into role-specialized Agent Teams for complex 
 - Workflow layer: Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow and validating it on the same real tasks—committing improvements for reuse once they demonstrate better results, faster convergence, or lower cost.
 - Infrastructure layer: When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core modules, re-engineer experimental logic into clean foundations, and land changes with human confirmation.
 
-<p align="center">
-  <img src="docs/assets/forersi-demo.svg" alt="ForeRSI Agent Team running parallel exploration, blind anti-cheat review, Watchdog steering, and verified breakthroughs" width="840">
-</p>
-
 ## Quick start
 
 ### Install
@@ -133,7 +129,7 @@ Each startup option can be customized or omitted to use its default:
 
 Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
-To try ForeRSI on a laptop CPU in 10 minutes without GPUs, see the [Kaggle House Prices CPU Quickstart](tasks/kaggle/house-prices-cpu.md) (`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu.md`). To describe your task interactively instead of passing a file, omit `--task`:
+To describe your task interactively instead of passing a file, omit `--task`:
 
 ```bash
 forersi --session my-task
@@ -236,7 +232,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
-| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering a 10-minute CPU Kaggle quickstart, SGLang GPU inference optimization, and RSI workflow refinement |
+| [Example Tasks](tasks/README.md) | Maintained inference optimization tasks ready to run with `--task` |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Contributing
