@@ -38,7 +38,7 @@ uv run --no-sync python scripts/verify_e2e.py
 pull_request / push (main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；改动涉及 terminal/ 或 docs/assets/ 时加跑 Linux、macOS、Windows 三平台 rustfmt/clippy）
-  --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过构建]
+  --> [仅修改 Markdown 文档、tasks/*.md 或 site/ 时自动跳过构建]
         uv build --wheel --> twine check --strict
           --> 仓库外独立环境执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
@@ -83,3 +83,7 @@ git push origin vX.Y.Z
 ```
 
 `release.yaml` 会自动核对标签版本与 `pyproject.toml` 一致且属于 `main` 历史，跑完全平台构建与端到端验证后自动发布到 PyPI 并创建 GitHub Release。
+
+## 项目主页与文档站发布（`pages.yaml`）
+
+[.github/workflows/pages.yaml](../.github/workflows/pages.yaml) 调用 [scripts/build_site.py](../scripts/build_site.py)（`uv run --isolated --no-project --with markdown python scripts/build_site.py --out _site`），将静态主页 [site/](../site/) 与全仓中英文 Markdown 文档及示例任务统一编译至 `_site/`，并在 `main` 分支合入相关改动或手动触发 `workflow_dispatch` 时自动发布至 GitHub Pages。

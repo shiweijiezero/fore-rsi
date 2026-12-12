@@ -182,7 +182,7 @@ async def acquire_agy_auth_singleflight(
     executable: Path,
     cancel_check: Callable[[], bool] | None,
     deadline: float,
-) -> AsyncGenerator[bool, None]:
+) -> AsyncGenerator[bool]:
     """Acquire in-process and OS file locks, yielding `True` early if a peer already verified auth."""
     loop = asyncio.get_running_loop()
     async_lock = LOOP_AUTH_LOCKS.get(loop)
