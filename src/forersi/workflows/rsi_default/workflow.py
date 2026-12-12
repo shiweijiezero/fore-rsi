@@ -23,7 +23,7 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar, Literal, cast
+from typing import ClassVar, Literal, TypeVar, cast
 
 from loguru import logger
 
@@ -35,13 +35,11 @@ from forersi.agent_runtimes.usage import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.reporting.task_report import write_task_report
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     infer_model_family,
 )
 from forersi.workflow_runtimes.base_agent import (
-    TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
     AgentState,
     AgentTurnError,
@@ -70,6 +68,8 @@ from .checkpoint import (
 )
 from .inner_session import InnerSessionMonitor, resolve_inner_session_target
 from .subflows import run_supervision_subflow
+
+RoleMemberT = TypeVar("RoleMemberT", bound=BaseAgent)
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -239,30 +239,30 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
             return Path(base.code_workspace_path).resolve()
         return None
 
-    def bind_active_inner_session(self, session_ref: str) -> None:
-        """Set `active_inner_session` in memory so `InnerSessionMonitor` tracks it."""
-        cleaned = session_ref.strip()
+    def normalize_inner_session_ref(self, session_ref: str | None) -> tuple[str, str] | None:
+        """Validate `session_ref` (rejecting empty or self-pointing refs) into `(raw_ref, session_name)`."""
+        cleaned = (session_ref or "").strip()
         if not cleaned:
-            return
+            return None
+        resolved_name = cleaned
         with suppress(ValueError):
-            _, _, target_dir = resolve_inner_session_target(
+            resolved_name, _, target_dir = resolve_inner_session_target(
                 self.session_directory.parent.resolve(), cleaned
             )
             if target_dir == self.session_directory.resolve():
-                return
-        self.checkpoint.active_inner_session = cleaned
+                return None
+        return cleaned, resolved_name
+
+    def bind_active_inner_session(self, session_ref: str) -> None:
+        """Set `active_inner_session` in memory so `InnerSessionMonitor` tracks it."""
+        if (normalized := self.normalize_inner_session_ref(session_ref)) is not None:
+            self.checkpoint.active_inner_session = normalized[0]
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
         """Record a detached inner session started or switched by this outer evolution session."""
-        cleaned = session_ref.strip()
-        if not cleaned:
+        if (normalized := self.normalize_inner_session_ref(session_ref)) is None:
             return
-        with suppress(ValueError):
-            _, _, target_dir = resolve_inner_session_target(
-                self.session_directory.parent.resolve(), cleaned
-            )
-            if target_dir == self.session_directory.resolve():
-                return
+        cleaned, _ = normalized
         if cleaned not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(cleaned)
         if make_active:
@@ -277,17 +277,10 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Associate `session_ref` with workflow node `candidate_id` in `checkpoint.candidate_inner_sessions`."""
         cid = (candidate_id or "").strip()
-        cleaned = (session_ref or "").strip()
-        if not cid or not cleaned:
+        normalized = self.normalize_inner_session_ref(session_ref)
+        if not cid or normalized is None:
             return
-        session_name = cleaned
-        with suppress(ValueError):
-            resolved_name, _, target_dir = resolve_inner_session_target(
-                self.session_directory.parent.resolve(), cleaned
-            )
-            if target_dir == self.session_directory.resolve():
-                return
-            session_name = resolved_name
+        cleaned, session_name = normalized
         if register_managed:
             self.register_managed_inner_session(cleaned, make_active=False)
         existing = self.checkpoint.candidate_inner_sessions.setdefault(cid, [])
@@ -377,27 +370,18 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
             if paused_by_fault:
                 self.publish_agent_states(paused_all=True)
             if not self.standby and not self.storage_abandoned:
-                items = self.exploration_pool.list()
-                usage = self.flush_usage(
-                    active_seconds=self.task.elapsed_seconds,
-                    items=items,
-                )
-                revision = self.task.current_task
-                if revision is not None:
+                if self.task.current_task is not None:
                     outcome_text = (
                         self.report_outcome
                         or (self.task.recorded_stop.reason if self.task.recorded_stop else None)
                         or self.stop_reason
                     )
-                    with suppress(Exception):
-                        await asyncio.to_thread(
-                            write_task_report,
-                            self.exploration_pool,
-                            revision.task_submission.goal,
-                            outcome=outcome_text,
-                            usage=usage,
-                            knowledge_base=self.knowledge_base,
-                        )
+                    await self.publish_task_report(outcome=outcome_text)
+                else:
+                    self.flush_usage(
+                        active_seconds=self.task.elapsed_seconds,
+                        items=self.exploration_pool.list(),
+                    )
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Coordinate startup intake, standby/resume recovery, and the unified Supervisor + Checker loop."""
@@ -598,46 +582,57 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
                 )
         return None
 
-    async def ensure_supervisor_member(self, workspace_id: str) -> SupervisorAgent:
-        """Ensure one live quota-eligible `SupervisorAgent` in `supervisors` (preferring cross-family)."""
-        sup_group = self.workgroups.ensure(SUPERVISORS_WORKGROUP_NAME)
-        await sup_group.reactivate_members(self)
-        if sup_group.agents and not self.agent_scheduler.can_reuse_workgroup(sup_group):
-            await sup_group.close_members()
-        supervisors = sup_group.members_of_role(SupervisorAgent)
-        if supervisors:
-            return supervisors[0]
-        checker_family = self.preferred_peer_family(CHECKERS_WORKGROUP_NAME, CheckerAgent)
-        supervisor = await self.agent_scheduler.create_agent(
-            agent_class=SupervisorAgent,
-            workgroup=sup_group,
+    async def ensure_role_member(
+        self,
+        workspace_id: str,
+        *,
+        workgroup_name: str,
+        role_cls: type[RoleMemberT],
+        peer_workgroup_name: str,
+        peer_cls: type[BaseAgent],
+        saved_name: str | None,
+    ) -> RoleMemberT:
+        """Ensure one live quota-eligible `role_cls` member in `workgroup_name` (preferring cross-family)."""
+        group = self.workgroups.ensure(workgroup_name)
+        await group.reactivate_members(self)
+        if group.agents and not self.agent_scheduler.can_reuse_workgroup(group):
+            await group.close_members()
+        existing = group.members_of_role(role_cls)
+        if existing:
+            return existing[0]
+        peer_family = self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        return await self.agent_scheduler.create_agent(
+            agent_class=role_cls,
+            workgroup=group,
             workflow=self,
             workspace_id=workspace_id,
             is_entry_agent=False,
-            saved_agent_name=self.checkpoint.supervisor_name,
-            preferred_exclude_family=checker_family,
+            saved_agent_name=saved_name,
+            preferred_exclude_family=peer_family,
+        )
+
+    async def ensure_supervisor_member(self, workspace_id: str) -> SupervisorAgent:
+        """Ensure one live quota-eligible `SupervisorAgent` in `supervisors` (preferring cross-family)."""
+        supervisor = await self.ensure_role_member(
+            workspace_id,
+            workgroup_name=SUPERVISORS_WORKGROUP_NAME,
+            role_cls=SupervisorAgent,
+            peer_workgroup_name=CHECKERS_WORKGROUP_NAME,
+            peer_cls=CheckerAgent,
+            saved_name=self.checkpoint.supervisor_name,
         )
         self.checkpoint.supervisor_name = supervisor.agent_name
         return supervisor
 
     async def ensure_checker_member(self, workspace_id: str) -> CheckerAgent:
         """Ensure one live quota-eligible `CheckerAgent` in `checkers` (preferring cross-family)."""
-        chk_group = self.workgroups.ensure(CHECKERS_WORKGROUP_NAME)
-        await chk_group.reactivate_members(self)
-        if chk_group.agents and not self.agent_scheduler.can_reuse_workgroup(chk_group):
-            await chk_group.close_members()
-        checkers = chk_group.members_of_role(CheckerAgent)
-        if checkers:
-            return checkers[0]
-        supervisor_family = self.preferred_peer_family(SUPERVISORS_WORKGROUP_NAME, SupervisorAgent)
-        checker = await self.agent_scheduler.create_agent(
-            agent_class=CheckerAgent,
-            workgroup=chk_group,
-            workflow=self,
-            workspace_id=workspace_id,
-            is_entry_agent=False,
-            saved_agent_name=self.checkpoint.checker_name,
-            preferred_exclude_family=supervisor_family,
+        checker = await self.ensure_role_member(
+            workspace_id,
+            workgroup_name=CHECKERS_WORKGROUP_NAME,
+            role_cls=CheckerAgent,
+            peer_workgroup_name=SUPERVISORS_WORKGROUP_NAME,
+            peer_cls=SupervisorAgent,
+            saved_name=self.checkpoint.checker_name,
         )
         self.checkpoint.checker_name = checker.agent_name
         return checker
@@ -697,46 +692,53 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
         """Wake `Supervisor` immediately after operator steering or task revision updates."""
         self.operator_interrupt.set()
 
+    async def wake_supervisor(
+        self,
+        wake_reason: str,
+        message: str | None = None,
+        *,
+        steer: bool = False,
+    ) -> None:
+        """Deliver or buffer `message` for `Supervisor` and signal `operator_interrupt`."""
+        sup_group = self.workgroups.workgroups_by_name.get(SUPERVISORS_WORKGROUP_NAME)
+        supervisors = sup_group.members_of_role(SupervisorAgent) if sup_group is not None else []
+        if message:
+            delivered = False
+            if supervisors:
+                sup = supervisors[0]
+                was_running = sup.state == AgentState.RUNNING
+                inbox_before = len(sup.inbox)
+                delivered = await self.deliver_agent_notice(
+                    sup,
+                    message,
+                    sender=self.coordinator,
+                    steer=steer,
+                )
+                if delivered and steer and was_running and len(sup.inbox) == inbox_before:
+                    return
+            if not delivered:
+                prev = self.checkpoint.pending_feedback
+                self.checkpoint.pending_feedback = f"{prev}\n\n{message}" if prev else message
+        if wake_reason not in self.checkpoint.pending_wake_reasons:
+            self.checkpoint.pending_wake_reasons.append(wake_reason)
+        self.save_checkpoint()
+        self.notify_operator_interrupt()
+
     async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Queue a `task_revision_updated` wakeup and notify any active `Supervisor` turn."""
+        """Queue a `task_revision_updated` wakeup and notify `Supervisor`."""
         message = (
             f"[Task revision {revision.revision_number} updated] "
             f"Read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
         )
-        sup_group = self.workgroups.workgroups_by_name.get(SUPERVISORS_WORKGROUP_NAME)
-        supervisors = sup_group.members_of_role(SupervisorAgent) if sup_group is not None else []
-        if supervisors:
-            await self.deliver_agent_notice(supervisors[0], message, steer=False)
-        else:
-            prev = self.checkpoint.pending_feedback
-            self.checkpoint.pending_feedback = f"{prev}\n\n{message}" if prev else message
-        if "task_revision_updated" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("task_revision_updated")
-        self.save_checkpoint()
-        self.notify_operator_interrupt()
+        await self.wake_supervisor("task_revision_updated", message, steer=False)
 
     async def deliver_supervisor_steering(self, note: str) -> None:
         """Deliver an operator steering note to `Supervisor` immediately or buffer it for the next turn."""
-        message = f"[Operator steering] {note.strip()}"
-        sup_group = self.workgroups.workgroups_by_name.get(SUPERVISORS_WORKGROUP_NAME)
-        supervisors = sup_group.members_of_role(SupervisorAgent) if sup_group is not None else []
-        if supervisors:
-            sup = supervisors[0]
-            if sup.state == AgentState.RUNNING:
-                try:
-                    async with asyncio.timeout(5.0):
-                        await sup.send_message(message, mode="steer")
-                    return
-                except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
-                    logger.warning("Could not steer Supervisor live; queuing inbox notice: {}", error)
-            sup.add_to_inbox(message, sender=self.coordinator)
-        else:
-            prev = self.checkpoint.pending_feedback
-            self.checkpoint.pending_feedback = f"{prev}\n\n{message}" if prev else message
-        if "operator_steering" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("operator_steering")
-        self.save_checkpoint()
-        self.notify_operator_interrupt()
+        await self.wake_supervisor(
+            "operator_steering",
+            f"[Operator steering] {note.strip()}",
+            steer=True,
+        )
 
     def retire_active_candidates(self, reason: str) -> None:
         """Archive and retire unfinished workflow candidates cleanly when the session concludes."""

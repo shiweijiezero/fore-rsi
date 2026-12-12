@@ -44,7 +44,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
     Supervision loop:
         `ensure_supervisor_member` + snapshot inner session + drain queued wake reasons
-            --> `supervisor.run_supervision_turn` (`bootstrap.j2` on turn 1, else `supervise.j2`)
+            --> `supervisor.run_supervision_turn` (`supervisor/supervise.j2`)
             --> `execute_supervision_decision`:
                   +-- `observe`           --> sleep at 0 tokens on `InnerSessionMonitor`
                   +-- `retire_candidate`  --> archive snapshot + mark `retired` + reclaim workspace

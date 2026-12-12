@@ -115,15 +115,21 @@ BURST_RATE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-AUTH_EXPIRED_RE = re.compile(
+INVALID_API_KEY_RE = re.compile(
     r"invalid[_ ]api[_ ]key"
-    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)"
-    r"|authentication[_ ]error"
+    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)",
+    re.IGNORECASE,
+)
+
+SESSION_AUTH_EXPIRED_RE = re.compile(
+    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
+    r"|\bauth\s+timed\s+out\b"
     r"|token[_ ]expired"
-    r"|not logged in"
+    r"|not logged in(?:to)?"
     r"|\b(?:unauthorized|unauthenticated)\b"
     r"|\b(?:http|status)[_ =:]*401\b"
     r"|re-authenticate"
+    r"|please sign in"
     r"|sign in again",
     re.IGNORECASE,
 )
@@ -1184,13 +1190,15 @@ def classify_turn_error(
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
 
     Error taxonomy:
-      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity or auth (`401`/`402`),
-         excluding per-minute/per-second burst rate limits.
+      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
+         invalid API key, excluding per-minute/per-second burst rate limits.
       2. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
          context/token-budget overflow, safety/recitation stop, missing conversation/thread ID,
          or explicit invalid/unknown model error before `model_verified` is established.
-      3. `AgentTransientTurnError` (`5.0s` base): upstream `404 Requested entity was not found`,
-         `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
+      3. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
+         switch (`401` / `not logged in` / `auth timed out`), upstream `404 Requested entity was
+         not found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst
+         `RESOURCE_EXHAUSTED`.
       4. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
     if isinstance(error, AgentQuotaExhaustedError):
@@ -1207,16 +1215,20 @@ def classify_turn_error(
             AgentQuotaExhaustedError(f"Model quota or billing limit reached on {agent_label}: {detail}"),
             0.0,
         )
-    if AUTH_EXPIRED_RE.search(detail):
+    if INVALID_API_KEY_RE.search(detail):
         return (
-            AgentQuotaExhaustedError(f"Authentication expired or rejected on {agent_label}: {detail}"),
+            AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
             0.0,
         )
     if NON_RETRYABLE_TURN_RE.search(detail) or (
         not model_verified and INVALID_MODEL_RE.search(detail)
     ):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
-    base_delay = 5.0 if UPSTREAM_TRANSIENT_RE.search(detail) else 2.0
+    base_delay = (
+        5.0
+        if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
+        else 2.0
+    )
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
 
 

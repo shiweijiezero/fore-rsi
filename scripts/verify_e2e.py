@@ -1199,14 +1199,27 @@ async def verify_dormant_pane_and_persistent_ipc(
             )
             agy_hl_cid = "00000000-0000-0000-0000-000000000777"
             agy_hl_log = headless_bin / "agy_hl_calls.jsonl"
+            agy_models_log = headless_bin / "agy_models_calls.jsonl"
+            agy_signed_out_flag = headless_bin / "agy_signed_out.flag"
             agy_hl_py = headless_bin / "agy_hl.py"
             agy_hl_py.write_text(
                 "import json, os, subprocess, sys\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
+                f"signed_out = Path({str(agy_signed_out_flag)!r}).exists()\n"
                 "if args == ['models']:\n"
+                f"    with Path({str(agy_models_log)!r}).open('a', encoding='utf-8') as mf:\n"
+                "        mf.write(json.dumps({'signed_in': not signed_out}) + '\\n')\n"
+                "    if signed_out:\n"
+                "        sys.stderr.write('Error: Please sign in to view available models.\\n')\n"
+                "        raise SystemExit(1)\n"
                 "    print('gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)')\n"
                 "    raise SystemExit(0)\n"
+                "if signed_out:\n"
+                f"    with Path({str(agy_hl_log)!r}).open('a', encoding='utf-8') as lf:\n"
+                "        lf.write(json.dumps({'browser_popup_while_signed_out': True, 'args': args}) + '\\n')\n"
+                "    sys.stderr.write('Error: Print mode: auth timed out\\n')\n"
+                "    raise SystemExit(1)\n"
                 "prompt = ''\n"
                 "conv_arg = None\n"
                 "for arg in args:\n"
@@ -1332,6 +1345,94 @@ async def verify_dormant_pane_and_persistent_ipc(
                     await asyncio.sleep(0.05)
                 if not hl_agy_rt.dormant or not hl_agy_rt.conversation_files():
                     raise AssertionError("Expected headless `AntigravityAgentRuntime` to persist `transcript.jsonl` and suspend dormant.")
+
+                from forersi.agent_runtimes.antigravity import (
+                    auth_gate as agy_auth_gate,
+                )
+                from forersi.agent_runtimes.antigravity.acp import check_auth_method
+
+                if await check_auth_method(agy_hl_exe, os.environ, method_id="gemini-api-key"):
+                    raise AssertionError("Expected mock `agy` without ACP server to fail `check_auth_method` cleanly without TypeError.")
+
+                orig_auth_poll = agy_auth_gate.AGY_AUTH_POLL_INTERVAL_SECONDS
+                agy_auth_Peers: list[AntigravityAgentRuntime] = []
+                try:
+                    agy_auth_gate.AGY_AUTH_POLL_INTERVAL_SECONDS = 0.25
+                    agy_signed_out_flag.write_text("signed-out\n", encoding="utf-8")
+                    agy_auth_gate.invalidate_agy_headless_auth(agy_hl_exe)
+                    agy_models_log.unlink(missing_ok=True)
+                    calls_before_switch = len(agy_calls)
+
+                    for peer_idx in range(5):
+                        peer_rt = AntigravityAgentRuntime(
+                            AgentConfig(harness="agy", model="gemini-4-hydrogen", effort="low"),
+                            rt_session_dir,
+                            workgroup_name=f"wg-agy-auth-{peer_idx}",
+                            agent_name=f"explorer-agy-auth-{peer_idx}",
+                            tool_mcp_host=mcp_host,
+                        )
+                        await peer_rt.start(
+                            workspace_id,
+                            initial_state="sleeping",
+                            is_entry=False,
+                            system_prompt="AgyAuthGate",
+                        )
+                        agy_auth_Peers.append(peer_rt)
+
+                    gate_runtimes = [hl_agy_rt, *agy_auth_Peers]
+
+                    async def run_gated_agy_turn(idx: int, rt_member: AntigravityAgentRuntime) -> None:
+                        await rt_member.send_message(f"Post-switch account turn {idx}", mode="queue")
+                        await rt_member.wait_for_settle()
+
+                    async def simulate_external_account_relogin() -> None:
+                        deadline_probe = time.monotonic() + 5.0
+                        while time.monotonic() < deadline_probe:
+                            if agy_models_log.is_file() and agy_models_log.read_text(encoding="utf-8").strip():
+                                break
+                            await asyncio.sleep(0.05)
+                        mid_calls = [
+                            json.loads(line)
+                            for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
+                            if line.strip()
+                        ]
+                        if len(mid_calls) != calls_before_switch:
+                            raise AssertionError(
+                                f"Headless `agy --print` spawned while signed out: {mid_calls[calls_before_switch:]}"
+                            )
+                        await asyncio.sleep(0.2)
+                        agy_signed_out_flag.unlink(missing_ok=True)
+
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            simulate_external_account_relogin(),
+                            *(run_gated_agy_turn(i, m) for i, m in enumerate(gate_runtimes)),
+                        ),
+                        timeout=20.0,
+                    )
+                    post_switch_calls = [
+                        json.loads(line)
+                        for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    model_probes = [
+                        json.loads(line)
+                        for line in agy_models_log.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    if (
+                        any(item.get("browser_popup_while_signed_out") for item in post_switch_calls)
+                        or len(post_switch_calls) != calls_before_switch + len(gate_runtimes)
+                        or not any(not item["signed_in"] for item in model_probes)
+                        or sum(1 for item in model_probes if item["signed_in"]) != 1
+                    ):
+                        raise AssertionError(
+                            f"Singleflight `agy` auth gate invariant failed: calls={post_switch_calls}, probes={model_probes}"
+                        )
+                finally:
+                    agy_auth_gate.AGY_AUTH_POLL_INTERVAL_SECONDS = orig_auth_poll
+                    agy_signed_out_flag.unlink(missing_ok=True)
+                    await asyncio.gather(*(p.close(fast=True) for p in agy_auth_Peers), return_exceptions=True)
 
                 await hl_pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="PiHL")
                 await hl_pi_rt.send_message("Run headless Pi probe", mode="queue")
@@ -1568,6 +1669,14 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         "explorers/explorer-1",
         RuntimeError("trajectory b91bf29b-080c-430a-99ad-d34428c9c814 not found"),
     )
+    bad_key_err, bad_key_delay = classify_turn_error(
+        "explorers/explorer-1",
+        RuntimeError("Authentication error: API_KEY_INVALID"),
+    )
+    relogin_err, relogin_delay = classify_turn_error(
+        "explorers/explorer-1",
+        RuntimeError("Antigravity headless turn failed: Print mode: auth timed out (please sign in)"),
+    )
     nested = ExceptionGroup("subflows", [quota_err])
     if (
         not isinstance(quota_err, AgentQuotaExhaustedError)
@@ -1588,6 +1697,10 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         or not isinstance(verified_model_blip_err, AgentTransientTurnError)
         or not isinstance(missing_traj_err, AgentNonRetryableTurnError)
         or missing_traj_delay != 0.0
+        or not isinstance(bad_key_err, AgentQuotaExhaustedError)
+        or bad_key_delay != 0.0
+        or not isinstance(relogin_err, AgentTransientTurnError)
+        or relogin_delay != 5.0
         or first_recoverable_fault(nested) is not quota_err
     ):
         raise AssertionError("Turn error classification failed quota vs 404/model/port invariants.")
@@ -5120,8 +5233,8 @@ def verify_builtin_workflows_and_prompts() -> None:
             "supervisor/system": rsi_wf.render_role_prompt(
                 "supervisor/system.j2", {"role_name": "Supervisor"}
             ),
-            "supervisor/bootstrap": rsi_wf.render_role_prompt(
-                "supervisor/bootstrap.j2",
+            "supervisor/supervise_bootstrap": rsi_wf.render_role_prompt(
+                "supervisor/supervise.j2",
                 {
                     "revision": 1,
                     "task_file": scratch / "task.md",
