@@ -411,7 +411,6 @@
     }
 
     const linkPairs = [
-      ["hero-pill-link", L.urls.cpuTask],
       ["link-tr-inf", L.urls.infTask],
       ["link-tr-cpu", L.urls.cpuTask],
       ["cta-cpu-link", L.urls.cpuTask],
