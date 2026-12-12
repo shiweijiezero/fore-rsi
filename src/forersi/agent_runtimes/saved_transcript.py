@@ -153,9 +153,9 @@ def format_dormant_member_transcript(
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
         live_notice = (
-            "\x1b[36m● 后台执行中（推理与工具步骤实时流式刷新）\x1b[0m"
+            "\x1b[36m● 后台执行中\x1b[0m"
             if is_zh
-            else "\x1b[36m● Running in background (streaming live steps)\x1b[0m"
+            else "\x1b[36m● Running in background\x1b[0m"
         )
         if body:
             return f"{header}\n\n{body}\n\n{live_notice}\n"

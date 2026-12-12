@@ -4445,9 +4445,53 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         shared_dir.mkdir(parents=True, exist_ok=True)
         (shared_dir / "target_profile.md").write_text("# Target Profile\n\nBounds.\n", encoding="utf-8")
         (shared_dir / "run_item13_valid.sh").write_text("#!/usr/bin/env bash\necho hi\n", encoding="utf-8")
-        shared_keys = [e.key for e in SharedDocs(wf.session_directory).list_entries()]
-        if "shared/target_profile.md" not in shared_keys or "shared/run_item13_valid.sh" in shared_keys:
-            raise AssertionError(f"Expected per-item wrapper filtered from SharedDocs: {shared_keys}")
+        (shared_dir / "benchmarks").mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 15):
+            (shared_dir / "benchmarks" / f"verify_item{idx}_probe.py").write_text(
+                f"# Item {idx} throwaway\n", encoding="utf-8"
+            )
+        (shared_dir / "benchmarks" / "attention_probe.py").write_text(
+            "# Reusable attention probe\n", encoding="utf-8"
+        )
+        (shared_dir / "tools").mkdir(parents=True, exist_ok=True)
+        (shared_dir / "tools" / "warm_weights.py").write_text("# Warm weights\n", encoding="utf-8")
+        (shared_dir / "sim").mkdir(parents=True, exist_ok=True)
+        (shared_dir / "sim" / "replay_sim.py").write_text("# Trace replay\n", encoding="utf-8")
+        sd = SharedDocs(wf.session_directory)
+        sd.append_message(sender="explorers/explorer-1", scope="global", audience="global", message="Ready")
+        shared_keys = [e.key for e in sd.list_entries()]
+        prompt_sel, prompt_omitted = sd.prompt_entries(limit=8)
+        prompt_keys = {e.key for e in prompt_sel}
+        if (
+            "shared/target_profile.md" not in shared_keys
+            or "shared/run_item13_valid.sh" in shared_keys
+            or shared_keys.index("shared/benchmarks/attention_probe.py")
+            > shared_keys.index("shared/benchmarks/verify_item1_probe.py")
+            or "shared/tools/warm_weights.py" not in prompt_keys
+            or "shared/sim/replay_sim.py" not in prompt_keys
+            or "shared/benchmarks/attention_probe.py" not in prompt_keys
+            or prompt_omitted <= 0
+        ):
+            raise AssertionError(
+                f"Expected balanced capability-first SharedDocs prompt index, got keys={shared_keys}, prompt={prompt_keys}, omitted={prompt_omitted}"
+            )
+        from forersi.workflows.default.reference_adoption import (
+            copy_reference_shared_docs,
+        )
+
+        copied_ref_shared = wf.session_directory / "copied-shared"
+        copy_reference_shared_docs(
+            wf.session_directory,
+            copied_ref_shared,
+            dest_session_dir=wf.session_directory.parent / "next-sess",
+        )
+        if (
+            not (copied_ref_shared / "tools" / "warm_weights.py").is_file()
+            or not (copied_ref_shared / "benchmarks" / "attention_probe.py").is_file()
+            or (copied_ref_shared / "benchmarks" / "verify_item1_probe.py").exists()
+            or (copied_ref_shared / "messages").exists()
+        ):
+            raise AssertionError("Expected `copy_reference_shared_docs` to keep reusable modules while skipping messages and `item<N>` scripts.")
 
         tool_line = format_transcript_tool_call(
             {
@@ -12567,6 +12611,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "5m10s" not in canvas_text
             or "c16 out_tput 1000 tok/s" not in canvas_text
             or "#1 Fused QKV Rope" not in canvas_text
+            or "explorer-1 · claude-opus-5-5" not in canvas_text
             or "9m22s" not in canvas_text
             or "from #0" not in canvas_text
             or "#3 Fused QKV + Batch Coalescer" not in canvas_text
@@ -12612,6 +12657,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             str(zoom_reset.label) != "75%"
             or "(+25%)" not in canvas_75
+            or "explorer-1 · claude" not in canvas_75
             or "#1 #2" not in canvas_75
             or "from #0" in canvas_75
         ):
@@ -12708,6 +12754,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         overview_text = overview_console.export_text()
         if (
             "Maximize single-node output throughput under 256K context." not in overview_text
+            or "explorer-1 · claude-opus-5-5" not in overview_text
             or "◆ agentx-256k-c16" not in overview_text
             or "◆ stress-c32" not in overview_text
             or "1250 (+25%)" not in overview_text
@@ -12801,7 +12848,52 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if not app.details.record_expanded:
             raise AssertionError("Expected `action_toggle_record` to expand `Design & iteration log`.")
         app.action_toggle_record()
+        from forersi.ui.tui.work_progress.i18n import compact_node_owner_badge
         from forersi.ui.tui.work_progress.node_tabs import format_branch_stop_reason
+
+        sup_badge = compact_node_owner_badge(
+            app,
+            node_1.model_copy(
+                update={
+                    "workgroup_name": "supervisors",
+                    "explorer_name": "supervisor-1",
+                    "explorer_model": "claude-opus-4-6",
+                }
+            ),
+            max_cells=30,
+        )
+        long_badge = compact_node_owner_badge(
+            app,
+            node_1.model_copy(
+                update={
+                    "workgroup_name": "custom",
+                    "explorer_name": "architecture-researcher-12",
+                    "explorer_model": "gemini-3.1-pro-preview",
+                }
+            ),
+            max_cells=24,
+        )
+        reused_badge = compact_node_owner_badge(
+            app,
+            node_1.model_copy(
+                update={
+                    "reused_from": "prev-sess #14",
+                    "explorer_name": "explorer-1",
+                    "explorer_model": "gemini-4-neon",
+                }
+            ),
+            max_cells=30,
+        )
+        if (
+            sup_badge != "supervisor-1 · opus-4.6"
+            or not long_badge.startswith("arch")
+            or "-12 · " not in long_badge
+            or len(long_badge) > 24
+            or reused_badge != "neon"
+        ):
+            raise AssertionError(
+                f"Unexpected workflow-neutral node owner badges: sup={sup_badge!r}, long={long_badge!r}, reused={reused_badge!r}"
+            )
 
         dup_stop_item = node_1.model_copy(
             update={

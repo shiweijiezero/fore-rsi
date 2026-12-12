@@ -15,6 +15,7 @@ from forersi.utils.paths import write_private_text
 
 __all__ = [
     "MESSAGES_DIR_NAME",
+    "PER_ITEM_WRAPPER_RE",
     "SHARED_DIR_NAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "SharedDocEntry",
@@ -192,10 +193,61 @@ class SharedDocs:
                 if e.group == ""
                 else (1 if e.is_message_channel else (2 if e.scope == "workgroup" else 3)),
                 e.group,
+                bool(PER_ITEM_WRAPPER_RE.search(e.path.stem)),
                 e.key,
             )
         )
         return entries
+
+    def prompt_entries(
+        self,
+        *,
+        viewer_workgroup: str | None = None,
+        viewer_member: str | None = None,
+        include_messages: bool = True,
+        limit: int = 28,
+    ) -> tuple[list[SharedDocEntry], int]:
+        """Select up to `limit` visible `shared/` entries balanced across subdirectories.
+
+        Root reference docs and active message channels take priority, followed by deterministic
+        round-robin selection across workgroup and capability subdirectories (`tools/`, `sim/`,
+        `profiles/`, `scripts/`, `benchmarks/`, ...) so no populous folder silently starves
+        sibling shared tools from the prompt index. Returns `(selected_entries, omitted_count)`.
+        """
+        all_entries = self.list_entries(
+            viewer_workgroup=viewer_workgroup,
+            viewer_member=viewer_member,
+            include_messages=include_messages,
+        )
+        if len(all_entries) <= limit:
+            return (all_entries, 0)
+
+        rank_by_key = {entry.key: idx for idx, entry in enumerate(all_entries)}
+        selected: list[SharedDocEntry] = []
+        buckets: dict[str, list[SharedDocEntry]] = {}
+        for entry in all_entries:
+            if (entry.group == "" or entry.is_message_channel) and len(selected) < limit:
+                selected.append(entry)
+            else:
+                buckets.setdefault(entry.group, []).append(entry)
+
+        bucket_keys = list(buckets)
+        cursor = 0
+        while len(selected) < limit and bucket_keys:
+            active_keys: list[str] = []
+            for group_key in bucket_keys:
+                group_items = buckets[group_key]
+                if cursor < len(group_items):
+                    selected.append(group_items[cursor])
+                    if len(selected) >= limit:
+                        break
+                    if cursor + 1 < len(group_items):
+                        active_keys.append(group_key)
+            bucket_keys = active_keys
+            cursor += 1
+
+        selected.sort(key=lambda e: rank_by_key[e.key])
+        return (selected, max(0, len(all_entries) - len(selected)))
 
 
 def classify_shared_path(

@@ -49,9 +49,8 @@ from .i18n import (
     DisplayStatus,
     classify_measurement_gain,
     compact_metric_unit,
-    compact_model_badge,
+    compact_node_owner_badge,
     resolve_node_display_color,
-    resolve_node_role_model,
 )
 
 if TYPE_CHECKING:
@@ -546,8 +545,8 @@ def append_overview_branch_rows(
                 else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
             )
             meta_parts.append(f"← {lineage}")
-        if model_badge := compact_model_badge(resolve_node_role_model(app, item, "explorer")):
-            meta_parts.append(model_badge)
+        if owner_badge := compact_node_owner_badge(app, item, max_cells=32):
+            meta_parts.append(owner_badge)
         if node_sessions := app.node_inner_sessions.get(eid):
             any_live = any(sess.live for sess in node_sessions)
             prefix = (

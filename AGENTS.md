@@ -89,10 +89,12 @@ operator—act as a skeptical technical lead rather than a passive status report
   (`value=None`) and never pollute `best_value` or `best_reference_value`; if an active inner session's
   `ExplorationPool` is already poisoned by a broken `#0` ruler, stop it after landing the workflow fix and relaunch
   cleanly.
-- Atomic component ablation, shared harness ownership, and monotonic `mature` stepping stones: verify cheap offline
+- Atomic component ablation, standardized `shared/` tooling, and monotonic `mature` stepping stones: verify cheap offline
   checks and standalone single-component A/B benchmarks run before long evaluations (never bundling un-ablated multi-change
-  diffs or falsified `retired` mechanisms, and keeping server/eval execution in one `Experimenter`-owned shared harness
-  rather than fragile per-node probe scripts), bank verified single-mechanism or condition-scoped wins into `mature`
+  diffs or falsified `retired` mechanisms, and standardizing diagnostic probes, parity verifiers, fixtures, and
+  server/eval harnesses as capability-named, `--workspace`-parameterized `shared/` modules and `shared_cache` assets
+  rather than duplicating throwaway per-node `verify_item<N>` scripts), bank verified single-mechanism or
+  condition-scoped wins into `mature`
   immediately before synthesis, balance `Explorer`-to-`Experimenter` quotas/spend against physical hardware
   (`experiment_unit_seconds / (elapsed_seconds * total_units)`), and never reduce Layer-2 workflow evolution to piling
   up static workspace AST/regex linters.

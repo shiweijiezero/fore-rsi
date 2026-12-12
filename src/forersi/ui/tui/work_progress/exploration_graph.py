@@ -52,10 +52,9 @@ from .i18n import (
     NodeInnerSession,
     classify_measurement_gain,
     compact_metric_unit,
-    compact_model_badge,
+    compact_node_owner_badge,
     measurement_parent_gains,
     resolve_node_display_color,
-    resolve_node_role_model,
 )
 
 __all__ = [
@@ -535,12 +534,13 @@ class ExplorationGraph(CanvasPanScrollView):
                     key, item, status=status, status_label=label, glyph=glyph
                 )
             elif item is not None:
-                model_tag = compact_model_badge(
-                    resolve_node_role_model(self.app, item, "explorer"),
-                    max_cells=12 if is_compact else 16,
+                owner_tag = compact_node_owner_badge(
+                    self.app,
+                    item,
+                    max_cells=max(12, box_width - 6),
                 )
-                if model_tag:
-                    header_right = model_tag
+                if owner_tag:
+                    header_right = owner_tag
                     header_right_style = "dim"
             card = RenderedCard(
                 node=item,

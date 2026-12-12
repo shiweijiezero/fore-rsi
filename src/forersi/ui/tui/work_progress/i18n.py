@@ -252,6 +252,65 @@ def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     return short
 
 
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+
+
+def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
+    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
+    if not raw_author:
+        return ""
+    cleaned = raw_author.strip()
+    if len(cleaned) <= max_cells:
+        return cleaned
+    if max_cells <= 1:
+        return "…"
+    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
+        stem, suffix = match.group(1), match.group(2)
+        if len(suffix) + 2 <= max_cells:
+            keep = max_cells - len(suffix) - 1
+            return f"{stem[:keep]}…{suffix}"
+    return cleaned[: max_cells - 1] + "…"
+
+
+def resolve_node_author_name(item: ExplorationItem | None) -> str:
+    """Return the workflow-neutral member (or workgroup fallback) that authored `item` in this session."""
+    if item is None or item.reused_from:
+        return ""
+    if item.explorer_name and (member := item.explorer_name.strip()):
+        return member
+    if item.workgroup_name and (wg := item.workgroup_name.strip()) and wg != "global":
+        return wg
+    return ""
+
+
+def compact_node_owner_badge(
+    app: Any,
+    item: ExplorationItem | None,
+    *,
+    max_cells: int = 28,
+) -> str:
+    """Format a workflow-neutral `author · model` badge (`explorer-1 · neon`, `supervisor · gpt-5.4`)."""
+    author = resolve_node_author_name(item)
+    raw_model = resolve_node_role_model(app, item, "explorer")
+    model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
+    if author and model_tag:
+        full = f"{author} · {model_tag}"
+        if len(full) <= max_cells:
+            return full
+        if max_cells >= 11:
+            model_budget = min(len(model_tag), max(6, (max_cells - 3) // 2))
+            short_model = compact_model_badge(raw_model, max_cells=model_budget)
+            author_budget = max(4, max_cells - 3 - len(short_model))
+            short_author = compact_author_badge(author, max_cells=author_budget)
+            return f"{short_author} · {short_model}"
+        return compact_author_badge(author, max_cells=max_cells)
+    if author:
+        return compact_author_badge(author, max_cells=max_cells)
+    if model_tag:
+        return compact_model_badge(raw_model, max_cells=max_cells)
+    return ""
+
+
 def resolve_node_role_model(
     app: Any,
     item: ExplorationItem | None,
@@ -776,8 +835,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing publication batch…": "批量终审候选发布…",
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
-    "Supervising {item}…": "实时监督与审校 {item}…",
-    "Supervising inner run…": "实时监督内层运行…",
+    "Supervising {item}…": "监督 {item}…",
+    "Supervising inner run…": "监督内层运行…",
     "Running…": "运行中…",
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
