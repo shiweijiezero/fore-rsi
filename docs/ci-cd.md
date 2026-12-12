@@ -38,7 +38,7 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 pull_request / push (main)
   |
   --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux, macOS, & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
-  --> [skipped when only Markdown docs or tasks/*.md changed]
+  --> [skipped when only Markdown docs, tasks/*.md, or site/ changed]
         uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
@@ -83,3 +83,7 @@ git push origin vX.Y.Z
 ```
 
 `release.yaml` verifies that `vX.Y.Z` matches `pyproject.toml` and points to a commit on `main`, builds and verifies every artifact in clean rooms, and publishes to PyPI via keyless OIDC Trusted Publishing alongside the GitHub Release.
+
+## Project Homepage (`pages.yaml`)
+
+[.github/workflows/pages.yaml](../.github/workflows/pages.yaml) publishes the zero-build static homepage in [site/](../site/) directly to GitHub Pages whenever changes under `site/` or `pages.yaml` land on `main` (or on manual `workflow_dispatch`).
