@@ -5,10 +5,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.base_agent import AgentQuotaExhaustedError
+from loguru import logger
+
+from forersi.workflow_runtimes.base_agent import (
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
 from forersi.workflow_runtimes.workspace_provisioning import (
     archive_retired_workspace,
     reclaim_retired_workspaces,
@@ -49,6 +55,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     wake_reasons: tuple[str, ...] = (
         ("session_resumed",) if workflow.resume else ("initial_bootstrap",)
     )
+    transient_failures = 0
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -72,6 +79,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 inner_snapshot=inner_snapshot,
                 feedback=feedback,
             )
+            transient_failures = 0
             workflow.checkpoint.supervisor_review_number = supervisor.review_number
             workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
             workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
@@ -91,6 +99,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 workspace_id=workspace_id,
                 supervisor=supervisor,
             )
+        except AgentTransientTurnError as transient_error:
+            workflow.checkpoint.pending_feedback = feedback
+            transient_failures += 1
+            workflow.save_checkpoint()
+            if transient_failures >= workflow.config.max_attempts:
+                raise
+            logger.warning(
+                "Supervisor turn interrupted by transient error (recovery {}/{}); retrying in 30s on existing session: {}",
+                transient_failures,
+                workflow.config.max_attempts,
+                transient_error,
+            )
+            await asyncio.sleep(30.0)
+            continue
         except AgentQuotaExhaustedError as quota_error:
             workflow.checkpoint.pending_feedback = feedback
             exhausted_role = (

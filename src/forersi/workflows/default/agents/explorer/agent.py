@@ -4,10 +4,10 @@
 """Explorer role driving baseline preparation, direction proposals, implementation, and conclusions.
 
 When `shared/target_profile.md` is not yet on disk, `explorer-1` in `explorers` distills a reusable
-target profile once before registering baseline `#0` (or adopting `--reference` nodes); each new
-exploration node starts from a clean zero-context conversation, keeps one coherent session within
-that node's coding loop, consults `frontier_brief.md`, `shared/`, and `knowledge_base/` via native
-file tools, writes Markdown notes to `.md` draft files, and submits typed metadata via MCP tools.
+target profile once before registering baseline `#0` (or adopting `--reference` nodes); each
+`Explorer` maintains one continuous auto-compacted conversation across nodes so codebase knowledge,
+external research, and probe findings compound over the session, reading `frontier_brief.md`,
+`shared/`, and `knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
 """
 
 from contextlib import suppress
@@ -75,7 +75,6 @@ class ExplorerAgent(BaseAgent):
         self.submitted_evaluation_mode: EvaluationMode | None = None
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
-        self.warm_node_session = False
         tools: list[AgentTool] = [
             announce_exploration_focus,
             submit_exploration_item,
@@ -334,7 +333,6 @@ class ExplorerAgent(BaseAgent):
                 parent_workspace_path=primary_parent_ws,
                 experiment_report_markdown_path=report_md.resolve() if report_md.is_file() else None,
                 artifacts_directory=(item_dir / "artifacts").resolve(),
-                warm_node_session=self.warm_node_session if step == "conclude_exploration" else False,
                 prior_retries=prior_retries,
                 in_node_rounds=len(exploration_item.prior_stage_durations) + prior_retries,
                 node_spend=self.workflow.node_spend_telemetry(exploration_item_id),

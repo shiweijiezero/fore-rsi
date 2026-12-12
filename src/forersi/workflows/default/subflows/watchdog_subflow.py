@@ -105,7 +105,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 except AgentTransientTurnError as error:
                     logger.warning("Watchdog startup deferred after transient error: {}", error)
                     await group.discard_failed_members()
-                    last_review_at = loop.time()
+                    await asyncio.sleep(30.0)
                     break
                 except BaseException as error:
                     if not isinstance(error, asyncio.CancelledError) and (
@@ -244,9 +244,14 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 if isinstance(res, BaseException):
                     raise res
         except AgentTransientTurnError as error:
-            logger.warning("Watchdog review interrupted by transient error: {}", error)
+            logger.warning(
+                "Watchdog review interrupted by transient error; retrying in 60s on existing session: {}",
+                error,
+            )
             await group.discard_failed_members()
-            last_review_at = loop.time()
+            for reason in wake_reasons:
+                workflow.request_watchdog_review(reason)
+            last_review_at = loop.time() - effective_interval + 60.0
             continue
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError) and (

@@ -972,19 +972,17 @@ async def verify_dormant_pane_and_persistent_ipc(
                         "role": "assistant",
                         "model": "gpt-5.4",
                         "provider": "openai",
-                        "content": [{"type": "text", "text": "Stashed node-5 implementation log"}],
-                        "usage": {"input": 400, "output": 100, "cacheRead": 0, "cacheWrite": 0},
+                        "content": [{"type": "text", "text": "Continuous explorer implementation log"}],
+                        "usage": {"input": 700, "output": 100, "cacheRead": 0, "cacheWrite": 0},
                     },
                 }) + "\n",
                 encoding="utf-8",
             )
-            if not await pi_rt.stash_conversation("node-5"):
-                raise AssertionError("Expected `PiAgentRuntime.stash_conversation` to park `session.jsonl`.")
-            if pi_rt.has_saved_conversation() or not PiAgentRuntime.has_saved_member(
+            if not pi_rt.has_saved_conversation() or not PiAgentRuntime.has_saved_member(
                 rt_session_dir, "explorers", "explorer-8"
             ):
                 raise AssertionError(
-                    "Expected stashed Pi member to report `has_saved_conversation=False` and `has_saved_member=True`."
+                    "Expected continuous Pi member to report `has_saved_conversation=True` and `has_saved_member=True`."
                 )
             from forersi.agent_runtimes.saved_transcript import (
                 discover_saved_members,
@@ -992,36 +990,14 @@ async def verify_dormant_pane_and_persistent_ipc(
             )
 
             if ("explorers", "explorer-8") not in discover_saved_members(rt_session_dir) or (
-                "Stashed node-5 implementation log"
+                "Continuous explorer implementation log"
                 not in render_saved_member_transcript(rt_session_dir, "explorers", "explorer-8")
             ):
                 raise AssertionError(
-                    "Expected `discover_saved_members` and `render_saved_member_transcript` to surface stashed `scope-node-5.jsonl`."
+                    "Expected `discover_saved_members` and `render_saved_member_transcript` to surface active `session.jsonl`."
                 )
-            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 0:
-                raise AssertionError("Expected active Pi prompt tokens to reset to 0 after stash.")
-            pi_rt.record_file.write_text(
-                json.dumps({"type": "session", "id": "pi-other-node"}) + "\n"
-                + json.dumps({
-                    "id": "e3",
-                    "message": {
-                        "role": "assistant",
-                        "model": "gpt-5.4",
-                        "provider": "openai",
-                        "usage": {"input": 250, "output": 50, "cacheRead": 0, "cacheWrite": 0},
-                    },
-                }) + "\n",
-                encoding="utf-8",
-            )
-            if not await pi_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected `PiAgentRuntime.activate_conversation` to restore `node-5`.")
-            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 400:
-                raise AssertionError("Expected restored `node-5` Pi prompt tokens (400).")
-            if not await pi_rt.stash_conversation("node-5"):
-                raise AssertionError("Expected second `stash_conversation('node-5')` to succeed.")
-            pi_rt.release_stashed_conversation("node-5")
-            if await pi_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected `activate_conversation` to return False after release.")
+            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 700:
+                raise AssertionError("Expected active continuous Pi prompt tokens (700).")
             from forersi.utils.terminal import ensure_terminal_pane
 
             long_dormant = "\x1b[1;36mexplorers/explorer-8\x1b[0m\n\n" + "".join(
@@ -1089,18 +1065,6 @@ async def verify_dormant_pane_and_persistent_ipc(
             new_claude_id = claude_rt.native_session_id()
             if not new_claude_id or new_claude_id == old_claude_id:
                 raise AssertionError("Expected fresh Claude UUID after `reset_conversation()`.")
-            if not await claude_rt.stash_conversation("node-5"):
-                raise AssertionError("Expected `ClaudeCodeAgentRuntime.stash_conversation` to succeed.")
-            if not await claude_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected `ClaudeCodeAgentRuntime.activate_conversation` to restore `new_claude_id`.")
-            if claude_rt.conversation_id != new_claude_id:
-                raise AssertionError(
-                    f"Expected restored Claude session {new_claude_id}, got {claude_rt.conversation_id}"
-                )
-            await claude_rt.stash_conversation("node-5")
-            claude_rt.release_stashed_conversation("node-5")
-            if await claude_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected released Claude node scope to no longer activate.")
 
             summary = collect_session_usage(rt_session_dir)
             by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
@@ -3243,6 +3207,19 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     )
                     self.turn_settled_ids.add(eid)
                 else:
+                    fast_tracked = team.track_member_experiment(
+                        self,
+                        eid,
+                        "running",
+                        f"host=zxcpu1 units={team.entries[eid].leased_units}",
+                        experiment_commands=["bash run_fast_screen.sh"],
+                        estimated_seconds=180,
+                        pid=os.getpid(),
+                    )
+                    if float(fast_tracked["next_check_in_seconds"]) <= 240.0:  # type: ignore[arg-type]
+                        raise AssertionError(
+                            f"Expected <=300s fast screen to wait on 2s OS PID exit / overrun horizon without 2-4m polling churn, got {fast_tracked}"
+                        )
                     first_tracked = team.track_member_experiment(
                         self,
                         eid,
@@ -3252,9 +3229,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=600,
                         pid=os.getpid(),
                     )
-                    if not (120.0 <= float(first_tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
+                    if not (240.0 <= float(first_tracked["next_check_in_seconds"]) <= 480.0):  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected initial long candidate run to schedule periodic_progress_check (120-240s), got {first_tracked}"
+                            f"Expected long candidate run (>=360s) to schedule coarse periodic_progress_check (240-480s), got {first_tracked}"
                         )
                     tracked = team.track_member_experiment(
                         self,
@@ -3263,9 +3240,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         f"host=zxcpu1 units={team.entries[eid].leased_units}",
                         pid=os.getpid(),
                     )
-                    if not (120.0 <= float(tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
+                    if not (240.0 <= float(tracked["next_check_in_seconds"]) <= 480.0):  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected recurring periodic_progress_check on multi-minute PID run (120-240s), got {tracked}"
+                            f"Expected coarse recurring periodic_progress_check on long PID run (240-480s), got {tracked}"
                         )
             return None
 
@@ -4015,20 +3992,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         dup_fut = team.queue_exploration_item_for_experiment(dup_queue_id)
         if dup_fut is None:
             raise AssertionError("Expected queued experiment future for `dup_queue_id`.")
-        released_scopes: list[str] = []
-        orig_release_scopes = wf.exploration.release_node_conversations
-        wf.exploration.release_node_conversations = (  # type: ignore[method-assign]
-            lambda item_id: (released_scopes.append(item_id), orig_release_scopes(item_id))[-1]
-        )
-        try:
-            if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
-                raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
-        finally:
-            wf.exploration.release_node_conversations = orig_release_scopes  # type: ignore[method-assign]
-        if dup_queue_id not in released_scopes:
-            raise AssertionError(
-                f"Expected `cancel_queued_experiment` to release stashed node conversation for {dup_queue_id}."
-            )
+        if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
+            raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
         await asyncio.sleep(0)
         if (
             dup_queue_id in team.entries
@@ -7581,7 +7546,6 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             member_thread_id,
             open_thread_index,
             register_subagent_thread,
-            restore_member_thread,
         )
 
         hist_tid = "00000000-0000-0000-0000-000000000901"
@@ -7713,21 +7677,9 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             codex_single = collect_single_member_usage(
                 sess, workgroup="explorers", agent="explorer-1", harness="codex"
             )
-            if not restore_member_thread(sess, codex_record, hist_tid) or (
-                member_thread_id(sess, codex_record) != hist_tid
-            ):
-                raise AssertionError("Expected `restore_member_thread` to re-activate stashed Codex thread.")
-            if not restore_member_thread(sess, codex_record, mem_tid) or (
-                member_thread_id(sess, codex_record) != mem_tid
-            ):
-                raise AssertionError("Expected `restore_member_thread` round-trip back to `mem_tid`.")
-            codex_after_restore = collect_single_member_usage(
-                sess, workgroup="explorers", agent="explorer-1", harness="codex"
-            )
-            if codex_after_restore.usage.total_tokens != codex_single.usage.total_tokens:
+            if member_thread_id(sess, codex_record) != mem_tid or codex_single.usage.total_tokens <= 0:
                 raise AssertionError(
-                    "Expected Codex thread restore to preserve monotonic usage with zero double-count: "
-                    f"before={codex_single.usage.total_tokens}, after={codex_after_restore.usage.total_tokens}"
+                    f"Expected Codex active thread `{mem_tid}` with positive monotonic usage, got {codex_single}"
                 )
             write_private_text(
                 agy_tp_1,
@@ -7896,18 +7848,8 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                     "`pending_step_spawns` across `brain/<uuid> -> conversations/` path migration."
                 )
             agy_rt_probe.dormant = True
-            if not await agy_rt_probe.stash_conversation("node-5"):
-                raise AssertionError("Expected `AntigravityAgentRuntime.stash_conversation` to succeed.")
-            if agy_rt_probe.id_file.is_file() or agy_rt_probe.conversation_id is not None:
-                raise AssertionError("Expected active Antigravity `.id` cleared after stash.")
-            if not await agy_rt_probe.activate_conversation("node-5"):
-                raise AssertionError("Expected `AntigravityAgentRuntime.activate_conversation` to restore `agy_cid_live`.")
-            if agy_rt_probe.conversation_id != agy_cid_live:
-                raise AssertionError(f"Expected restored Antigravity UUID {agy_cid_live}, got {agy_rt_probe.conversation_id}")
-            await agy_rt_probe.stash_conversation("node-5")
-            agy_rt_probe.release_stashed_conversation("node-5")
-            if await agy_rt_probe.activate_conversation("node-5"):
-                raise AssertionError("Expected released Antigravity node scope to return False.")
+            if not agy_rt_probe.id_file.is_file() or agy_rt_probe.conversation_id != agy_cid_live:
+                raise AssertionError("Expected continuous Antigravity `.id` and `conversation_id` preserved.")
             await AntigravityAgentRuntime.remove_workflow_storage(sess)
             if (
                 is_link_or_junction(agy_tp_1.parents[2])
@@ -11514,7 +11456,7 @@ async def verify_checker_pool_and_subagents() -> None:
             or max_pre_baseline_explorers < 1
             or max_pre_baseline_explorers > 4
             or len(propose_calls_by_agent) != 4
-            or explorer_reset_calls < 1
+            or explorer_reset_calls != 0
             or "host=zxcpu1 CUDA_VISIBLE_DEVICES=2 port=30102" not in warm_notes
             or not settled_1.code_workspace_path
             or not Path(settled_1.code_workspace_path).is_dir()
@@ -11596,9 +11538,7 @@ async def verify_checker_pool_and_subagents() -> None:
         test_slot.idle_search_state = None
         test_slot.enter_conclude(cont_parent_id)
         orig_conclude_exploration = slot_ex.conclude_exploration
-        orig_activate_conversation = slot_ex.activate_conversation
         orig_reset_conversation = slot_ex.reset_conversation
-        activated_scopes: list[str] = []
         reset_calls = 0
 
         async def stub_conclude_continue(item_id_arg: str, feedback_arg: str | None) -> ConclusionDecision:
@@ -11613,32 +11553,50 @@ async def verify_checker_pool_and_subagents() -> None:
                 publish=False,
             )
 
-        async def record_activate(scope_arg: str) -> bool:
-            activated_scopes.append(scope_arg)
-            return True
-
         async def count_reset() -> bool:
             nonlocal reset_calls
             reset_calls += 1
             return False
 
         slot_ex.conclude_exploration = stub_conclude_continue  # type: ignore[method-assign]
-        slot_ex.activate_conversation = record_activate  # type: ignore[method-assign]
         slot_ex.reset_conversation = count_reset  # type: ignore[method-assign]
         try:
-            cont_decision = await sub_wf.exploration.drive_item(
-                test_slot, cont_parent_id, reset_on_entry=True
-            )
+            cont_decision = await sub_wf.exploration.drive_item(test_slot, cont_parent_id)
         finally:
             slot_ex.conclude_exploration = orig_conclude_exploration  # type: ignore[method-assign]
-            slot_ex.activate_conversation = orig_activate_conversation  # type: ignore[method-assign]
             slot_ex.reset_conversation = orig_reset_conversation  # type: ignore[method-assign]
             sub_wf.exploration.settled_candidates_total = saved_settled_total
             sub_wf.exploration.startup_audit_requested = saved_startup_audit
-        if activated_scopes != [f"node-{cont_parent_id}"] or reset_calls != 0:
+        if reset_calls != 0:
             raise AssertionError(
-                f"Expected `drive_item(stage='conclude', reset_on_entry=True)` to resume `node-{cont_parent_id}` "
-                f"without calling `reset_conversation()`, got activated={activated_scopes}, resets={reset_calls}"
+                f"Expected `drive_item(stage='conclude')` to preserve continuous Explorer session without calling `reset_conversation()`, got resets={reset_calls}"
+            )
+        # Also verify in-place `AgentTransientTurnError` survival: exhausting turn retries must keep
+        # stateful agents (`Explorer`, `Watchdog`, `Experimenter`, `Supervisor`) at `AgentState.READY`
+        # instead of `AgentState.FAILED` so workgroups never destroy their live instances or memory.
+        from forersi.workflow_runtimes.base_agent import (
+            AgentState,
+            AgentTransientTurnError,
+        )
+
+        prior_shutting_down = sub_wf.shutting_down
+        sub_wf.shutting_down = False
+        slot_ex.state = AgentState.RUNNING
+        try:
+            await slot_ex.recover_after_turn_error(
+                RuntimeError("503 Service Unavailable: transient upstream EOF"),
+                attempt=slot_ex.TRANSIENT_TURN_RETRY_LIMIT + 1,
+                limit=slot_ex.TRANSIENT_TURN_RETRY_LIMIT,
+                step="select_direction",
+            )
+            raise AssertionError("Expected `recover_after_turn_error` past limit to raise `AgentTransientTurnError`.")
+        except AgentTransientTurnError:
+            pass
+        finally:
+            sub_wf.shutting_down = prior_shutting_down
+        if slot_ex.state != AgentState.READY:
+            raise AssertionError(
+                f"Expected exhausted transient turn error to preserve `AgentState.READY` in place, got {slot_ex.state}"
             )
         if (
             not isinstance(cont_decision, NewExplorationRound)
@@ -12073,7 +12031,7 @@ async def verify_checker_pool_and_subagents() -> None:
         #     in-flight multi-unit utilization accounting (`time_weighted_unit_utilization`);
         # (e) DAG lineage-based `unpromoted_continuation_streak` (zero cross-branch worker-slot
         #     contamination on `start_new_round`, accurate 3-hop cap across worker slots); and
-        # (f) Warm-session `conclude_exploration` context deduplication (`warm_node_session=True`).
+        # (f) Primary-file pointer `conclude_exploration` context deduplication.
         from forersi.workflows.default.subflows.experiment_leases import (
             time_weighted_unit_utilization,
             watchdog_snapshot,
@@ -12185,16 +12143,37 @@ async def verify_checker_pool_and_subagents() -> None:
         del util_before
 
         # Verify lineage-based continuation streak vs unrelated `start_new_round` probes,
-        # plus `needs_entry_reset` checkpoint persistence across `restore_from_checkpoint`.
+        # plus legacy `session_dirty` / `needs_entry_reset` stripping in `load_checkpoint`.
         streak_slot_a = sub_wf.exploration.slot("explorer-1")
         streak_slot_b = sub_wf.exploration.slot("explorer-2")
         ex_a = await sub_wf.exploration.ensure_slot_explorer(streak_slot_a)
         ex_b = await sub_wf.exploration.ensure_slot_explorer(streak_slot_b)
         assert ex_a is not None and ex_b is not None
-        streak_slot_a.enter_conclude("1", needs_entry_reset=True)
-        cp_reset = streak_slot_a.to_checkpoint(sub_wf.exploration_pool)
-        if not cp_reset.needs_entry_reset:
-            raise AssertionError("Expected `needs_entry_reset=True` persisted on `ExplorerSlotCheckpoint`.")
+        legacy_cp_dir = sub_sess / "legacy-cp-session"
+        legacy_cp_file = legacy_cp_dir / "runtime" / "workflow" / "checkpoint.json"
+        legacy_cp_file.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            legacy_cp_file,
+            json.dumps(
+                {
+                    "explorer_pool_slots": [
+                        {
+                            "explorer_name": "explorer-1",
+                            "stage": "conclude",
+                            "item_id": "1",
+                            "session_dirty": True,
+                            "needs_entry_reset": True,
+                        }
+                    ]
+                }
+            ),
+        )
+        loaded_legacy_cp = load_checkpoint(legacy_cp_dir)
+        if (
+            len(loaded_legacy_cp.explorer_pool_slots) != 1
+            or loaded_legacy_cp.explorer_pool_slots[0].stage != "conclude"
+        ):
+            raise AssertionError(f"Expected `load_checkpoint` to load legacy slot fields cleanly, got {loaded_legacy_cp}")
         streak_slot_a.begin_round()
         for idx in range(3):
             p_ws = sub_wf.workspaces_directory / f"indep-probe-{idx}"
@@ -12280,9 +12259,8 @@ async def verify_checker_pool_and_subagents() -> None:
                         f"Expected 3rd unpromoted continuation hop across worker slots to cap continuation, got stop={stop_txt!r}, out={hop_out}"
                     )
 
-        # Warm vs cold conclusion file pointers: neither warm nor cold turns inline truncated
-        # `record.md` excerpts; warm turns emit `"Resumed warm node session"` while cold turns
-        # list `"Primary node files (read directly on disk):"`.
+        # Conclusion primary file pointers: `conclude_exploration` passes `Primary node files`
+        # paths directly without inlining truncated `record.md` bodies.
         captured_prompts: list[str] = []
         orig_req_sub = ex_a.request_submission
 
@@ -12295,23 +12273,17 @@ async def verify_checker_pool_and_subagents() -> None:
 
         ex_a.request_submission = capture_prompt_only  # type: ignore[method-assign]
         try:
-            ex_a.warm_node_session = True
-            await ExplorerAgent.conclude_exploration(ex_a, "1", None)
-            ex_a.warm_node_session = False
             await ExplorerAgent.conclude_exploration(ex_a, "1", None)
         finally:
-            ex_a.warm_node_session = False
             ex_a.request_submission = orig_req_sub  # type: ignore[method-assign]
         if (
-            len(captured_prompts) != 2
-            or "Resumed warm node session" not in captured_prompts[0]
-            or "Primary node files (read directly on disk):" not in captured_prompts[1]
-            or str(item1_rec_path) not in captured_prompts[1]
+            len(captured_prompts) != 1
+            or "Primary node files (read directly on disk):" not in captured_prompts[0]
+            or str(item1_rec_path) not in captured_prompts[0]
             or "Two-stage fused kernel." in captured_prompts[0]
-            or "Two-stage fused kernel." in captured_prompts[1]
         ):
             raise AssertionError(
-                "Expected warm and cold `conclude_exploration` turns to pass primary file pointers without inlining `record.md`."
+                "Expected `conclude_exploration` to pass primary file pointers without inlining `record.md`."
             )
 
 

@@ -12,7 +12,7 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.base_agent import AgentState
+from forersi.workflow_runtimes.base_agent import AgentState, AgentTransientTurnError
 
 from ..agents.experimenter import ExperimenterAgent
 from ..agents.explorer import ExplorerAgent
@@ -52,6 +52,7 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
     """
     workflow = subflow.workflow
     await subflow.wait_for_team_quota()
+    transient_failures = 0
     while not workflow.task.should_stop:
         slot: ExplorerSlot | None = None
         try:
@@ -72,7 +73,6 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 if not workflow.reference_sessions:
                     workflow.initial_reference_resolved.set()
                 await initialize_empty_pool(subflow, slot)
-                slot.session_dirty = True
                 workflow.initial_reference_resolved.set()
                 if workflow.task.should_stop:
                     return
@@ -91,7 +91,7 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                     subflow.baseline_initialized = True
                     await activate_initial_slot(subflow, slot)
                 else:
-                    await subflow.ensure_target_profile(explorer, slot=slot)
+                    await subflow.ensure_target_profile(explorer)
                     if workflow.task.should_stop:
                         return
                     slot.enter_conclude(BASELINE_ID)
@@ -105,6 +105,22 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 subflow.baseline_initialized = True
                 workflow.save_checkpoint()
             break
+        except AgentTransientTurnError as error:
+            transient_failures += 1
+            await subflow.discard_failed_slot_member(slot) if slot is not None else None
+            workflow.save_checkpoint()
+            if transient_failures >= workflow.config.max_attempts:
+                raise
+            delay = min(30.0, subflow.PAUSED_SLOT_COOLDOWN_SECONDS)
+            logger.warning(
+                "Baseline initialization hit transient error (recovery {}/{}); retrying in {:.0f}s in place: {}",
+                transient_failures,
+                workflow.config.max_attempts,
+                delay,
+                error,
+            )
+            await asyncio.sleep(delay)
+            continue
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError):
                 quota_err = await subflow.try_recover_quota_fault(error)
