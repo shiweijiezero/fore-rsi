@@ -130,7 +130,14 @@ class CheckerAgent(BaseAgent):
             }
             prompt = merge_prompts(
                 [
-                    self.workflow.render_role_prompt("common/user.j2"),
+                    self.workflow.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": self.workgroup.workgroup_name,
+                            "viewer_member": self.get_full_name(),
+                            "include_shared_messages": False,
+                        },
+                    ),
                     self.workflow.render_role_prompt("checker/check_workflow.j2", context),
                 ]
             )

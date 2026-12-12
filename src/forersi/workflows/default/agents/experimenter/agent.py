@@ -136,7 +136,13 @@ class ExperimenterAgent(BaseAgent):
         """
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "experimenter/study_framework.j2",
                     {
@@ -324,7 +330,13 @@ class ExperimenterAgent(BaseAgent):
         }
         current_prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "experimenter/run_experiment.j2",
                     {

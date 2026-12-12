@@ -10281,7 +10281,11 @@ async def verify_checker_pool_and_subagents() -> None:
                 ):
                     await mcp_session.initialize()
                     tool_names = {t.name for t in (await mcp_session.list_tools()).tools}
-                    if "delegate_subagent" not in tool_names or "query_explorations" in tool_names:
+                    if (
+                        "delegate_subagent" not in tool_names
+                        or "send_team_message" not in tool_names
+                        or "query_explorations" in tool_names
+                    ):
                         raise AssertionError(f"Unexpected tool surface on Explorer MCP: {tool_names}")
 
                     sub_started = time.monotonic()
@@ -10487,6 +10491,168 @@ async def verify_checker_pool_and_subagents() -> None:
                         raise AssertionError(
                             f"Expected `max_subagents=0` to block `delegate_subagent`, got {disabled_res}"
                         )
+
+                    # Verify scoped team messaging (`workgroup`, `global`, `member`), dormant-parked
+                    # inbox delivery, `Checker` blind isolation, and role-filtered `common/user.j2`.
+                    from forersi.workflows.default.agents.experimenter.agent import (
+                        ExperimenterAgent,
+                    )
+
+                    exp_msg_wg = wf.workgroups.ensure("experimenters")
+                    exp_peer = ExperimenterAgent(
+                        "experimenter-1",
+                        exp_msg_wg,
+                        AgentConfig(harness="pi", model="gpt-5.4"),
+                        workflow=wf,
+                    )
+                    exp_msg_wg.agents[exp_peer.agent_name] = exp_peer
+                    chk_msg_wg = wf.workgroups.ensure("checkers")
+                    blind_chk = HeadlessChecker(
+                        "checker-1",
+                        chk_msg_wg,
+                        AgentConfig(harness="codex", model="gpt-5.4"),
+                        workflow=wf,
+                    )
+                    chk_msg_wg.agents[blind_chk.agent_name] = blind_chk
+
+                    parked_ex = spawned_explorers[-1]
+                    await parked_ex.park_in_place()
+                    write_private_text(
+                        wf.shared_directory / "target_profile.md",
+                        "# Target Profile\n\nBaseline Roofline bounds.\n",
+                    )
+                    write_private_text(
+                        wf.shared_docs.workgroup_directory("experimenters") / "locks.md",
+                        "# Experimenter Locks\n\nAtomic GPU0..3 reservation verified live.\n",
+                    )
+
+                    wg_msg_res = await mcp_session.call_tool(
+                        "send_team_message",
+                        {
+                            "scope": "workgroup",
+                            "message": "Fused QKV probe confirmed 1.8x floor; skip naive split.",
+                        },
+                    )
+                    if wg_msg_res.is_error:
+                        raise AssertionError(f"Workgroup `send_team_message` failed: {wg_msg_res}")
+                    wg_msg_payload = json.loads(wg_msg_res.content[0].text)
+                    expected_wg_recipients = {
+                        ex.get_full_name() for ex in spawned_explorers if ex is not claude_ex
+                    }
+                    if (
+                        wg_msg_payload["scope"] != "workgroup"
+                        or wg_msg_payload["audience"] != "explorers"
+                        or set(wg_msg_payload["delivered_to"]) != expected_wg_recipients
+                        or not parked_ex.inbox
+                        or exp_peer.inbox
+                        or blind_chk.inbox
+                    ):
+                        raise AssertionError(
+                            f"Unexpected `workgroup` delivery or isolation breach: {wg_msg_payload}, "
+                            f"parked_inbox={parked_ex.inbox}, exp_inbox={exp_peer.inbox}, chk_inbox={blind_chk.inbox}"
+                        )
+
+                    await wf.send_team_message(
+                        sender=exp_peer,
+                        scope="workgroup",
+                        message="Live bring-up verified progressive default on gpu0.",
+                    )
+                    dm_peer = next(
+                        ex for ex in spawned_explorers if ex not in (claude_ex, parked_ex)
+                    )
+                    dm_res = await mcp_session.call_tool(
+                        "send_team_message",
+                        {
+                            "scope": "member",
+                            "target": dm_peer.agent_name,
+                            "message": "Coordinate RoPE layout with #1.",
+                        },
+                    )
+                    glob_res = await mcp_session.call_tool(
+                        "send_team_message",
+                        {
+                            "scope": "global",
+                            "message": "Shared fast probe available at shared/qkv_probe.py.",
+                        },
+                    )
+                    if dm_res.is_error or glob_res.is_error:
+                        raise AssertionError(f"Direct/global `send_team_message` failed: {dm_res} / {glob_res}")
+                    glob_payload = json.loads(glob_res.content[0].text)
+                    if (
+                        "experimenters/experimenter-1" not in glob_payload["delivered_to"]
+                        or "checkers/checker-1" in glob_payload["delivered_to"]
+                        or blind_chk.inbox
+                    ):
+                        raise AssertionError(
+                            f"Expected `global` message to reach Experimenter while isolating Checker: {glob_payload}"
+                        )
+
+                    chk_reject_wg = await mcp_session.call_tool(
+                        "send_team_message",
+                        {"scope": "workgroup", "target": "checkers", "message": "No lobby."},
+                    )
+                    chk_reject_dm = await mcp_session.call_tool(
+                        "send_team_message",
+                        {"scope": "member", "target": "checkers/checker-1", "message": "No lobby."},
+                    )
+                    if not chk_reject_wg.is_error or not chk_reject_dm.is_error:
+                        raise AssertionError("Expected Checker targets to reject team messages.")
+
+                    other_ex = next(
+                        ex
+                        for ex in spawned_explorers
+                        if ex not in (claude_ex, parked_ex, dm_peer)
+                    )
+                    dm_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "explorers",
+                            "viewer_member": dm_peer.get_full_name(),
+                        },
+                    )
+                    other_ex_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "explorers",
+                            "viewer_member": other_ex.get_full_name(),
+                        },
+                    )
+                    exp_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "experimenters",
+                            "viewer_member": exp_peer.get_full_name(),
+                        },
+                    )
+                    chk_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "checkers",
+                            "viewer_member": blind_chk.get_full_name(),
+                            "include_shared_messages": False,
+                        },
+                    )
+                    oversight_keys = {e.key for e in wf.shared_docs.list_entries()}
+                    if (
+                        "[workgroup:explorers]" not in dm_rendered
+                        or f"[member:{dm_peer.get_full_name()}]" not in dm_rendered
+                        or "workgroup:experimenters" in dm_rendered
+                        or f"member:{dm_peer.get_full_name()}" in other_ex_rendered
+                        or "[workgroup:experimenters]" not in exp_rendered
+                        or "locks.md" not in exp_rendered
+                        or "workgroup:explorers" in exp_rendered
+                        or "target_profile.md" not in chk_rendered
+                        or "messages/" in chk_rendered
+                        or "locks.md" in chk_rendered
+                        or len(oversight_keys) < 5
+                    ):
+                        raise AssertionError(
+                            f"Scoped `common/user.j2` visibility mismatch:\ndm={dm_rendered}\n"
+                            f"other={other_ex_rendered}\nexp={exp_rendered}\nchk={chk_rendered}"
+                        )
+                    await wf.agent_scheduler.reactivate_agent(parked_ex)
+                    exp_msg_wg.agents.clear()
+                    chk_msg_wg.agents.clear()
                 await wf.tool_mcp_host.unpublish(mcp_server)
         finally:
             claude_ex.current_exploration_item_id = None
@@ -12668,6 +12834,25 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError("Expected `#knowledge-tab` and `#shared-tab` labels in English.")
 
+        app.shared_docs.append_message(
+            sender="experimenters/experimenter-1",
+            scope="global",
+            audience="global",
+            message="Progressive harness live-verified on gpu0.",
+        )
+        app.shared_docs.append_message(
+            sender="experimenters/experimenter-1",
+            scope="workgroup",
+            audience="experimenters",
+            message="Lock pool initialized for gpu0..gpu3.",
+        )
+        app.shared_docs.append_message(
+            sender="explorers/explorer-1",
+            scope="member",
+            audience="explorers/explorer-2",
+            message="Sync fused kernel tile width.",
+        )
+        app.shared_entries = app.shared_docs.list_entries()
         app.query_one("#detail-tabs", Tabs).active = "shared-tab"
         await pilot.pause()
         await app.action_toggle_shared_entry("shared/target_profile.md")
@@ -12678,7 +12863,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         shared_text = shared_console.export_text()
         if (
             app.details.tab != "shared-tab"
-            or "Message space (1)" not in shared_text
+            or "Global shared (1)" not in shared_text
+            or "Global messages (1)" not in shared_text
+            or "Workgroup · experimenters (1)" not in shared_text
+            or "Direct messages (1)" not in shared_text
             or "profiles (1)" not in shared_text
             or "benchmarks (1)" not in shared_text
             or shared_text.count("Target Model & Roofline Profile") != 1
@@ -12686,7 +12874,19 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "ridge point 161 FLOP/Byte" not in shared_text
             or "print('ok')" not in shared_text
         ):
-            raise AssertionError(f"Expected expanded messages with one document title, got:\n{shared_text}")
+            raise AssertionError(f"Expected expanded scoped message space, got:\n{shared_text}")
+        app.apply_language("zh")
+        shared_zh_console = Console(file=io.StringIO(), width=120, record=True)
+        shared_zh_console.print(app.details.render_shared_view())
+        shared_zh_text = shared_zh_console.export_text()
+        app.apply_language("en")
+        if (
+            "全局共享（1 项）" not in shared_zh_text
+            or "全局消息（1 频道）" not in shared_zh_text
+            or "同组可见 · experimenters（1 项）" not in shared_zh_text
+            or "定向消息（1 频道）" not in shared_zh_text
+        ):
+            raise AssertionError(f"Expected localized Chinese scoped headings, got:\n{shared_zh_text}")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()

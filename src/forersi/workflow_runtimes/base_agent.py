@@ -31,6 +31,7 @@ from forersi.agent_runtimes.base_runtime import MessageDeliveryMode
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
+from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -343,6 +344,8 @@ class BaseAgent:
                 bound_tools.append(build_step_submission_tool(self, model_cls))
         if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(list_team_members, caller=self))
+        if not any(tool.__name__ == send_team_message.__name__ for tool in bound_tools):
+            bound_tools.append(register_agent_tool(send_team_message, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
@@ -1029,16 +1032,21 @@ class BaseAgent:
         self,
         message: str,
         *,
-        sender: "BaseAgent | None" = None,
+        sender: "BaseAgent | str | None" = None,
     ) -> None:
-        """Append a workflow or Watchdog escalation notice without interrupting an active turn."""
+        """Append a workflow or teammate notice without interrupting an active turn."""
+        sender_label = (
+            "workflow"
+            if sender is None
+            else (sender if isinstance(sender, str) else sender.get_full_name())
+        )
         self.inbox.append(
             {
-                "sender": "workflow" if sender is None else sender.get_full_name(),
+                "sender": sender_label,
                 "message": message,
             }
         )
-        self.on_inbox_message(sender=sender)
+        self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:
         """Hook invoked whenever a workflow or escalation notice is queued in `self.inbox`."""
@@ -1272,7 +1280,8 @@ async def list_team_members(
     """List live team members, their roles, active steps/nodes, CLI harnesses, and native session IDs.
 
     Filter large teams with `role`, `workgroup`, or `node_id` (capped at `limit`, up to 500);
-    use `native_session_id` with native CLI peer messaging when supported, or `include_retired=true` for parked members.
+    pass `include_retired=true` to include parked members, and use `send_team_message` for
+    cross-harness team coordination across `global`, `workgroup`, or `member` scopes.
     """
     matched = caller.base_workflow.list_team_members(
         caller=caller,
@@ -1287,3 +1296,34 @@ async def list_team_members(
         "truncated": len(matched) > cap,
         "members": matched[:cap],
     }
+
+
+async def send_team_message(
+    scope: SharedVisibilityScope,
+    message: str,
+    target: str | None = None,
+    urgent: bool = False,
+    *,
+    caller: BaseAgent,
+) -> dict[str, object]:
+    """Send a high-signal technical note to teammates with scoped visibility (`global`, `workgroup`, or `member`).
+
+    Scopes:
+      - `scope="workgroup"`: visible to same-group teammates (defaults to your own workgroup when `target` is omitted; persisted to `shared/messages/workgroups/<workgroup>.md`).
+      - `scope="global"`: visible across all working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`; persisted to `shared/messages/global.md`).
+      - `scope="member"`: visible to one teammate (`target="<workgroup>/<agent>"` or `"<agent>"`; persisted to `shared/messages/direct/<workgroup>--<agent>.md`).
+
+    Keep messages concise and actionable (verified hosts/locks/warm services, falsified hypotheses, or shared `shared/` tool paths); leave `urgent=False` unless running recipients must act mid-turn, and never send conversational acknowledgments.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    try:
+        return await caller.base_workflow.send_team_message(
+            sender=caller,
+            scope=scope,
+            message=message,
+            target=target,
+            urgent=urgent,
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error

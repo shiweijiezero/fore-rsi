@@ -490,7 +490,18 @@ class ProgressDetails(Vertical):
         for entry in entries:
             by_group[entry.group].append(entry)
 
-        group_order = sorted(by_group, key=lambda g: (0 if g == "" else 1, g))
+        def shared_group_rank(group_key: str) -> tuple[int, str]:
+            if group_key == "":
+                return (0, "")
+            if group_key == "messages (global)":
+                return (1, "")
+            if group_key.startswith("workgroup:"):
+                return (3, group_key)
+            if group_key == "messages (direct)":
+                return (4, "")
+            return (2, group_key)
+
+        group_order = sorted(by_group, key=shared_group_rank)
         parts: list[RenderableType] = []
         for group in group_order:
             group_entries = by_group[group]
@@ -498,11 +509,20 @@ class ProgressDetails(Vertical):
                 continue
             if parts:
                 parts.append(Text(""))
-            heading = (
-                self.app.tr("Message space ({count})").format(count=len(group_entries))
-                if group == ""
-                else f"{group} ({len(group_entries)})"
-            )
+            count = len(group_entries)
+            if group == "":
+                heading = self.app.tr("Global shared ({count})").format(count=count)
+            elif group == "messages (global)":
+                heading = self.app.tr("Global messages ({count})").format(count=count)
+            elif group.startswith("workgroup:"):
+                wg_name = group.removeprefix("workgroup:")
+                heading = self.app.tr("Workgroup · {name} ({count})").format(
+                    name=wg_name, count=count
+                )
+            elif group == "messages (direct)":
+                heading = self.app.tr("Direct messages ({count})").format(count=count)
+            else:
+                heading = f"{group} ({count})"
             parts.append(section_heading(heading))
             for idx, entry in enumerate(group_entries):
                 if idx > 0:

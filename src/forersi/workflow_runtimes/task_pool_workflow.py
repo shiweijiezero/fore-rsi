@@ -48,7 +48,6 @@ from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import (
     Task,
     TaskRevision,
@@ -99,8 +98,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.workspaces_directory = (self.session_directory / self.WORKSPACES_DIR_NAME).resolve()
         self.overview_report_path = (self.session_directory / "report.md").resolve()
-        self.shared_docs = SharedDocs(self.session_directory)
-        self.shared_directory = self.shared_docs.directory.resolve()
         self.task = Task(self.session_directory, auto_start_clock=False)
         self.exploration_pool = ExplorationPool(
             self.session_directory,
@@ -254,9 +251,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.was_activated = True
         self.active_event.set()
         self.save_checkpoint()
-
-    def save_checkpoint(self) -> None:
-        """Persist workflow-specific checkpoint state to disk (overridden by subclasses)."""
 
     async def wait_until_active(self) -> None:
         """Block until `active_event` or `stop_requested` fires."""
@@ -657,7 +651,14 @@ class BaseCoordinatorAgent(BaseAgent):
             return
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                        "include_shared_messages": False,
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "coordinator/parse_task.j2",
                     {"startup_task_file": str(task_file)},

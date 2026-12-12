@@ -33,8 +33,6 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
-    TURN_RUNTIME_EXCEPTIONS,
-    AgentState,
     AgentTurnError,
     BaseAgent,
     first_recoverable_fault,
@@ -720,30 +718,6 @@ class DefaultWorkflow(TaskPoolWorkflow):
             scheduled["wake_after_settled_nodes"] = wake_after_settled_nodes
         self.save_checkpoint()
         return scheduled
-
-    async def deliver_agent_notice(
-        self,
-        agent: BaseAgent,
-        message: str,
-        *,
-        sender: BaseAgent | None = None,
-        steer: bool = True,
-    ) -> None:
-        """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
-        if steer and agent.state == AgentState.RUNNING:
-            try:
-                async with asyncio.timeout(5.0):
-                    await agent.send_message(message, mode="steer")
-                return
-            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
-                logger.warning(
-                    "Could not steer {} immediately; queued notice for next turn: {}",
-                    agent.get_full_name(),
-                    error,
-                )
-        if agent.state not in (AgentState.RETIRED, AgentState.FAILED):
-            agent.add_to_inbox(message, sender=sender)
-            self.save_checkpoint()
 
     @staticmethod
     def same_task_requirements(

@@ -134,7 +134,13 @@ class ExplorerAgent(BaseAgent):
             baseline_workspace = self.workflow.exploration_pool.get(BASELINE_ID).code_workspace_path
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "explorer/study_framework.j2",
                     {
@@ -347,7 +353,12 @@ class ExplorerAgent(BaseAgent):
             merge_prompts(
                 [
                     self.workflow.render_role_prompt(
-                        "common/user.j2", exploration_id=pinned_node_id
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": self.workgroup.workgroup_name,
+                            "viewer_member": self.get_full_name(),
+                        },
+                        exploration_id=pinned_node_id,
                     ),
                     step_prompt,
                 ]
