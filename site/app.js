@@ -2,13 +2,14 @@
  * SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
  *
- * Interactive controller for the ForeRSI official homepage.
+ * Interactive controller and 60fps native vector walkthrough player for the ForeRSI homepage.
  */
 
 (function () {
   "use strict";
 
   const COPY = window.FORERSI_SITE_COPY;
+  const WALK = window.FORERSI_WALKTHROUGH;
   const SCENARIOS = window.FORERSI_SCENARIOS;
 
   const INSTALL_MAP = {
@@ -26,7 +27,7 @@
   })();
 
   let installKey = "uv";
-  let stageMode = "video"; // "video" | "interactive"
+  let stageMode = "video"; // "video" (native vector live walkthrough) | "interactive"
   let scenarioIdx = 0;
   let upperTab = "dag"; // "dag" | "team"
   let lowerTab = "overview"; // "overview" | "node" | "knowledge" | "cost"
@@ -34,6 +35,21 @@
   let quickKey = "cpu";
   let activeTier = "1";
   let userInteracted = false;
+
+  /* Native Vector Live Walkthrough State (28s deterministic loop, 0 bitmap blur) */
+  const WT_DURATION = 28.0;
+  let wtTime = 0.0;
+  let wtPlaying = true;
+  let wtLastTs = 0;
+
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  function easeOut(v) {
+    const x = clamp01(v);
+    return 1 - Math.pow(1 - x, 3);
+  }
 
   function esc(s) {
     return String(s)
@@ -75,6 +91,310 @@
     });
   }
 
+  function svgDefs() {
+    return (
+      "<defs>" +
+        '<filter id="cardShadow" x="-6%" y="-6%" width="112%" height="118%">' +
+          '<feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.05"/>' +
+        "</filter>" +
+      "</defs>"
+    );
+  }
+
+  function drawEdge(x1, y1, x2, y2, color, dashed) {
+    const mx = Math.round((x1 + x2) / 2);
+    let d;
+    if (Math.abs(y2 - y1) < 2) {
+      d = "M " + x1 + " " + y1 + " L " + (x2 - 6) + " " + y2;
+    } else {
+      const r = 7;
+      const s = y2 > y1 ? 1 : -1;
+      d =
+        "M " + x1 + " " + y1 +
+        " L " + (mx - r) + " " + y1 +
+        " Q " + mx + " " + y1 + " " + mx + " " + (y1 + s * r) +
+        " L " + mx + " " + (y2 - s * r) +
+        " Q " + mx + " " + y2 + " " + (mx + r) + " " + y2 +
+        " L " + (x2 - 6) + " " + y2;
+    }
+    return (
+      '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.6"' +
+      (dashed ? ' stroke-dasharray="4 4"' : "") + "/>" +
+      '<polygon points="' + x2 + "," + y2 + " " + (x2 - 6.5) + "," + (y2 - 3.5) + " " + (x2 - 6.5) + "," + (y2 + 3.5) + '" fill="' + color + '"/>'
+    );
+  }
+
+  function drawAnimatedEdge(x1, y1, x2, y2, color, progress, dashed) {
+    const p = easeOut(progress);
+    if (p <= 0.01) return "";
+    const mx = Math.round((x1 + x2) / 2);
+    let d;
+    if (Math.abs(y2 - y1) < 2) {
+      d = "M " + x1 + " " + y1 + " L " + (x2 - 6) + " " + y2;
+    } else {
+      const r = 7;
+      const s = y2 > y1 ? 1 : -1;
+      d =
+        "M " + x1 + " " + y1 +
+        " L " + (mx - r) + " " + y1 +
+        " Q " + mx + " " + y1 + " " + mx + " " + (y1 + s * r) +
+        " L " + mx + " " + (y2 - s * r) +
+        " Q " + mx + " " + y2 + " " + (mx + r) + " " + y2 +
+        " L " + (x2 - 6) + " " + y2;
+    }
+    const dashAttr = dashed
+      ? 'stroke-dasharray="4 4" opacity="' + p.toFixed(3) + '"'
+      : 'pathLength="100" stroke-dasharray="100" stroke-dashoffset="' + ((1 - p) * 100).toFixed(2) + '"';
+    const arrow = p > 0.85
+      ? '<polygon points="' + x2 + "," + y2 + " " + (x2 - 6.5) + "," + (y2 - 3.5) + " " + (x2 - 6.5) + "," + (y2 + 3.5) + '" fill="' + color + '" opacity="' + clamp01((p - 0.85) / 0.15).toFixed(3) + '"/>'
+      : "";
+    return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.65" ' + dashAttr + "/>" + arrow;
+  }
+
+  /* 100% Vector Native Walkthrough Renderer */
+  function renderWalkthroughFrame(t) {
+    const W = WALK[lang];
+    const L = COPY[lang];
+
+    document.getElementById("wt-lbl-wp").textContent = W.wp;
+    document.getElementById("wt-lbl-tm").textContent = W.term;
+    document.getElementById("wt-utab-exp").textContent = W.tabExp;
+    document.getElementById("wt-utab-team").textContent = W.tabTeam;
+
+    const isTerm = t < 5.7;
+    document.getElementById("wt-nav-tm").className = "sb-nav" + (isTerm ? " active" : "");
+    document.getElementById("wt-nav-wp").className = "sb-nav" + (!isTerm ? " active" : "");
+    document.getElementById("wt-sb-state").textContent = t < 5.7 ? W.run1 : (t < 15.8 ? W.run2 : W.run3);
+
+    const groups = [
+      ["global", [["coordinator", true, "gpt-5.4"]]],
+      ["explorers", [["explorer-1", true, t < 11.5 ? "#1" : "#4"], ["explorer-2", true, "#3"], ["explorer-3", t < 11.0, "#2"], ["explorer-4", t > 15.2, "#5"]]],
+      ["checkers", [["checker-1", true, "review"]]],
+      ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
+      ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
+    ];
+    document.getElementById("wt-sb-tree").innerHTML = groups.map(function (g) {
+      const rows = g[1].map(function (m) {
+        const dot = m[1] ? '<span class="d-on">●</span>' : '<span class="d-off">◌</span>';
+        return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(m[2]) + "</span></div>";
+      }).join("");
+      return '<div class="sb-grp">▾ ' + esc(g[0]) + "</div>" + rows;
+    }).join("");
+
+    const termLayer = document.getElementById("wt-layer-term");
+    const wpLayer = document.getElementById("wt-layer-wp");
+    const cross = easeOut((t - 5.4) / 0.55);
+    termLayer.style.opacity = String(1 - cross);
+    termLayer.style.pointerEvents = cross > 0.5 ? "none" : "auto";
+    wpLayer.style.opacity = String(cross);
+    wpLayer.style.pointerEvents = cross > 0.5 ? "auto" : "none";
+
+    // Act 1: Live terminal typing
+    if (cross < 1) {
+      const chars = Math.floor(clamp01((t - 0.25) / 2.2) * W.cmd.length);
+      document.getElementById("wt-typed-cmd").textContent = W.cmd.slice(0, chars);
+      document.getElementById("wt-cursor").style.opacity = Math.floor(t * 2.6) % 2 === 0 ? "1" : "0.18";
+      let logsHtml = "";
+      [2.65, 3.4, 4.15].forEach(function (ts, idx) {
+        const p = easeOut((t - ts) / 0.35);
+        if (p > 0.01) {
+          const cls = idx === 2 ? "wt-term-log hi" : "wt-term-log";
+          logsHtml += '<div class="' + cls + '" style="opacity:' + p.toFixed(3) + ";transform:translateY(" + ((1 - p) * 6).toFixed(1) + 'px)">' + esc(W.logs[idx]) + "</div>";
+        }
+      });
+      document.getElementById("wt-term-logs").innerHTML = logsHtml;
+    }
+
+    // Acts 2-4: Live Work Progress Vector View
+    if (cross > 0.01) {
+      const mh = t < 12.2 ? W.mhA : (t < 16.5 ? W.mhB : W.mhC);
+      document.getElementById("wt-mh-l").innerHTML =
+        '<span style="color:#15803d">' + esc(mh[0]) + "</span>" +
+        '<span style="color:#2563eb">' + esc(mh[1]) + "</span>" +
+        '<span style="color:#64748b">' + esc(mh[2]) + "</span>";
+      document.getElementById("wt-mh-r").textContent = mh[3];
+
+      const isTeam = t >= 22.8;
+      document.getElementById("wt-utab-exp").className = "t-tab" + (!isTeam ? " active" : "");
+      document.getElementById("wt-utab-team").className = "t-tab" + (isTeam ? " active" : "");
+
+      const activeLowerIdx = isTeam ? 2 : 0;
+      document.getElementById("wt-ltabs").innerHTML = W.dTabs.map(function (lb, idx) {
+        return '<span class="t-tab' + (idx === activeLowerIdx ? " active" : "") + '">' + esc(lb) + "</span>";
+      }).join("");
+
+      const svg = document.getElementById("wt-svg");
+      let out = svgDefs();
+
+      if (!isTeam) {
+        const w1p = easeOut((t - 10.0) / 0.45);
+        const w2p = easeOut((t - 15.6) / 0.45);
+        if (w1p > 0.01) {
+          out +=
+            '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')" filter="url(#cardShadow)">' +
+              '<rect x="18" y="8" width="214" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
+              '<text x="29" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(W.wd1) + "</text>" +
+            "</g>";
+        }
+        if (w2p > 0.01) {
+          out += drawAnimatedEdge(232, 20.5, 272, 20.5, "#8b5cf6", (t - 15.6) / 0.4, true);
+          out +=
+            '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')" filter="url(#cardShadow)">' +
+              '<rect x="272" y="8" width="220" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
+              '<text x="283" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(W.wd2) + "</text>" +
+            "</g>";
+        }
+
+        const N = [
+          { idx: 0, x: 18,  y: 132, w: 214, h: 76, kind: "mature",  t0: 6.0  },
+          { idx: 1, x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.2  },
+          { idx: 2, x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.8  },
+          { idx: 3, x: 272, y: 224, w: 226, h: 76, kind: "active",  t0: 9.4  },
+          { idx: 4, x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 12.2 },
+          { idx: 5, x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 16.2 },
+        ];
+
+        out += drawAnimatedEdge(232, 170, 272, 82,  "#16a34a", (t - 7.8) / 0.45, false);
+        out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - 8.4) / 0.45, true);
+        out += drawAnimatedEdge(232, 170, 272, 262, "#2563eb", (t - 9.0) / 0.45, false);
+        out += drawAnimatedEdge(498, 82,  536, 82,  "#16a34a", (t - 11.8) / 0.45, false);
+        out += drawAnimatedEdge(498, 82,  794, 156, "#16a34a", (t - 15.8) / 0.5, false);
+        out += drawAnimatedEdge(762, 82,  794, 184, "#16a34a", (t - 15.9) / 0.5, false);
+
+        N.forEach(function (n) {
+          const p = easeOut((t - n.t0) / 0.5);
+          if (p <= 0.01) return;
+          const lines = W.nodes[n.idx];
+          const isWin = n.kind === "win";
+          const stroke = isWin ? "#16a34a" : (n.kind === "mature" ? "#52b788" : (n.kind === "active" ? "#3b82f6" : "#cbd5e1"));
+          const bg = isWin ? "#f0fdf4" : (n.kind === "retired" ? "#f8fafc" : "#ffffff");
+          const bBg = (isWin || n.kind === "mature") ? "#ecfdf5" : (n.kind === "active" ? "#eff6ff" : "#f1f5f9");
+          const bFg = (isWin || n.kind === "mature") ? "#15803d" : (n.kind === "active" ? "#1d4ed8" : "#64748b");
+          const pulse = n.kind === "active" ? (0.45 + 0.5 * Math.sin(t * 5.2)).toFixed(2) : "0";
+          const yOff = ((1 - p) * 8).toFixed(1);
+
+          out += '<g opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')" filter="url(#cardShadow)">';
+          if (isWin) {
+            out += '<rect x="-3" y="-3" width="' + (n.w + 6) + '" height="' + (n.h + 6) + '" rx="9" fill="none" stroke="#16a34a" stroke-width="1.6" opacity="0.38"/>';
+          }
+          if (n.kind === "active") {
+            out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="8.5" fill="none" stroke="#3b82f6" stroke-width="1.4" opacity="' + pulse + '"/>';
+          }
+          out +=
+            '<rect width="' + n.w + '" height="' + n.h + '" rx="6.5" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.9" : "1.25") + '"/>' +
+            '<text x="11" y="21" font-size="12" font-weight="650" fill="#0f172a">' + esc(lines[0]) + "</text>" +
+            '<text x="11" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.6" fill="#64748b">' + esc(lines[1]) + "</text>" +
+            '<rect x="7" y="' + (n.h - 24) + '" width="' + (n.w - 14) + '" height="17" rx="4" fill="' + bBg + '"/>' +
+            '<text x="12" y="' + (n.h - 12) + '" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
+          "</g>";
+        });
+        svg.innerHTML = out;
+
+        let rowsHtml = "";
+        W.rows.forEach(function (r) {
+          const rp = easeOut((t - r[6]) / 0.45);
+          if (rp <= 0.01) return;
+          const isBest = r[0].indexOf("#5") === 0;
+          rowsHtml +=
+            '<tr class="' + (isBest ? "row-best" : "") + '" style="opacity:' + rp.toFixed(3) + '">' +
+              "<td>" + esc(r[0]) + "</td>" +
+              '<td class="c-pos">' + esc(r[1]) + "</td>" +
+              '<td class="' + (r[2].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[2]) + "</td>" +
+              '<td class="' + (r[3].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[3]) + "</td>" +
+              '<td class="' + (r[4].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[4]) + "</td>" +
+              '<td class="c-pos">' + esc(r[5]) + "</td>" +
+            "</tr>";
+        });
+        const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
+        document.getElementById("wt-detail-box").innerHTML =
+          '<p class="detail-goal">' + esc(W.goal) + "</p>" +
+          '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
+      } else {
+        // Act 4: Vector Agent Team + Knowledge Base
+        const tp = easeOut((t - 22.8) / 0.5);
+        out +=
+          '<g opacity="' + tp.toFixed(3) + '">' +
+            '<text x="20" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(W.tCols[0]) + "</text>" +
+            '<text x="348" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(W.tCols[1]) + "</text>" +
+            '<text x="712" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(W.tCols[2]) + "</text>" +
+          "</g>";
+
+        const coords = [
+          [20, 42, 294], [20, 126, 294], [20, 210, 294],
+          [348, 42, 326], [348, 126, 326], [348, 210, 326],
+          [712, 62, 286], [712, 162, 286],
+        ];
+        W.team.forEach(function (item, idx) {
+          const cp = easeOut((t - (22.9 + idx * 0.08)) / 0.45);
+          if (cp <= 0.01) return;
+          const xyw = coords[idx];
+          out +=
+            '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')" filter="url(#cardShadow)">' +
+              '<rect width="' + xyw[2] + '" height="66" rx="6.5" fill="#ffffff" stroke="' + item[3] + '" stroke-width="1.3"/>' +
+              '<text x="12" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.8" font-weight="650" fill="#0f172a">' + esc(item[0]) + "</text>" +
+              '<text x="' + (xyw[2] - 12) + '" y="22" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.4" fill="#2563eb">' + esc(item[1]) + "</text>" +
+              '<text x="12" y="45" font-size="11.4" fill="#475569">' + esc(item[2]) + "</text>" +
+            "</g>";
+        });
+        out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 23.2) / 0.4, false);
+        out += drawAnimatedEdge(674, 75, 712, 95, "#2563eb", (t - 23.3) / 0.4, false);
+        out += drawAnimatedEdge(674, 159, 712, 195, "#16a34a", (t - 23.4) / 0.4, false);
+        svg.innerHTML = out;
+
+        let kHtml = '<div class="kb-list">';
+        W.kb.forEach(function (entry, idx) {
+          const kp = easeOut((t - (23.0 + idx * 0.3)) / 0.45);
+          if (kp > 0.01) {
+            kHtml +=
+              '<div class="kb-card" style="opacity:' + kp.toFixed(3) + ";transform:translateY(" + ((1 - kp) * 6).toFixed(1) + 'px)">' +
+                '<div class="kb-path">knowledge_base/' + esc(entry[0]) + "</div>" +
+                '<div class="kb-text">' + esc(entry[1]) + "</div>" +
+              "</div>";
+          }
+        });
+        kHtml += "</div>";
+        document.getElementById("wt-detail-box").innerHTML = kHtml;
+      }
+    }
+
+    // Update scrub progress bar & active chapter highlight
+    const pct = clamp01(t / WT_DURATION) * 100;
+    const fillEl = document.getElementById("wt-progress-fill");
+    const trackEl = document.getElementById("wt-progress-track");
+    if (fillEl) fillEl.style.width = pct.toFixed(2) + "%";
+    if (trackEl) trackEl.setAttribute("aria-valuenow", t.toFixed(1));
+
+    const activeChap = t < 5.8 ? 0 : (t < 15.8 ? 1 : (t < 22.7 ? 2 : 3));
+    document.querySelectorAll("#video-chapters .v-chap").forEach(function (b, idx) {
+      b.classList.toggle("active", idx === activeChap);
+    });
+    const toggleBtn = document.getElementById("video-toggle");
+    if (toggleBtn) toggleBtn.textContent = wtPlaying ? L.vPause : L.vPlay;
+  }
+
+  // Expose deterministic seek hook for testing and chapter jumps
+  window.setWalkthroughTime = function (sec, pause) {
+    wtTime = ((Number(sec) || 0) % WT_DURATION + WT_DURATION) % WT_DURATION;
+    if (pause === true) wtPlaying = false;
+    else if (pause === false) wtPlaying = true;
+    wtLastTs = 0;
+    renderWalkthroughFrame(wtTime);
+  };
+
+  function tickWalkthrough(ts) {
+    if (stageMode === "video" && wtPlaying) {
+      if (wtLastTs > 0) {
+        const dt = Math.min(0.1, (ts - wtLastTs) / 1000);
+        wtTime = (wtTime + dt) % WT_DURATION;
+      }
+      wtLastTs = ts;
+      renderWalkthroughFrame(wtTime);
+    } else {
+      wtLastTs = 0;
+    }
+    window.requestAnimationFrame(tickWalkthrough);
+  }
+
   function syncStaticCopy() {
     const L = COPY[lang];
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
@@ -90,7 +410,6 @@
       heroTitleEl.innerHTML = L.heroTitleHtml;
     }
 
-    // Localized documentation links
     const linkPairs = [
       ["hero-pill-link", L.urls.cpuTask],
       ["link-tr-inf", L.urls.infTask],
@@ -117,6 +436,7 @@
 
     renderScenarioTabs();
     syncStageMode();
+    renderWalkthroughFrame(wtTime);
     renderWorkbench();
     renderQuickstart();
   }
@@ -125,38 +445,18 @@
     const L = COPY[lang];
     const vidStage = document.getElementById("video-stage");
     const tuiStage = document.getElementById("tui-interactive");
-    const vidEl = document.getElementById("hero-video");
     const hintEl = document.getElementById("wb-hint-text");
     const toggleBtn = document.getElementById("video-toggle");
-
-    const targetSrc = lang === "zh" ? "assets/walkthrough_zh.mp4" : "assets/walkthrough.mp4";
-    if (vidEl && vidEl.getAttribute("src") !== targetSrc) {
-      const prevTime = vidEl.currentTime || 0;
-      const wasPaused = vidEl.paused;
-      vidEl.setAttribute("src", targetSrc);
-      vidEl.currentTime = prevTime;
-      if (!wasPaused && stageMode === "video") {
-        vidEl.play().catch(function () {});
-      }
-    }
 
     if (stageMode === "video") {
       vidStage.hidden = false;
       tuiStage.hidden = true;
       hintEl.textContent = L.vidHint;
-      if (vidEl && vidEl.paused) {
-        vidEl.play().catch(function () {});
-      }
-      if (toggleBtn && vidEl) {
-        toggleBtn.textContent = vidEl.paused ? L.vPlay : L.vPause;
-      }
+      if (toggleBtn) toggleBtn.textContent = wtPlaying ? L.vPause : L.vPlay;
     } else {
       vidStage.hidden = true;
       tuiStage.hidden = false;
       hintEl.textContent = L.wbHint;
-      if (vidEl && !vidEl.paused) {
-        vidEl.pause();
-      }
     }
   }
 
@@ -182,8 +482,10 @@
         userInteracted = true;
         if (btn.getAttribute("data-mode") === "video") {
           stageMode = "video";
+          wtPlaying = true;
           renderScenarioTabs();
           syncStageMode();
+          renderWalkthroughFrame(wtTime);
           return;
         }
         stageMode = "interactive";
@@ -198,39 +500,6 @@
     });
   }
 
-  function drawEdge(x1, y1, x2, y2, color, dashed) {
-    const mx = Math.round((x1 + x2) / 2);
-    let d;
-    if (Math.abs(y2 - y1) < 2) {
-      d = "M " + x1 + " " + y1 + " L " + (x2 - 6) + " " + y2;
-    } else {
-      const r = 7;
-      const s = y2 > y1 ? 1 : -1;
-      d =
-        "M " + x1 + " " + y1 +
-        " L " + (mx - r) + " " + y1 +
-        " Q " + mx + " " + y1 + " " + mx + " " + (y1 + s * r) +
-        " L " + mx + " " + (y2 - s * r) +
-        " Q " + mx + " " + y2 + " " + (mx + r) + " " + y2 +
-        " L " + (x2 - 6) + " " + y2;
-    }
-    return (
-      '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.6"' +
-      (dashed ? ' stroke-dasharray="4 4"' : "") + "/>" +
-      '<polygon points="' + x2 + "," + y2 + " " + (x2 - 6.5) + "," + (y2 - 3.5) + " " + (x2 - 6.5) + "," + (y2 + 3.5) + '" fill="' + color + '"/>'
-    );
-  }
-
-  function svgDefs() {
-    return (
-      "<defs>" +
-        '<filter id="cardShadow" x="-6%" y="-6%" width="112%" height="118%">' +
-          '<feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.045"/>' +
-        "</filter>" +
-      "</defs>"
-    );
-  }
-
   function renderDag(sc) {
     const L = COPY[lang];
     const yShift = sc.id !== "rsi" ? 18 : 0;
@@ -242,12 +511,12 @@
       topWatchdogs =
         '<g filter="url(#cardShadow)">' +
           '<rect x="18" y="8" width="210" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
-          '<text x="29" y="24.5" font-size="10.8" font-weight="500" fill="#6d28d9">' + esc(L.wd1) + "</text>" +
+          '<text x="29" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(L.wd1) + "</text>" +
         "</g>" +
         drawEdge(228, 20.5, 266, 20.5, "#8b5cf6", true) +
         '<g filter="url(#cardShadow)">' +
           '<rect x="266" y="8" width="212" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
-          '<text x="277" y="24.5" font-size="10.8" font-weight="500" fill="#6d28d9">' + esc(L.wd2) + "</text>" +
+          '<text x="277" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(L.wd2) + "</text>" +
         "</g>";
     }
 
@@ -296,10 +565,10 @@
         '<g class="g-node" data-nid="' + esc(n.id) + '" transform="translate(' + n.x + "," + ny + ')" filter="url(#cardShadow)">' +
           (sel ? '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="8" fill="none" stroke="#2563eb" stroke-width="1.5" stroke-opacity="0.4"/>' : "") +
           '<rect class="n-box" width="' + n.w + '" height="' + n.h + '" rx="6" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel ? "1.8" : "1.25") + '"/>' +
-          '<text x="11" y="20" font-size="12" font-weight="600" fill="#0f172a">' + esc(lines[0]) + "</text>" +
+          '<text x="11" y="20" font-size="12" font-weight="650" fill="#0f172a">' + esc(lines[0]) + "</text>" +
           '<text x="11" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.6" fill="#64748b">' + esc(lines[1]) + "</text>" +
           '<rect x="7" y="' + (n.h - 24) + '" width="' + (n.w - 14) + '" height="17" rx="4" fill="' + badgeBg + '"/>' +
-          '<text x="12" y="' + (n.h - 12) + '" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="600" fill="' + metricFg + '">' + esc(lines[2]) + "</text>" +
+          '<text x="12" y="' + (n.h - 12) + '" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="650" fill="' + metricFg + '">' + esc(lines[2]) + "</text>" +
         "</g>";
     });
 
@@ -318,9 +587,9 @@
     const cols = T.cols[lang];
     let svg =
       svgDefs() +
-      '<text x="20" y="24" font-size="11.8" font-weight="600" fill="#64748b">' + esc(cols[0]) + "</text>" +
-      '<text x="348" y="24" font-size="11.8" font-weight="600" fill="#64748b">' + esc(cols[1]) + "</text>" +
-      '<text x="706" y="24" font-size="11.8" font-weight="600" fill="#64748b">' + esc(cols[2]) + "</text>";
+      '<text x="20" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(cols[0]) + "</text>" +
+      '<text x="348" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(cols[1]) + "</text>" +
+      '<text x="706" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(cols[2]) + "</text>";
 
     function colCards(list, x, w, y0, step) {
       list.forEach(function (item, idx) {
@@ -329,7 +598,7 @@
         svg +=
           '<g transform="translate(' + x + "," + y + ')" filter="url(#cardShadow)">' +
             '<rect width="' + w + '" height="64" rx="6" fill="#ffffff" stroke="' + border + '" stroke-width="1.25"/>' +
-            '<text x="12" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.8" font-weight="600" fill="#0f172a">' + esc(item[0]) + "</text>" +
+            '<text x="12" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.8" font-weight="650" fill="#0f172a">' + esc(item[0]) + "</text>" +
             '<text x="' + (w - 12) + '" y="21" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.4" fill="#2563eb">' + esc(item[1]) + "</text>" +
             '<text x="12" y="43" font-size="11.4" fill="#475569">' + esc(item[2][lang]) + "</text>" +
           "</g>";
@@ -367,8 +636,8 @@
           const s = String(v);
           let cls = "";
           if (s.indexOf("+") !== -1 || s === "PASS" || s === "通过" || s === "VALID" || s === "有效" || (s.indexOf("(-") !== -1 && sc.id === "kaggle")) cls = "c-pos";
-          else if (s.indexOf("Reject") !== -1 || s.indexOf("驳回") !== -1 || s.indexOf("leak") !== -1 || s.indexOf("泄漏") !== -1) cls = "c-rej";
-          else if (s.indexOf("Not adopted") !== -1 || s.indexOf("未采纳") !== -1) cls = "c-muted";
+          else if (s.indexOf("Reject") !== -1 || s.indexOf("驳回") !== -1 || s.indexOf("leak") !== -1 || s.indexOf("泄漏") !== -1 || s === "Blocked" || s === "已拦截") cls = "c-rej";
+          else if (s.indexOf("Not adopted") !== -1 || s.indexOf("未采纳") !== -1 || s.indexOf("Skip") !== -1 || s.indexOf("未跑") !== -1) cls = "c-muted";
           return '<td class="' + cls + '">' + esc(s) + "</td>";
         }).join("");
         return '<tr class="' + (best ? "row-best" : "") + '">' + cells + "</tr>";
@@ -414,7 +683,6 @@
       return;
     }
 
-    // cost
     const kpiHtml = sc.cost.kpis[lang].map(function (kv) {
       return "<div><span>" + esc(kv[0]) + "</span><strong>" + esc(kv[1]) + "</strong></div>";
     }).join("");
@@ -537,41 +805,41 @@
     userInteracted = true;
   });
 
-  // Video chapter scrubbing & live chapter highlight
+  // Native Vector Walkthrough Chapter & Scrub Controls
   (function () {
-    const vidEl = document.getElementById("hero-video");
     const toggleBtn = document.getElementById("video-toggle");
+    const trackEl = document.getElementById("wt-progress-track");
     const chaps = Array.prototype.slice.call(document.querySelectorAll("#video-chapters .v-chap"));
-    if (!vidEl || !toggleBtn) return;
 
     chaps.forEach(function (btn) {
       btn.addEventListener("click", function () {
-        vidEl.currentTime = Number(btn.getAttribute("data-vtime")) || 0;
-        vidEl.play().catch(function () {});
-        toggleBtn.textContent = COPY[lang].vPause;
+        wtTime = Number(btn.getAttribute("data-vtime")) || 0;
+        wtPlaying = true;
+        wtLastTs = 0;
+        renderWalkthroughFrame(wtTime);
       });
     });
 
-    toggleBtn.addEventListener("click", function () {
-      if (vidEl.paused) {
-        vidEl.play().catch(function () {});
-        toggleBtn.textContent = COPY[lang].vPause;
-      } else {
-        vidEl.pause();
-        toggleBtn.textContent = COPY[lang].vPlay;
-      }
-    });
-
-    vidEl.addEventListener("timeupdate", function () {
-      const t = vidEl.currentTime || 0;
-      const activeIdx = t < 5.8 ? 0 : (t < 15.4 ? 1 : (t < 22.4 ? 2 : 3));
-      chaps.forEach(function (b, idx) {
-        b.classList.toggle("active", idx === activeIdx);
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", function () {
+        wtPlaying = !wtPlaying;
+        wtLastTs = 0;
+        renderWalkthroughFrame(wtTime);
       });
-    });
+    }
+
+    if (trackEl) {
+      trackEl.addEventListener("click", function (ev) {
+        const rect = trackEl.getBoundingClientRect();
+        if (rect.width > 0) {
+          wtTime = clamp01((ev.clientX - rect.left) / rect.width) * WT_DURATION;
+          wtLastTs = 0;
+          renderWalkthroughFrame(wtTime);
+        }
+      });
+    }
   })();
 
-  // Gentle auto-cycle across views every 6.5s when in interactive mode until visitor interacts
   const AUTO_STATES = [
     { upper: "dag", lower: "overview" },
     { upper: "dag", lower: "node" },
@@ -587,4 +855,5 @@
   }, 6500);
 
   syncStaticCopy();
+  window.requestAnimationFrame(tickWalkthrough);
 })();

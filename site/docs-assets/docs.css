@@ -254,9 +254,9 @@ body {
 /* Center Reading Column */
 .docs-main {
   min-width: 0;
-  max-width: 780px;
+  max-width: 736px;
   width: 100%;
-  padding: 32px 0 72px;
+  padding: 32px 0 76px;
 }
 
 .doc-eyebrow-bar {
@@ -430,23 +430,37 @@ body {
 }
 
 .prose p {
-  margin: 0 0 16px;
+  margin: 0 0 17px;
   font-size: 15px;
   color: var(--ink-2);
-  line-height: 1.72;
+  line-height: 1.8;
 }
 
 .prose ul,
 .prose ol {
-  margin: 0 0 18px;
+  margin: 0 0 22px;
   padding-left: 22px;
   font-size: 15px;
   color: var(--ink-2);
-  line-height: 1.7;
+  line-height: 1.78;
+}
+
+.prose ul > li::marker {
+  color: #3b82f6;
+}
+
+.prose ol > li::marker {
+  color: #2563eb;
+  font-weight: 600;
 }
 
 .prose li + li {
-  margin-top: 6px;
+  margin-top: 12px;
+}
+
+.prose .li-lead {
+  font-weight: 650;
+  color: var(--ink);
 }
 
 .prose a {
@@ -617,7 +631,7 @@ body {
 
 .prose th {
   text-align: left;
-  padding: 10px 14px;
+  padding: 11px 16px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   font-weight: 650;
@@ -627,10 +641,14 @@ body {
 
 .prose td {
   vertical-align: top;
-  padding: 10px 14px;
+  padding: 11px 16px;
   border-bottom: 1px solid var(--rail);
   color: var(--ink-2);
-  line-height: 1.58;
+  line-height: 1.65;
+}
+
+.prose table code {
+  white-space: nowrap;
 }
 
 .prose tr:last-child td {

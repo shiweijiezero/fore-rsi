@@ -154,7 +154,7 @@
     resultsBox.innerHTML = matches
       .map(function (it, idx) {
         const href = meta.rootPrefix + it.url;
-        const label = it.section && it.section !== it.title ? it.title + " — " + it.section : it.title;
+        const label = it.section && it.section !== it.title ? it.title + " · " + it.section : it.title;
         return (
           '<a class="search-hit' + (idx === 0 ? " focused" : "") + '" href="' + esc(href) + '">' +
             '<div class="search-hit-title">' +
