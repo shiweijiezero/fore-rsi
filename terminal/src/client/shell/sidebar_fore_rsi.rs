@@ -638,7 +638,7 @@ pub(in crate::client::shell) fn brand_logo_placement(
     };
     crate::kitty_graphics::surface::ChromeGraphicPlacement {
         id: "forersi_brand_logo",
-        png_bytes,
+        png_bytes: std::sync::Arc::from(png_bytes),
         data_fingerprint,
         image_width: 1640,
         image_height: 414,
@@ -653,7 +653,216 @@ pub(in crate::client::shell) fn brand_logo_placement(
             area.height,
         ),
         max_rows: 2,
+        center: false,
     }
+}
+
+#[derive(Clone)]
+struct CachedChartPng {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    bytes: std::sync::Arc<[u8]>,
+    width: u32,
+    height: u32,
+    fingerprint: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct ChartsOverlaySpec {
+    visible: bool,
+    #[serde(default)]
+    charts: Vec<ChartRectSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChartRectSpec {
+    path: String,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+}
+
+struct CachedOverlaySpec {
+    path: std::path::PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    spec: Option<ChartsOverlaySpec>,
+}
+
+thread_local! {
+    static LAST_KITTY_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
+        const { std::cell::RefCell::new(None) };
+    static CACHED_OVERLAY_JSON: std::cell::RefCell<Option<CachedOverlaySpec>> =
+        const { std::cell::RefCell::new(None) };
+    static CACHED_CHART_PNGS: std::cell::RefCell<std::collections::HashMap<String, CachedChartPng>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn load_cached_chart_png(path_str: &str) -> Option<CachedChartPng> {
+    let meta = std::fs::metadata(path_str).ok()?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return None;
+    }
+    if let Some(hit) = CACHED_CHART_PNGS.with(|cache| {
+        cache
+            .borrow()
+            .get(path_str)
+            .filter(|entry| entry.mtime == mtime && entry.len == len)
+            .cloned()
+    }) {
+        return Some(hit);
+    }
+    let raw = std::fs::read(path_str).ok()?;
+    let (width, height) = parse_png_dimensions(&raw)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    path_str.hash(&mut hasher);
+    len.hash(&mut hasher);
+    raw[..raw.len().min(512)].hash(&mut hasher);
+    raw[raw.len().saturating_sub(512)..].hash(&mut hasher);
+    let entry = CachedChartPng {
+        mtime,
+        len,
+        bytes: std::sync::Arc::from(raw),
+        width,
+        height,
+        fingerprint: hasher.finish(),
+    };
+    CACHED_CHART_PNGS.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 8 {
+            map.clear();
+        }
+        map.insert(path_str.to_owned(), entry.clone());
+    });
+    Some(entry)
+}
+
+/// Sync `.client-kitty` capability marker and return active `Work progress` chart PNG placements.
+pub(in crate::client::shell) fn sync_and_collect_chart_placements(
+    snapshot: Option<&ClientShellSnapshot>,
+    pane_surface: Rect,
+    kitty_active: bool,
+) -> Vec<crate::kitty_graphics::surface::ChromeGraphicPlacement> {
+    let Some(snap) = snapshot else {
+        return Vec::new();
+    };
+    let Some(root_dir) = root_session_dir_for(snap) else {
+        return Vec::new();
+    };
+    LAST_KITTY_SIGNAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let desired = (root_dir.to_owned(), kitty_active);
+        if guard.as_ref() != Some(&desired) {
+            let payload = if kitty_active { b"1\n" } else { b"0\n" };
+            if write_runtime_request(root_dir, ".client-kitty", payload).is_ok() {
+                *guard = Some(desired);
+            }
+        }
+    });
+    if !kitty_active || pane_surface.is_empty() {
+        return Vec::new();
+    }
+    let Some(progress) = progress_pane(snap) else {
+        return Vec::new();
+    };
+    if !progress.focused {
+        return Vec::new();
+    }
+    let overlay_path = std::path::Path::new(root_dir)
+        .join("runtime")
+        .join(".charts-overlay.json");
+    let Ok(meta) = std::fs::metadata(&overlay_path) else {
+        return Vec::new();
+    };
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let parsed = CACHED_OVERLAY_JSON.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(ref cached) = *guard {
+            if cached.path == overlay_path && cached.mtime == mtime && cached.len == len {
+                return cached.spec.as_ref().map(|s| {
+                    (
+                        s.visible,
+                        s.charts
+                            .iter()
+                            .map(|c| (c.path.clone(), c.x, c.y, c.width, c.height))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            }
+        }
+        let spec: Option<ChartsOverlaySpec> = std::fs::read_to_string(&overlay_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str(&txt).ok());
+        let out = spec.as_ref().map(|s| {
+            (
+                s.visible,
+                s.charts
+                    .iter()
+                    .map(|c| (c.path.clone(), c.x, c.y, c.width, c.height))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        *guard = Some(CachedOverlaySpec {
+            path: overlay_path.clone(),
+            mtime,
+            len,
+            spec,
+        });
+        out
+    });
+    let Some((true, charts)) = parsed else {
+        return Vec::new();
+    };
+    const IDS: [&str; 2] = ["forersi_chart_left", "forersi_chart_right"];
+    let mut out = Vec::new();
+    for (idx, (path, rx, ry, rw, rh)) in charts.into_iter().take(2).enumerate() {
+        if rw == 0 || rh == 0 {
+            continue;
+        }
+        let abs_x = pane_surface.x.saturating_add(rx);
+        let abs_y = pane_surface.y.saturating_add(ry);
+        if abs_x >= pane_surface.right() || abs_y >= pane_surface.bottom() {
+            continue;
+        }
+        let clipped_w = rw.min(pane_surface.right().saturating_sub(abs_x));
+        let clipped_h = rh.min(pane_surface.bottom().saturating_sub(abs_y));
+        if clipped_w < 4 || clipped_h < 3 {
+            continue;
+        }
+        let Some(png) = load_cached_chart_png(&path) else {
+            continue;
+        };
+        out.push(crate::kitty_graphics::surface::ChromeGraphicPlacement {
+            id: IDS[idx],
+            png_bytes: png.bytes,
+            data_fingerprint: png.fingerprint,
+            image_width: png.width,
+            image_height: png.height,
+            source_x: 0,
+            source_y: 0,
+            source_width: png.width,
+            source_height: png.height,
+            area: Rect::new(abs_x, abs_y, clipped_w, clipped_h),
+            max_rows: clipped_h,
+            center: true,
+        });
+    }
+    out
 }
 
 /// Pin the ForeRSI brand header, progress shortcut, and terminal creation above the scrollable tree.

@@ -58,7 +58,7 @@ from .progress_charts import (
     render_progress_charts,
 )
 
-__all__ = ["write_task_report"]
+__all__ = ["comparison_asset_stems", "write_task_report"]
 
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
@@ -256,6 +256,20 @@ def write_task_report(
     return report_path
 
 
+def comparison_asset_stems(
+    keys: Sequence[ComparisonKey],
+) -> dict[ComparisonKey, str]:
+    """Map sorted `ComparisonKey`s to deterministic collision-free `report_assets/` filename stems."""
+    stems: dict[ComparisonKey, str] = {}
+    slugs: Counter[str] = Counter()
+    for key in sorted(keys):
+        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
+        slugs[slug] += 1
+        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
+        stems[key] = f"{slug}{suffix}"
+    return stems
+
+
 def render_comparisons(
     staging: Path,
     groups: dict[ComparisonKey, list[Observation]],
@@ -273,15 +287,12 @@ def render_comparisons(
     collisions deterministically (`--2`, `--3`, ...) in sorted key order.
     """
     sections: list[dict[str, object]] = []
-    slugs: Counter[str] = Counter()
+    stems_by_key = comparison_asset_stems(list(groups))
     for key, observations in sorted(groups.items()):
         condition, metric, unit, direction = key
         objective = "Higher is better" if direction == "higher" else "Lower is better"
         title = f"{condition} · {metric} ({unit})"
-        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
-        slugs[slug] += 1
-        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
-        stem = f"{slug}{suffix}"
+        stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None

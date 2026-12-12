@@ -90,6 +90,7 @@ from .agent_team_graph import (
     build_agent_team_snapshot,
 )
 from .brand_logo import EmptyBrandState
+from .charts_view import ProgressChartsView, hide_charts_overlay
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     ExplorationGraph,
@@ -177,8 +178,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         border: round $text-muted;
         padding: 0 1;
     }
-    #masthead { height: 1; padding: 0 2; }
-    #session-status { width: 1fr; height: 1; padding-right: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    #masthead { height: 2; padding: 0 2; }
+    #graph-tabs { height: 2; width: auto; }
+    #graph-tabs > #tabs-scroll,
+    #graph-tabs #tabs-list-bar,
+    #graph-tabs #tabs-list { width: auto; min-width: 0; }
+    #graph-tabs Underline { width: 100%; }
+    #session-status { width: 1fr; height: 1; padding: 0 1; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
     #session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
     #toggle-details,
     #toggle-details:hover,
@@ -198,8 +204,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     #toggle-details:hover, #graph-zoom > Button:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
     #graphs { height: 1fr; padding: 0 2; }
-    #graph-bar { height: 2; }
-    #graph-tabs { height: 2; width: 1fr; }
     #details { height: 1fr; }
     #empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
     #panel-divider { height: 1; }
@@ -250,7 +254,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
         self.reference_model_cache: dict[str, str] = {}
         self.usage_poll_tick = 0
-        self.active_graph_mode: Literal["exploration", "team"] = "exploration"
+        self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
         self.entry_archive_path = (
@@ -305,8 +309,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     # -------------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        """Assemble the single-row masthead, upper graph pane, draggable divider, and lower tabs."""
+        """Assemble the top tab/status masthead, upper graph/chart pane, divider, and lower tabs."""
         with Horizontal(id="masthead"):
+            graph_tabs = Tabs(
+                Tab(self.tr("Exploration graph"), id="exploration-graph-tab"),
+                Tab(self.tr("Agent team"), id="team-graph-tab"),
+                Tab(self.tr("Progress charts"), id="charts-graph-tab"),
+                id="graph-tabs",
+            )
+            graph_tabs.can_focus = False
+            yield graph_tabs
             status = Static(id="session-status", markup=False)
             status.auto_links = False
             yield status
@@ -316,14 +328,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             yield cost_badge
         with ProgressPanels(id="progress-panels"):
             with Vertical(id="graphs"):
-                with Horizontal(id="graph-bar"):
-                    graph_tabs = Tabs(
-                        Tab(self.tr("Exploration graph"), id="exploration-graph-tab"),
-                        Tab(self.tr("Agent team"), id="team-graph-tab"),
-                        id="graph-tabs",
-                    )
-                    graph_tabs.can_focus = False
-                    yield graph_tabs
                 yield EmptyBrandState(self.tr("No explorations to display"), id="empty")
                 exploration_graph = ExplorationGraph()
                 exploration_graph.display = False
@@ -331,6 +335,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 team_graph = AgentTeamGraph()
                 team_graph.display = False
                 yield team_graph
+                charts_view = ProgressChartsView()
+                charts_view.display = False
+                yield charts_view
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
                 with Horizontal(id="graph-zoom"):
@@ -352,6 +359,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Load the initial session snapshot, focus the graph, and start state/language timers."""
         self.graph = self.query_one(ExplorationGraph)
         self.team_graph = self.query_one(AgentTeamGraph)
+        self.charts_view = self.query_one(ProgressChartsView)
         self.details = self.query_one(ProgressDetails)
         await self.refresh_items()
         if not self.initial_redraw_done:
@@ -419,6 +427,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.selected = None
         self.user_selected_graph_tab = False
         self.active_graph_mode = "exploration"
+        if hasattr(self, "charts_view"):
+            self.charts_view.reset_for_session()
         self.details.reset_node_state()
 
     def resolve_inner_target_directory(self, session_name: str) -> tuple[Path, str | None] | None:
@@ -538,8 +548,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.graph_tabs_ready = True
 
     async def on_unmount(self) -> None:
-        """Close the read-only SQLite `PRAGMA data_version` change generator after any in-flight poll."""
+        """Clear Kitty chart overlays and close the read-only SQLite change generator."""
         self.refresh_pending = False
+        hide_charts_overlay(self.root_session_directory)
         async with self.refresh_lock:
             await asyncio.to_thread(self.close_pool_changes)
 
@@ -946,13 +957,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
+        has_chart_nodes = self.charts_view.has_chart_data()
         if not self.user_selected_graph_tab:
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
-        target_graph_tab = (
-            "team-graph-tab" if self.active_graph_mode == "team" else "exploration-graph-tab"
-        )
+        target_graph_tab = {
+            "exploration": "exploration-graph-tab",
+            "team": "team-graph-tab",
+            "charts": "charts-graph-tab",
+        }[self.active_graph_mode]
         graph_tabs = self.query_one("#graph-tabs", Tabs)
         if graph_tabs.active != target_graph_tab:
             with graph_tabs.prevent(Tabs.TabActivated):
@@ -964,10 +978,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 live=self.show_live_progress,
                 completed=self.workflow_state == WorkflowState.COMPLETED,
             )
+        elif self.active_graph_mode == "charts":
+            self.charts_view.refresh()
         else:
             self.graph.show_items(self.items, selection, hidden, self.report_paths)
         self.sync_tab_labels()
-        self.sync_upper_graph_visibility(has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes)
+        self.sync_upper_graph_visibility(
+            has_graph_nodes=has_graph_nodes,
+            has_team_nodes=has_team_nodes,
+            has_chart_nodes=has_chart_nodes,
+        )
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
         self.details.show_selection()
@@ -977,17 +997,30 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         *,
         has_graph_nodes: bool,
         has_team_nodes: bool,
+        has_chart_nodes: bool = False,
     ) -> None:
-        """Toggle visibility and animations between `ExplorationGraph`, `AgentTeamGraph`, and `#empty`."""
+        """Toggle visibility and animations across `ExplorationGraph`, `AgentTeamGraph`, `ProgressChartsView`, and `#empty`."""
         empty = self.query_one("#empty", EmptyBrandState)
         if self.active_graph_mode == "team":
             self.graph.display = False
+            self.charts_view.display = False
+            self.charts_view.hide_overlay()
             self.team_graph.display = has_team_nodes
             empty.display = not has_team_nodes
             if not has_team_nodes:
                 empty.set_message(self.tr("No team members to display"))
+        elif self.active_graph_mode == "charts":
+            self.graph.display = False
+            self.team_graph.display = False
+            self.charts_view.display = has_chart_nodes
+            empty.display = not has_chart_nodes
+            if not has_chart_nodes:
+                self.charts_view.hide_overlay()
+                empty.set_message(self.tr("No measured metrics to plot yet"))
         else:
             self.team_graph.display = False
+            self.charts_view.display = False
+            self.charts_view.hide_overlay()
             self.graph.display = has_graph_nodes
             empty.display = not has_graph_nodes
             if not has_graph_nodes:
@@ -1020,12 +1053,18 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     @on(Tabs.TabActivated, "#graph-tabs")
     def on_graph_tab_activated(self, event: Tabs.TabActivated) -> None:
-        """Switch upper canvas between `Exploration graph` and `Agent team` when `#graph-tabs` is clicked."""
+        """Switch upper canvas across `Exploration graph`, `Agent team`, and `Progress charts`."""
         event.stop()
         if not self.graph_tabs_ready or event.tab.id is None:
             return
         self.user_selected_graph_tab = True
-        self.active_graph_mode = "team" if event.tab.id == "team-graph-tab" else "exploration"
+        if event.tab.id == "team-graph-tab":
+            self.active_graph_mode = "team"
+        elif event.tab.id == "charts-graph-tab":
+            self.active_graph_mode = "charts"
+        else:
+            self.active_graph_mode = "exploration"
+        self.show_session_status()
         hidden = {
             item.exploration_id
             for item in self.items
@@ -1037,6 +1076,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 live=self.show_live_progress,
                 completed=self.workflow_state == WorkflowState.COMPLETED,
             )
+        elif self.active_graph_mode == "charts":
+            self.charts_view.refresh()
         else:
             self.graph.show_items(self.items, self.selected, hidden, self.report_paths)
         has_graph_nodes = bool(
@@ -1046,10 +1087,29 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
+        has_chart_nodes = self.charts_view.has_chart_data()
         self.sync_upper_graph_visibility(
-            has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes
+            has_graph_nodes=has_graph_nodes,
+            has_team_nodes=has_team_nodes,
+            has_chart_nodes=has_chart_nodes,
         )
         self.apply_split()
+
+    def action_select_chart_metric(self, index: int) -> None:
+        """Select metric pill `index` inside `ProgressChartsView`."""
+        self.charts_view.select_metric_index(index)
+
+    def action_cycle_chart_metric(self, delta: int) -> None:
+        """Step through available metric series inside `ProgressChartsView`."""
+        self.charts_view.cycle_metric(delta)
+
+    def action_set_chart_axis(self, axis: str) -> None:
+        """Switch X-axis mode (`'auto'`, `'time'`, `'step'`) inside `ProgressChartsView`."""
+        self.charts_view.set_axis_mode(axis)
+
+    async def action_open_chart_png(self, kind: str) -> None:
+        """Open the active `milestones` or `search` PNG chart in the OS image viewer."""
+        await self.charts_view.open_chart_png(kind)
 
     async def select_node(self, selection: GraphNode) -> None:
         """Select a graph node in O(1) without recomputing DAG layout or recomposing footer keys."""
@@ -1478,7 +1538,12 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 Style(color=COLOR_SKY if self.show_live_progress else None, bold=True),
             )
 
-        if self.show_live_progress and (slots := self.session_progress.explorer_slots) is not None:
+        show_dag_controls = self.active_graph_mode == "exploration"
+        if (
+            show_dag_controls
+            and self.show_live_progress
+            and (slots := self.session_progress.explorer_slots) is not None
+        ):
             active, quota = slots
             quota_text = quota if quota != "unlimited" else "∞"
             label = f"{self.tr('Exploration pool')} {active}/{quota_text}"
@@ -1493,7 +1558,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             segments.append(Text.assemble((title + ": ", f"bold {COLOR_LAVENDER}"), short_reason))
             details.append(f"{title}: {self.session_progress.experiment_blocker}")
 
-        if filters := self.status_filters():
+        if show_dag_controls and (filters := self.status_filters()):
             segments.append(filters)
 
         line = Text(no_wrap=True)
@@ -1711,6 +1776,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         for tab_id, label in (
             ("exploration-graph-tab", "Exploration graph"),
             ("team-graph-tab", "Agent team"),
+            ("charts-graph-tab", "Progress charts"),
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
             ("shared-tab", "Message space"),

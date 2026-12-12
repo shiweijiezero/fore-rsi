@@ -13071,9 +13071,51 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError(f"Expected expanded `Knowledge` content with one title per entry, got:\n{kb_text}")
 
+        if (
+            app.query_one("#graph-tabs").region.y != 0
+            or app.query_one("#graph-tabs").region.right > app.query_one("#session-cost").region.x
+        ):
+            raise AssertionError(
+                f"Expected `#graph-tabs` at top row (y=0) left of `#session-cost`, got "
+                f"tabs={app.query_one('#graph-tabs').region}, cost={app.query_one('#session-cost').region}"
+            )
         graphs_h_before = app.query_one("#graphs").region.height
+        await pilot.click("#charts-graph-tab")
+        await pilot.pause()
+        graphs_h_charts = app.query_one("#graphs").region.height
+        charts_text = str(app.charts_view.render())
+        if (
+            not app.charts_view.display
+            or app.graph.display
+            or app.team_graph.display
+            or graphs_h_charts != graphs_h_before
+            or "Milestones" not in charts_text
+            or "Search trajectory" not in charts_text
+            or "PNG ↗" not in charts_text
+            or "#1" not in charts_text
+        ):
+            raise AssertionError(
+                f"Expected side-by-side `Progress charts` tab without divider jump, got:\n{charts_text}"
+            )
+        kitty_marker = session_dir / "runtime" / ".client-kitty"
+        overlay_file = session_dir / "runtime" / ".charts-overlay.json"
+        write_private_text(kitty_marker, "1\n")
+        _ = app.charts_view.render()
+        overlay_data = json.loads(overlay_file.read_text(encoding="utf-8"))
+        kitty_marker.unlink(missing_ok=True)
+        if (
+            not overlay_data.get("visible")
+            or len(overlay_data.get("charts", ())) != 2
+            or not str(overlay_data["charts"][0]["path"]).endswith("-milestones.png")
+            or not str(overlay_data["charts"][1]["path"]).endswith("-search.png")
+        ):
+            raise AssertionError(f"Unexpected Kitty `.charts-overlay.json` payload: {overlay_data}")
+
         await pilot.click("#team-graph-tab")
         await pilot.pause()
+        if json.loads(overlay_file.read_text(encoding="utf-8")).get("visible"):
+            raise AssertionError("Expected leaving `#charts-graph-tab` to hide `.charts-overlay.json`.")
+        overlay_file.unlink(missing_ok=True)
         graphs_h_team = app.query_one("#graphs").region.height
         team_canvas_text = str(app.query_one(AgentTeamGraph).canvas_surface.render())
         if (
