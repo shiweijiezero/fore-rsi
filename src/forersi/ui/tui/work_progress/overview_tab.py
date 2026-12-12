@@ -160,7 +160,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         parts.append(
             section_heading(
                 app.tr("Inner sessions"),
-                f"{len(inner_sessions)}",
+                app.tr("{count} sessions").format(count=len(inner_sessions)),
             )
         )
         sess_grid = Table.grid(padding=(0, 2))
@@ -303,13 +303,13 @@ def render_overview_measurements(
         ]
 
         avail_width = details.available_content_width()
-        max_metric_cols = max(2, (avail_width - 26) // 18)
+        max_metric_cols = max(2, (avail_width - 34) // 22)
         chunks = split_balanced_chunks(series, max_metric_cols)
         for chunk_idx, chunk in enumerate(chunks):
             if chunk_idx > 0:
                 blocks.append(Text(""))
             wide_table = len(chunk) >= 3
-            node_max_width = max(24, min(38, avail_width - len(chunk) * 18))
+            node_max_width = max(22, min(36, avail_width - len(chunk) * 20))
             table = Table(
                 expand=wide_table,
                 padding=(0, 1) if len(chunk) >= 5 else (0, 2),
@@ -381,7 +381,25 @@ def render_overview_measurements(
                     )
 
                 cells: list[RenderableType] = [node_cell]
-                for key, item_map, best_col_gain in obs_by_item:
+                row_obs = [item_map.get(eid) for _, item_map, _ in obs_by_item]
+                all_failed = (
+                    eid != BASELINE_ID
+                    and len(row_obs) > 1
+                    and all(
+                        obs is not None
+                        and obs.measurement.status == "failed"
+                        and obs.measurement.value is None
+                        for obs in row_obs
+                    )
+                )
+                for col_idx, (key, item_map, best_col_gain) in enumerate(obs_by_item):
+                    if all_failed:
+                        cells.append(
+                            Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
+                            if col_idx == 0
+                            else Text("—", style="dim", no_wrap=True)
+                        )
+                        continue
                     cells.append(
                         format_overview_metric_cell(
                             details,

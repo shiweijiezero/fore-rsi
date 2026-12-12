@@ -1028,7 +1028,7 @@ class ExplorationGraph(CanvasPanScrollView):
             )
             return (compact, "dim")
         left_cells = Text(f"{glyph} {status_label}".strip(), no_wrap=True).cell_len
-        max_cells = max(10, self.box_width - 4 - min(left_cells, 16) - 2)
+        max_cells = max(4, self.box_width - 4 - left_cells - 2)
         return (
             format_parent_lineage_tag(
                 item.parent_exploration_ids,
@@ -1693,7 +1693,13 @@ def format_parent_lineage_tag(
         truncated = f"{prefix}{' '.join(refs[:count])} …"
         if Text(truncated, no_wrap=True).cell_len <= max_cells:
             return truncated
-    return f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
+    single_prefixed = f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
+    if Text(single_prefixed, no_wrap=True).cell_len <= max_cells:
+        return single_prefixed
+    bare_joined = " ".join(refs)
+    if Text(bare_joined, no_wrap=True).cell_len <= max_cells:
+        return bare_joined
+    return refs[0] + (" …" if len(refs) > 1 else "")
 
 
 def compact_condition_label(condition: str) -> str:
@@ -2063,10 +2069,10 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         return padded_card_line(left, card.width)
 
     inner_width = card.width - 4
-    max_left = max(8, inner_width - right.cell_len - 1)
+    max_left = max(8, inner_width - right.cell_len - 2)
     if left.cell_len > max_left:
         left.truncate(max_left, overflow="ellipsis")
-    gap = max(1, inner_width - left.cell_len - right.cell_len)
+    gap = max(2, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)
 
@@ -2149,7 +2155,18 @@ def bake_comet_box(
     left_text = Text(left_label, no_wrap=True)
     right_text = Text(right_label, no_wrap=True)
     if left_text.cell_len + right_text.cell_len > inner_top_w:
-        left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
+        if left_text.plain and right_text.plain:
+            right_budget = max(0, inner_top_w - left_text.cell_len - 1)
+            if right_budget >= 4:
+                trimmed_r = Text(header_right, no_wrap=True)
+                trimmed_r.truncate(right_budget - 3, overflow="ellipsis")
+                header_right = trimmed_r.plain
+                right_text = Text(f" {header_right} {horiz}", no_wrap=True)
+            else:
+                header_right = ""
+                right_text = Text("", no_wrap=True)
+        if left_text.cell_len + right_text.cell_len > inner_top_w:
+            left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
     fill_len = max(0, inner_top_w - left_text.cell_len - right_text.cell_len)
 
     # Build static top row and record which columns are pure border rails vs embedded labels.

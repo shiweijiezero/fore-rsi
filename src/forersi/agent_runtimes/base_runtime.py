@@ -951,6 +951,7 @@ class AgentRuntime(ABC):
         """Create or update this member's zero-PTY dormant sidebar pane with its saved transcript."""
         from forersi.agent_runtimes.saved_transcript import (
             format_dormant_member_transcript,
+            normalize_transcript_model_label,
             workgroup_order,
         )
 
@@ -961,10 +962,7 @@ class AgentRuntime(ABC):
             AGENT_STATE_METADATA_KEY: initial_state,
         }
         model_name, effort_name = self.model_selection()
-        model_parts = [part for part in (model_name, effort_name) if part]
-        if len(model_parts) == 2 and model_parts[0].endswith(f"-{model_parts[1]}"):
-            model_parts = [model_parts[0]]
-        model_label = " ".join(model_parts)
+        model_label = normalize_transcript_model_label(model_name, effort_name)
         live_headless = (
             self.headless_active
             and self.turn_in_progress

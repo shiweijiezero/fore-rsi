@@ -1404,7 +1404,12 @@ fn render_row(
             } else {
                 display_width(node_badge).saturating_add(1)
             };
-            let right_limit = rect.right().saturating_sub(badge_w);
+            let name_pad = if badge_w > 0 {
+                badge_w.saturating_add(1)
+            } else {
+                0
+            };
+            let right_limit = rect.right().saturating_sub(name_pad);
             if right_limit > dot_end {
                 let name_style = if *active || *live {
                     Style::default()

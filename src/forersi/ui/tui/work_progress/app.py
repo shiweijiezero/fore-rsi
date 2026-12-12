@@ -108,6 +108,7 @@ from .i18n import (
     InnerSessionSummary,
     NodeInnerSession,
     format_inner_session_catalog_token,
+    format_model_effort_badge,
     resolve_node_inner_sessions,
     summarize_inner_sessions,
     translate,
@@ -1294,7 +1295,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                             st = "paused" if sess.state in ("stopped", "paused") else "retired"
                         mdl = str(entry.get("model") or "").strip()
                         eff = str(entry.get("effort") or "").strip()
-                        mdl_lbl = f"{mdl} {eff}".strip() if (eff and not mdl.endswith(f"-{eff}")) else mdl
+                        mdl_lbl = format_model_effort_badge(mdl, eff)
                         member_meta[wg, ag] = (st or ("sleeping" if sess.live else "retired"), mdl_lbl)
 
             saved_pairs = await asyncio.to_thread(discover_saved_members, sdir)
@@ -1455,6 +1456,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         segments: list[Text] = []
         details: list[str] = []
 
+        crumb: Text | None = None
         if self.view_stack:
             parent_dir, return_node_id = self.view_stack[-1]
             back_label = f"← {parent_dir.name}" + (
@@ -1470,12 +1472,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 ),
             )
             crumb.append("  ▸  ", style="dim")
-            dot = "● " if self.show_live_progress else "○ "
+            dot = "● " if self.show_live_progress else ""
             crumb.append(
                 f"{dot}{self.session_directory.name}",
                 Style(color=COLOR_SKY if self.show_live_progress else None, bold=True),
             )
-            segments.append(crumb)
 
         if self.show_live_progress and (slots := self.session_progress.explorer_slots) is not None:
             active, quota = slots
@@ -1496,6 +1497,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             segments.append(filters)
 
         line = Text(no_wrap=True)
+        if crumb is not None:
+            line.append_text(crumb)
+            if segments:
+                line.append("   │   ", style="dim")
         for index, part in enumerate(segments):
             if index:
                 line.append("  ·  ", style="dim")

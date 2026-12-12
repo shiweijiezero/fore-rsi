@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
 from forersi.reporting import (
@@ -204,28 +205,56 @@ def compact_metric_unit(unit: str) -> str:
     )
 
 
-MODEL_EFFORT_PAREN_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", flags=re.IGNORECASE)
-MODEL_EFFORT_SUFFIX_RE = re.compile(
-    r"^(gemini-[0-9a-z.-]+?)-(?:low|medium|high|xhigh|max)$",
-    flags=re.IGNORECASE,
-)
-
-
 def clean_model_label(raw_model: str | None) -> str:
     """Normalize display or transcript model strings into clean canonical model IDs."""
-    if not raw_model:
+    return normalize_model_and_effort(raw_model)[0]
+
+
+def format_model_effort_badge(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+    *,
+    max_cells: int | None = None,
+) -> str:
+    """Format `model · effort` without duplicate effort tokens, compacting cleanly when tight."""
+    model, effort = normalize_model_and_effort(raw_model, raw_effort)
+    if not model and not effort:
         return ""
-    cleaned = MODEL_EFFORT_PAREN_RE.sub("", raw_model.strip()).strip()
-    lower = cleaned.lower()
-    if lower in ("gemini 4 neon", "gemini-4-neon"):
-        return "gemini-4-neon"
-    if lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
-        return "gemini-4-hydrogen"
-    if lower in ("gemini 4 carbon", "gemini-4-carbon"):
-        return "gemini-4-carbon"
-    if match := MODEL_EFFORT_SUFFIX_RE.match(cleaned):
-        return match.group(1).lower()
-    return cleaned
+    if not model:
+        return effort
+    full = f"{model} · {effort}" if effort else model
+    if max_cells is None or len(full) <= max_cells:
+        return full
+    short_model = compact_model_badge(model, max_cells=max_cells)
+    compact = f"{short_model} · {effort}" if effort else short_model
+    if len(compact) <= max_cells:
+        return compact
+    if max_cells <= 1:
+        return "…"
+    return compact[: max_cells - 1] + "…"
+
+
+ROLE_NOUNS_ZH: dict[str, str] = {
+    "Coordinator": "协调者",
+    "Explorer": "探索者",
+    "Experimenter": "实验者",
+    "Checker": "审查者",
+    "Watchdog": "巡检者",
+    "Supervisor": "监督者",
+    "Designer": "设计者",
+}
+
+
+def localize_role_noun(role: str, language: UiLanguage) -> str:
+    """Return natural role nouns (`探索者`, `实验者`, `监督者`) in Chinese, or `role` in English."""
+    if language != "zh":
+        return role
+    if noun := ROLE_NOUNS_ZH.get(role):
+        return noun
+    translated = translate(role, language)
+    if translated != role and not translated.endswith("者"):
+        return f"{translated}者"
+    return translated
 
 
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
@@ -873,6 +902,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Overview": "概览",
     "Goal": "优化目标",
     "Inner sessions": "子会话",
+    "{count} sessions": "共 {count} 个",
     "Open →": "进入 →",
     "{total} nodes ({mature} mature)": "{total} 节点（{mature} 已成熟）",
     "{total} nodes": "{total} 节点",
@@ -896,6 +926,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Global messages ({count})": "全局消息（{count} 频道）",
     "Workgroup · {name} ({count})": "同组可见 · {name}（{count} 项）",
     "Direct messages ({count})": "定向消息（{count} 频道）",
+    "Shared benchmarks ({count})": "基准与验证（{count} 项）",
+    "Shared profiles ({count})": "性能画像（{count} 项）",
+    "Shared tools ({count})": "共享工具（{count} 项）",
+    "Shared simulators ({count})": "模拟与重放（{count} 项）",
+    "Shared scripts ({count})": "运行脚本（{count} 项）",
+    "Shared fixtures ({count})": "测试样本（{count} 项）",
+    "Shared folder · {name} ({count})": "{name}（{count} 项）",
     "No messages in message space yet": "消息空间暂无内容",
     "Task knowledge": "任务知识库",
     "Domain knowledge ({count})": "知识（{count} 篇）",
@@ -1001,8 +1038,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
+    "Coordinator": "协调",
     "Explorer": "探索",
     "Supervisor": "监督",
+    "Designer": "设计",
+    "Watchdog": "巡检",
     "Checker": "审查",
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",

@@ -12952,6 +12952,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(app.details, dup_stop_item)!r}"
             )
 
+        from forersi.agent_runtimes.saved_transcript import (
+            normalize_transcript_model_label,
+        )
+        from forersi.ui.tui.work_progress.detail_widgets import normalize_prose_markdown
+
+        if (
+            normalize_transcript_model_label("Gemini 4 Neon (High) high") != "gemini-4-neon · high"
+            or normalize_transcript_model_label("gemini-4-carbon-medium", "medium")
+            != "gemini-4-carbon · medium"
+            or normalize_prose_markdown("- item 1\\n- keep `\\n` literal")
+            != "- item 1\n- keep `\\n` literal"
+        ):
+            raise AssertionError("Unexpected model+effort or prose-newline normalization.")
+
         app.apply_language("zh")
         zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
         zh_cost_console.print(render_cost_view(app.details, app.usage_summary))
@@ -12959,6 +12973,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             "估算成本" not in zh_cost_text
             or "按角色拆分" not in zh_cost_text
+            or "探索者" not in zh_cost_text
+            or "审查者" not in zh_cost_text
             or "按节点拆分" not in zh_cost_text
             or "成员明细" not in zh_cost_text
             or str(app.query_one("#knowledge-tab").label) != "任务知识库"
@@ -13023,6 +13039,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "全局消息（1 频道）" not in shared_zh_text
             or "同组可见 · experimenters（1 项）" not in shared_zh_text
             or "定向消息（1 频道）" not in shared_zh_text
+            or "基准与验证（1 项）" not in shared_zh_text
+            or "性能画像（1 项）" not in shared_zh_text
         ):
             raise AssertionError(f"Expected localized Chinese scoped headings, got:\n{shared_zh_text}")
 

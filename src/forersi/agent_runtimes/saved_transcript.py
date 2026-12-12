@@ -43,6 +43,8 @@ __all__ = [
     "infer_member_role_name",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
+    "normalize_model_and_effort",
+    "normalize_transcript_model_label",
     "render_saved_member_transcript",
     "workgroup_order",
 ]
@@ -96,10 +98,7 @@ async def mount_saved_member_panes(
         )
         model_label = ""
         if role_cfg is not None:
-            parts = [part for part in (role_cfg.model, role_cfg.effort) if part]
-            if len(parts) == 2 and parts[0].endswith(f"-{parts[1]}"):
-                parts = [parts[0]]
-            model_label = " ".join(parts)
+            model_label = normalize_transcript_model_label(role_cfg.model, role_cfg.effort)
         rendered = await asyncio.to_thread(
             format_dormant_member_transcript,
             session_directory,
@@ -138,6 +137,64 @@ def infer_member_role_name(
     return infer_role_name(agent_name, extra)
 
 
+EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
+EMBEDDED_EFFORT_PAREN_RE = re.compile(
+    r"\s*\((low|medium|high|xhigh|max)\)\s*$",
+    flags=re.IGNORECASE,
+)
+EMBEDDED_EFFORT_SUFFIX_RE = re.compile(
+    r"^(gemini-[0-9a-z.-]+?)-(low|medium|high|xhigh|max)$",
+    flags=re.IGNORECASE,
+)
+
+
+def normalize_model_and_effort(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+) -> tuple[str, str]:
+    """Return `(canonical_model, effort)` without duplicate embedded effort suffixes."""
+    effort = (raw_effort or "").strip().lower()
+    text = (raw_model or "").strip()
+    if not text:
+        return ("", effort)
+    if not effort:
+        if " · " in text:
+            head, _, tail = text.rpartition(" · ")
+            if tail.strip().lower() in EFFORT_TOKEN_SET:
+                text, effort = head.strip(), tail.strip().lower()
+        else:
+            head, sep, tail = text.rpartition(" ")
+            if sep and tail.strip().lower() in EFFORT_TOKEN_SET:
+                text, effort = head.strip(), tail.strip().lower()
+    if match := EMBEDDED_EFFORT_PAREN_RE.search(text):
+        if not effort:
+            effort = match.group(1).lower()
+        text = EMBEDDED_EFFORT_PAREN_RE.sub("", text).strip()
+    lower = text.lower()
+    if lower in ("gemini 4 neon", "gemini-4-neon"):
+        text = "gemini-4-neon"
+    elif lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
+        text = "gemini-4-hydrogen"
+    elif lower in ("gemini 4 carbon", "gemini-4-carbon"):
+        text = "gemini-4-carbon"
+    elif suffix_match := EMBEDDED_EFFORT_SUFFIX_RE.match(text):
+        if not effort:
+            effort = suffix_match.group(2).lower()
+        text = suffix_match.group(1).lower()
+    return (text, effort)
+
+
+def normalize_transcript_model_label(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+) -> str:
+    """Format a clean `model · effort` header tag without duplicated effort suffixes."""
+    model, effort = normalize_model_and_effort(raw_model, raw_effort)
+    if not model:
+        return effort
+    return f"{model} · {effort}" if effort else model
+
+
 def format_dormant_member_transcript(
     session_directory: Path,
     workgroup_name: str,
@@ -147,7 +204,8 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, saved transcript body, and optional live footer."""
-    badge = f" \x1b[2m· {model_label}\x1b[0m" if model_label else ""
+    clean_model = normalize_transcript_model_label(model_label)
+    badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     is_zh = read_ui_language(ui_language_path()) == "zh"
