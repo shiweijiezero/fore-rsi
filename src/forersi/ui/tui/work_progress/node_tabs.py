@@ -300,11 +300,21 @@ def render_node_header_block(
         for idx, sess in enumerate(node_sessions):
             if idx > 0:
                 sessions_line.append("  ·  ", style="dim")
+            click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {item.exploration_id!r})"}
             if sess.live:
-                sessions_line.append(f"● {sess.name}", style=f"bold {COLOR_SKY}")
-                sessions_line.append(f" ({app.tr('running')})", style=COLOR_SKY)
+                sessions_line.append(
+                    f"● {sess.name}",
+                    style=Style(color=COLOR_SKY, bold=True, meta=click_meta),
+                )
+                sessions_line.append(
+                    f" ({app.tr('running')})",
+                    style=Style(color=COLOR_SKY, meta=click_meta),
+                )
             else:
-                sessions_line.append(sess.name, style="dim")
+                sessions_line.append(
+                    f"○ {sess.name}",
+                    style=Style(color=COLOR_BLUE, meta=click_meta),
+                )
         out.append(MaxWidthBlock(sessions_line, max_width=TABLE_MAX_WIDTH))
     return out
 

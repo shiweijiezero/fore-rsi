@@ -148,6 +148,80 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 )
             )
 
+    # Section 2b: Subordinate task sessions run/managed by an outer RSI workflow.
+    inner_sessions = (
+        getattr(app, "root_inner_sessions", ())
+        if getattr(app, "is_root_view", True)
+        else ()
+    )
+    if inner_sessions:
+        if parts:
+            parts.append(Text(""))
+        parts.append(
+            section_heading(
+                app.tr("Inner sessions"),
+                f"{len(inner_sessions)}",
+            )
+        )
+        sess_grid = Table.grid(padding=(0, 2))
+        sess_grid.add_column(no_wrap=True)
+        sess_grid.add_column(no_wrap=True)
+        sess_grid.add_column(no_wrap=True)
+        sess_grid.add_column(no_wrap=True)
+        state_labels = {
+            "running": app.tr("Running"),
+            "stopped": app.tr("Paused"),
+            "paused": app.tr("Paused"),
+            "completed": app.tr("Completed"),
+            "failed": app.tr("Failed"),
+            "interrupted": app.tr("Interrupted"),
+        }
+        for sess in inner_sessions:
+            ret_node = sess.primary_node_id or ""
+            click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
+            name_cell = Text("  ")
+            dot = "● " if sess.live else "○ "
+            name_cell.append(
+                f"{dot}{sess.name}",
+                style=Style(
+                    color=COLOR_SKY if sess.live else COLOR_BLUE,
+                    bold=True,
+                    meta=click_meta,
+                ),
+            )
+            node_cell = Text()
+            if sess.node_ids:
+                chain = " → ".join(f"#{nid}" for nid in sess.node_ids)
+                node_cell.append(chain, style=f"bold {COLOR_BLUE}" if sess.live else "dim")
+                if sess.primary_node_name:
+                    clean_nm = " ".join(sess.primary_node_name.split())
+                    if len(clean_nm) > 28:
+                        clean_nm = clean_nm[:27] + "…"
+                    node_cell.append(f" {clean_nm}", style="" if sess.live else "dim")
+            else:
+                node_cell.append("—", style="dim")
+
+            state_text = state_labels.get(sess.state, sess.state or "—")
+            if sess.inner_node_count > 0:
+                counts_text = (
+                    app.tr("{total} nodes ({mature} mature)").format(
+                        total=sess.inner_node_count,
+                        mature=sess.inner_mature_count,
+                    )
+                    if sess.inner_mature_count > 0
+                    else app.tr("{total} nodes").format(total=sess.inner_node_count)
+                )
+                progress_str = f"{state_text} · {counts_text}"
+            else:
+                progress_str = state_text
+            prog_cell = Text(progress_str, style=COLOR_SKY if sess.live else "dim")
+            open_cell = Text(
+                app.tr("Open →"),
+                style=Style(color=COLOR_BLUE, meta=click_meta),
+            )
+            sess_grid.add_row(name_cell, node_cell, prog_cell, open_cell)
+        parts.append(MaxWidthBlock(sess_grid, max_width=TABLE_MAX_WIDTH))
+
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
     active_conditions = active_benchmark_conditions(details)
     if active_conditions:
@@ -534,7 +608,7 @@ def append_overview_branch_rows(
                 style=Style(bold=not muted and has_body, dim=muted, meta=click),
             )
 
-        meta_parts: list[str] = []
+        meta_parts: list[Text | str] = []
         if eid == BASELINE_ID:
             meta_parts.append(app.tr("Baseline"))
         elif item.parent_exploration_ids:
@@ -555,7 +629,16 @@ def append_overview_branch_rows(
                 else ("● run " if any_live else "run ")
             )
             more = f" +{len(node_sessions) - 1}" if len(node_sessions) > 1 else ""
-            meta_parts.append(f"{prefix}{node_sessions[0].name}{more}")
+            sess_click = {"@click": f"app.open_inner_session({node_sessions[0].name!r}, {eid!r})"}
+            meta_parts.append(
+                Text(
+                    f"{prefix}{node_sessions[0].name}{more}",
+                    style=Style(
+                        color=COLOR_SKY if any_live else COLOR_BLUE,
+                        meta=sess_click,
+                    ),
+                )
+            )
 
         status_text = app.exploration_status_label(status, item)
         inactive = app.inactive_exploration_label(status, item)
@@ -578,7 +661,14 @@ def append_overview_branch_rows(
         if node_secs is not None and node_secs > 0:
             meta_parts.append(format_seconds(node_secs))
 
-        row.append("   " + " · ".join(meta_parts), style="dim")
+        row.append("   ", style="dim")
+        for idx, part in enumerate(meta_parts):
+            if idx > 0:
+                row.append(" · ", style="dim")
+            if isinstance(part, Text):
+                row.append_text(part)
+            else:
+                row.append(part, style="dim")
         blocks.append(MaxWidthBlock(row, max_width=TABLE_MAX_WIDTH))
 
         if summary_line is not None:

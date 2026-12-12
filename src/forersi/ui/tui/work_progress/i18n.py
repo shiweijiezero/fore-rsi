@@ -498,6 +498,21 @@ class NodeInnerSession:
     live: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class InnerSessionSummary:
+    """Summary of one subordinate task session run or tracked by an outer RSI workflow."""
+
+    name: str
+    directory: Path
+    live: bool
+    state: str
+    node_ids: tuple[str, ...]
+    primary_node_id: str | None
+    primary_node_name: str
+    inner_node_count: int
+    inner_mature_count: int
+
+
 def resolve_node_inner_sessions(
     session_directory: Path,
     items: Sequence[ExplorationItem],
@@ -709,6 +724,139 @@ def resolve_node_inner_sessions(
     return resolved_map
 
 
+def summarize_inner_sessions(
+    session_directory: Path,
+    items: Sequence[ExplorationItem],
+    raw_checkpoint: Mapping[str, Any] | None,
+    node_inner_sessions: Mapping[str, Sequence[NodeInnerSession]],
+    *,
+    db_count_cache: dict[Path, tuple[tuple[int, int] | None, int, int]] | None = None,
+) -> tuple[InnerSessionSummary, ...]:
+    """Summarize unique subordinate task sessions run or managed by an outer RSI workflow."""
+    has_managed = isinstance(raw_checkpoint, Mapping) and bool(
+        raw_checkpoint.get("active_inner_session") or raw_checkpoint.get("managed_inner_sessions")
+    )
+    if not node_inner_sessions and not has_managed:
+        return ()
+
+    session_root = session_directory.resolve()
+    output_root = session_root.parent.resolve()
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    ordered_item_ids = [it.exploration_id for it in items if it.exploration_id]
+
+    target_dirs: dict[str, Path] = {}
+
+    def register(raw_ref: str | None) -> str | None:
+        if not raw_ref or not raw_ref.strip():
+            return None
+        cleaned = raw_ref.strip()
+        p = Path(cleaned).expanduser()
+        sdir = (
+            p.resolve()
+            if (p.is_absolute() or len(p.parts) > 1)
+            else (output_root / cleaned).resolve()
+        )
+        if sdir == session_root or not sdir.name or not sdir.is_dir():
+            return None
+        target_dirs.setdefault(sdir.name, sdir)
+        return sdir.name
+
+    for ns_list in node_inner_sessions.values():
+        for ns in ns_list:
+            register(ns.name)
+
+    active_name: str | None = None
+    if isinstance(raw_checkpoint, Mapping):
+        raw_active = raw_checkpoint.get("active_inner_session")
+        if isinstance(raw_active, str):
+            active_name = register(raw_active)
+        raw_managed = raw_checkpoint.get("managed_inner_sessions")
+        if isinstance(raw_managed, list):
+            for entry in raw_managed:
+                if isinstance(entry, str):
+                    register(entry)
+
+    if not target_dirs:
+        return ()
+
+    summaries: list[InnerSessionSummary] = []
+    for sname, sdir in target_dirs.items():
+        wf_info: dict[str, Any] | None = None
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            wf_info = WorkflowRunner.read_workflow_session(sdir)
+        raw_state = str((wf_info or {}).get("state") or "").strip().lower()
+        bound_nodes: list[str] = []
+        live_node_id: str | None = None
+        for cid in ordered_item_ids:
+            for ns in node_inner_sessions.get(cid, ()):
+                if ns.name == sname:
+                    if cid not in bound_nodes:
+                        bound_nodes.append(cid)
+                    if ns.live:
+                        live_node_id = cid
+        is_live = raw_state == "running" or live_node_id is not None
+        state = "running" if is_live else (raw_state or "completed")
+        primary_id = live_node_id or (bound_nodes[-1] if bound_nodes else None)
+        primary_name = items_by_id[primary_id].name if primary_id and primary_id in items_by_id else ""
+
+        db_path = sdir / "explorations" / "lineage.sqlite3"
+        db_sig: tuple[int, int] | None = None
+        with suppress(OSError):
+            st = db_path.stat()
+            db_sig = (st.st_mtime_ns, st.st_size)
+        cached = db_count_cache.get(sdir) if db_count_cache is not None else None
+        if cached is not None and cached[0] == db_sig:
+            total_nodes, mature_nodes = cached[1], cached[2]
+        elif db_sig is not None:
+            total_nodes = 0
+            mature_nodes = 0
+            with suppress(Exception):
+                inner_items = ExplorationPool(sdir, read_only=True).list()
+                total_nodes = len(inner_items)
+                mature_nodes = sum(1 for it in inner_items if it.status == "mature")
+            if db_count_cache is not None:
+                db_count_cache[sdir] = (db_sig, total_nodes, mature_nodes)
+        else:
+            total_nodes, mature_nodes = 0, 0
+
+        summaries.append(
+            InnerSessionSummary(
+                name=sname,
+                directory=sdir,
+                live=is_live,
+                state=state,
+                node_ids=tuple(bound_nodes),
+                primary_node_id=primary_id,
+                primary_node_name=primary_name,
+                inner_node_count=total_nodes,
+                inner_mature_count=mature_nodes,
+            )
+        )
+
+    def sort_key(entry: InnerSessionSummary) -> tuple[int, int, int, str]:
+        node_num = int(entry.primary_node_id) if (entry.primary_node_id or "").isdigit() else -1
+        return (
+            0 if entry.live else 1,
+            0 if entry.name == active_name else 1,
+            -node_num,
+            entry.name,
+        )
+
+    summaries.sort(key=sort_key)
+    return tuple(summaries)
+
+
+def format_inner_session_catalog_token(summaries: Sequence[InnerSessionSummary]) -> str:
+    """Serialize `summaries` as `<name>|<#node>|<live>;...` for the left terminal sidebar."""
+    parts: list[str] = []
+    for entry in summaries:
+        clean_name = entry.name.replace("|", "-").replace(";", "-")
+        badge = f"#{entry.primary_node_id}" if entry.primary_node_id is not None else ""
+        live_flag = "1" if entry.live else "0"
+        parts.append(f"{clean_name}|{badge}|{live_flag}")
+    return ";".join(parts)
+
+
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
@@ -724,6 +872,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Waiting for baseline #0 to be registered…": "等待登记基线 #0…",
     "Overview": "概览",
     "Goal": "优化目标",
+    "Inner sessions": "子会话",
+    "Open →": "进入 →",
+    "{total} nodes ({mature} mature)": "{total} 节点（{mature} 已成熟）",
+    "{total} nodes": "{total} 节点",
     "Show full goal": "展开全文",
     "Collapse goal": "收起",
     "Explorations": "探索进展",

@@ -6839,6 +6839,52 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"EN:\n{en_team_text}\nZH:\n{zh_team_text}\nPROP:\n{prop_text}\nCUSTOM:\n{custom_meta_text}"
                 )
 
+            from textual.widgets import Static
+
+            from forersi.ui.tui.work_progress.overview_tab import render_overview_view
+
+            rsi_ov_console = Console(file=io.StringIO(), width=120, record=True)
+            rsi_ov_console.print(render_overview_view(ev_app.details))
+            rsi_ov_text = rsi_ov_console.export_text()
+            if (
+                "Inner sessions" not in rsi_ov_text
+                or inner_live_name not in rsi_ov_text
+                or f"#0 → #{cid}" not in rsi_ov_text
+                or "Open →" not in rsi_ov_text
+            ):
+                raise AssertionError(
+                    f"Expected `Inner sessions` summary table in outer RSI Overview, got:\n{rsi_ov_text}"
+                )
+
+            await ev_app.action_open_inner_session(inner_live_name, cid)
+            await pilot.pause()
+            inner_masthead = str(ev_app.query_one("#session-status", Static).render())
+            if (
+                ev_app.is_root_view
+                or ev_app.session_directory.name != inner_live_name
+                or f"← {outer_wf.session_directory.name} · #{cid}" not in inner_masthead
+                or inner_live_name not in inner_masthead
+            ):
+                raise AssertionError(
+                    f"Expected nested RSI drill-down into {inner_live_name} with parent return breadcrumb, got masthead={inner_masthead!r}, dir={ev_app.session_directory}"
+                )
+
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "root\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
+            if (
+                not ev_app.is_root_view
+                or ev_app.session_directory != outer_wf.session_directory.resolve()
+                or not isinstance(ev_app.selected, ExplorationItem)
+                or ev_app.selected.exploration_id != cid
+            ):
+                raise AssertionError(
+                    f"Expected `.view-request=root` to return to outer RSI node #{cid}, got selected={ev_app.selected!r}"
+                )
+
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
         # built-in `rsi-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
         # checkpoint recovery (restoring an interrupted `pending_confirmation` candidate and `active_workflow.json`
