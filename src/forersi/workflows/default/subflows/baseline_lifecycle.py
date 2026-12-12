@@ -235,7 +235,7 @@ def settle_baseline(subflow: ExplorationSubflow, *, exclude: ExplorerAgent | Non
         f"[Baseline #{BASELINE_ID} settled] Baseline #{BASELINE_ID} is now mature ({summary}). "
         "Use `comparison_catalog` / exploration #0's record for baseline comparisons.",
         exclude_explorer=exclude,
-        include_experimenters=False,
+        include_experimenters=True,
     )
     subflow.workflow.save_checkpoint()
 
@@ -247,9 +247,15 @@ def broadcast_baseline_notice(
     exclude_explorer: ExplorerAgent | None = None,
     include_experimenters: bool = False,
 ) -> None:
-    """Queue a baseline or frontier update in the inbox of active peer Explorers (and optionally Experimenters)."""
-    for agent in tuple(subflow.workflow.agent_scheduler.active_agents):
-        if agent is exclude_explorer or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+    """Queue a baseline or frontier update in the inbox of peer Explorers (and optionally Experimenters)."""
+    scheduler = subflow.workflow.agent_scheduler
+    candidates = (*scheduler.active_agents, *scheduler.dormant_agents)
+    for agent in candidates:
+        if (
+            agent is exclude_explorer
+            or agent.state == AgentState.FAILED
+            or agent.agent_runtime.closed
+        ):
             continue
         if isinstance(agent, ExplorerAgent) or (
             include_experimenters and isinstance(agent, ExperimenterAgent)
@@ -263,7 +269,7 @@ def broadcast_mature_node_notice(
     *,
     exclude_explorer: ExplorerAgent | None = None,
 ) -> None:
-    """Queue a non-interrupting frontier update in active peer Explorers' inboxes when a `mature` node lands."""
+    """Queue a non-interrupting frontier update in peer Explorers' and Experimenters' inboxes when a `mature` node lands."""
     if exploration_item_id == BASELINE_ID:
         return
     item = subflow.workflow.exploration_pool.get(exploration_item_id)
@@ -276,5 +282,6 @@ def broadcast_mature_node_notice(
         subflow,
         f"[Mature node #{exploration_item_id}] {item.name} (parents: {parents}{adopted}): {headline}",
         exclude_explorer=exclude_explorer,
+        include_experimenters=True,
     )
     subflow.wake_dispatcher()

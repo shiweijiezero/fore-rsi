@@ -120,6 +120,9 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.baseline_settled = False
         self.baseline_attempts = 0
         self.target_profile_attempted = False
+        self.target_profile_in_progress = False
+        self.target_profile_done = asyncio.Event()
+        self.target_profile_done.set()
         self.consecutive_no_direction_count = 0
         self.settled_candidates_total = 0
         self.startup_audit_requested = False

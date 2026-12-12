@@ -268,6 +268,8 @@ class ExplorerPoolBase:
     baseline_settled: bool
     baseline_attempts: int
     target_profile_attempted: bool
+    target_profile_in_progress: bool
+    target_profile_done: asyncio.Event
     settled_candidates_total: int
     startup_audit_requested: bool
 
@@ -639,15 +641,27 @@ class ExplorerPoolBase:
         self,
         explorer: ExplorerAgent,
     ) -> None:
-        """Generate or refresh `shared/target_profile.md` once on the first entrant without blocking peers."""
-        if (
-            self.workflow.task.should_stop
-            or not self.workflow.needs_target_profile_study()
-            or self.target_profile_attempted
-        ):
+        """Generate or refresh `shared/target_profile.md` once, holding cold-start peers until written."""
+        if self.workflow.task.should_stop or not self.workflow.needs_target_profile_study():
+            if self.target_profile_in_progress and not self.workflow.has_target_profile():
+                await self.workflow.wait_for_first_signal(
+                    self.target_profile_done.wait(),
+                    self.workflow.stop_requested.wait(),
+                )
+            return
+        if self.target_profile_attempted:
+            if self.target_profile_in_progress and not self.workflow.has_target_profile():
+                await self.workflow.wait_for_first_signal(
+                    self.target_profile_done.wait(),
+                    self.workflow.stop_requested.wait(),
+                )
             return
         refresh_existing = self.workflow.reference_profile_needs_refresh
+        cold_missing = not self.workflow.has_target_profile()
         self.target_profile_attempted = True
+        self.target_profile_in_progress = True
+        if cold_missing:
+            self.target_profile_done.clear()
         self.workflow.reference_profile_needs_refresh = False
         try:
             await explorer.study_framework(self.workflow.task.current_revision_file)
@@ -659,6 +673,9 @@ class ExplorerPoolBase:
                 self.workflow.reference_profile_needs_refresh = True
                 self.target_profile_attempted = False
             raise
+        finally:
+            self.target_profile_in_progress = False
+            self.target_profile_done.set()
 
     def can_reuse_slot(self, slot: ExplorerSlot) -> bool:
         """Return whether `slot.explorer` fits within current `Explorer` model quotas."""
