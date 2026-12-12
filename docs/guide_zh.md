@@ -2,7 +2,14 @@
 
 [English](guide.md) | 简体中文
 
-本指南介绍如何编写任务说明、配置各 Agent 后端、在运行中通过 Coordinator 调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
+本指南介绍如何选择任务工作流与 RSI 工作流、编写任务说明、配置各 Agent 后端、在运行中调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
+
+## 选择工作流：任务工作流与 RSI 工作流
+
+启动会话前，通过 `--workflow` 选择匹配目标的工作流类别（完整机制见[工作流架构与自定义扩展](workflows_zh.md)）：
+
+- 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Checker`、`Experimenter`、`Watchdog` 协同在目标代码库上并行探索与实测。通用课题使用默认的 `--workflow default`，大模型推理定制使用 `--workflow inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
+- RSI 工作流（构建与演进任务工作流本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个任务工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程瓶颈，并在真实任务会话上验收产出可复用的新工作流目录。
 
 ## 编写任务说明
 

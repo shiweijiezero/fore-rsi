@@ -2,7 +2,14 @@
 
 English | [简体中文](guide_zh.md)
 
-This guide covers writing tasks, configuring agent backends, steering a running team through the Coordinator, and inspecting progress and experiment reports. For installation and first launch, see the [Quick Start](../README.md#quick-start). For command syntax, exit codes, and directory layout, see the [CLI Reference](cli.md).
+This guide covers choosing between task workflows and RSI workflows, writing tasks, configuring agent backends, steering a running team through the Coordinator, and inspecting progress and experiment reports. For installation and first launch, see the [Quick Start](../README.md#quick-start). For command syntax, exit codes, and directory layout, see the [CLI Reference](cli.md).
+
+## Choose a workflow: task workflows and RSI workflows
+
+Before starting a session, pick the workflow category matching what you want to optimize (see [Workflows and Custom Extensions](workflows.md) for architecture details):
+
+- Task workflows (solve a concrete engineering or research problem): Coordinate `Coordinator`, `Explorer`, `Checker`, `Experimenter`, and `Watchdog` to explore branches and run real evaluations on your codebase. Use `--workflow default` for general tasks, `--workflow inference` for deep LLM inference optimization, or `--workflow <dir>` for any custom or evolved task workflow directory.
+- RSI workflows (build and evolve a task workflow itself): Use `--workflow rsi-default` so `Coordinator`, `Supervisor`, and `Checker` treat a task workflow directory as baseline `#0`, diagnose recurring bottlenecks from real run trajectories, and validate an upgraded reusable workflow directory on real tasks.
 
 ## Write a task
 
@@ -14,7 +21,7 @@ You can describe a task interactively in the Coordinator pane or pass a Markdown
 | Fixed constraints | Invariants every candidate must preserve, such as model weights, numerical precision, API behavior, or deployment resource caps |
 | Experiment resources | Total hardware or cluster capacity, independently assignable device slots or concurrency permits, and cleanup verification rules |
 | Evaluation setup | Reference commands, datasets, random seeds, warmup settings, and quality checks for baseline `#0` and full candidate acceptance, plus any fast exploratory checks (such as standalone scripts or single-condition slices; Experimenters prepare shared native host environments, read-only assets, and persistent caches once up front and reuse them across branches) |
-| Team and schedule | Independent role-pool quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, reasoning effort, and concurrent subagent caps (`max_subagents`, default `5` per member), review cadence, time, token, or USD cost budgets, and task-wide stop conditions |
+| Team and schedule | Independent role-pool quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`, enabled every 1 hour by default), optional per-role backends (`harness`), models, reasoning effort, and subagent caps (`max_subagents`, default `5`), time, token, or USD budgets, and task-wide stop conditions |
 
 ### Minimal task template
 
@@ -59,7 +66,7 @@ Select the default native agent CLI (used by the entry Coordinator and any role 
 forersi --session my-task --harness claude --model sonnet --effort high
 ```
 
-Individual roles—or separate quota slices within the same role—can also run on different backends (`pi`, `codex`, `claude`, or `agy`) inside the same session when declared in your task file or requested through the Coordinator. Before creating a new session, ForeRSI checks whether the startup CLI is installed, runs its official user-level installer if needed, and guides you through native sign-in in the foreground terminal; when a task assigns additional backends to team roles, ForeRSI installs any missing CLI and verifies its credentials before admitting the revision. Inside the session, ForeRSI disables interactive questionnaire and plan-approval widgets across all backends so workflow turns proceed unattended.
+Roles and individual quota slices can run on different backends (`pi`, `codex`, `claude`, or `agy`) inside the same session. Before opening a session, ForeRSI checks whether required CLIs are installed, runs the official user-level installer if missing, and guides native sign-in in the terminal. Inside the session, interactive questionnaire and plan-approval widgets are disabled so workflow turns proceed unattended.
 
 | `--harness` | Native CLI | Supported authentication | Notes |
 | --- | --- | --- | --- |
@@ -94,7 +101,13 @@ Tell the Coordinator in plain language whenever goals, allowed changes, or evalu
 
 ### Scale the team, mix backends or models, or enable Watchdog reviews
 
-Ask the Coordinator to change role quotas, assign specific backends (`pi`, `codex`, `claude`, `agy`), models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5` per member; `0` disables subagents) per role, or adjust Watchdog cadence. Rather than bucketing models into rigid binary tiers, `Coordinator` chooses concrete `(harness, model, effort, quota, max_subagents)` allocations per role based on task complexity, available authenticated backends, latency/cost trade-offs, and cross-vendor review diversity (listing the primary `Explorer` allocation first so it leads `#0` and `target_profile.md`, and optionally mixing multiple models or reasoning efforts across `Explorer`, `Checker`, and `Experimenter`), while `Watchdog` inspects live per-model yield (`explorer_model_yield` and `usage_summary.by_model`) and can dynamically rebalance `role_allocations` or `role_quotas` during the run. Unviewed background turns across all four backends (`pi`, `codex`, `claude`, and `agy`) execute headlessly without allocating PTYs, and launch interactive CLIs in place when focused in the sidebar. Within `max_subagents`, each agent chooses subagent `model` and `effort` dynamically per subtask (lighter models for log triage and broad searches; deep reasoning models for independent derivation or cross-vendor code audit) across its CLI's native subagents and can invoke `delegate_subagent` (`agy`, `codex`, `claude`, or `pi`, with configurable `timeout_seconds`) when a subtask needs another CLI backend, an exact model and effort override, or subagent delegation on a CLI without a built-in subagent tool. For example:
+Ask the Coordinator to change role quotas, assign specific backends, models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5`; `0` disables subagents), or adjust Watchdog cadence:
+
+- Dynamic multi-model allocations: `Coordinator` assigns `(harness, model, effort, quota, max_subagents)` slices per role based on task complexity and cross-vendor review diversity, while `Watchdog` can rebalance active quotas from live per-model yield.
+- Headless background execution: Unviewed background turns across `pi`, `codex`, `claude`, and `agy` execute headlessly and switch in place to the native interactive CLI when focused in the sidebar.
+- Flexible subagent delegation: Within `max_subagents`, agents use native CLI subagents or `delegate_subagent` (with configurable `timeout_seconds`) for cross-backend or model-specific subtasks.
+
+For example:
 
 > Use 3 Explorers on claude opus with at most 3 subagents each and 3 Explorers on codex gpt-5.4 with high effort, 2 Checkers (1 on claude opus and 1 on codex gpt-5.4), 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every 20 minutes.
 
@@ -128,10 +141,11 @@ You can bound the entire task by wall-clock duration, cumulative token volume, e
 
 ### Pause, stop, or recover from network and quota interruptions
 
-You can stop a running session at any time—either from the Coordinator conversation, from the terminal, or automatically when external faults occur:
+You can stop a running session from the Coordinator conversation, from the terminal, or automatically when external faults occur:
 
-- Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping all in-flight branches and checkpoints resumable, or tell it "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
-- Network and quota resilience: Transient network drops, stream disconnects, and burst rate limits (`429`) trigger automatic exponential backoff and native conversation reconnection without losing in-flight progress. When a role is configured with multiple `(harness, model)` allocations (or a `quota: 0` standby fallback allocation) and one model hits a subscription or billing cap (`402` / quota limit), ForeRSI automatically shifts that role's slots onto its remaining healthy models so working Agent concurrency stays intact while resuming in-flight branches and background experiments in place. If all configured models for a required role are exhausted or connectivity remains down across retries, ForeRSI pauses the clock, checkpoints all active branches, records the cause in `Work progress` and `report.md`, and transitions cleanly to `stopped` so you can continue later with `forersi resume` (including `--model` or Coordinator role updates to switch models).
+- Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping checkpoints resumable, or "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
+- Network and rate-limit recovery: Transient disconnects and rate limits (`429`) trigger exponential backoff and native conversation reconnection in place.
+- Multi-model quota failover: When one `(harness, model)` allocation hits a billing or subscription cap, ForeRSI shifts slots onto remaining healthy or standby models on that role; if all models for a required role are exhausted, it checkpoints active branches and transitions cleanly to `stopped` for later `forersi resume`.
 
 ### Start a fresh session referencing prior sessions
 

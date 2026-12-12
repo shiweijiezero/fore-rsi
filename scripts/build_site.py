@@ -284,6 +284,7 @@ def render_doc_page(
     )
     rendered, has_mermaid = upgrade_code_and_tables(rendered, ui["copy"])
     rendered = rewrite_html_links(rendered, repo_root, src_path.parent, root_prefix, md_to_url)
+    rendered = enhance_list_readability(rendered)
     rendered, toc_items, section_chunks = inject_heading_anchors(rendered)
 
     if spec.slug == "":
@@ -351,7 +352,7 @@ def render_doc_page(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(title)} — {html.escape(ui["site_suffix"])}</title>
+  <title>{html.escape(title)} · {html.escape(ui["site_suffix"])}</title>
   <link rel="icon" type="image/svg+xml" href="{root_prefix}assets/favicon.svg">
   <link rel="stylesheet" href="{root_prefix}docs-assets/docs.css">
 </head>
@@ -531,6 +532,27 @@ def upgrade_code_and_tables(rendered_html: str, copy_label: str) -> tuple[str, b
     out = re.sub(r"<pre><code(?:\s+class=\"([^\"]*)\")?>([\s\S]*?)</code></pre>", replace_pre, rendered_html)
     out = re.sub(r"<table>([\s\S]*?)</table>", r'<div class="docs-table-wrap"><table>\1</table></div>', out)
     return out, has_mermaid
+
+
+def enhance_list_readability(rendered_html: str) -> str:
+    """Highlight concise lead phrases (`Lead：` or `Lead: `) inside list items for effortless scanning."""
+
+    def format_li(match: re.Match[str]) -> str:
+        open_tag, lead, colon, rest = match.group(1), match.group(2), match.group(3), match.group(4)
+        if re.search(r"<(?:ul|ol|pre|div|table|blockquote)\b", lead):
+            return match.group(0)
+        if lead.count("<code") != lead.count("</code>") or lead.count("<a") != lead.count("</a>"):
+            return match.group(0)
+        plain = html.unescape(re.sub(r"<[^>]+>", "", lead)).strip()
+        if not (2 <= len(plain) <= 46) or "\n" in plain:
+            return match.group(0)
+        return f'{open_tag}<span class="li-lead">{lead}{colon}</span>{rest}'
+
+    return re.sub(
+        r"(<li>(?:\s*<p>)?)([^<\n]*(?:<(?:code|a)\b[^>]*>[^<\n]*</(?:code|a)>[^<\n]*)*?)(：|:\s+)([\s\S]*?(?=</li>))",
+        format_li,
+        rendered_html,
+    )
 
 
 def rewrite_html_links(
