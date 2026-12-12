@@ -745,6 +745,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.redraw()
         elif clock_changed:
             self.update_cost_badge()
+            if self.active_graph_mode == "charts":
+                self.charts_view.refresh()
             if self.details_visible and self.details.tab == "cost-tab":
                 self.details.show_selection()
         await self.sync_sidebar_resume_metadata()
@@ -1104,7 +1106,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.charts_view.cycle_metric(delta)
 
     def action_set_chart_axis(self, axis: str) -> None:
-        """Switch X-axis mode (`'auto'`, `'time'`, `'step'`) inside `ProgressChartsView`."""
+        """Switch X-axis mode (`'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`)."""
         self.charts_view.set_axis_mode(axis)
 
     async def action_open_chart_png(self, kind: str) -> None:

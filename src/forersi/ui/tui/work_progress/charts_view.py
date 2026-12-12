@@ -37,13 +37,16 @@ from forersi.reporting import (
     format_improvement_percent,
 )
 from forersi.reporting.chart_layout import (
+    CONTINUOUS_X_AXES,
     ChartSessionMeta,
-    ChartXAxis,
     ResolvedXAxis,
     build_chart_scale,
+    build_chart_session_meta,
     compute_search_frontier,
+    format_continuous_axis_endpoints,
     has_meaningful_time_axis,
     observation_completion_key,
+    resolve_milestone_coordinates,
     resolve_search_coordinates,
     select_milestone_chain,
 )
@@ -84,6 +87,16 @@ CLIENT_KITTY_FILENAME = ".client-kitty"
 CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 
+CHART_AXIS_OPTIONS: tuple[tuple[ResolvedXAxis, str, str], ...] = (
+    ("time", "Time", "时间"),
+    ("step", "Step", "步次"),
+    ("cost", "Cost", "费用"),
+    ("calls", "Calls", "轮次"),
+    ("tokens", "Tokens", "Token"),
+    ("compute", "Compute", "算力"),
+)
+VALID_CHART_AXES: frozenset[str] = frozenset(opt[0] for opt in CHART_AXIS_OPTIONS)
+
 BRAILLE_BASE = 0x2800
 BRAILLE_DOT_BITS: tuple[tuple[int, int], ...] = (
     (0x01, 0x08),
@@ -108,9 +121,10 @@ class ProgressChartsView(Static):
         super().__init__(id="progress-charts", markup=False)
         self.auto_links = False
         self.selected_key: ComparisonKey | None = None
-        self.x_axis: ChartXAxis = "auto"
+        self.x_axis: ResolvedXAxis = "time"
+        self.user_selected_axis: bool = False
         self.ordered_keys: list[ComparisonKey] = []
-        self.rendering_keys: set[tuple[Path, ComparisonKey, ChartXAxis]] = set()
+        self.rendering_keys: set[tuple[Path, ComparisonKey, ResolvedXAxis]] = set()
         self.last_overlay_payload: str = ""
 
     @property
@@ -119,8 +133,9 @@ class ProgressChartsView(Static):
         return self.app  # type: ignore[return-value]
 
     def reset_for_session(self) -> None:
-        """Clear session-specific metric selection when switching outer/inner sessions."""
+        """Clear session-specific metric and axis selection when switching outer/inner sessions."""
         self.selected_key = None
+        self.user_selected_axis = False
         self.ordered_keys = []
         self.hide_overlay()
 
@@ -175,10 +190,42 @@ class ProgressChartsView(Static):
         self.refresh()
 
     def set_axis_mode(self, mode: str) -> None:
-        """Switch X-axis between `'auto'`, `'time'`, and `'step'`."""
-        if mode in ("auto", "time", "step") and mode != self.x_axis:
+        """Switch X-axis across `'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`."""
+        if mode in VALID_CHART_AXES:
+            changed = (not self.user_selected_axis) or (mode != self.x_axis)
             self.x_axis = mode  # type: ignore[assignment]
-            self.refresh()
+            self.user_selected_axis = True
+            if changed:
+                self.refresh()
+
+    def build_meta(self, key: ComparisonKey, *, compact_unit: bool = True) -> ChartSessionMeta:
+        """Build session-wide `ChartSessionMeta` for `key` including per-node resource spend."""
+        app = self.progress_app
+        condition, metric, unit, _ = key
+        resolved_unit = (compact_metric_unit(unit) or unit) if compact_unit else unit
+        base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
+        return build_chart_session_meta(
+            condition=condition,
+            metric=metric,
+            unit=resolved_unit,
+            is_zh=app.language == "zh",
+            is_evolving=app.show_live_progress,
+            items=app.items,
+            usage=app.usage_summary,
+            baseline_name=base_item.name if base_item is not None else "",
+            include_stage_history=False,
+        )
+
+    def effective_axis(
+        self,
+        observations: Sequence[Observation],
+        baseline: MeasuredBaseline | None,
+        meta: ChartSessionMeta,
+    ) -> ResolvedXAxis:
+        """Resolve active `ResolvedXAxis`, defaulting to `'time'` when timed else `'step'`."""
+        if self.user_selected_axis:
+            return self.x_axis
+        return "time" if has_meaningful_time_axis(observations, baseline, meta) else "step"
 
     def on_resize(self, _event: events.Resize) -> None:
         """Repaint charts and sync Kitty overlay coordinates when the upper pane resizes."""
@@ -202,12 +249,19 @@ class ProgressChartsView(Static):
         key = self.sync_selection()
         if key is None:
             return
-        milestones_png, search_png = self.find_existing_png_pair(key)
+        observations = list(app.comparable_groups.get(key, ()))
+        baseline = app.baselines.get(key)
+        meta = self.build_meta(key, compact_unit=False)
+        has_time = has_meaningful_time_axis(observations, baseline, meta)
+        axis = self.effective_axis(observations, baseline, meta)
+        milestones_png, search_png = self.find_existing_png_pair(key, axis, has_time=has_time)
         target = milestones_png if kind == "milestones" else search_png
         if target is None or not target.is_file():
             app.notify(app.tr("Rendering chart PNG…"))
             milestones_png, search_png = await asyncio.to_thread(
-                self.render_cached_png_pair, key
+                self.render_cached_png_pair,
+                key,
+                axis,
             )
             target = milestones_png if kind == "milestones" else search_png
         if target is None or not target.is_file():
@@ -227,7 +281,13 @@ class ProgressChartsView(Static):
         except OSError:
             return False
 
-    def find_existing_png_pair(self, key: ComparisonKey) -> tuple[Path | None, Path | None]:
+    def find_existing_png_pair(
+        self,
+        key: ComparisonKey,
+        axis: ResolvedXAxis,
+        *,
+        has_time: bool,
+    ) -> tuple[Path | None, Path | None]:
         """Locate up-to-date `(milestones_png, search_png)` in `report_assets/` or `.chart_cache/`."""
         app = self.progress_app
         stems = comparison_asset_stems(list(app.comparable_groups))
@@ -243,6 +303,15 @@ class ProgressChartsView(Static):
             db_mtime = (app.session_directory / "explorations" / "lineage.sqlite3").stat().st_mtime_ns
         except OSError:
             pass
+        usage_mtime = 0
+        if axis in ("cost", "calls", "tokens", "compute"):
+            try:
+                usage_mtime = (
+                    app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
+                ).stat().st_mtime_ns
+            except OSError:
+                pass
+        min_mtime = max(db_mtime, usage_mtime)
 
         def pick_fresh(candidates: Sequence[Path], *, allow_older_report: bool) -> Path | None:
             for candidate in candidates:
@@ -252,46 +321,54 @@ class ProgressChartsView(Static):
                     continue
                 if st.st_size <= 0:
                     continue
-                if allow_older_report or st.st_mtime_ns >= db_mtime:
+                if (allow_older_report and candidate.parent == assets_dir) or st.st_mtime_ns >= min_mtime:
                     return candidate
             return None
 
         allow_report = app.has_task_report and not app.show_live_progress
-        if self.x_axis == "auto":
-            m_candidates = (
-                assets_dir / f"{stem}-milestones.png",
-                cache_dir / f"{stem}-auto-milestones.png",
-            )
-            s_candidates = (
-                assets_dir / f"{stem}-search.png",
-                cache_dir / f"{stem}-auto-search.png",
-            )
-        elif self.x_axis == "time":
-            m_candidates = (
+        if axis == "time":
+            m_candidates: tuple[Path, ...] = (
                 assets_dir / f"{stem}-time-milestones.png",
                 cache_dir / f"{stem}-time-milestones.png",
             )
-            s_candidates = (
-                cache_dir / f"{stem}-time-search.png",
-                assets_dir / f"{stem}-search.png",
+            s_candidates: tuple[Path, ...] = (
+                (
+                    assets_dir / f"{stem}-search.png",
+                    cache_dir / f"{stem}-time-search.png",
+                )
+                if has_time
+                else (cache_dir / f"{stem}-time-search.png",)
             )
-        else:
+        elif axis == "step":
             m_candidates = (
                 assets_dir / f"{stem}-milestones.png",
                 cache_dir / f"{stem}-step-milestones.png",
             )
             s_candidates = (
-                assets_dir / f"{stem}-step-search.png",
-                cache_dir / f"{stem}-step-search.png",
-                assets_dir / f"{stem}-search.png",
+                (
+                    assets_dir / f"{stem}-step-search.png",
+                    cache_dir / f"{stem}-step-search.png",
+                )
+                if has_time
+                else (
+                    assets_dir / f"{stem}-search.png",
+                    cache_dir / f"{stem}-step-search.png",
+                )
             )
+        else:
+            m_candidates = (cache_dir / f"{stem}-{axis}-milestones.png",)
+            s_candidates = (cache_dir / f"{stem}-{axis}-search.png",)
         return (
             pick_fresh(m_candidates, allow_older_report=allow_report),
             pick_fresh(s_candidates, allow_older_report=allow_report),
         )
 
-    def render_cached_png_pair(self, key: ComparisonKey) -> tuple[Path | None, Path | None]:
-        """Render `(milestones_png, search_png)` for `(key, self.x_axis)` into `.chart_cache/`."""
+    def render_cached_png_pair(
+        self,
+        key: ComparisonKey,
+        axis: ResolvedXAxis,
+    ) -> tuple[Path | None, Path | None]:
+        """Render `(milestones_png, search_png)` for `(key, axis)` into `.chart_cache/`."""
         app = self.progress_app
         observations = app.comparable_groups.get(key)
         if not observations:
@@ -308,42 +385,31 @@ class ProgressChartsView(Static):
         baseline = app.baselines.get(key)
         base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
         baseline_idx = 0 if base_item is not None else None
-        meta = ChartSessionMeta(
-            condition=condition,
-            metric=metric,
-            unit=unit,
-            is_zh=app.language == "zh",
-            is_evolving=app.show_live_progress,
-            total_explorations=len(app.items),
-            total_turns=app.usage_summary.total.turns,
-            active_seconds=app.usage_summary.active_seconds,
-            baseline_name=base_item.name if base_item is not None else "",
-        )
-        axis_tag = self.x_axis
+        meta = self.build_meta(key, compact_unit=False)
         m_name, s_name = render_progress_charts(
             cache_dir,
-            f"{stem}-{axis_tag}",
+            f"{stem}-{axis}",
             title,
             direction,
             list(observations),
             baseline_idx,
             baseline,
             meta=meta,
-            x_axis=self.x_axis,
+            x_axis=axis,
         )
         return (cache_dir / m_name, cache_dir / s_name)
 
-    def schedule_background_png_render(self, key: ComparisonKey) -> None:
+    def schedule_background_png_render(self, key: ComparisonKey, axis: ResolvedXAxis) -> None:
         """Trigger non-blocking PNG generation when Kitty graphics needs an uncached chart pair."""
         app = self.progress_app
-        job_key = (app.session_directory, key, self.x_axis)
+        job_key = (app.session_directory, key, axis)
         if job_key in self.rendering_keys:
             return
         self.rendering_keys.add(job_key)
 
         async def worker() -> None:
             try:
-                await asyncio.to_thread(self.render_cached_png_pair, key)
+                await asyncio.to_thread(self.render_cached_png_pair, key, axis)
             finally:
                 self.rendering_keys.discard(job_key)
                 if self.is_mounted and self.display:
@@ -394,16 +460,23 @@ class ProgressChartsView(Static):
 
         observations = list(app.comparable_groups.get(key, ()))
         baseline = app.baselines.get(key)
-        toolbar = self.build_toolbar_line(width)
+        meta = self.build_meta(key, compact_unit=True)
+        has_time = has_meaningful_time_axis(observations, baseline, meta)
+        active_axis = self.effective_axis(observations, baseline, meta)
+        toolbar = self.build_toolbar_line(width, active_axis)
         avail_h = max(5, height - 1)
 
         kitty_want = self.client_kitty_active() and self.display and self.region.width > 0
         milestones_png: Path | None = None
         search_png: Path | None = None
         if kitty_want:
-            milestones_png, search_png = self.find_existing_png_pair(key)
+            milestones_png, search_png = self.find_existing_png_pair(
+                key,
+                active_axis,
+                has_time=has_time,
+            )
             if milestones_png is None or search_png is None:
-                self.schedule_background_png_render(key)
+                self.schedule_background_png_render(key, active_axis)
         kitty_ready = (
             kitty_want
             and milestones_png is not None
@@ -422,6 +495,8 @@ class ProgressChartsView(Static):
                 key,
                 observations,
                 baseline,
+                meta=meta,
+                axis=active_axis,
                 width=left_w,
                 height=avail_h,
                 blank_interior=kitty_ready,
@@ -430,6 +505,8 @@ class ProgressChartsView(Static):
                 key,
                 observations,
                 baseline,
+                meta=meta,
+                axis=active_axis,
                 width=right_w,
                 height=avail_h,
                 blank_interior=kitty_ready,
@@ -452,6 +529,8 @@ class ProgressChartsView(Static):
                 key,
                 observations,
                 baseline,
+                meta=meta,
+                axis=active_axis,
                 width=width,
                 height=top_h,
                 blank_interior=kitty_ready,
@@ -460,6 +539,8 @@ class ProgressChartsView(Static):
                 key,
                 observations,
                 baseline,
+                meta=meta,
+                axis=active_axis,
                 width=width,
                 height=bot_h,
                 blank_interior=kitty_ready,
@@ -476,6 +557,8 @@ class ProgressChartsView(Static):
                 key,
                 observations,
                 baseline,
+                meta=meta,
+                axis=active_axis,
                 width=width,
                 height=avail_h,
                 blank_interior=kitty_ready,
@@ -491,22 +574,21 @@ class ProgressChartsView(Static):
 
         return Text("\n", no_wrap=True).join(rows)
 
-    def build_toolbar_line(self, width: int) -> Text:
-        """Build row 0 pairing clickable metric selector pills on the left with X-axis pills on the right."""
+    def build_toolbar_line(self, width: int, active_axis: ResolvedXAxis) -> Text:
+        """Build row 0 pairing clickable metric selector pills on the left with 6 X-axis pills on the right."""
         app = self.progress_app
         lang = app.language
+        is_zh = lang == "zh"
         multi_cond = len({k[0] for k in self.ordered_keys}) > 1
 
         right = Text(no_wrap=True)
         right.append(f"{app.tr('X-axis')} ", style="dim")
-        for idx, (axis_val, axis_key) in enumerate(
-            (("auto", "Auto"), ("time", "Time"), ("step", "Step"))
-        ):
+        for idx, (axis_val, en_lbl, zh_lbl) in enumerate(CHART_AXIS_OPTIONS):
             if idx > 0:
                 right.append(" · ", style="dim")
-            active = self.x_axis == axis_val
+            active = active_axis == axis_val
             right.append(
-                app.tr(axis_key),
+                zh_lbl if is_zh else en_lbl,
                 style=Style(
                     color=COLOR_BLUE if active else None,
                     bold=active,
@@ -515,7 +597,7 @@ class ProgressChartsView(Static):
                 ),
             )
 
-        left_budget = max(18, width - right.cell_len - 3)
+        left_budget = max(8, width - right.cell_len - 2)
         selected_idx = (
             self.ordered_keys.index(self.selected_key)
             if self.selected_key in self.ordered_keys
@@ -588,26 +670,17 @@ class ProgressChartsView(Static):
         observations: list[Observation],
         baseline: MeasuredBaseline | None,
         *,
+        meta: ChartSessionMeta,
+        axis: ResolvedXAxis,
         width: int,
         height: int,
         blank_interior: bool,
     ) -> list[Text]:
         """Render the left `Milestones` rounded card (blank interior for Kitty PNG, Braille otherwise)."""
         app = self.progress_app
-        condition, metric, unit, direction = key
+        _, _, unit, direction = key
         short_unit = compact_metric_unit(unit)
         base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
-        meta = ChartSessionMeta(
-            condition=condition,
-            metric=metric,
-            unit=short_unit or unit,
-            is_zh=app.language == "zh",
-            is_evolving=app.show_live_progress,
-            total_explorations=len(app.items),
-            total_turns=app.usage_summary.total.turns,
-            active_seconds=app.usage_summary.active_seconds,
-            baseline_name=base_item.name if base_item is not None else "",
-        )
         scale = build_chart_scale(direction, observations, baseline, meta)
         stops = select_milestone_chain(
             observations,
@@ -653,41 +726,48 @@ class ProgressChartsView(Static):
                 width=width,
             )
 
-        has_time = has_meaningful_time_axis(observations, baseline, meta)
-        use_time = self.x_axis == "time" and has_time
+        is_continuous = axis in CONTINUOUS_X_AXES
         if not stops:
-            valid_vals = [
-                (obs.exploration_id, obs.measurement.value)
+            x_by_row, base_x, end_x, _, unit_suffix = resolve_search_coordinates(
+                observations,
+                baseline,
+                meta,
+                x_axis=axis,
+            )
+            valid_obs = [
+                obs
                 for obs in sorted(observations, key=observation_completion_key)
                 if obs.measurement.value is not None and obs.measurement.status != "failed"
             ]
             points = [
                 PlotPoint(
-                    x=float(idx),
-                    raw_y=float(val),
-                    node_id=eid,
-                    kind="baseline" if eid == BASELINE_ID else "valid",
+                    x=x_by_row.get(id(obs), base_x) if is_continuous else float(idx),
+                    raw_y=float(obs.measurement.value),
+                    node_id=obs.exploration_id,
+                    kind="baseline" if obs.exploration_id == BASELINE_ID else "valid",
                 )
-                for idx, (eid, val) in enumerate(valid_vals)
-                if val is not None
+                for idx, obs in enumerate(valid_obs)
+                if obs.measurement.value is not None
             ]
             curve_pts = [(pt.x, pt.raw_y) for pt in points]
-            x_left_lbl = f"#{points[0].node_id}" if points else "0"
-            x_right_lbl = f"#{points[-1].node_id}" if len(points) > 1 else ""
+            if is_continuous:
+                x_left_lbl, x_right_lbl = format_continuous_axis_endpoints(
+                    axis,
+                    end_x,
+                    unit_suffix,
+                    is_zh=meta.is_zh,
+                )
+            else:
+                x_left_lbl = f"#{points[0].node_id}" if points else "0"
+                x_right_lbl = f"#{points[-1].node_id}" if len(points) > 1 else ""
         else:
-            xs: list[float] = []
-            running_t = 0.0
-            for idx, stop in enumerate(stops):
-                if use_time:
-                    t = (
-                        float(stop.measured_at_seconds)
-                        if stop.measured_at_seconds is not None
-                        else (0.0 if stop.is_baseline else running_t + float(stop.node_duration_seconds or 60))
-                    )
-                    running_t = max(running_t, t)
-                    xs.append(t)
-                else:
-                    xs.append(float(idx))
+            xs, end_x, _, unit_suffix = resolve_milestone_coordinates(
+                stops,
+                observations,
+                baseline,
+                meta,
+                x_axis=axis,
+            )
             points = [
                 PlotPoint(
                     x=x_val,
@@ -700,21 +780,23 @@ class ProgressChartsView(Static):
                 )
                 for x_val, stop in zip(xs, stops)
             ]
-            # Step-or-monotone progression segments with trailing hold rail when >1 stop or live time.
             curve_pts = []
             for idx, pt in enumerate(points):
-                if idx > 0 and use_time and pt.x > points[idx - 1].x:
+                if idx > 0 and is_continuous and pt.x > points[idx - 1].x:
                     curve_pts.append((pt.x, points[idx - 1].raw_y))
                 curve_pts.append((pt.x, pt.raw_y))
-            if len(points) == 1:
+            if is_continuous and end_x > points[-1].x:
+                curve_pts.append((end_x, points[-1].raw_y))
+            elif len(points) == 1:
                 curve_pts.append((points[0].x + 1.0, points[0].raw_y))
-            elif use_time and meta.active_seconds and meta.active_seconds > points[-1].x:
-                curve_pts.append((float(meta.active_seconds), points[-1].raw_y))
 
-            if use_time:
-                max_t = max(curve_pts[-1][0], 1.0)
-                x_left_lbl = "0s"
-                x_right_lbl = format_compact_duration(round(max_t))
+            if is_continuous:
+                x_left_lbl, x_right_lbl = format_continuous_axis_endpoints(
+                    axis,
+                    max(end_x, points[-1].x),
+                    unit_suffix,
+                    is_zh=meta.is_zh,
+                )
             else:
                 x_left_lbl = f"#{stops[0].exploration_id}"
                 x_right_lbl = (
@@ -753,32 +835,15 @@ class ProgressChartsView(Static):
         observations: list[Observation],
         baseline: MeasuredBaseline | None,
         *,
+        meta: ChartSessionMeta,
+        axis: ResolvedXAxis,
         width: int,
         height: int,
         blank_interior: bool,
     ) -> list[Text]:
         """Render the right `Search trajectory` rounded card (Kitty PNG or Braille scatter + frontier)."""
         app = self.progress_app
-        condition, metric, unit, direction = key
-        short_unit = compact_metric_unit(unit)
-        base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
-        meta = ChartSessionMeta(
-            condition=condition,
-            metric=metric,
-            unit=short_unit or unit,
-            is_zh=app.language == "zh",
-            is_evolving=app.show_live_progress,
-            total_explorations=len(app.items),
-            total_turns=app.usage_summary.total.turns,
-            active_seconds=app.usage_summary.active_seconds,
-            baseline_name=base_item.name if base_item is not None else "",
-        )
-        has_time = has_meaningful_time_axis(observations, baseline, meta)
-        resolved_axis: ResolvedXAxis = (
-            ("time" if has_time else "step")
-            if self.x_axis == "auto"
-            else ("time" if (self.x_axis == "time" and has_time) else "step")
-        )
+        _, _, _, direction = key
 
         valid_rows = [
             obs
@@ -823,7 +888,7 @@ class ProgressChartsView(Static):
             observations,
             baseline,
             meta,
-            x_axis=resolved_axis,
+            x_axis=axis,
         )
         jumps, step_xs, step_ys = compute_search_frontier(
             valid_rows,
@@ -891,9 +956,13 @@ class ProgressChartsView(Static):
             )
         failed_xs = [x_by_row.get(id(obs), base_x) for obs in failed_rows]
 
-        if resolved_axis == "time":
-            x_left_lbl = f"0{unit_suffix}"
-            x_right_lbl = f"{end_x:.1f}{unit_suffix}".replace(".0", "")
+        if axis in CONTINUOUS_X_AXES:
+            x_left_lbl, x_right_lbl = format_continuous_axis_endpoints(
+                axis,
+                end_x,
+                unit_suffix,
+                is_zh=meta.is_zh,
+            )
         else:
             x_left_lbl = f"#{BASELINE_ID}" if baseline is not None else "1"
             x_right_lbl = f"{max(1, round(end_x))} " + ("步" if app.language == "zh" else "steps")

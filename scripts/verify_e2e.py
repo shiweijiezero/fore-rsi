@@ -13091,12 +13091,50 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or graphs_h_charts != graphs_h_before
             or "Milestones" not in charts_text
             or "Search trajectory" not in charts_text
+            or "X-axis Time · Step · Cost · Calls · Tokens · Compute" not in charts_text
+            or "X-axis Auto" in charts_text
             or "PNG ↗" not in charts_text
             or "#1" not in charts_text
         ):
             raise AssertionError(
-                f"Expected side-by-side `Progress charts` tab without divider jump, got:\n{charts_text}"
+                f"Expected side-by-side `Progress charts` tab with 6 X-axes and no `Auto`, got:\n{charts_text}"
             )
+        app.apply_language("zh")
+        charts_zh_first = str(app.charts_view.render()).splitlines()[0]
+        app.apply_language("en")
+        if (
+            "横轴 时间 · 步次 · 费用 · 轮次 · Token · 算力" not in charts_zh_first
+            or "自动" in charts_zh_first
+        ):
+            raise AssertionError(
+                f"Expected Chinese 6-axis toolbar without `自动`, got: {charts_zh_first!r}"
+            )
+        for axis_mode, expected_token in (
+            ("cost", "$1.52"),
+            ("calls", "calls"),
+            ("tokens", "567K tok"),
+            ("compute", "0"),
+            ("step", "steps"),
+            ("time", "0"),
+        ):
+            app.action_set_chart_axis(axis_mode)
+            rendered_axis = str(app.charts_view.render())
+            if expected_token not in rendered_axis:
+                raise AssertionError(
+                    f"Expected `{expected_token}` on chart axis `{axis_mode}`, got:\n{rendered_axis}"
+                )
+        sel_chart_key = app.charts_view.sync_selection()
+        assert sel_chart_key is not None
+        cost_m_png, cost_s_png = app.charts_view.render_cached_png_pair(sel_chart_key, "cost")
+        if (
+            cost_m_png is None
+            or cost_s_png is None
+            or not cost_m_png.is_file()
+            or not cost_s_png.is_file()
+            or cost_m_png.stat().st_size <= 0
+            or cost_s_png.stat().st_size <= 0
+        ):
+            raise AssertionError("Expected `render_cached_png_pair(..., 'cost')` to write non-empty PNGs.")
         kitty_marker = session_dir / "runtime" / ".client-kitty"
         overlay_file = session_dir / "runtime" / ".charts-overlay.json"
         write_private_text(kitty_marker, "1\n")
