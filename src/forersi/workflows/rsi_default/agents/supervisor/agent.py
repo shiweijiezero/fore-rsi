@@ -129,12 +129,19 @@ class SupervisorAgent(BaseAgent):
             "reference_sessions": self.workflow.reference_sessions,
             "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
             "budget_status": self.workflow.task.budget_status(),
+            "spend_telemetry": self.workflow.combined_spend_telemetry(),
             "create_tool": create_workflow_candidate.__name__,
             "tool": SupervisionTurnDecision.tool_name,
         }
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
                 self.workflow.render_role_prompt(template_name, context),
             ]
         )

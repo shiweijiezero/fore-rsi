@@ -52,10 +52,9 @@ from .i18n import (
     NodeInnerSession,
     classify_measurement_gain,
     compact_metric_unit,
-    compact_model_badge,
+    compact_node_owner_badge,
     measurement_parent_gains,
     resolve_node_display_color,
-    resolve_node_role_model,
 )
 
 __all__ = [
@@ -83,7 +82,9 @@ BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
-WATCHDOG_CARD_HEIGHT = 4
+WATCHDOG_BOX_WIDTH = 20
+WATCHDOG_CARD_HEIGHT = 3
+WATCHDOG_GUTTER_WIDTH = 5
 GUTTER_WIDTH = 12
 COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
@@ -300,7 +301,7 @@ class ExplorationGraph(CanvasPanScrollView):
         self.cell_bit_lineages: dict[tuple[int, int, int], set[tuple[str, str]]] = defaultdict(set)
         self.node_wire_rows: dict[str, set[int]] = defaultdict(set)
         self.edge_arrows: set[tuple[int, int]] = set()
-        self.node_boxes: dict[tuple[int, int], Text] = {}
+        self.node_boxes: dict[tuple[int, int], tuple[int, Text]] = {}
         self.cards: list[RenderedCard] = []
         self.active_nodes: list[RenderedCard] = []
         self.canvas_rows: list[Text] = []
@@ -348,7 +349,9 @@ class ExplorationGraph(CanvasPanScrollView):
         card_height = (
             3 if is_mini else (4 if is_compact else max(4, round(CARD_HEIGHT * scale)))
         )
-        watchdog_height = 3 if is_mini else max(4, round(WATCHDOG_CARD_HEIGHT * scale))
+        watchdog_box_width = max(18, round(WATCHDOG_BOX_WIDTH * scale))
+        watchdog_gutter = 4 if is_mini else max(5, round(WATCHDOG_GUTTER_WIDTH * scale))
+        watchdog_height = WATCHDOG_CARD_HEIGHT
         row_gap = 1 if scale <= 1 else max(1, round(ROW_GAP * scale))
         by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
         statuses: dict[str, DisplayStatus] = {
@@ -531,12 +534,13 @@ class ExplorationGraph(CanvasPanScrollView):
                     key, item, status=status, status_label=label, glyph=glyph
                 )
             elif item is not None:
-                model_tag = compact_model_badge(
-                    resolve_node_role_model(self.app, item, "explorer"),
-                    max_cells=12 if is_compact else 16,
+                owner_tag = compact_node_owner_badge(
+                    self.app,
+                    item,
+                    max_cells=max(12, box_width - 6),
                 )
-                if model_tag:
-                    header_right = model_tag
+                if owner_tag:
+                    header_right = owner_tag
                     header_right_style = "dim"
             card = RenderedCard(
                 node=item,
@@ -571,19 +575,35 @@ class ExplorationGraph(CanvasPanScrollView):
             default=0,
         )
 
-        # Stage 4: Append `Watchdog` review chain below the DAG.
+        # Stage 4: Append compact wrapped `Watchdog` review grid bounded to the DAG span.
         watchdog_width = 0
         total_height = dag_bottom + (CANVAS_PAD_Y if dag_bottom else 0)
         if watchdog_reports:
             chain_y = dag_bottom + 2 if dag_bottom else CANVAS_PAD_Y
+            wd_x0 = CANVAS_PAD_X + 3
+            wd_step = watchdog_box_width + watchdog_gutter
+            wd_row_step = watchdog_height + 2
+            min_two_col_span = wd_x0 + 2 * watchdog_box_width + watchdog_gutter + CANVAS_PAD_X + 2
+            if dag_width > 0:
+                target_span = max(dag_width, min_two_col_span)
+            else:
+                view_w = self.scrollable_content_region.width or self.size.width
+                target_span = max(view_w, wd_x0 + 4 * wd_step - watchdog_gutter + CANVAS_PAD_X + 2)
+            usable_span = max(watchdog_box_width, target_span - wd_x0 - CANVAS_PAD_X - 2)
+            wd_cols = max(2, (usable_span + watchdog_gutter) // wd_step)
+
+            prev_card_right = 0
+            prev_row_y = chain_y
             for index, report_path in enumerate(watchdog_reports):
-                x = CANVAS_PAD_X + index * column_step
+                row_idx, col_idx = divmod(index, wd_cols)
+                x = wd_x0 + col_idx * wd_step
+                row_y = chain_y + row_idx * wd_row_step
                 number = index + 1
                 is_selected = report_path == selected_report
                 card = RenderedCard(
                     node=report_path,
                     x=x,
-                    y=chain_y,
+                    y=row_y,
                     height=watchdog_height,
                     selected=is_selected,
                     color=COLOR_SKY,
@@ -596,30 +616,66 @@ class ExplorationGraph(CanvasPanScrollView):
                     lineage_style="dim",
                     body_rows=(),
                     working=False,
-                    width=box_width,
-                    mini=is_mini,
-                    header_left="✓" if is_mini else "",
-                    header_right=self.app.tr("Published") if is_mini else "",
+                    width=watchdog_box_width,
+                    mini=True,
+                    header_left="✓",
+                    header_right="",
                     header_right_style="dim",
                 )
                 self.cards.append(card)
                 self.paint_card(card)
-                self.node_regions[Region(x, chain_y, box_width, watchdog_height)] = report_path
-                if index > 0:
-                    prev_end = x - gutter_width
+                self.node_regions[Region(x, row_y, watchdog_box_width, watchdog_height)] = (
+                    report_path
+                )
+                wire_y = node_midpoint(row_y, watchdog_height)
+                if col_idx > 0:
+                    prev_end = x - watchdog_gutter
                     arrow_x = x - 2
-                    wire_y = node_midpoint(chain_y, watchdog_height)
                     self.edge_arrows.add((arrow_x, wire_y))
                     self.draw_routed_edge(
                         (prev_end, wire_y),
                         (arrow_x - 1, wire_y),
-                        prev_end + 3,
+                        prev_end + 2,
                         set(),
                     )
+                elif index > 0:
+                    prev_wire_y = node_midpoint(prev_row_y, watchdog_height)
+                    gap_y = prev_row_y + watchdog_height
+                    turn_right_x = prev_card_right + 1
+                    turn_left_x = wd_x0 - 4
+                    arrow_x = x - 2
+                    self.add_edge_bits(prev_card_right, prev_wire_y, LINE_LEFT | LINE_RIGHT, set())
+                    self.add_edge_bits(turn_right_x, prev_wire_y, LINE_LEFT | LINE_DOWN, set())
+                    self.junction_cells.add((turn_right_x, prev_wire_y))
+                    for wy in range(prev_wire_y + 1, gap_y):
+                        self.add_edge_bits(turn_right_x, wy, LINE_UP | LINE_DOWN, set())
+                    self.add_edge_bits(turn_right_x, gap_y, LINE_LEFT | LINE_UP, set())
+                    self.junction_cells.add((turn_right_x, gap_y))
+                    for wx in range(turn_left_x + 1, turn_right_x):
+                        self.add_edge_bits(wx, gap_y, LINE_LEFT | LINE_RIGHT, set())
+                    self.add_edge_bits(turn_left_x, gap_y, LINE_RIGHT | LINE_DOWN, set())
+                    self.junction_cells.add((turn_left_x, gap_y))
+                    for wy in range(gap_y + 1, wire_y):
+                        self.add_edge_bits(turn_left_x, wy, LINE_UP | LINE_DOWN, set())
+                    self.add_edge_bits(turn_left_x, wire_y, LINE_RIGHT | LINE_UP, set())
+                    self.junction_cells.add((turn_left_x, wire_y))
+                    for wx in range(turn_left_x + 1, arrow_x):
+                        self.add_edge_bits(wx, wire_y, LINE_LEFT | LINE_RIGHT, set())
+                    self.edge_arrows.add((arrow_x, wire_y))
+                prev_card_right = x + watchdog_box_width
+                prev_row_y = row_y
+
+            used_cols = min(len(watchdog_reports), wd_cols)
+            num_rows = (len(watchdog_reports) + wd_cols - 1) // wd_cols
+            wrap_pad = 2 if num_rows > 1 else 0
             watchdog_width = (
-                (len(watchdog_reports) - 1) * column_step + box_width + 2 * CANVAS_PAD_X
+                wd_x0
+                + (used_cols - 1) * wd_step
+                + watchdog_box_width
+                + wrap_pad
+                + CANVAS_PAD_X
             )
-            total_height = chain_y + watchdog_height + CANVAS_PAD_Y
+            total_height = chain_y + (num_rows - 1) * wd_row_step + watchdog_height + CANVAS_PAD_Y
 
         self.canvas_width = max(dag_width, watchdog_width)
         self.canvas_height = total_height
@@ -661,7 +717,7 @@ class ExplorationGraph(CanvasPanScrollView):
         tick = self.anim_tick if card.working else None
         card.painted_tick = tick
         for offset, line in enumerate(card.baked.frame(tick)):
-            self.node_boxes[card.x, card.y + offset] = line
+            self.node_boxes[card.x, card.y + offset] = (card.width, line)
 
     def sync_animation_timer(self) -> None:
         """Run the periodic animation timer only while at least one visible node is actively working."""
@@ -899,14 +955,15 @@ class ExplorationGraph(CanvasPanScrollView):
         run_style: str | None = None
         x = 0
         while x < self.canvas_width:
-            box_line = self.node_boxes.get((x, y))
-            if box_line is not None:
+            box_entry = self.node_boxes.get((x, y))
+            if box_entry is not None:
                 if run_chars:
                     row.append("".join(run_chars), style=run_style)
                     run_chars.clear()
                     run_style = None
+                card_width, box_line = box_entry
                 row.append_text(box_line)
-                x += self.box_width
+                x += card_width
                 continue
             char, style = self.resolve_edge_cell(x, y, selected_id)
             if style != run_style and run_chars:
@@ -971,7 +1028,7 @@ class ExplorationGraph(CanvasPanScrollView):
             )
             return (compact, "dim")
         left_cells = Text(f"{glyph} {status_label}".strip(), no_wrap=True).cell_len
-        max_cells = max(10, self.box_width - 4 - min(left_cells, 16) - 2)
+        max_cells = max(4, self.box_width - 4 - left_cells - 2)
         return (
             format_parent_lineage_tag(
                 item.parent_exploration_ids,
@@ -1636,7 +1693,13 @@ def format_parent_lineage_tag(
         truncated = f"{prefix}{' '.join(refs[:count])} …"
         if Text(truncated, no_wrap=True).cell_len <= max_cells:
             return truncated
-    return f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
+    single_prefixed = f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
+    if Text(single_prefixed, no_wrap=True).cell_len <= max_cells:
+        return single_prefixed
+    bare_joined = " ".join(refs)
+    if Text(bare_joined, no_wrap=True).cell_len <= max_cells:
+        return bare_joined
+    return refs[0] + (" …" if len(refs) > 1 else "")
 
 
 def compact_condition_label(condition: str) -> str:
@@ -2006,10 +2069,10 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         return padded_card_line(left, card.width)
 
     inner_width = card.width - 4
-    max_left = max(8, inner_width - right.cell_len - 1)
+    max_left = max(8, inner_width - right.cell_len - 2)
     if left.cell_len > max_left:
         left.truncate(max_left, overflow="ellipsis")
-    gap = max(1, inner_width - left.cell_len - right.cell_len)
+    gap = max(2, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)
 
@@ -2092,7 +2155,18 @@ def bake_comet_box(
     left_text = Text(left_label, no_wrap=True)
     right_text = Text(right_label, no_wrap=True)
     if left_text.cell_len + right_text.cell_len > inner_top_w:
-        left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
+        if left_text.plain and right_text.plain:
+            right_budget = max(0, inner_top_w - left_text.cell_len - 1)
+            if right_budget >= 4:
+                trimmed_r = Text(header_right, no_wrap=True)
+                trimmed_r.truncate(right_budget - 3, overflow="ellipsis")
+                header_right = trimmed_r.plain
+                right_text = Text(f" {header_right} {horiz}", no_wrap=True)
+            else:
+                header_right = ""
+                right_text = Text("", no_wrap=True)
+        if left_text.cell_len + right_text.cell_len > inner_top_w:
+            left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
     fill_len = max(0, inner_top_w - left_text.cell_len - right_text.cell_len)
 
     # Build static top row and record which columns are pure border rails vs embedded labels.

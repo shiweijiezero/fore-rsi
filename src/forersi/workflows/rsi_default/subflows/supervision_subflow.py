@@ -5,16 +5,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.base_agent import AgentQuotaExhaustedError
+from loguru import logger
+
+from forersi.workflow_runtimes.base_agent import (
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
 from forersi.workflow_runtimes.workspace_provisioning import (
     archive_retired_workspace,
     reclaim_retired_workspaces,
 )
 
 from ..agents.checker import CheckerAgent
+from ..agents.checker.tools import WorkflowCheckDecision
 from ..agents.supervisor import SupervisionTurnDecision, SupervisorAgent
 from ..agents.supervisor.tools import resolve_parent_workspace_path
 
@@ -26,6 +33,7 @@ if TYPE_CHECKING:
 __all__ = [
     "execute_supervision_decision",
     "resolve_supervision_wait_bounds",
+    "run_resilient_checker_audit",
     "run_supervision_subflow",
 ]
 
@@ -49,6 +57,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     wake_reasons: tuple[str, ...] = (
         ("session_resumed",) if workflow.resume else ("initial_bootstrap",)
     )
+    transient_failures = 0
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -72,6 +81,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 inner_snapshot=inner_snapshot,
                 feedback=feedback,
             )
+            transient_failures = 0
             workflow.checkpoint.supervisor_review_number = supervisor.review_number
             workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
             workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
@@ -91,6 +101,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 workspace_id=workspace_id,
                 supervisor=supervisor,
             )
+        except AgentTransientTurnError as transient_error:
+            workflow.checkpoint.pending_feedback = feedback
+            transient_failures += 1
+            workflow.save_checkpoint()
+            if transient_failures >= workflow.config.max_attempts:
+                raise
+            logger.warning(
+                "Supervisor turn interrupted by transient error (recovery {}/{}); retrying in 30s on existing session: {}",
+                transient_failures,
+                workflow.config.max_attempts,
+                transient_error,
+            )
+            await asyncio.sleep(30.0)
+            continue
         except AgentQuotaExhaustedError as quota_error:
             workflow.checkpoint.pending_feedback = feedback
             exhausted_role = (
@@ -207,24 +231,14 @@ async def execute_supervision_decision(
             status="pending_confirmation",
         )
         try:
-            while True:
-                active_checker = checker or await workflow.ensure_checker_member(workspace_id)
-                try:
-                    inner_snap = workflow.inner_monitor.snapshot(
-                        workflow.checkpoint.active_inner_session
-                    )
-                    verdict = await active_checker.review_workflow_submission(
-                        revision,
-                        decision=decision,
-                        candidate=workflow.exploration_pool.get(decision.candidate_id),
-                        inner_snapshot=inner_snap,
-                    )
-                    break
-                except AgentQuotaExhaustedError as quota_error:
-                    if checker is not None or not await workflow.failover_exhausted_agent(
-                        quota_error, required_roles=(CheckerAgent,)
-                    ):
-                        raise
+            active_checker, verdict = await run_resilient_checker_audit(
+                workflow,
+                revision,
+                decision=decision,
+                candidate_id=decision.candidate_id,
+                workspace_id=workspace_id,
+                checker=checker,
+            )
         except BaseException:
             restored = (
                 "experimenting"
@@ -301,22 +315,14 @@ async def execute_supervision_decision(
             return True, ()
         return False, ()
 
-    while True:
-        active_checker = checker or await workflow.ensure_checker_member(workspace_id)
-        try:
-            inner_snap = workflow.inner_monitor.snapshot(workflow.checkpoint.active_inner_session)
-            verdict = await active_checker.review_workflow_submission(
-                revision,
-                decision=decision,
-                candidate=None,
-                inner_snapshot=inner_snap,
-            )
-            break
-        except AgentQuotaExhaustedError as quota_error:
-            if checker is not None or not await workflow.failover_exhausted_agent(
-                quota_error, required_roles=(CheckerAgent,)
-            ):
-                raise
+    _, verdict = await run_resilient_checker_audit(
+        workflow,
+        revision,
+        decision=decision,
+        candidate_id=None,
+        workspace_id=workspace_id,
+        checker=checker,
+    )
 
     if not verdict.approved:
         notice = f"[Checker rejected session finish] {verdict.reason}"
@@ -332,6 +338,50 @@ async def execute_supervision_decision(
             verdict.reason,
         )
     return True, ()
+
+
+async def run_resilient_checker_audit(
+    workflow: RsiDefaultWorkflow,
+    revision: TaskRevision,
+    *,
+    decision: SupervisionTurnDecision,
+    candidate_id: str | None,
+    workspace_id: str,
+    checker: CheckerAgent | None = None,
+) -> tuple[CheckerAgent, WorkflowCheckDecision]:
+    """Run `Checker.review_workflow_submission` with in-place transient backoff and quota failover."""
+    transient_failures = 0
+    while True:
+        active_checker = checker or await workflow.ensure_checker_member(workspace_id)
+        try:
+            inner_snap = workflow.inner_monitor.snapshot(workflow.checkpoint.active_inner_session)
+            cand_item = (
+                workflow.exploration_pool.get(candidate_id) if candidate_id is not None else None
+            )
+            verdict = await active_checker.review_workflow_submission(
+                revision,
+                decision=decision,
+                candidate=cand_item,
+                inner_snapshot=inner_snap,
+            )
+            return active_checker, verdict
+        except AgentTransientTurnError as transient_error:
+            transient_failures += 1
+            workflow.save_checkpoint()
+            if transient_failures >= workflow.config.max_attempts:
+                raise
+            logger.warning(
+                "Checker audit interrupted by transient error (recovery {}/{}); retrying in 30s without rerunning Supervisor: {}",
+                transient_failures,
+                workflow.config.max_attempts,
+                transient_error,
+            )
+            await asyncio.sleep(30.0)
+        except AgentQuotaExhaustedError as quota_error:
+            if checker is not None or not await workflow.failover_exhausted_agent(
+                quota_error, required_roles=(CheckerAgent,)
+            ):
+                raise
 
 
 def resolve_supervision_wait_bounds(

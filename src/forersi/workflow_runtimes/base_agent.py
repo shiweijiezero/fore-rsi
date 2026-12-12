@@ -31,6 +31,7 @@ from forersi.agent_runtimes.base_runtime import MessageDeliveryMode
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
+from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -343,6 +344,8 @@ class BaseAgent:
                 bound_tools.append(build_step_submission_tool(self, model_cls))
         if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(list_team_members, caller=self))
+        if not any(tool.__name__ == send_team_message.__name__ for tool in bound_tools):
+            bound_tools.append(register_agent_tool(send_team_message, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
@@ -726,7 +729,8 @@ class BaseAgent:
         exhaustion, shutdown, closed runtimes, or when `reconnect()` reports no saved conversation.
 
         Recovery flow:
-            classify_turn_error --> quota/auth or attempt > limit --> mark FAILED & raise
+            classify_turn_error --> quota/auth --> mark FAILED & raise
+                                --> attempt > limit (transient) --> state READY (preserve instance & session) & raise
                                 --> backoff sleep --> runtime healthy?
                                     +-- Yes --> return `attempt` (caller resends)
                                     +-- No  --> `reconnect()`
@@ -745,13 +749,14 @@ class BaseAgent:
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
             )
-            if (
-                isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError))
-                or attempt > limit
-            ):
+            if isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError)):
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     typed_error.agent = self
                 await self.set_state(AgentState.FAILED)
+                raise typed_error from error
+            if attempt > limit:
+                if self.state not in (AgentState.RETIRED, AgentState.FAILED):
+                    await self.set_state(AgentState.READY)
                 raise typed_error from error
 
             delay = min(self.MAX_TRANSIENT_BACKOFF_SECONDS, base_delay * (2 ** (attempt - 1)))
@@ -965,39 +970,6 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
         return reset
 
-    async def stash_conversation(self, scope: str) -> bool:
-        """Park this member's active native conversation under `scope` for later in-node resume."""
-        self.pending_tool_refresh = False
-        if (
-            self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
-            or self.agent_runtime.closed
-        ):
-            return False
-        stashed = await self.agent_runtime.stash_conversation(scope)
-        if stashed:
-            self.base_workflow.publish_agent_states()
-        return stashed
-
-    async def activate_conversation(self, scope: str) -> bool:
-        """Restore a stashed native conversation for `scope` without wiping prior in-node history."""
-        if (
-            self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
-            or self.agent_runtime.closed
-        ):
-            return False
-        activated = await self.agent_runtime.activate_conversation(scope)
-        if not activated:
-            return False
-        self.base_workflow.publish_agent_states()
-        return True
-
-    def release_stashed_conversation(self, scope: str) -> None:
-        """Release any stashed handle for `scope` while retaining historical transcripts."""
-        if not self.agent_runtime.closed:
-            self.agent_runtime.release_stashed_conversation(scope)
-
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when `extra_role_tools` changed, preserving conversation history."""
         if not self.pending_tool_refresh:
@@ -1060,16 +1032,21 @@ class BaseAgent:
         self,
         message: str,
         *,
-        sender: "BaseAgent | None" = None,
+        sender: "BaseAgent | str | None" = None,
     ) -> None:
-        """Append a workflow or Watchdog escalation notice without interrupting an active turn."""
+        """Append a workflow or teammate notice without interrupting an active turn."""
+        sender_label = (
+            "workflow"
+            if sender is None
+            else (sender if isinstance(sender, str) else sender.get_full_name())
+        )
         self.inbox.append(
             {
-                "sender": "workflow" if sender is None else sender.get_full_name(),
+                "sender": sender_label,
                 "message": message,
             }
         )
-        self.on_inbox_message(sender=sender)
+        self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:
         """Hook invoked whenever a workflow or escalation notice is queued in `self.inbox`."""
@@ -1303,7 +1280,8 @@ async def list_team_members(
     """List live team members, their roles, active steps/nodes, CLI harnesses, and native session IDs.
 
     Filter large teams with `role`, `workgroup`, or `node_id` (capped at `limit`, up to 500);
-    use `native_session_id` with native CLI peer messaging when supported, or `include_retired=true` for parked members.
+    pass `include_retired=true` to include parked members, and use `send_team_message` for
+    cross-harness team coordination across `global`, `workgroup`, or `member` scopes.
     """
     matched = caller.base_workflow.list_team_members(
         caller=caller,
@@ -1318,3 +1296,34 @@ async def list_team_members(
         "truncated": len(matched) > cap,
         "members": matched[:cap],
     }
+
+
+async def send_team_message(
+    scope: SharedVisibilityScope,
+    message: str,
+    target: str | None = None,
+    urgent: bool = False,
+    *,
+    caller: BaseAgent,
+) -> dict[str, object]:
+    """Send a high-signal technical note to teammates with scoped visibility (`global`, `workgroup`, or `member`).
+
+    Scopes:
+      - `scope="workgroup"`: visible to same-group teammates (defaults to your own workgroup when `target` is omitted; persisted to `shared/messages/workgroups/<workgroup>.md`).
+      - `scope="global"`: visible across all working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`; persisted to `shared/messages/global.md`).
+      - `scope="member"`: visible to one teammate (`target="<workgroup>/<agent>"` or `"<agent>"`; persisted to `shared/messages/direct/<workgroup>--<agent>.md`).
+
+    Keep messages concise and actionable (verified hosts/locks/warm services, falsified hypotheses, or shared `shared/` tool paths); leave `urgent=False` unless running recipients must act mid-turn, and never send conversational acknowledgments.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    try:
+        return await caller.base_workflow.send_team_message(
+            sender=caller,
+            scope=scope,
+            message=message,
+            target=target,
+            urgent=urgent,
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error

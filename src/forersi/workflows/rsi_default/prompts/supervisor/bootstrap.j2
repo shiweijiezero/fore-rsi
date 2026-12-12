@@ -4,9 +4,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Bootstrap workflow supervision and authoring for task revision {{ revision }} (`{{ task_file }}`).
-
-1. Inspect `{{ task_file }}`, any attached `--reference` transcripts and artifacts, relevant `knowledge_base/` entries, and any active inner session under `{{ output_directory }}`.
-2. Initialize `#0` via `{{ create_tool | default("create_workflow_candidate") }}`:
-   - Existing workflow (`'inference'`, `'default'`, `'rsi-default'`, or directory path): call `{{ create_tool | default("create_workflow_candidate") }}(source_workflow=..., ...)` to snapshot `#0` (`mature`) under `{{ workspaces_directory }}`. If primary evidence already reveals an upstream workflow defect, fork `#1` (`parent_exploration_ids=['0']`), edit and verify `workspaces/1-...` in Bash, and launch or switch the inner session onto it.
-   - Cold start (no initial workflow): call `{{ create_tool | default("create_workflow_candidate") }}(parent_exploration_ids=[], ...)`, author `workflow.py`, `prompts/`, and `knowledge_base/` under `workspaces/0-<slug>/`, and verify it in Bash before launching an inner run.
-3. Write your initial report to `{{ review_path }}` and call `{{ tool }}(report_path=..., action='observe', active_inner_session=..., observing_candidate_id=..., next_check_after_seconds=...)`.{% block extra_bootstrap_instructions %}{% endblock %}
+{% if spend_telemetry is defined and spend_telemetry %}- Outer + inner spend telemetry: `{{ spend_telemetry | tojson }}`
+{% endif %}
+1. Read `{{ task_file }}`, any attached `--reference` primary transcripts/databases/artifacts, relevant `knowledge_base/` entries, and any active inner session under `{{ output_directory }}` to establish the target task's physical ceiling, current inner baseline, and highest-leverage workflow gaps.
+2. Register `#0` via `{{ create_tool | default("create_workflow_candidate") }}` (attaching canonical `target_metrics` and baseline inner `measurements` when baseline inner evidence already exists):
+   - Existing workflow (`'inference'`, `'default'`, `'rsi-default'`, or directory path): snapshot `#0` (`source_workflow=...`, `status='mature'`) under `{{ workspaces_directory }}`. If primary `--reference` or live inner evidence already exposes an upstream workflow bottleneck, immediately branch `#1` (`parent_exploration_ids=['0']`), implement a principle-clean upgrade, forward-simulate and verify it in Bash, and launch or switch the inner session onto `#1`.
+   - Cold start (no initial workflow): allocate `#0` (`parent_exploration_ids=[]`), design `workflow.py`, `prompts/`, and `knowledge_base/` from a blank slate under `workspaces/0-<slug>/`, verify imports/templates/lints in Bash, and launch or prepare the inner validation run.
+3. Write a concise initial architectural review to `{{ review_path }}` and call `{{ tool }}(report_path=..., action='observe', active_inner_session=..., observing_candidate_id=..., next_check_after_seconds=..., wake_after_inner_events=...)` targeted at the first inner inflection point (minute-0 harness bring-up and `#0` ruler settlement).{% block extra_bootstrap_instructions %}{% endblock %}
