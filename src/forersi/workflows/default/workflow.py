@@ -1550,11 +1550,14 @@ class DefaultWorkflow(TaskPoolWorkflow):
     def base_prompt_context(self) -> dict[str, object]:
         """Return base workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
         return {
+            "session_directory": self.session_directory,
+            "workspaces_directory": self.workspaces_directory,
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_directory": self.shared_directory,
             "shared_docs": self.shared_docs,
+            "shared_cache": self.shared_cache,
             "target_profile_path": self.target_profile_path,
             "runbook_path": self.runbook_path,
             "knowledge_base": self.knowledge_base,
