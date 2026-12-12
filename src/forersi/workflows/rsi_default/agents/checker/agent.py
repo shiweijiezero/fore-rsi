@@ -124,6 +124,7 @@ class CheckerAgent(BaseAgent):
                 ),
                 "inner_snapshot": inner_snapshot.to_dict() if inner_snapshot is not None else None,
                 "inner_context": inner_context,
+                "spend_telemetry": self.workflow.combined_spend_telemetry(),
                 "baseline_path": self.workflow.baseline_workspace_path(),
                 "pool_items": self.workflow.exploration_pool.list(),
                 "tool": WorkflowCheckDecision.tool_name,

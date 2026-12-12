@@ -30,6 +30,7 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
+    collect_session_usage,
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
@@ -52,7 +53,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
 
@@ -430,11 +431,10 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
                 self.active_event.set()
 
         self.subflow_tasks.create_task(self.watch_stop_requests())
+        self.subflow_tasks.create_task(self.watch_resume_requests())
         self.subflow_tasks.create_task(self.publish_task_reports())
         self.subflow_tasks.create_task(coordinator.receive_task())
-        if self.standby:
-            self.subflow_tasks.create_task(self.watch_resume_requests())
-        elif needs_operator_update:
+        if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
         await self.wait_until_active()
@@ -481,7 +481,10 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
                 if self.task.recorded_stop is not None
                 else self.operator_pause_reason
             )
-            if self.task.recorded_stop is not None:
+            if (
+                self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
                 self.retire_active_candidates(self.task.recorded_stop.reason)
             self.save_checkpoint()
             return WorkflowState.STOPPED
@@ -492,7 +495,7 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
         return None
 
     def managed_inner_usage_totals(self) -> tuple[int, float]:
-        """Sum persisted `(total_tokens, cost_usd)` across detached inner sessions managed by this run."""
+        """Sum live or persisted `(total_tokens, cost_usd)` across managed inner sessions."""
         extra_tokens = 0
         extra_cost = 0.0
         seen_dirs: set[Path] = set()
@@ -504,11 +507,34 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
                 if resolved == self.session_directory.resolve() or resolved in seen_dirs:
                     continue
                 seen_dirs.add(resolved)
+                live = collect_session_usage(resolved)
                 saved = read_saved_session_usage(resolved)
-                if saved is not None:
-                    extra_tokens += saved.total.total_tokens
-                    extra_cost += saved.total.cost_usd
+                tok = max(
+                    live.total.total_tokens,
+                    saved.total.total_tokens if saved is not None else 0,
+                )
+                cost = max(
+                    live.total.cost_usd,
+                    saved.total.cost_usd if saved is not None else 0.0,
+                )
+                extra_tokens += tok
+                extra_cost += cost
         return extra_tokens, extra_cost
+
+    def combined_spend_telemetry(self) -> dict[str, object]:
+        """Return outer, managed-inner, and combined token/cost/turn telemetry for prompts."""
+        outer = self.cached_usage_summary or self.collect_usage()
+        inner_tokens, inner_cost = self.managed_inner_usage_totals()
+        return {
+            "outer_active_seconds": round(self.task.elapsed_seconds, 1),
+            "outer_turns": outer.total.turns,
+            "outer_tokens": outer.total.total_tokens,
+            "outer_cost_usd": round(outer.total.cost_usd, 4),
+            "managed_inner_tokens": inner_tokens,
+            "managed_inner_cost_usd": round(inner_cost, 4),
+            "combined_tokens": outer.total.total_tokens + inner_tokens,
+            "combined_cost_usd": round(outer.total.cost_usd + inner_cost, 4),
+        }
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce outer `token_budget` and `cost_budget` against outer plus managed inner spend."""
@@ -670,6 +696,24 @@ class RsiDefaultWorkflow(TaskPoolWorkflow):
     def notify_operator_interrupt(self) -> None:
         """Wake `Supervisor` immediately after operator steering or task revision updates."""
         self.operator_interrupt.set()
+
+    async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
+        """Queue a `task_revision_updated` wakeup and notify any active `Supervisor` turn."""
+        message = (
+            f"[Task revision {revision.revision_number} updated] "
+            f"Read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
+        )
+        sup_group = self.workgroups.workgroups_by_name.get(SUPERVISORS_WORKGROUP_NAME)
+        supervisors = sup_group.members_of_role(SupervisorAgent) if sup_group is not None else []
+        if supervisors:
+            await self.deliver_agent_notice(supervisors[0], message, steer=False)
+        else:
+            prev = self.checkpoint.pending_feedback
+            self.checkpoint.pending_feedback = f"{prev}\n\n{message}" if prev else message
+        if "task_revision_updated" not in self.checkpoint.pending_wake_reasons:
+            self.checkpoint.pending_wake_reasons.append("task_revision_updated")
+        self.save_checkpoint()
+        self.notify_operator_interrupt()
 
     async def deliver_supervisor_steering(self, note: str) -> None:
         """Deliver an operator steering note to `Supervisor` immediately or buffer it for the next turn."""

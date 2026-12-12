@@ -6456,6 +6456,48 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError("Overlay rollback must wake immediately during routine debounce")
 
+        snap_blocked = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            total_items=3,
+            experiment_blocker="GPU cleanup unconfirmed on #1",
+        )
+        if "inner_experiment_team_blocked" not in evaluate_wakeup_reasons(
+            snap_base,
+            snap_blocked,
+            event_target=1,
+            baseline_already_seen=True,
+            allow_routine=False,
+        ):
+            raise AssertionError("Inner experiment blocker must wake immediately during routine debounce")
+        snap_stage = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            total_items=3,
+            stage_evaluations_count=1,
+        )
+        if "inner_progress_advanced(settled=+0,failed=+0,stages=+1)" not in evaluate_wakeup_reasons(
+            snap_base,
+            snap_stage,
+            event_target=1,
+            baseline_already_seen=True,
+            allow_routine=True,
+        ):
+            raise AssertionError("Expected progressive stage evaluation delta to trigger inner wakeup")
+        if (
+            "shared_directory" not in inner_ctx
+            or "nodes_summary" not in inner_ctx
+            or "stateful_role_resets" not in inner_ctx
+            or any("all_transcript_paths" not in row for row in inner_ctx["agent_conversations"])  # type: ignore[union-attr]
+        ):
+            raise AssertionError(f"Expected enriched `build_inner_session_context` fields, got: {inner_ctx}")
+
         # Drive unified `Supervisor` + independent `Checker` loop:
         # Round 1: `Supervisor` allocates `#1` via `create_workflow_candidate`, edits files in place,
         #          hot-switches `inner_live_dir`, and submits `promote_candidate` -> `Checker` rejects (`approved=False`).
@@ -6525,6 +6567,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.checkpoint.observing_candidate_id = cid
 
         checker_rounds = 0
+        checker_transient_injected = False
 
         async def fake_checker_review(
             revision_arg: Any,
@@ -6533,8 +6576,14 @@ async def verify_directory_workflow_and_live_switching() -> None:
             candidate: Any,
             inner_snapshot: Any,
         ) -> WorkflowCheckDecision:
-            nonlocal checker_rounds
+            nonlocal checker_rounds, checker_transient_injected
             _ = (revision_arg, decision, inner_snapshot)
+            if not checker_transient_injected:
+                checker_transient_injected = True
+                raise forersi.workflow_runtimes.base_agent.AgentTransientTurnError(
+                    "Simulated transient 502 during Checker audit",
+                    rsi_checker,
+                )
             checker_rounds += 1
             if candidate is None or candidate.status != "pending_confirmation":
                 raise AssertionError(f"Expected candidate in `pending_confirmation` during Checker audit: {candidate}")
@@ -6571,13 +6620,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
             candidate_id=cid,
             analysis_summary="Initial boundary-probe upgrade tested on C=16.",
         )
-        done_r1, reasons_r1 = await execute_supervision_decision(
-            outer_wf,
-            ev_rev,
-            promote_r1_decision,
-            supervisor=supervisor,
-            checker=rsi_checker,
-        )
+        import forersi.workflows.rsi_default.subflows.supervision_subflow as rsi_sup_subflow
+
+        orig_subflow_sleep = rsi_sup_subflow.asyncio.sleep
+
+        async def fast_subflow_sleep(delay: float) -> None:
+            await orig_subflow_sleep(0.0 if delay >= 1.0 else delay)
+
+        rsi_sup_subflow.asyncio.sleep = fast_subflow_sleep  # type: ignore[assignment]
+        try:
+            done_r1, reasons_r1 = await execute_supervision_decision(
+                outer_wf,
+                ev_rev,
+                promote_r1_decision,
+                supervisor=supervisor,
+                checker=rsi_checker,
+            )
+        finally:
+            rsi_sup_subflow.asyncio.sleep = orig_subflow_sleep  # type: ignore[assignment]
+        if not checker_transient_injected or checker_rounds != 1:
+            raise AssertionError("Expected transient Checker error to retry Checker in place without rerunning Supervisor")
         if (
             done_r1
             or reasons_r1 != ("checker_rework_requested",)
