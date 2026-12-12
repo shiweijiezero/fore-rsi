@@ -6497,6 +6497,36 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or any("all_transcript_paths" not in row for row in inner_ctx["agent_conversations"])  # type: ignore[union-attr]
         ):
             raise AssertionError(f"Expected enriched `build_inner_session_context` fields, got: {inner_ctx}")
+        from forersi.workflows.rsi_default.subflows.supervision_subflow import (
+            resolve_supervision_wait_bounds,
+            settlement_reserve_seconds,
+        )
+
+        budget_rev_sub = ev_rev.task_submission.model_copy(
+            update={
+                "constraints": ev_rev.task_submission.constraints.model_copy(
+                    update={"time_budget": 3600}
+                )
+            }
+        )
+        budget_wf = forersi.RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            ev_outputs / "budget-clamp-check",
+            cache_directory=scratch / "cache",
+        )
+        budget_rev = budget_wf.task.publish_task(budget_rev_sub)
+        budget_wf.task.base_elapsed_seconds = 2300.0
+        clamped_t, _ = resolve_supervision_wait_bounds(
+            budget_wf,
+            budget_rev,
+            requested_seconds=1800,
+            pre_deadline_woken=False,
+        )
+        expected_clamped = 1300.0 - settlement_reserve_seconds(3600.0)
+        if abs(clamped_t - expected_clamped) > 1.0:
+            raise AssertionError(
+                f"Expected pre-deadline clamp ~{expected_clamped}s before 3600s expiry, got {clamped_t}s"
+            )
 
         # Drive unified `Supervisor` + independent `Checker` loop:
         # Round 1: `Supervisor` allocates `#1` via `create_workflow_candidate`, edits files in place,

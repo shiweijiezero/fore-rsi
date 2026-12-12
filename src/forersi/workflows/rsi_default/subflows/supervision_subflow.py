@@ -35,6 +35,7 @@ __all__ = [
     "resolve_supervision_wait_bounds",
     "run_resilient_checker_audit",
     "run_supervision_subflow",
+    "settlement_reserve_seconds",
 ]
 
 
@@ -58,10 +59,25 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         ("session_resumed",) if workflow.resume else ("initial_bootstrap",)
     )
     transient_failures = 0
+    pre_deadline_woken = False
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
             break
+
+        time_budget = revision.task_submission.constraints.time_budget
+        if (
+            not pre_deadline_woken
+            and time_budget is not None
+            and time_budget > 0
+            and (float(time_budget) - workflow.task.elapsed_seconds)
+            <= settlement_reserve_seconds(float(time_budget)) * 1.05
+        ):
+            pre_deadline_woken = True
+            if "initial_bootstrap" not in wake_reasons:
+                wake_reasons = tuple(
+                    dict.fromkeys((*wake_reasons, "approaching_outer_time_budget"))
+                )
 
         supervisor = await workflow.ensure_supervisor_member(workspace_id)
         workflow.sync_inner_session_candidate_bindings()
@@ -149,6 +165,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow,
             latest_rev,
             requested_seconds=decision.next_check_after_seconds,
+            pre_deadline_woken=pre_deadline_woken,
         )
         _, next_reasons = await workflow.inner_monitor.wait_for_wakeup(
             workflow.checkpoint.active_inner_session,
@@ -384,27 +401,36 @@ async def run_resilient_checker_audit(
                 raise
 
 
+def settlement_reserve_seconds(time_budget: float) -> float:
+    """Return the pre-expiry outer reserve window (`30s..900s`) for final `Checker`-audited promotion."""
+    return min(900.0, max(30.0, min(180.0, time_budget * 0.25), time_budget * 0.12))
+
+
 def resolve_supervision_wait_bounds(
     workflow: RsiDefaultWorkflow,
     revision: TaskRevision,
     *,
     requested_seconds: int,
+    pre_deadline_woken: bool = False,
 ) -> tuple[float, float]:
     """Compute `(timeout_seconds, min_routine_interval_seconds)` honoring Supervisor's schedule.
 
-    Urgent lifecycle events (`overlay_rolled_back`, `overlay_rejected`, inner session stop, or
-    operator steering) bypass `min_routine_interval_seconds` and wake in `0s`. Routine inner events
-    (`baseline_settled`, `settled_items`, `watchdog_reports_count`) use a brief `15s` burst-coalesce
-    window so `wake_after_inner_events` fires promptly without clamping `Supervisor`'s chosen
-    `next_check_after_seconds`, while scaling down near `time_budget` expiry.
+    Urgent lifecycle events (`overlay_rolled_back`, `overlay_rejected`, `inner_experiment_team_blocked`,
+    inner session stop, or operator steering) bypass `min_routine_interval_seconds` and wake in `0s`.
+    When an outer `time_budget` is active, caps sleep duration so `Supervisor` always wakes once upon
+    entering `settlement_reserve_seconds(time_budget)` (`approaching_outer_time_budget`) to promote
+    verified candidates through `Checker` before hard deadline expiry.
     """
     timeout_s = max(10.0, float(requested_seconds))
     min_routine_s = 15.0
     time_budget = revision.task_submission.constraints.time_budget
     if time_budget is not None and time_budget > 0:
         remaining = max(0.0, float(time_budget) - workflow.task.elapsed_seconds)
-        if 0.0 < remaining <= 1200.0:
-            timeout_s = min(timeout_s, max(60.0, remaining * 0.5))
+        reserve = settlement_reserve_seconds(float(time_budget))
+        if not pre_deadline_woken and remaining > reserve:
+            timeout_s = min(timeout_s, max(10.0, remaining - reserve))
+        elif 0.0 < remaining <= max(1200.0, reserve):
+            timeout_s = min(timeout_s, max(20.0, remaining * 0.5))
             min_routine_s = min(min_routine_s, max(10.0, remaining * 0.1))
 
     return timeout_s, min(min_routine_s, timeout_s)

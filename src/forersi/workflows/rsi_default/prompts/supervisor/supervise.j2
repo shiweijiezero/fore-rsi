@@ -27,5 +27,5 @@ Re-anchor this decision on complete primary evidence, `10x–100x` physical-limi
 3. Update the candidate's `record.md` (and write a review to `{{ review_path }}` when notable findings land), then call `{{ tool }}` (`active_inner_session`, `observing_candidate_id`, `next_check_after_seconds`, `wake_after_inner_events`):
    - `'observe'`: sleep at zero tokens until the next concrete inner inflection point;
    - `'retire_candidate'`: retire and reclaim a falsified or superseded `candidate_id`;
-   - `'promote_candidate'`: submit a causally verified `candidate_id` (with quantitative inner frontier and velocity `measurements`) for independent `Checker` audit to settle `'mature'`;
+   - `'promote_candidate'`: submit a causally verified `candidate_id` (with quantitative inner frontier and velocity `measurements`) for independent `Checker` audit to settle `'mature'`—especially when `approaching_outer_time_budget` or `inner_session_*` signals that the inner run is wrapping up, so validated workflow upgrades never remain unsettled in `'experimenting'`;
    - `'finish'`: submit to `Checker` once at least one `'mature'` workflow closes the root-cause gaps (setting `confirmed_stop_condition` only when an exact declared string in `stop_conditions` holds).
