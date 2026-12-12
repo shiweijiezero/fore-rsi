@@ -34,6 +34,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       </div>
 
       <nav class="nav" aria-label="Primary">
+        <a href="#results" data-i18n="navWhy">Results</a>
         <a href="#how-it-works" data-i18n="navHow">How it works</a>
         <a href="#roles-workflows" data-i18n="navRoles">Roles &amp; workflows</a>
         <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
@@ -57,9 +58,16 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     <section class="hero">
       <div class="frame-inner">
         <div class="hero-center">
-          <h1 class="hero-title" data-i18n="heroTitle">Recursive self-improvement for agent teams</h1>
+          <a href="./docs/tasks/kaggle-house-prices/" id="hero-pill-link" class="hero-pill">
+            <span class="hero-pill-tag" data-i18n="heroPillTag">Zero-GPU Quickstart</span>
+            <span class="hero-pill-text" data-i18n="heroPillText">Run a complete multi-agent exploration loop on your laptop CPU in 10 min →</span>
+          </a>
+
+          <h1 class="hero-title" id="hero-title">
+            <span class="brand-accent">Recursive self-improvement</span> for coding agent teams
+          </h1>
           <p class="hero-desc" data-i18n="heroDesc">
-            ForeRSI organizes multiple coding agents into role-specialized teams for complex tasks that require multi-round exploration and real-world experiments—improving solutions, workflows, and core infrastructure together.
+            Where a single coding agent stalls in linear trial-and-error, ForeRSI coordinates local claude, codex, pi, and agy agents into specialized teams that explore hypotheses in parallel, run real benchmarks, merge proven wins, and evolve the workflow itself.
           </p>
 
           <div class="hero-actions">
@@ -172,20 +180,146 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     <section class="facts-strip" aria-label="Platform capabilities">
       <div class="frame-inner facts-grid">
         <div class="fact-cell">
-          <div class="fact-val mono" data-i18n="f1Val">pi · codex · claude · agy</div>
+          <div class="fact-head">
+            <span class="fact-dot blue"></span>
+            <div class="fact-val mono" data-i18n="f1Val">pi · codex · claude · agy</div>
+          </div>
           <p class="fact-desc" data-i18n="f1Desc">Runs directly over local coding CLIs &amp; existing subscriptions</p>
         </div>
         <div class="fact-cell">
-          <div class="fact-val" data-i18n="f2Val">Task · Workflow · Core</div>
+          <div class="fact-head">
+            <span class="fact-dot indigo"></span>
+            <div class="fact-val" data-i18n="f2Val">Task · Workflow · Core</div>
+          </div>
           <p class="fact-desc" data-i18n="f2Desc">Solutions, Python workflows, and runtime evolve on one engine</p>
         </div>
         <div class="fact-cell">
-          <div class="fact-val mono" data-i18n="f3Val">forersi-terminal</div>
+          <div class="fact-head">
+            <span class="fact-dot emerald"></span>
+            <div class="fact-val mono" data-i18n="f3Val">forersi-terminal</div>
+          </div>
           <p class="fact-desc" data-i18n="f3Desc">Built-in Rust multiplexer with live exploration DAG &amp; cost view</p>
         </div>
         <div class="fact-cell">
-          <div class="fact-val" data-i18n="f4Val">Linux · macOS · Windows</div>
+          <div class="fact-head">
+            <span class="fact-dot violet"></span>
+            <div class="fact-val" data-i18n="f4Val">Linux · macOS · Windows</div>
+          </div>
           <p class="fact-desc" data-i18n="f4Desc">Apache-2.0 open source with background detach, stop &amp; resume</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why Agent Teams + Visual Measured Trajectories -->
+    <section class="section alt-tint" id="results">
+      <div class="frame-inner">
+        <div class="section-intro">
+          <h2 data-i18n="whyTitle">From single-agent trial-and-error to compounding team breakthroughs</h2>
+          <p data-i18n="whyDesc">
+            Instead of hoping one long chat session stumbles onto an optimal solution, ForeRSI separates exploration, real hardware measurement, independent verification, and cross-branch synthesis.
+          </p>
+        </div>
+
+        <!-- Single Agent vs ForeRSI Team Contrast -->
+        <div class="compare-grid">
+          <div class="cmp-card muted">
+            <span class="cmp-tag" data-i18n="cmpBadTag">Single coding agent</span>
+            <h3 data-i18n="cmpBadTitle">Linear single-branch guessing</h3>
+            <ul class="cmp-list">
+              <li><span class="cmp-mark bad">−</span><span data-i18n="cmpBad1">Tries ideas one by one; loses earlier context and repeats dead ends across long sessions.</span></li>
+              <li><span class="cmp-mark bad">−</span><span data-i18n="cmpBad2">Edits code and runs its own ad-hoc checks in one loop, risking diluted tests or truncated runs.</span></li>
+              <li><span class="cmp-mark bad">−</span><span data-i18n="cmpBad3">Know-how disappears when the chat ends; the next task starts from scratch.</span></li>
+            </ul>
+          </div>
+
+          <div class="cmp-card highlight">
+            <span class="cmp-tag good" data-i18n="cmpGoodTag">ForeRSI Agent Team</span>
+            <h3 data-i18n="cmpGoodTitle">Parallel exploration &amp; verified synthesis</h3>
+            <ul class="cmp-list">
+              <li><span class="cmp-mark good">✓</span><span data-i18n="cmpGood1">Multiple Explorers test orthogonal hypotheses in isolated Git worktrees and merge complementary wins.</span></li>
+              <li><span class="cmp-mark good">✓</span><span data-i18n="cmpGood2">Dedicated Experimenters run canonical benchmarks on warm hardware while Checker &amp; Watchdog verify parity.</span></li>
+              <li><span class="cmp-mark good">✓</span><span data-i18n="cmpGood3">Accumulates domain knowledge_base/ entries and evolves reusable Python workflows via --workflow rsi-default.</span></li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Two Visual Benchmark Progression Cards -->
+        <div class="traj-grid">
+          <!-- Card 1: GPU Inference Trajectory -->
+          <article class="traj-card">
+            <div class="traj-top">
+              <div>
+                <span class="traj-kicker blue" data-i18n="tr1Tag">GPU Inference · SGLang Qwen3.5-35B-A3B</span>
+                <h3 data-i18n="tr1Title">c16 P95 streaming interactivity</h3>
+              </div>
+              <div class="traj-hero-stat">
+                <strong class="stat-big emerald" data-i18n="tr1Delta">+98.9%</strong>
+                <span class="mono" data-i18n="tr1Sub">67.7 → 134.7 tok/s</span>
+              </div>
+            </div>
+
+            <div class="bar-list">
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="tr1B0">#0 TP2 BF16 baseline</span><code class="mono">67.7 tok/s</code></div>
+                <div class="bar-track"><div class="bar-fill base" style="width: 50.2%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="tr1B1">#1 Two-tier adaptive MTP</span><code class="mono">112.8 tok/s (+66.6%)</code></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 83.7%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="tr1B2">#4 Variable-width CUDA supergraph</span><code class="mono">118.4 tok/s (+74.9%)</code></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 87.9%"></div></div>
+              </div>
+              <div class="bar-row winner">
+                <div class="bar-meta"><strong data-i18n="tr1B3">#5 Synthesized trunk (#1 + #4)</strong><code class="mono win">134.7 tok/s (+98.9%)</code></div>
+                <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
+              </div>
+            </div>
+
+            <div class="traj-foot">
+              <span data-i18n="tr1Foot">c16 throughput +9.6% (242.8 tok/s) · GSM8K accuracy parity PASS</span>
+              <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">View inference task →</a>
+            </div>
+          </article>
+
+          <!-- Card 2: 10-Min Laptop CPU Trajectory -->
+          <article class="traj-card">
+            <div class="traj-top">
+              <div>
+                <span class="traj-kicker violet" data-i18n="tr2Tag">Laptop CPU (10 min) · Kaggle House Prices</span>
+                <h3 data-i18n="tr2Title">Locked holdout log-RMSE (lower is better)</h3>
+              </div>
+              <div class="traj-hero-stat">
+                <strong class="stat-big emerald" data-i18n="tr2Delta">-21.9%</strong>
+                <span class="mono" data-i18n="tr2Sub">0.1462 → 0.1142</span>
+              </div>
+            </div>
+
+            <div class="bar-list">
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="tr2B0">#0 Frozen split &amp; Ridge baseline</span><code class="mono">0.1462</code></div>
+                <div class="bar-track"><div class="bar-fill base" style="width: 94%"></div></div>
+              </div>
+              <div class="bar-row rejected">
+                <div class="bar-meta"><span data-i18n="tr2B1">#2 Pre-split target encoding</span><code class="mono rej" data-i18n="tr2B1Val">Rejected by Checker (fold leakage)</code></div>
+                <div class="bar-track rej-track"><div class="bar-fill rej" style="width: 100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="tr2B2">#1 + #3 Domain ratios &amp; fold-local GBDT</span><code class="mono">0.1186 (-18.9%)</code></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 76.2%"></div></div>
+              </div>
+              <div class="bar-row winner">
+                <div class="bar-meta"><strong data-i18n="tr2B3">#4 Out-of-fold linear + GBDT blend</strong><code class="mono win">0.1142 (-21.9%)</code></div>
+                <div class="bar-track"><div class="bar-fill win" style="width: 73.4%"></div></div>
+              </div>
+            </div>
+
+            <div class="traj-foot">
+              <span data-i18n="tr2Foot">9m 42s on 4-thread laptop CPU · verified submission.csv ($3.40)</span>
+              <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Try 10-min CPU task →</a>
+            </div>
+          </article>
         </div>
       </div>
     </section>
@@ -380,11 +514,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
         <!-- 6-Card Swiss Bento Grid of Roles -->
         <div class="roles-bento">
-          <article class="role-card">
+          <article class="role-card rc-blue">
             <div class="role-top">
               <div class="role-id">
-                <span class="role-icon">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <span class="role-icon ic-blue">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <circle cx="10" cy="10" r="6.8"/><path d="M10 6.5v3.5l2.5 2.5"/>
                   </svg>
                 </span>
@@ -395,11 +529,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <p data-i18n="rCoord">Clarifies goals and constraints, manages budgets and team size, and responds to user input.</p>
           </article>
 
-          <article class="role-card">
+          <article class="role-card rc-sky">
             <div class="role-top">
               <div class="role-id">
-                <span class="role-icon">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <span class="role-icon ic-sky">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <circle cx="5" cy="14" r="2"/><circle cx="10" cy="5.5" r="2"/><circle cx="15" cy="14" r="2"/>
                     <path d="M6.3 12.4l2.4-5.2M13.7 12.4l-2.4-5.2"/>
                   </svg>
@@ -411,11 +545,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <p data-i18n="rExp">Researches the problem and prior evidence, implements candidates in isolated worktrees, and concludes branches from measured data.</p>
           </article>
 
-          <article class="role-card">
+          <article class="role-card rc-emerald">
             <div class="role-top">
               <div class="role-id">
-                <span class="role-icon">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <span class="role-icon ic-emerald">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <path d="M10 2.8l6 2.4v4.6c0 4-2.5 6.4-6 7.6-3.5-1.2-6-3.6-6-7.6V5.2l6-2.4Z"/><path d="M7.4 10.1l1.8 1.8 3.5-3.6"/>
                   </svg>
                 </span>
@@ -426,11 +560,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <p data-i18n="rChk">Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints.</p>
           </article>
 
-          <article class="role-card">
+          <article class="role-card rc-amber">
             <div class="role-top">
               <div class="role-id">
-                <span class="role-icon">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <span class="role-icon ic-amber">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <path d="M7.5 3.5h5M8.5 3.5v4.2L4.8 14.5a1.4 1.4 0 0 0 1.2 2h8a1.4 1.4 0 0 0 1.2-2l-3.7-6.8V3.5"/>
                   </svg>
                 </span>
@@ -441,11 +575,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <p data-i18n="rExr">Manages test resources, runs evaluations, confirms environment cleanup, and reports structured measurements.</p>
           </article>
 
-          <article class="role-card">
+          <article class="role-card rc-violet">
             <div class="role-top">
               <div class="role-id">
-                <span class="role-icon">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <span class="role-icon ic-violet">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <path d="M2.2 10S5.2 4.8 10 4.8 17.8 10 17.8 10 14.8 15.2 10 15.2 2.2 10 2.2 10Z"/><circle cx="10" cy="10" r="2.2"/>
                   </svg>
                 </span>
@@ -456,11 +590,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <p data-i18n="rWd">Reviews cross-branch regressions and blind spots, nudges teammates when needed, and curates the session knowledge base.</p>
           </article>
 
-          <article class="role-card">
+          <article class="role-card rc-indigo">
             <div class="role-top">
               <div class="role-id">
-                <span class="role-icon">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <span class="role-icon ic-indigo">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <rect x="3.2" y="3.2" width="13.6" height="13.6" rx="2.4"/><path d="M6.8 8l2.4 2-2.4 2M10.8 12h2.8"/>
                   </svg>
                 </span>
@@ -527,7 +661,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <div class="cli-tiles">
                 <div class="cli-tile">
                   <div class="cli-tile-top">
-                    <span class="cli-name">Pi CLI</span>
+                    <div class="cli-brand-row">
+                      <span class="cli-avatar av-pi">π</span>
+                      <span class="cli-name">Pi CLI</span>
+                    </div>
                     <code>--harness pi</code>
                   </div>
                   <span class="cli-desc" data-i18n="bePi">Default multi-provider coding CLI</span>
@@ -535,7 +672,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
                 <div class="cli-tile">
                   <div class="cli-tile-top">
-                    <span class="cli-name">OpenAI Codex</span>
+                    <div class="cli-brand-row">
+                      <span class="cli-avatar av-codex">◈</span>
+                      <span class="cli-name">OpenAI Codex</span>
+                    </div>
                     <code>--harness codex</code>
                   </div>
                   <span class="cli-desc" data-i18n="beCodex">OpenAI local coding agent CLI</span>
@@ -543,7 +683,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
                 <div class="cli-tile">
                   <div class="cli-tile-top">
-                    <span class="cli-name">Claude Code</span>
+                    <div class="cli-brand-row">
+                      <span class="cli-avatar av-claude">✦</span>
+                      <span class="cli-name">Claude Code</span>
+                    </div>
                     <code>--harness claude</code>
                   </div>
                   <span class="cli-desc" data-i18n="beClaude">Anthropic local coding agent CLI</span>
@@ -551,7 +694,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
                 <div class="cli-tile">
                   <div class="cli-tile-top">
-                    <span class="cli-name">Google Antigravity</span>
+                    <div class="cli-brand-row">
+                      <span class="cli-avatar av-agy">▲</span>
+                      <span class="cli-name">Google Antigravity</span>
+                    </div>
                     <code>--harness agy</code>
                   </div>
                   <span class="cli-desc" data-i18n="beAgy">Google Antigravity agent CLI</span>
@@ -630,6 +776,21 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               </div>
               <pre class="qs-pre"><code id="qs-code"></code></pre>
             </div>
+          </div>
+        </div>
+
+        <!-- Luminous Closing Launch Banner -->
+        <div class="launch-banner">
+          <div class="launch-copy">
+            <h3 data-i18n="ctaTitle">Ready to run your first multi-agent experiment?</h3>
+            <p data-i18n="ctaDesc">
+              Reuse your existing local Claude Code, Codex, Pi, or Antigravity sign-in with zero proxy setup—start with the 10-minute laptop CPU quickstart or point ForeRSI at your own repository.
+            </p>
+          </div>
+          <div class="launch-actions">
+            <a href="./docs/tasks/kaggle-house-prices/" id="cta-cpu-link" class="btn-cta-primary" data-i18n="ctaBtn1">10-Min CPU Quickstart →</a>
+            <a href="./docs/" id="cta-docs-link" class="btn-cta-secondary" data-i18n="ctaBtn2">Read Documentation</a>
+            <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-cta-secondary" data-i18n="ctaBtn3">Star on GitHub ★</a>
           </div>
         </div>
       </div>

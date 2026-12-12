@@ -85,8 +85,18 @@
       if (L[k] !== undefined) el.textContent = L[k];
     });
 
+    const heroTitleEl = document.getElementById("hero-title");
+    if (heroTitleEl && L.heroTitleHtml) {
+      heroTitleEl.innerHTML = L.heroTitleHtml;
+    }
+
     // Localized documentation links
     const linkPairs = [
+      ["hero-pill-link", L.urls.cpuTask],
+      ["link-tr-inf", L.urls.infTask],
+      ["link-tr-cpu", L.urls.cpuTask],
+      ["cta-cpu-link", L.urls.cpuTask],
+      ["cta-docs-link", L.urls.docsIndex],
       ["nav-docs", L.urls.docsIndex],
       ["foot-docs", L.urls.docsIndex],
       ["hero-guide-link", L.urls.guide],
