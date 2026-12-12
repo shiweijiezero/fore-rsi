@@ -23,9 +23,10 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import BinaryIO
 from weakref import WeakKeyDictionary
 
 from loguru import logger
@@ -181,7 +182,7 @@ async def acquire_agy_auth_singleflight(
     executable: Path,
     cancel_check: Callable[[], bool] | None,
     deadline: float,
-) -> AsyncIterator[bool]:
+) -> AsyncGenerator[bool, None]:
     """Acquire in-process and OS file locks, yielding `True` early if a peer already verified auth."""
     loop = asyncio.get_running_loop()
     async_lock = LOOP_AUTH_LOCKS.get(loop)
@@ -226,19 +227,18 @@ async def acquire_agy_auth_singleflight(
                 handle.close()
 
 
-def try_lock_file_nonblocking(handle: object) -> bool:
+def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
     """Attempt a non-blocking exclusive OS lock on `handle`, returning `False` when contended."""
     try:
         if os.name == "nt":
             import msvcrt
 
-            stream = handle  # type: ignore[assignment]
-            stream.seek(0)  # type: ignore[attr-defined]
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[arg-type]
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError as error:
         if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
@@ -248,19 +248,18 @@ def try_lock_file_nonblocking(handle: object) -> bool:
         raise
 
 
-def unlock_file(handle: object) -> None:
+def unlock_file(handle: BinaryIO) -> None:
     """Release an exclusive OS lock previously acquired by `try_lock_file_nonblocking`."""
     with suppress(OSError):
         if os.name == "nt":
             import msvcrt
 
-            stream = handle  # type: ignore[assignment]
-            stream.seek(0)  # type: ignore[attr-defined]
-            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_UN)  # type: ignore[arg-type]
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 async def sleep_until_next_poll(

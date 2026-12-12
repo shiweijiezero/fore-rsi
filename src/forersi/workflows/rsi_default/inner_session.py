@@ -471,9 +471,10 @@ def build_inner_session_context(
             )
         conversations = summarize_inner_agent_conversations(session_dir)
         stateful_resets = {
-            str(row["member"]): int(row["reset_count"])  # type: ignore[arg-type]
+            str(row["member"]): rc
             for row in conversations
-            if int(row.get("reset_count", 0)) > 0  # type: ignore[arg-type]
+            if isinstance(rc := row.get("reset_count"), int)
+            and rc > 0
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
         watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]

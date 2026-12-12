@@ -20,7 +20,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from rich.cells import cell_len
 from rich.style import Style
@@ -62,7 +62,6 @@ from .detail_widgets import format_overview_number
 from .exploration_graph import (
     abbreviate_metric_name,
     compact_condition_label,
-    is_throughput_metric,
 )
 from .i18n import (
     COLOR_AMBER,
@@ -130,7 +129,7 @@ class ProgressChartsView(Static):
     @property
     def progress_app(self) -> WorkProgressApp:
         """Return the owning `WorkProgressApp` instance."""
-        return self.app  # type: ignore[return-value]
+        return cast("WorkProgressApp", self.app)
 
     def reset_for_session(self) -> None:
         """Clear session-specific metric and axis selection when switching outer/inner sessions."""
@@ -144,24 +143,14 @@ class ProgressChartsView(Static):
         return bool(self.sorted_numeric_keys())
 
     def sorted_numeric_keys(self) -> list[ComparisonKey]:
-        """Return comparable metric keys ordered with primary throughput and `higher` series first."""
+        """Return comparable numeric metric keys in canonical `#0` / `comparable_groups` order."""
         app = self.progress_app
-        keys: list[ComparisonKey] = []
-        for key, observations in app.comparable_groups.items():
-            if app.baselines.get(key) is not None or any(
-                obs.measurement.value is not None for obs in observations
-            ):
-                keys.append(key)
-        keys.sort(
-            key=lambda k: (
-                0 if is_throughput_metric(k[1]) else 1,
-                0 if k[3] == "higher" else 1,
-                k[0],
-                k[1],
-                k[2],
-            )
-        )
-        return keys
+        return [
+            key
+            for key, observations in app.comparable_groups.items()
+            if app.baselines.get(key) is not None
+            or any(obs.measurement.value is not None for obs in observations)
+        ]
 
     def sync_selection(self) -> ComparisonKey | None:
         """Ensure `self.selected_key` points to a valid numeric series, returning it or `None`."""
@@ -193,7 +182,7 @@ class ProgressChartsView(Static):
         """Switch X-axis across `'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`."""
         if mode in VALID_CHART_AXES:
             changed = (not self.user_selected_axis) or (mode != self.x_axis)
-            self.x_axis = mode  # type: ignore[assignment]
+            self.x_axis = cast("ResolvedXAxis", mode)
             self.user_selected_axis = True
             if changed:
                 self.refresh()
