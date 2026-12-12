@@ -1032,11 +1032,7 @@ class ExperimenterPoolBase:
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
                     self.workflow.reference_runbook_needs_refresh = False
-                    if (
-                        not self.unit_warm_states
-                        and self.resource_units
-                        and not self.exploration_pool.is_empty()
-                    ):
+                    if not self.unit_warm_states and self.resource_units:
                         first_unit = next(iter(self.resource_units))
                         record_unit_warm_state(
                             cast("Any", self),
