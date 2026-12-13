@@ -520,7 +520,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                             )
                             is not None
                         )
-                        can_open = self.can_slot_start_new_direction(slot)
+                        can_open = self.can_start_new_direction()
                         has_deferred_impl = (
                             can_open
                             and self.next_claimable_implementation_id(
@@ -590,7 +590,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 return await self.drive_item(slot, fast_id)
 
             # Natural queue backpressure when unstarted GPU backlog is already deep.
-            if not self.can_slot_start_new_direction(slot):
+            if not self.can_start_new_direction():
                 self.stash_round_assignment(slot)
                 slot.waiting_on_backpressure = True
                 self.workflow.save_checkpoint()
@@ -671,7 +671,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 slot.enter_implement(fast_id, feedback=fast_fb)
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, fast_id)
-            if not self.can_slot_start_new_direction(slot):
+            if not self.can_start_new_direction():
                 slot.begin_round(NewExplorationRound())
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
                 slot.waiting_on_backpressure = True

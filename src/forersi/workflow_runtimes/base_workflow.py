@@ -990,10 +990,7 @@ class BaseWorkflow(ABC):
             raw == "ready"
             and not agent.agent_runtime.is_entry_pane
             and agent.role_name != "Coordinator"
-            and (
-                agent.active_step_name is not None
-                or any(nid for nid in agent.active_usage_node_ids() if nid)
-            )
+            and agent.active_step_name is not None
         ):
             return "running"
         return raw

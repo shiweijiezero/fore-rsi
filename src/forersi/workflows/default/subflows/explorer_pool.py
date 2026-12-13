@@ -372,37 +372,6 @@ class ExplorerPoolBase:
         slot_count = quota if isinstance(quota, int) else max(4, len(self.slots))
         return waiting < max(12, eff_units * 4, slot_count * 3)
 
-    def can_slot_start_new_direction(self, slot: ExplorerSlot) -> bool:
-        """Check `can_start_new_direction()`, exempting under-represented models from peer queue floods."""
-        if self.can_start_new_direction():
-            return True
-        exp_subflow = getattr(self.workflow, "experiments", None)
-        if exp_subflow is None or slot.explorer is None:
-            return False
-        quota = self.explorer_pool_quota()
-        if quota == 0:
-            return False
-        waiting_ids = exp_subflow.unassigned_waiting_ids
-        eff_units = max(1, len(exp_subflow.resource_units))
-        slot_count = quota if isinstance(quota, int) else max(4, len(self.slots))
-        if len(waiting_ids) < max(12, eff_units * 4, slot_count * 3):
-            return False
-        configured_models = {
-            settings[1]
-            for settings, limit in self.workflow.agent_scheduler.quotas.get(ExplorerAgent, {}).items()
-            if limit != 0
-        }
-        if len(configured_models) <= 1:
-            return False
-        own_model = slot.explorer.agent_runtime.agent_config.model
-        pool = self.workflow.exploration_pool
-        own_waiting = 0
-        for cid in waiting_ids:
-            with suppress(FileNotFoundError, KeyError):
-                if pool.get(cid).explorer_model == own_model:
-                    own_waiting += 1
-        return own_waiting < max(1, eff_units // len(configured_models))
-
     async def reconcile_explorer_pool(
         self,
         quota: Quota,
