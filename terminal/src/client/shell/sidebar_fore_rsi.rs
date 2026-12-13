@@ -1537,25 +1537,15 @@ fn render_row(
                 (
                     Some("running" | "queued" | "ready" | "sleeping" | "pausing"),
                     Some(
-                        "paused"
-                        | "stopped"
-                        | "stopped_budget"
-                        | "stopped_deadline"
-                        | "interrupted"
-                        | "failed",
+                        "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
+                        | "interrupted" | "failed",
                     ),
                 ) if !is_global_entry => Some("paused"),
                 (
                     Some("running" | "queued" | "pausing"),
                     Some(
-                        "paused"
-                        | "stopped"
-                        | "stopped_budget"
-                        | "stopped_deadline"
-                        | "interrupted"
-                        | "failed"
-                        | "completed"
-                        | "stopped_condition",
+                        "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
+                        | "interrupted" | "failed" | "completed" | "stopped_condition",
                     ),
                 ) if is_global_entry => {
                     if agent.is_none() || pane.terminal_id.is_empty() {

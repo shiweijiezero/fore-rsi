@@ -891,7 +891,9 @@ async fn run_client_loop(
                 if deferred_loop_event.is_none() && data.starts_with(b"\x1b[<") {
                     while data.len() < 16 * 1024 {
                         match event_rx.try_recv() {
-                            Ok(ClientLoopEvent::StdinInput(more)) if more.starts_with(b"\x1b[<") => {
+                            Ok(ClientLoopEvent::StdinInput(more))
+                                if more.starts_with(b"\x1b[<") =>
+                            {
                                 data.extend_from_slice(&more);
                             }
                             Ok(other) => {
