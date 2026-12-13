@@ -14341,8 +14341,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         kb_text = kb_console.export_text()
         if (
             app.details.tab != "knowledge-tab"
-            or "Domain knowledge (1)" not in kb_text
-            or "Meta-knowledge (1)" not in kb_text
+            or "Domain knowledge   1" not in kb_text
+            or "Meta-knowledge   1" not in kb_text
             or any(
                 kb_text.count(entry.title) != 1
                 for entry in (*app.knowledge_entries, *app.meta_knowledge_entries)

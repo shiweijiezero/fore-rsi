@@ -232,10 +232,23 @@ def summarize_mcp_arguments(raw_args: object) -> str:
     return ", ".join(highlights)
 
 
+def has_unescaped_closing_quote(text: str) -> bool:
+    """Return True when `text` has length `>= 2` and ends with an unescaped `"`."""
+    if len(text) < 2 or text[-1] != '"':
+        return False
+    backslashes = 0
+    idx = len(text) - 2
+    while idx >= 1 and text[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return backslashes % 2 == 0
+
+
 def decode_transcript_arg(value: str) -> str:
     """Unwrap a JSON-encoded (or truncated JSON-quoted) string argument from `tool_calls[].args`."""
     stripped = value.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+    closed = stripped.startswith('"') and has_unescaped_closing_quote(stripped)
+    if closed:
         try:
             decoded = json.loads(stripped)
             if isinstance(decoded, str):
@@ -243,7 +256,7 @@ def decode_transcript_arg(value: str) -> str:
         except json.JSONDecodeError:
             pass
     if stripped.startswith('"'):
-        inner = stripped[1:-1] if len(stripped) >= 2 and stripped.endswith('"') else stripped[1:]
+        inner = stripped[1:-1] if closed else stripped[1:]
         inner = (
             inner.replace("\\r\\n", "\n")
             .replace("\\n", "\n")
