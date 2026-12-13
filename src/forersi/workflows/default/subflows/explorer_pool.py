@@ -199,10 +199,9 @@ class ExplorerSlot:
         self.continuation_is_finish = is_finish
 
     def reset_round_counters(self) -> None:
-        """Clear per-node review, abort, and stall-streak counters when a branch finishes."""
+        """Clear per-node review and abort counters without erasing cross-node unadopted streaks."""
         self.finish_review_attempts = 0
         self.consecutive_aborted_rounds = 0
-        self.rounds_without_progress = 0
         self.round_started_at = None
 
     def clear_pause(self) -> None:
@@ -349,12 +348,22 @@ class ExplorerPoolBase:
             self.slots[explorer_name] = existing
         return existing
 
-    def can_start_new_direction(self) -> bool:
-        """Apply async queue backpressure only once a deep multi-wave buffer of unmeasured items waits."""
+    def effective_max_rounds_without_progress(self) -> int:
+        """Return consecutive unadopted-node threshold (`X`) before resetting an Explorer's context."""
+        current = self.workflow.task.current_task
+        if current is not None:
+            override = current.task_submission.agent_team.max_rounds_without_progress
+            if override is not None:
+                return int(override)
+        return max(1, int(self.workflow.config.max_rounds_without_progress))
+
+    def can_start_new_direction(self, slot: ExplorerSlot | None = None) -> bool:
+        """Apply async queue backpressure while protecting under-represented Explorer models from starvation."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
-        waiting = len(exp_subflow.unassigned_waiting_ids)
+        waiting_ids = exp_subflow.unassigned_waiting_ids
+        waiting = len(waiting_ids)
         if waiting == 0:
             return True
         quota = self.explorer_pool_quota()
@@ -362,7 +371,27 @@ class ExplorerPoolBase:
             return False
         eff_units = max(1, len(exp_subflow.resource_units))
         slot_count = quota if isinstance(quota, int) else max(4, len(self.slots))
-        return waiting < max(12, eff_units * 4, slot_count * 3)
+        cap = max(12, eff_units * 4, slot_count * 3)
+        if waiting < cap:
+            return True
+        if slot is None or slot.explorer is None:
+            return False
+        own_model = slot.explorer.agent_runtime.agent_config.model
+        configured_models = {
+            settings[1]
+            for settings, limit in self.workflow.agent_scheduler.quotas.get(ExplorerAgent, {}).items()
+            if limit != 0
+        }
+        if len(configured_models) <= 1:
+            return False
+        pool = self.workflow.exploration_pool
+        own_waiting = 0
+        for cid in waiting_ids:
+            with suppress(FileNotFoundError, KeyError):
+                if pool.get(cid).explorer_model == own_model:
+                    own_waiting += 1
+        fair_floor = max(1, eff_units // len(configured_models))
+        return own_waiting < fair_floor
 
     async def reconcile_explorer_pool(
         self,
@@ -609,6 +638,7 @@ class ExplorerPoolBase:
             changed = True
 
         if changed:
+            self.publish_explorer_slots()
             self.workflow.save_checkpoint()
 
     async def ensure_initial_slot(self) -> ExplorerSlot | None:
