@@ -520,7 +520,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                             )
                             is not None
                         )
-                        can_open = self.can_start_new_direction(slot)
+                        can_open = self.can_slot_start_new_direction(slot)
                         has_deferred_impl = (
                             can_open
                             and self.next_claimable_implementation_id(
@@ -590,7 +590,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 return await self.drive_item(slot, fast_id)
 
             # Natural queue backpressure when unstarted GPU backlog is already deep.
-            if not self.can_start_new_direction(slot):
+            if not self.can_slot_start_new_direction(slot):
                 self.stash_round_assignment(slot)
                 slot.waiting_on_backpressure = True
                 self.workflow.save_checkpoint()
@@ -671,7 +671,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 slot.enter_implement(fast_id, feedback=fast_fb)
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, fast_id)
-            if not self.can_start_new_direction(slot):
+            if not self.can_slot_start_new_direction(slot):
                 slot.begin_round(NewExplorationRound())
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
                 slot.waiting_on_backpressure = True
@@ -786,15 +786,15 @@ class ExplorationSubflow(ExplorerPoolBase):
         if slot.round_started_at is None:
             slot.round_started_at = self.workflow.task.elapsed_seconds
 
-        unadopted_reflection = await self.prepare_unadopted_reflection(slot)
+        explorer.unadopted_reflection = await self.prepare_unadopted_reflection(slot)
         slot.proposing_direction = True
         try:
             exploration_item_id = await explorer.propose_direction(
                 feedback,
                 assignment.required_parent_exploration_id,
-                unadopted_reflection=unadopted_reflection,
             )
         finally:
+            explorer.unadopted_reflection = None
             had_focus = bool(slot.working_focus)
             slot.proposing_direction = False
             slot.working_focus = None

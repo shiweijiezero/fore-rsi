@@ -14245,7 +14245,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.hover(offset=(drag_x + 18, drag_y))
         await pilot.mouse_up(offset=(drag_x + 18, drag_y))
         await pilot.pause()
-        if not app.details.is_section_expanded("shared:group:global"):
+        if not (
+            app.details.is_section_expanded("shared:group:global")
+            and app.details.is_section_expanded("shared:group:messages (global)")
+        ):
             raise AssertionError("Mouse drag-selection across a clickable section header must not collapse it.")
         app.action_toggle_section("shared:group:global", True)
         await pilot.pause()
