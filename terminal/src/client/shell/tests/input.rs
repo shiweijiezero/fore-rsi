@@ -1584,7 +1584,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let mut budget_auth_snap = snap.clone();
         budget_auth_snap.panes[0].tokens.push((
             "forersi_session_dir".into(),
-            temp_dir.join("auth-budget-session").to_string_lossy().into_owned(),
+            temp_dir
+                .join("auth-budget-session")
+                .to_string_lossy()
+                .into_owned(),
         ));
         budget_auth_snap.panes[1]
             .tokens
