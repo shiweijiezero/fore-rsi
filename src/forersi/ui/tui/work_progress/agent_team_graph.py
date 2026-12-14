@@ -109,6 +109,18 @@ class AgentMemberSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class QuotaNoticeSnapshot:
+    """Live partial or full harness/model quota depletion and active failover target summary."""
+
+    harness: str
+    whole_harness: bool = False
+    models: tuple[str, ...] = ()
+    reset_hint: str | None = None
+    active_fallbacks: tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class AgentTeamSnapshot:
     """Workflow-neutral team topology snapshot combining `agent_states.json`, checkpoint, and pool."""
 
@@ -125,6 +137,7 @@ class AgentTeamSnapshot:
     pool_queues: tuple[tuple[str, tuple[str, ...]], ...] = ()
     active_links: tuple[tuple[str, str], ...] = ()
     auth_required_harnesses: tuple[str, ...] = ()
+    quota_notices: tuple[QuotaNoticeSnapshot, ...] = ()
 
 
 @dataclass(slots=True)
@@ -1511,12 +1524,39 @@ def build_agent_team_snapshot(
     members: list[AgentMemberSnapshot] = []
     seen: set[tuple[str, str]] = set()
     auth_harnesses: set[str] = set()
-    if isinstance(raw_states, Mapping) and isinstance(
-        raw_states.get("auth_required_harnesses"), list
-    ):
-        for raw_h in raw_states["auth_required_harnesses"]:
-            if isinstance(raw_h, str) and raw_h.strip():
-                auth_harnesses.add(raw_h.strip())
+    quota_notices: list[QuotaNoticeSnapshot] = []
+    if isinstance(raw_states, Mapping):
+        if isinstance(raw_states.get("auth_required_harnesses"), list):
+            for raw_h in raw_states["auth_required_harnesses"]:
+                if isinstance(raw_h, str) and raw_h.strip():
+                    auth_harnesses.add(raw_h.strip())
+        if isinstance(raw_states.get("quota_notices"), list):
+            for raw_qn in raw_states["quota_notices"]:
+                if isinstance(raw_qn, Mapping) and raw_qn.get("harness"):
+                    raw_models = raw_qn.get("models")
+                    raw_fb = raw_qn.get("active_fallbacks")
+                    quota_notices.append(
+                        QuotaNoticeSnapshot(
+                            harness=str(raw_qn["harness"]).strip(),
+                            whole_harness=bool(raw_qn.get("whole_harness")),
+                            models=(
+                                tuple(str(m) for m in raw_models if m)
+                                if isinstance(raw_models, list)
+                                else ()
+                            ),
+                            reset_hint=(
+                                str(raw_qn["reset_hint"]).strip()
+                                if raw_qn.get("reset_hint")
+                                else None
+                            ),
+                            active_fallbacks=(
+                                tuple(str(f) for f in raw_fb if f)
+                                if isinstance(raw_fb, list)
+                                else ()
+                            ),
+                            reason=str(raw_qn.get("reason") or ""),
+                        )
+                    )
     raw_list: Sequence[Any] = (
         raw_states.get("members", ())
         if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list)
@@ -1647,6 +1687,7 @@ def build_agent_team_snapshot(
         pool_queues=tuple((wg, tuple(qs)) for wg, qs in pool_queues.items() if qs),
         active_links=tuple(active_links),
         auth_required_harnesses=tuple(sorted(auth_harnesses)),
+        quota_notices=tuple(quota_notices),
     )
 
 

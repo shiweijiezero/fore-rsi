@@ -1545,6 +1545,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             usage_summary=self.usage_summary,
             workflow_state=self.workflow_state,
             pause_diag=self.current_pause_diagnostic(),
+            quota_notices=self.team_snapshot.quota_notices,
         )
         self.push_screen(modal, self.on_budget_modal_closed)
 
@@ -2031,6 +2032,37 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             )
             segments.append(p_seg)
             details.append(pause_diag.detail)
+
+        if self.show_live_progress and self.team_snapshot.quota_notices:
+            qn = self.team_snapshot.quota_notices[0]
+            h_badge = "agy" if qn.harness == "antigravity" else qn.harness
+            eta = f" ({qn.reset_hint})" if qn.reset_hint else ""
+            if qn.active_fallbacks:
+                fb_short = ", ".join(qn.active_fallbacks[:2])
+                q_txt = (
+                    f"⚡ {h_badge} 额度已满{eta} → {fb_short} 接力中"
+                    if self.language == "zh"
+                    else f"⚡ {h_badge} quota reached{eta} → {fb_short} active"
+                )
+            else:
+                q_txt = (
+                    f"! {h_badge} 部分额度已满{eta}"
+                    if self.language == "zh"
+                    else f"! {h_badge} partial quota reached{eta}"
+                )
+            q_seg = Text(no_wrap=True)
+            q_seg.append(q_txt, style=f"bold {COLOR_AMBER}")
+            q_seg.append("  ")
+            q_seg.append(
+                f"[⚙ {self.tr('Models & budgets')}]",
+                style=Style(
+                    color=COLOR_BLUE,
+                    bold=True,
+                    meta={"@click": "app.open_budget_settings"},
+                ),
+            )
+            segments.append(q_seg)
+            details.append(q_txt)
 
         if self.show_live_progress and self.team_snapshot.auth_required_harnesses:
             harnesses_text = ", ".join(self.team_snapshot.auth_required_harnesses)

@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.task import HarnessBudget, Task
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+from .agent_team_graph import QuotaNoticeSnapshot
 from .i18n import (
     COLOR_AMBER,
     COLOR_ROSE,
@@ -345,6 +346,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         usage_summary: SessionUsageSummary,
         workflow_state: WorkflowState | None,
         pause_diag: PauseDiagnostic | None,
+        quota_notices: tuple[QuotaNoticeSnapshot, ...] = (),
     ) -> None:
         super().__init__()
         self.session_directory = session_directory
@@ -353,6 +355,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self.usage_summary = usage_summary
         self.workflow_state = workflow_state
         self.pause_diag = pause_diag
+        self.quota_notices = quota_notices
         self.task_store = Task(session_directory, auto_start_clock=False)
         self.latest_revision = self.task_store.current_task
         self.default_harness = self.read_default_harness()
@@ -478,7 +481,15 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     badge = display_harness_badge(hk)
                     hu = self.usage_summary.by_harness.get(hk, TokenUsage())
                     hb = norm_h_budgets.get(hk)
-                    h_label = f"{badge}  ({format_usd(hu.cost_usd)} · {format_token_count(hu.total_tokens)})"
+                    qn = next((q for q in self.quota_notices if q.harness == hk), None)
+                    status_tag = ""
+                    if qn is not None:
+                        status_tag = (
+                            " [部分限流]"
+                            if (is_zh and not qn.whole_harness)
+                            else (" [额度已满]" if is_zh else " [quota]")
+                        )
+                    h_label = f"{badge}{status_tag}  ({format_usd(hu.cost_usd)} · {format_token_count(hu.total_tokens)})"
                     with Horizontal(classes="field-row"):
                         yield Label(h_label, classes="harness-name")
                         yield Input(

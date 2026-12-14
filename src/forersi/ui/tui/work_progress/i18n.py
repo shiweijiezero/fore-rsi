@@ -957,6 +957,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Healthy": "正常",
     "Quota out": "额度用尽",
     "Cap reached": "已达上限",
+    "Partial quota": "部分模型限流",
+    "Failover active": "已自动接力",
 }
 
 QUOTA_MEMBER_MODEL_RE = re.compile(

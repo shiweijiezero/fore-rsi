@@ -5,10 +5,12 @@
 
 import asyncio
 import os
+import shlex
 import signal
 import subprocess
+import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from forersi.config import user_config_dir, user_state_dir
@@ -24,11 +26,19 @@ from forersi.utils.terminal import (
 __all__ = [
     "OUTER_AGENT_HOST_ENV_PREFIX",
     "OUTER_MULTIPLEXER_ENV_VARS",
+    "PREFERRED_MACOS_GPU_TERMINALS",
     "TuiRunner",
     "inside_forersi_pane",
+    "maybe_handoff_to_gpu_terminal",
     "nested_forersi_blocked",
     "sanitized_terminal_env",
 ]
+
+PREFERRED_MACOS_GPU_TERMINALS: tuple[tuple[str, str], ...] = (
+    ("ghostty", "Ghostty.app"),
+    ("kitty", "kitty.app"),
+    ("iterm", "iTerm.app"),
+)
 
 OUTER_MULTIPLEXER_ENV_VARS = (
     "HERDR_ENV",
@@ -206,3 +216,99 @@ def sanitized_terminal_env(
     if extra:
         env.update(extra)
     return env
+
+
+def resolve_macos_gpu_terminal_app(preference: str) -> tuple[str, Path] | None:
+    """Locate an installed macOS GPU terminal (`Ghostty -> Kitty -> iTerm2`) matching `preference`."""
+    roots = (Path("/Applications"), Path.home() / "Applications")
+    for key, bundle_name in PREFERRED_MACOS_GPU_TERMINALS:
+        if preference not in ("auto", key):
+            continue
+        for root in roots:
+            app_path = root / bundle_name
+            if app_path.is_dir():
+                return key, app_path
+    return None
+
+
+def maybe_handoff_to_gpu_terminal(
+    session_name: str,
+    arguments: Sequence[str],
+) -> str | None:
+    """Open `forersi` in Ghostty, Kitty, or iTerm2 when invoked from macOS `Terminal.app`.
+
+    Controlled by `FORERSI_HOST_TERMINAL` (`auto` [default], `ghostty`, `kitty`, `iterm`, or
+    `current` to remain in the calling terminal). Returns the launched terminal display name when
+    handed off, or `None` when continuing in the current terminal.
+    """
+    if sys.platform != "darwin" or inside_forersi_pane():
+        return None
+    pref = os.environ.get("FORERSI_HOST_TERMINAL", "auto").strip().lower() or "auto"
+    if pref in ("current", "none", "0", "false", "off"):
+        return None
+    term_program = os.environ.get("TERM_PROGRAM", "").strip()
+    if pref == "auto" and term_program != "Apple_Terminal":
+        return None
+
+    found = resolve_macos_gpu_terminal_app(pref)
+    if found is None:
+        return None
+    kind, app_path = found
+    cwd = str(Path.cwd().resolve())
+    inner_cmd = [
+        "env",
+        "FORERSI_HOST_TERMINAL=current",
+        sys.executable,
+        "-m",
+        "forersi",
+        *arguments,
+    ]
+
+    try:
+        if kind == "ghostty":
+            subprocess.run(
+                [
+                    "open",
+                    "-na",
+                    str(app_path),
+                    "--args",
+                    f"--working-directory={cwd}",
+                    "-e",
+                    *inner_cmd,
+                ],
+                check=True,
+            )
+            return f"Ghostty ({session_name})"
+        if kind == "kitty":
+            subprocess.run(
+                [
+                    "open",
+                    "-na",
+                    str(app_path),
+                    "--args",
+                    "--directory",
+                    cwd,
+                    *inner_cmd,
+                ],
+                check=True,
+            )
+            return f"Kitty ({session_name})"
+        if kind == "iterm":
+            shell_line = f"cd {shlex.quote(cwd)} && exec " + " ".join(
+                shlex.quote(part) for part in inner_cmd
+            )
+            osa_escaped = shell_line.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    f'tell application "iTerm" to create window with default profile command "{osa_escaped}"',
+                    "-e",
+                    'tell application "iTerm" to activate',
+                ],
+                check=True,
+            )
+            return f"iTerm2 ({session_name})"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None

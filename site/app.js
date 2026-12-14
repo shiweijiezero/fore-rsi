@@ -710,6 +710,7 @@
   function syncStaticCopy() {
     const L = COPY[lang];
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    if (L.pageTitle) document.title = L.pageTitle;
     document.getElementById("lang-toggle").textContent = lang === "zh" ? "English" : "简体中文";
 
     document.querySelectorAll("[data-i18n]").forEach(function (el) {

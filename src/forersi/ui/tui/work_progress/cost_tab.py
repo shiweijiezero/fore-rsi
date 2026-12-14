@@ -314,8 +314,21 @@ def build_harness_budget_table(
         cap_text = " · ".join(cap_parts) if cap_parts else app.tr("Unlimited")
         counts_flag = True if hb is None else hb.count_toward_total_cost
         counts_text = app.tr("Yes") if counts_flag else app.tr("Exempt")
+        live_qn = next(
+            (q for q in app.team_snapshot.quota_notices if q.harness == hk),
+            None,
+        )
         if cap_reached:
             status_cell = Text(f"■ {app.tr('Cap reached')}", style=f"bold {COLOR_AMBER}")
+        elif live_qn is not None:
+            eta_sfx = f" ({live_qn.reset_hint})" if live_qn.reset_hint else ""
+            if live_qn.active_fallbacks:
+                lbl = f"⚡ {app.tr('Partial quota')}{eta_sfx} · {app.tr('Failover active')}"
+            elif live_qn.whole_harness:
+                lbl = f"! {app.tr('Quota out')}{eta_sfx}"
+            else:
+                lbl = f"! {app.tr('Partial quota')}{eta_sfx}"
+            status_cell = Text(lbl, style=f"bold {COLOR_AMBER}")
         elif (
             pause_diag is not None
             and pause_diag.kind == "quota"

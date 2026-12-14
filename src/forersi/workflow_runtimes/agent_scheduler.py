@@ -115,6 +115,7 @@ class AgentScheduler:
         self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
         self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
+        self.exhausted_reasons: dict[tuple[CanonicalHarness, str | None], str] = {}
         self.exhausted_harnesses: dict[CanonicalHarness, str] = {}
         self.quota_changed = asyncio.Event()
         self.on_capacity_change: Callable[[], None] | None = None
@@ -462,7 +463,8 @@ class AgentScheduler:
             prior_exhausted = set(self.exhausted_models)
             prior_harnesses = dict(self.exhausted_harnesses)
             self.exhausted_models -= refreshed_models
-            for rh, _ in refreshed_models:
+            for rh, rm in refreshed_models:
+                self.exhausted_reasons.pop((rh, rm), None)
                 self.exhausted_harnesses.pop(rh, None)
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
@@ -588,7 +590,12 @@ class AgentScheduler:
                 if role not in self.entry_roles and any(lim != 0 for lim in rq.values())
             )
 
-    async def report_quota_exhausted(self, agent: BaseAgent) -> bool:
+    async def report_quota_exhausted(
+        self,
+        agent: BaseAgent,
+        *,
+        reason: str | None = None,
+    ) -> bool:
         """Mark `agent`'s `(harness, model)` depleted and shift its role quotas to healthy models.
 
         Transfers nonzero quotas from the exhausted `(harness, model)` onto the first remaining
@@ -607,6 +614,8 @@ class AgentScheduler:
 
             newly_exhausted = exhausted_pair not in self.exhausted_models
             self.exhausted_models.add(exhausted_pair)
+            if reason:
+                self.exhausted_reasons[exhausted_pair] = reason
             quotas_mutated = self.transfer_depleted_role_quotas()
 
             if newly_exhausted or quotas_mutated:
@@ -616,6 +625,65 @@ class AgentScheduler:
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
             return self.has_healthy_role_quota(type(agent))
+
+    def quota_notices_snapshot(self) -> list[dict[str, object]]:
+        """Summarize partial or full harness/model quota depletion and active failover targets."""
+        if not self.exhausted_harnesses and not self.exhausted_models:
+            return []
+        import re
+
+        reset_re = re.compile(
+            r"resets?\s+in\s+([0-9a-zA-Z\s.:]+?)(?:[.)]|$)",
+            flags=re.IGNORECASE,
+        )
+        healthy_active: list[str] = []
+        seen_healthy: set[str] = set()
+        for role, rq in self.quotas.items():
+            if role in self.entry_roles:
+                continue
+            for settings, lim in rq.items():
+                if lim == 0 or self.is_pair_exhausted(settings[0], settings[1]):
+                    continue
+                badge = "agy" if settings[0] == "antigravity" else settings[0]
+                label = f"{badge}/{settings[1]}" if settings[1] else badge
+                if label not in seen_healthy:
+                    seen_healthy.add(label)
+                    healthy_active.append(label)
+
+        affected_harnesses = list(
+            dict.fromkeys(
+                [
+                    *self.exhausted_harnesses.keys(),
+                    *(
+                        h
+                        for h, _ in sorted(self.exhausted_models, key=lambda p: (p[0], p[1] or ""))
+                    ),
+                ]
+            )
+        )
+        notices: list[dict[str, object]] = []
+        for hk in affected_harnesses:
+            models = sorted({m for h, m in self.exhausted_models if h == hk and m})
+            reasons = [
+                *([self.exhausted_harnesses[hk]] if hk in self.exhausted_harnesses else []),
+                *(r for (h, _), r in self.exhausted_reasons.items() if h == hk and r),
+            ]
+            reset_hint: str | None = None
+            for r_txt in reasons:
+                if (m_res := reset_re.search(r_txt)) is not None:
+                    reset_hint = m_res.group(1).strip()
+                    break
+            notices.append(
+                {
+                    "harness": hk,
+                    "whole_harness": hk in self.exhausted_harnesses,
+                    "models": models,
+                    "reset_hint": reset_hint,
+                    "active_fallbacks": healthy_active,
+                    "reason": reasons[0] if reasons else "",
+                }
+            )
+        return notices
 
     # ------------------------------------------------------------------
     # Capacity planning and idle workgroup retirement selection

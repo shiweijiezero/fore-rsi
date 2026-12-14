@@ -5,7 +5,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Supervision turn for task revision {{ revision }} (`{{ task_file }}`).
 - Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
-- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (managed: `{{ (managed_inner_sessions | default([])) | list | tojson }}`)
+{% if rsi_stage is defined and rsi_stage %}- State-machine stage (`one focused thesis this turn`): `{{ rsi_stage.stage }}` (from `{{ rsi_stage.prior_stage }}`) — {{ rsi_stage.focus_objective }}
+  - Detected signals: `{{ rsi_stage | tojson }}`
+{% endif %}- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (managed: `{{ (managed_inner_sessions | default([])) | list | tojson }}`)
 - Observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none" }}`
 {% if baseline_path is defined and baseline_path %}- Baseline `#0` directory: `{{ baseline_path }}`
 {% endif %}{% if stop_conditions is defined and stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`

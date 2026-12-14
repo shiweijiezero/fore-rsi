@@ -149,6 +149,47 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 ),
             )
             parts.append(MaxWidthBlock(actions, max_width=PROSE_MAX_WIDTH))
+    elif app.show_live_progress and app.team_snapshot.quota_notices:
+        for qn in app.team_snapshot.quota_notices:
+            h_badge = "agy" if qn.harness == "antigravity" else qn.harness
+            models_txt = f" ({', '.join(qn.models)})" if qn.models else ""
+            eta_txt = (
+                (
+                    f" · 预计 {qn.reset_hint} 后重置"
+                    if app.language == "zh"
+                    else f" · resets in {qn.reset_hint}"
+                )
+                if qn.reset_hint
+                else ""
+            )
+            fb_txt = (
+                (
+                    f" — 已自动由 {', '.join(qn.active_fallbacks[:3])} 接力运行"
+                    if app.language == "zh"
+                    else f" — automatically failed over to {', '.join(qn.active_fallbacks[:3])}"
+                )
+                if qn.active_fallbacks
+                else (
+                    " — 部分角色等待可用模型槽位"
+                    if app.language == "zh"
+                    else " — some roles waiting for healthy model slots"
+                )
+            )
+            q_line = Text()
+            q_line.append(
+                f"⚡ {app.tr('Partial quota')}  ",
+                style=f"bold {COLOR_AMBER}",
+            )
+            q_line.append(f"{h_badge}{models_txt}{eta_txt}{fb_txt}  ")
+            q_line.append(
+                f"⚙ {app.tr('Models & budgets')} (b) →",
+                style=Style(
+                    color=COLOR_BLUE,
+                    bold=True,
+                    meta={"@click": "app.open_budget_settings"},
+                ),
+            )
+            parts.append(MaxWidthBlock(q_line, max_width=PROSE_MAX_WIDTH))
 
     # Section 1: Actionable resource-cleanup callout (shown only when active).
     pending_cleanup = [
