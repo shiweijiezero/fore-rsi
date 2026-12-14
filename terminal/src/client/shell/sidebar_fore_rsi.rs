@@ -1059,16 +1059,14 @@ pub(super) fn render_progress_shortcuts(
         }
         if config.mouse_capture {
             if let Some(progress) = pane {
-                if viewed_inner.is_some() {
-                    if let Some(ref rdir) = root_dir {
-                        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
-                            rect: brand_rect,
-                            progress_pane_id: progress.pane_id.clone(),
-                            root_session_dir: rdir.as_ref().to_owned(),
-                            inner_session: None,
-                            default_open: false,
-                        });
-                    }
+                if let Some(ref rdir) = root_dir {
+                    hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+                        rect: brand_rect,
+                        progress_pane_id: progress.pane_id.clone(),
+                        root_session_dir: rdir.as_ref().to_owned(),
+                        inner_session: None,
+                        default_open: false,
+                    });
                 } else if state.endpoints.len() > 1 {
                     hits.endpoint_agents.push((
                         brand_rect,
@@ -1158,16 +1156,14 @@ pub(super) fn render_progress_shortcuts(
             Style::default().fg(config.palette.overlay1),
         );
     }
-    if viewed_inner.is_some() {
-        if let Some(rdir) = root_dir {
-            hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
-                rect: row,
-                progress_pane_id: pane.pane_id.clone(),
-                root_session_dir: rdir.into_owned(),
-                inner_session: None,
-                default_open: false,
-            });
-        }
+    if let Some(rdir) = root_dir {
+        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+            rect: row,
+            progress_pane_id: pane.pane_id.clone(),
+            root_session_dir: rdir.into_owned(),
+            inner_session: None,
+            default_open: false,
+        });
     } else if state.endpoints.len() > 1 {
         hits.endpoint_agents
             .push((row, state.active_endpoint_id.clone(), pane.pane_id.clone()));

@@ -25,6 +25,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.dom import DOMNode
+from textual.screen import ModalScreen
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.base_runtime import (
@@ -581,9 +582,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.exit("reload")
             return
         if payload == "open_budget":
-            if not isinstance(self.screen, BudgetHarnessModal):
+            if isinstance(self.screen, BudgetHarnessModal):
+                self.screen.dismiss(None)
+            else:
                 self.action_open_budget_settings()
             return
+        if isinstance(self.screen, ModalScreen):
+            self.screen.dismiss(None)
         if payload == "root":
             if not self.view_stack:
                 return
@@ -1540,8 +1545,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.show_selection()
             return
         self.details.expanded_knowledge_keys.add(entry_key)
-        self.details.show_selection()
         await self.details.refresh_file()
+        self.details.show_selection()
 
     async def action_toggle_shared_entry(self, entry_key: str) -> None:
         """Expand or collapse one shared profile, runbook, or benchmark script inside `ProgressDetails`."""
@@ -1557,8 +1562,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.show_selection()
             return
         self.details.expanded_shared_keys.add(entry_key)
-        self.details.show_selection()
         await self.details.refresh_file()
+        self.details.show_selection()
 
     def action_toggle_members(self) -> None:
         """Expand or collapse per-member token/cost breakdown rows inside `Cost & usage`."""
@@ -1607,11 +1612,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details.tab = tab_id
         self.details.pinned_session_tab = True
         self.apply_split()
-        self.details.show_selection()
         if not self.details_visible:
             await self.action_toggle_details()
         else:
             await self.details.refresh_file()
+        self.details.show_selection()
 
     def action_open_budget_settings(self) -> None:
         """Open the zero-LLM modal for editing subscriptions, sign-in, per-backend caps, and role models."""
@@ -2056,45 +2061,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.sync_sidebar_resume_metadata()
 
     def show_session_status(self) -> None:
-        """Render parent-RSI return breadcrumb (when nested), active slots, blockers, and filters."""
+        """Render concise quota, auth, or experiment-blocker alerts in `#session-status`."""
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
-
-        crumb: Text | None = None
-        if self.view_stack:
-            parent_dir, return_node_id = self.view_stack[-1]
-            back_label = f"← {parent_dir.name}" + (
-                f" · #{return_node_id}" if return_node_id else ""
-            )
-            crumb = Text(no_wrap=True)
-            crumb.append(
-                back_label,
-                Style(
-                    color=COLOR_BLUE,
-                    bold=True,
-                    meta={"@click": "app.return_parent_session"},
-                ),
-            )
-            crumb.append("  ▸  ", style="dim")
-            dot = "● " if self.show_live_progress else ""
-            crumb.append(
-                f"{dot}{self.session_directory.name}",
-                Style(color=COLOR_SKY if self.show_live_progress else None, bold=True),
-            )
-
-        show_dag_controls = self.active_graph_mode == "exploration"
-        if (
-            show_dag_controls
-            and self.show_live_progress
-            and (slots := self.session_progress.explorer_slots) is not None
-        ):
-            active, quota = slots
-            quota_text = quota if quota != "unlimited" else "∞"
-            label = f"{self.tr('Exploration pool')} {active}/{quota_text}"
-            if quota == 0:
-                label += f" ({self.tr('New explorations paused' if active else 'Paused')})"
-            segments.append(Text(label, style="bold"))
 
         if (
             not self.show_live_progress
@@ -2157,14 +2127,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             segments.append(Text.assemble((title + ": ", f"bold {COLOR_LAVENDER}"), short_reason))
             details.append(f"{title}: {self.session_progress.experiment_blocker}")
 
-        if show_dag_controls and (filters := self.status_filters()):
-            segments.append(filters)
-
         line = Text(no_wrap=True)
-        if crumb is not None:
-            line.append_text(crumb)
-            if segments:
-                line.append("   │   ", style="dim")
         for index, part in enumerate(segments):
             if index:
                 line.append("  ·  ", style="dim")
@@ -2174,7 +2137,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.update_cost_badge()
 
     def update_cost_badge(self) -> None:
-        """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
+        """Render a clean, minimal clickable `#session-cost` pill in `#masthead`."""
         badge_widget = self.query_one("#session-cost", Static)
         tot = self.usage_summary.total
         budgets = self.task_budgets
@@ -2189,38 +2152,22 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
         badge = Text(no_wrap=True)
-        if tot.total_tokens > 0 or has_token_or_cost_cap:
-            show_cost = tot.has_cost or budgets.cost_budget is not None
-            if show_cost:
-                cost_str = format_usd(
-                    tot.cost_usd, partial=bool(self.usage_summary.unpriced_models)
-                )
-                badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
-                if budgets.cost_budget is not None:
-                    badge.append(
-                        f" / {format_usd(budgets.cost_budget)}",
-                        Style(dim=True, meta=click),
-                    )
-                if tot.total_tokens > 0 or budgets.token_budget is not None:
-                    badge.append(" · ", Style(dim=True, meta=click))
-            if tot.total_tokens > 0 or budgets.token_budget is not None:
-                tok_text = format_token_count(tot.total_tokens)
-                if budgets.token_budget is not None:
-                    tok_text = f"{tok_text} / {format_token_count(budgets.token_budget)}"
-                tok_label = self.tr("{tokens} tok").format(tokens=tok_text)
+        if tot.has_cost or budgets.cost_budget is not None:
+            cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
+            badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
+            if budgets.cost_budget is not None:
                 badge.append(
-                    tok_label,
-                    Style(
-                        color=None if show_cost else COLOR_SKY,
-                        bold=not show_cost,
-                        meta=click,
-                    ),
-                )
-            if tot.cache_hit_rate is not None and tot.cache_read_tokens > 0:
-                badge.append(
-                    f" ({tot.cache_hit_rate * 100:.0f}% {self.tr('cache')})",
+                    f" / {format_usd(budgets.cost_budget)}",
                     Style(dim=True, meta=click),
                 )
+        elif tot.total_tokens > 0 or budgets.token_budget is not None:
+            tok_text = format_token_count(tot.total_tokens)
+            if budgets.token_budget is not None:
+                tok_text = f"{tok_text} / {format_token_count(budgets.token_budget)}"
+            badge.append(
+                self.tr("{tokens} tok").format(tokens=tok_text),
+                Style(color=COLOR_SKY, bold=True, meta=click),
+            )
         else:
             badge.append(
                 f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",

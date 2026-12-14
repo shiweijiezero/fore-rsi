@@ -8848,8 +8848,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"EN:\n{en_team_text}\nZH:\n{zh_team_text}\nPROP:\n{prop_text}\nCUSTOM:\n{custom_meta_text}"
                 )
 
-            from textual.widgets import Static
-
             from forersi.ui.tui.work_progress.overview_tab import render_overview_view
 
             rsi_ov_console = Console(file=io.StringIO(), width=120, record=True)
@@ -8867,16 +8865,40 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
             await ev_app.action_open_inner_session(inner_live_name, cid)
             await pilot.pause()
-            inner_masthead = str(ev_app.query_one("#session-status", Static).render())
-            if (
-                ev_app.is_root_view
-                or ev_app.session_directory.name != inner_live_name
-                or f"← {outer_wf.session_directory.name} · #{cid}" not in inner_masthead
-                or inner_live_name not in inner_masthead
-            ):
+            if ev_app.is_root_view or ev_app.session_directory.name != inner_live_name:
                 raise AssertionError(
-                    f"Expected nested RSI drill-down into {inner_live_name} with parent return breadcrumb, got masthead={inner_masthead!r}, dir={ev_app.session_directory}"
+                    f"Expected nested RSI drill-down into {inner_live_name}, got dir={ev_app.session_directory}"
                 )
+
+            # Verify sidebar `open_budget` toggles `BudgetHarnessModal` open/closed and `root` dismisses it.
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "open_budget\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
+            from forersi.ui.tui.work_progress.budget_modal import BudgetHarnessModal
+
+            if not isinstance(ev_app.screen, BudgetHarnessModal):
+                raise AssertionError(
+                    "Expected first `open_budget` request to open BudgetHarnessModal."
+                )
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "open_budget\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
+            if isinstance(ev_app.screen, BudgetHarnessModal):
+                raise AssertionError(
+                    "Expected second `open_budget` request to toggle modal closed."
+                )
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "open_budget\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
 
             write_private_text(
                 outer_wf.session_directory / "runtime" / ".view-request",
@@ -15462,13 +15484,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(
                 f"Expected workflow stop indicator and controls moved to left sidebar, got status={status_banner!r}, token={app.sidebar_workflow_status()!r}"
             )
-        if (
-            "$1.52 / $10.00" not in cost_banner
-            or "567K / 2.00M tok" not in cost_banner
-            or "55% cache" not in cost_banner
-        ):
+        if "$1.52 / $10.00" not in cost_banner or "tok" in cost_banner or "cache" in cost_banner:
             raise AssertionError(
-                f"Expected dedicated `#session-cost` badge with budget caps in TUI, got: {cost_banner!r}"
+                f"Expected concise `#session-cost` USD badge in TUI masthead, got: {cost_banner!r}"
             )
         if (
             "#0 Baseline" not in canvas_text

@@ -808,7 +808,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "prior stages: {count}": "已完成 {count} 个前序阶段",
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
-    "Agent team": "Agent 团队",
+    "Agent team": "团队",
     "Progress charts": "进展曲线",
     "Milestones": "里程碑演进",
     "Search trajectory": "探索轨迹",

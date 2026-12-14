@@ -322,7 +322,17 @@ def maybe_handoff_to_gpu_terminal(
             ghostty_args = [
                 f"--working-directory={cwd}",
                 "--confirm-close-surface=false",
+                "--auto-update=off",
+                "--font-thicken=true",
             ]
+            custom_icon = user_config_dir() / "forersi-macos-icon.png"
+            if custom_icon.is_file():
+                ghostty_args.extend(
+                    [
+                        "--macos-icon=custom",
+                        f"--macos-custom-icon={custom_icon}",
+                    ]
+                )
             if (
                 term_program == "Apple_Terminal"
                 and calling_apple_terminal_is_light()
