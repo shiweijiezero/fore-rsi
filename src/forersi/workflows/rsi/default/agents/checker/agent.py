@@ -16,6 +16,10 @@ from forersi.workflow_runtimes.session_monitor import (
     build_monitored_session_context,
 )
 from forersi.workflow_runtimes.task import TaskRevision
+from forersi.workflow_runtimes.task_pool_workflow import (
+    coordinator_transcript_paths,
+    operator_intent_file_path,
+)
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import WorkflowCheckDecision, validate_workflow_check
@@ -107,9 +111,14 @@ class CheckerAgent(BaseAgent):
                 self.workflow.session_directory.parent,
                 primary_inner,
             )
+            outer_intent = operator_intent_file_path(self.workflow.session_directory)
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
+                "operator_intent_path": outer_intent if outer_intent.is_file() else None,
+                "coordinator_transcript_paths": coordinator_transcript_paths(
+                    self.workflow.session_directory
+                ),
                 "is_finish": decision.action == "finish",
                 "candidate": candidate,
                 "record_path": record_path,

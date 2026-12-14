@@ -18,6 +18,7 @@ import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeVar
 
@@ -67,10 +68,16 @@ from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_wor
 
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
+OPERATOR_INTENT_FILENAME = "operator_intent.md"
+
 __all__ = [
+    "OPERATOR_INTENT_FILENAME",
     "BaseCoordinatorAgent",
     "TaskPoolWorkflow",
     "commit_coordinator_task_submission",
+    "coordinator_transcript_paths",
+    "operator_intent_file_path",
+    "record_operator_intent",
     "resume_pool_workflow",
     "stop_pool_workflow",
 ]
@@ -933,7 +940,105 @@ async def commit_coordinator_task_submission(
             )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
+    record_task_submission_intent(workflow.session_directory, previous, revision)
     return previous, revision
+
+
+def operator_intent_file_path(session_directory: Path) -> Path:
+    """Return `<session>/shared/operator_intent.md` holding durable user-to-Coordinator directives."""
+    return (session_directory / "shared" / OPERATOR_INTENT_FILENAME).resolve()
+
+
+def coordinator_transcript_paths(session_directory: Path) -> list[str]:
+    """Return saved `global/coordinator*` transcript paths on disk for verbatim operator context."""
+    from forersi.agent_runtimes.saved_transcript import (
+        discover_saved_members,
+        list_saved_member_transcript_files,
+    )
+
+    paths: list[str] = []
+    with suppress(Exception):
+        for wg, ag in sorted(discover_saved_members(session_directory)):
+            if wg == WorkflowConfig.GLOBAL_WORKGROUP_NAME and ag.startswith("coordinator"):
+                paths.extend(
+                    str(p.resolve())
+                    for p in list_saved_member_transcript_files(session_directory, wg, ag)
+                )
+    return paths
+
+
+def record_operator_intent(
+    session_directory: Path,
+    *,
+    source: str,
+    note: str,
+) -> Path | None:
+    """Append a verbatim user-to-Coordinator note to `<session>/shared/operator_intent.md`."""
+    cleaned = note.strip()
+    if not cleaned:
+        return None
+    target = operator_intent_file_path(session_directory)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+    header = (
+        "# Operator Intent & Extrapolated Verification Ledger\n\n"
+        "Durable log of operator-to-Coordinator instructions, preferences, and inferred sibling "
+        "invariants. `Supervisor`, `Watchdog`, and blind `Checker` re-verify every entry across "
+        "all subsequent turns and milestone promotions.\n"
+    )
+    existing = ""
+    if target.is_file():
+        with suppress(OSError):
+            existing = target.read_text(encoding="utf-8")
+    body = existing.rstrip() if existing.strip() else header.rstrip()
+    entry = f"\n\n## [{stamp}] {source}\n\n{cleaned}\n"
+    with suppress(OSError):
+        write_private_text(target, body + entry)
+        return target
+    return None
+
+
+def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:
+    """Normalize `TaskSubmission.task_comments` (`list[str]`) into clean Markdown bullet lines."""
+    if isinstance(raw_comments, str):
+        return raw_comments.strip()
+    if not raw_comments:
+        return ""
+    lines = [c.strip() for c in raw_comments if isinstance(c, str) and c.strip()]
+    return "\n".join(f"- {ln}" for ln in lines)
+
+
+def record_task_submission_intent(
+    session_directory: Path,
+    previous: TaskRevision | None,
+    current: TaskRevision,
+) -> None:
+    """Persist operator comments and mid-run task revision deltas into `shared/operator_intent.md`."""
+    sub = current.task_submission
+    comments = format_task_comments(sub.task_comments)
+    if previous is None:
+        if comments:
+            record_operator_intent(
+                session_directory,
+                source=f"Task revision #{current.revision_number} (`task_comments`)",
+                note=comments,
+            )
+        return
+    prev_sub = previous.task_submission
+    prev_comments = format_task_comments(prev_sub.task_comments)
+    deltas: list[str] = []
+    if sub.goal.strip() != prev_sub.goal.strip():
+        deltas.append(f"- Updated `goal`: {sub.goal.strip()}")
+    if comments and comments != prev_comments:
+        deltas.append(f"Operator `task_comments`:\n{comments}")
+    if sub.constraints.stop_conditions != prev_sub.constraints.stop_conditions:
+        deltas.append(f"- Updated `stop_conditions`: {list(sub.constraints.stop_conditions)}")
+    if deltas:
+        record_operator_intent(
+            session_directory,
+            source=f"Task revision #{current.revision_number} update",
+            note="\n".join(deltas),
+        )
 
 
 async def resume_pool_workflow(workflow: TaskPoolWorkflow) -> TaskRevision:

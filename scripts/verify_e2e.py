@@ -8428,6 +8428,32 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected pre-deadline clamp ~{expected_clamped}s before 3600s expiry, got {clamped_t}s"
             )
 
+        # Verify operator-to-Coordinator steering persists durably to `shared/operator_intent.md`
+        # and surfaces via `operator_intent_path` for `Supervisor`, `Watchdog`, and blind `Checker`.
+        from forersi.workflow_runtimes.session_monitor import build_monitored_session_context
+        from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
+
+        await outer_wf.deliver_lead_steering(
+            "Verify every stage settles mature promptly and check all sibling UI states."
+        )
+        outer_wf.checkpoint.pending_feedback = None
+        outer_wf.checkpoint.pending_wake_reasons.clear()
+        outer_intent_file = operator_intent_file_path(outer_wf.session_directory)
+        outer_mon_ctx = build_monitored_session_context(
+            outer_wf.session_directory.parent,
+            outer_wf.session_directory.name,
+        )
+        if (
+            not outer_intent_file.is_file()
+            or "Verify every stage settles mature promptly"
+            not in outer_intent_file.read_text(encoding="utf-8")
+            or not outer_mon_ctx
+            or outer_mon_ctx.get("operator_intent_path") != str(outer_intent_file)
+        ):
+            raise AssertionError(
+                f"Expected durable `shared/operator_intent.md` persistence & context exposure: {outer_mon_ctx}"
+            )
+
         # Drive unified `Supervisor` + independent `Checker` loop:
         # Round 1: `Supervisor` allocates `#1` via `create_workflow_candidate`, edits files in place,
         #          hot-switches `inner_live_dir`, and submits `promote_candidate` -> `Checker` rejects (`approved=False`).
@@ -8595,6 +8621,24 @@ async def verify_directory_workflow_and_live_switching() -> None:
             encoding="utf-8",
         )
 
+        # Unsettled (`exploring` / `experimenting`) parents must be rejected until settled `mature`.
+        from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+        rejected_unsettled_parent = False
+        try:
+            await create_workflow_candidate(
+                name="PrematureChild",
+                description="Must not chain off an unsettled draft before promote_candidate.",
+                parent_exploration_ids=[cid],
+                supervisor=supervisor,
+            )
+        except McpToolError as exc:
+            rejected_unsettled_parent = "only 'mature' workflows may be branched" in str(exc)
+        if not rejected_unsettled_parent:
+            raise AssertionError(
+                "Expected `create_workflow_candidate` to reject unsettled parent_exploration_ids."
+            )
+
         # Verify retiring a non-Git candidate workflow directory (`#2`) archives a compact
         # parent-relative unified diff (`workspace.patch`) instead of dumping unchanged files.
         retired_sub = await create_workflow_candidate(
@@ -8621,14 +8665,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
             action="retire_candidate",
             candidate_id=retired_cid,
             analysis_summary="Falsified draft retired cleanly.",
+            continue_immediately=True,
         )
-        await execute_supervision_decision(
+        retire_done, retire_reasons = await execute_supervision_decision(
             outer_wf,
             ev_rev,
             retire_decision,
             supervisor=supervisor,
             checker=rsi_checker,
         )
+        if retire_done or retire_reasons != ("candidate_retired_continue",):
+            raise AssertionError(
+                f"Expected `continue_immediately=True` to return immediate wake reason, got {(retire_done, retire_reasons)}"
+            )
         retired_patch = (
             outer_wf.exploration_pool.item_directory(retired_cid, "FalsifiedDraft")
             / "workspace.patch"
@@ -8914,6 +8963,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ):
                 raise AssertionError(
                     f"Expected `.view-request=root` to return to outer RSI node #{cid}, got selected={ev_app.selected!r}"
+                )
+
+            from forersi.ui.tui.work_progress.cost_tab import render_cost_view
+
+            ev_app.language = "zh"
+            zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
+            zh_cost_console.print(render_cost_view(ev_app.details, ev_app.usage_summary))
+            zh_cost_txt = zh_cost_console.export_text()
+            zh_ov_console = Console(file=io.StringIO(), width=120, record=True)
+            zh_ov_console.print(render_overview_view(ev_app.details))
+            zh_ov_txt = zh_ov_console.export_text()
+            if (
+                "实验与本机资源" not in zh_cost_txt
+                or "本机环境" not in zh_cost_txt
+                or "磁盘可用" not in zh_cost_txt
+                or "实验实时进展" not in zh_ov_txt
+                or inner_live_name not in zh_ov_txt
+            ):
+                raise AssertionError(
+                    f"Expected Layer-2 Chinese Cost & Overview resource/experiment telemetry:\nCOST:\n{zh_cost_txt}\nOV:\n{zh_ov_txt}"
                 )
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),

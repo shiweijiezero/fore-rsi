@@ -231,8 +231,8 @@ def resolve_macos_gpu_terminal_app(preference: str) -> tuple[str, Path] | None:
     return None
 
 
-def ghostty_has_explicit_theme() -> bool:
-    """Return True when the user's Ghostty config already sets `theme` or `background`."""
+def ghostty_configured_keys() -> frozenset[str]:
+    """Return the set of explicitly configured keys in the user's Ghostty config files."""
     candidates = (
         Path.home()
         / "Library"
@@ -243,6 +243,7 @@ def ghostty_has_explicit_theme() -> bool:
         Path.home() / ".config" / "ghostty" / "config.ghostty",
         Path.home() / ".config" / "ghostty" / "config",
     )
+    keys: set[str] = set()
     for path in candidates:
         if not path.is_file():
             continue
@@ -252,11 +253,41 @@ def ghostty_has_explicit_theme() -> bool:
                 if not stripped or stripped.startswith("#") or "=" not in stripped:
                     continue
                 key, val = stripped.split("=", 1)
-                if key.strip() in ("theme", "background") and val.strip():
-                    return True
+                if key.strip() and val.strip():
+                    keys.add(key.strip())
         except OSError:
             continue
-    return False
+    return frozenset(keys)
+
+
+def apple_terminal_font_size() -> float | None:
+    """Read the default font point size from `com.apple.Terminal.plist` (`Basic` is `11.0`)."""
+    import plistlib
+
+    plist_path = Path.home() / "Library" / "Preferences" / "com.apple.Terminal.plist"
+    if not plist_path.is_file():
+        return None
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+        if not isinstance(data, dict):
+            return None
+        prof_name = str(data.get("Default Window Settings") or "Basic")
+        settings = data.get("Window Settings")
+        prof = settings.get(prof_name) if isinstance(settings, dict) else None
+        font_blob = prof.get("Font") if isinstance(prof, dict) else None
+        if not isinstance(font_blob, bytes):
+            return None
+        archived = plistlib.loads(font_blob)
+        objs = archived.get("$objects") if isinstance(archived, dict) else None
+        if isinstance(objs, list):
+            for obj in objs:
+                if isinstance(obj, dict) and isinstance(obj.get("NSSize"), int | float):
+                    size = float(obj["NSSize"])
+                    if 8.0 <= size <= 28.0:
+                        return size
+    except Exception:
+        return None
+    return None
 
 
 def calling_apple_terminal_is_light() -> bool:
@@ -319,14 +350,32 @@ def maybe_handoff_to_gpu_terminal(
 
     try:
         if kind == "ghostty":
+            configured_keys = ghostty_configured_keys()
             ghostty_args = [
                 f"--working-directory={cwd}",
                 "--confirm-close-surface=false",
                 "--auto-update=off",
-                "--font-thicken=true",
             ]
+            if "font-thicken" not in configured_keys:
+                ghostty_args.extend(
+                    [
+                        "--font-thicken=true",
+                        "--font-thicken-strength=85",
+                    ]
+                )
+            if (
+                "font-size" not in configured_keys
+                and term_program == "Apple_Terminal"
+                and (native_pt := apple_terminal_font_size()) is not None
+            ):
+                pt_str = (
+                    str(int(native_pt))
+                    if abs(native_pt - round(native_pt)) < 0.05
+                    else f"{native_pt:.1f}"
+                )
+                ghostty_args.append(f"--font-size={pt_str}")
             custom_icon = user_config_dir() / "forersi-macos-icon.png"
-            if custom_icon.is_file():
+            if custom_icon.is_file() and "macos-custom-icon" not in configured_keys:
                 ghostty_args.extend(
                     [
                         "--macos-icon=custom",
@@ -336,7 +385,7 @@ def maybe_handoff_to_gpu_terminal(
             if (
                 term_program == "Apple_Terminal"
                 and calling_apple_terminal_is_light()
-                and not ghostty_has_explicit_theme()
+                and not ({"theme", "background"} & configured_keys)
             ):
                 ghostty_args.extend(
                     [

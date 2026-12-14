@@ -426,11 +426,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.redraw()
         if self.graph.display:
             self.graph.focus()
-        self.set_interval(1.0, self.refresh_items)
-        self.set_interval(1.0, self.sync_language)
-        self.set_interval(0.5, self.watch_sidebar_resume_request)
-        self.set_interval(0.5, self.watch_sidebar_stop_request)
-        self.set_interval(0.3, self.watch_sidebar_view_request)
+        self.set_interval(1.5, self.refresh_items)
+        self.set_interval(0.4, self.poll_ui_controls)
         self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
         self.call_after_refresh(self.graph.center_initial_viewport)
@@ -658,6 +655,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return self.language
         self.language_mtime_ns = mtime_ns
         return read_ui_language(self.language_path)
+
+    async def poll_ui_controls(self) -> None:
+        """Coalesce language sync and sidebar request-file checks into one low-CPU timer tick."""
+        self.sync_language()
+        await self.watch_sidebar_view_request()
+        await self.watch_sidebar_resume_request()
+        await self.watch_sidebar_stop_request()
 
     def sync_language(self) -> None:
         """Apply sidebar language switches within 1 second without re-reading unchanged files."""

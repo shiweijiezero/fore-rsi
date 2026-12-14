@@ -14,6 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     commit_coordinator_task_submission,
+    record_operator_intent,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -143,6 +144,11 @@ async def request_exploration_direction(
     if workflow.task.current_task is None or workflow.task.submissions_closed:
         raise ToolError("Submit a task to an active workflow before requesting another direction.")
     await workflow.activate_from_coordinator()
+    record_operator_intent(
+        workflow.session_directory,
+        source="Operator exploration direction (`Coordinator`)",
+        note=direction,
+    )
     workflow.exploration.request_direction(direction)
     return {"requested_direction": direction}
 

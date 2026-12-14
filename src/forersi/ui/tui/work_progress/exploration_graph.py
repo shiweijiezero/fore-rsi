@@ -101,7 +101,7 @@ BRIDGE_CROSS_GLYPH = "╪"
 SKIP_RAIL_GLYPH = "┄"
 EDGE_STYLE = "dim"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-ANIMATION_INTERVAL_SECONDS = 0.09
+ANIMATION_INTERVAL_SECONDS = 0.24
 
 STATUS_GLYPHS: dict[DisplayStatus, str] = {
     "pending_confirmation": "◌",

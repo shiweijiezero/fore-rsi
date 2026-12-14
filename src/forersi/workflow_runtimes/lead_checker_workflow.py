@@ -50,6 +50,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     TaskPoolWorkflow,
     commit_coordinator_task_submission,
+    record_operator_intent,
 )
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
@@ -610,10 +611,16 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         self.notify_operator_interrupt()
 
     async def deliver_lead_steering(self, note: str) -> None:
-        """Deliver an operator steering note to `lead_role_cls` immediately or buffer for next turn."""
+        """Persist `note` into `shared/operator_intent.md` and deliver/buffer it for `lead_role_cls`."""
+        cleaned = note.strip()
+        record_operator_intent(
+            self.session_directory,
+            source="Operator steering (`Coordinator`)",
+            note=cleaned,
+        )
         await self.wake_lead_member(
             "operator_steering",
-            f"[Operator steering] {note.strip()}",
+            f"[Operator steering] {cleaned}",
             steer=True,
         )
 
