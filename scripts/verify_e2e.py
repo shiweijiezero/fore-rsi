@@ -3457,6 +3457,53 @@ async def verify_submit_and_failure_reporting() -> None:
                 "A `publish=False` node should retire directly after Explorer self-check."
             )
 
+        # Verify pure infrastructure / conceptual (`基建` / `理念`) milestones can request `publish=True`
+        # with `adopted_conditions=[]` even when their auto-allocated workspace directory is empty.
+        empty_concept_ws = wf.workspaces_directory / "concept-milestone-empty"
+        empty_concept_ws.mkdir(parents=True, exist_ok=True)
+        concept_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Exact Bilinear Rank Bound",
+                description="Verified algebraic reformulation and shared fast verifier",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(empty_concept_ws),
+            ),
+            task_revision_number=1,
+        )
+        assert concept_id is not None
+        ex_agent.current_exploration_item_id = concept_id
+        write_private_text(
+            record_draft_path, "Proved exact rank reduction and shipped shared verifier."
+        )
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=concept_id,
+            action="start_new_round",
+            analysis_summary="Verified algebraic rank reduction and shared verifier infrastructure.",
+            adopted_conditions=[],
+            publish=True,
+            explorer=ex_agent,
+        )
+        wf.exploration_pool.update(concept_id, status="mature")
+        concept_settled = wf.exploration_pool.get(concept_id)
+        if concept_settled.code_workspace_path is not None or empty_concept_ws.exists():
+            raise AssertionError(
+                "Expected empty workspace on a pure `adopted_conditions=[]` milestone to be released cleanly."
+            )
+        from forersi.reporting.frontier_brief import write_frontier_brief
+
+        brief_txt = write_frontier_brief(wf.exploration_pool, "Optimize throughput").read_text(
+            encoding="utf-8"
+        )
+        if "[milestone]" not in brief_txt and "[里程碑]" not in brief_txt:
+            raise AssertionError(
+                f"Expected `[milestone]` badge in frontier_brief, got:\n{brief_txt}"
+            )
+
         # Verify budget exhaustion preserves in-flight worktrees/status until explicit `Terminate`.
         inflight_ws = wf.workspaces_directory / "2-Inflight"
         write_private_text(inflight_ws / "kernel.py", "x = 2\n")
@@ -16331,6 +16378,43 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             )
         app.task_stop = saved_stop
 
+        from textual.widgets import Button as TuiButton
+        from textual.widgets import Input as TuiInput
+
+        app.action_open_budget_settings()
+        await pilot.pause()
+        modal_inputs = list(app.screen.query(TuiInput))
+        modal_buttons = list(app.screen.query(TuiButton))
+        if not modal_buttons or not modal_inputs:
+            raise AssertionError("Expected `BudgetHarnessModal` to render Buttons and Inputs.")
+        modal_inputs[-1].focus()
+        await pilot.pause()
+        from forersi.ui.tui.work_progress.budget_modal import mask_email_short
+
+        if (
+            mask_email_short("samminicholl3@gmail.com") != "samminicholl3@gmail.com"
+            or mask_email_short("shiweijie0311@gmail.com") != "shiweijie0311@gmail.com"
+        ):
+            raise AssertionError("Expected account emails <=34 chars to render in full.")
+        visible_modal_buttons = [btn for btn in modal_buttons if btn.display]
+        if not visible_modal_buttons:
+            raise AssertionError("Expected visible buttons in `BudgetHarnessModal`.")
+        for btn in visible_modal_buttons:
+            lbl_txt = str(btn.label)
+            if lbl_txt in ("登录 / 换号", "立即登录", "Sign in / Switch"):
+                raise AssertionError(f"Expected concise login/switch label, got {lbl_txt!r}")
+            if btn.content_size.height < 1:
+                raise AssertionError(
+                    f"Clipped `BudgetHarnessModal` Button {btn.id!r} (content_size={btn.content_size})"
+                )
+        for inp in modal_inputs:
+            if inp.content_size.height < 1:
+                raise AssertionError(
+                    f"Clipped `BudgetHarnessModal` Input {inp.id!r} (content_size={inp.content_size})"
+                )
+        await pilot.press("escape")
+        await pilot.pause()
+
         node_header_console = Console(file=io.StringIO(), width=120, record=True)
         node_1 = next(item for item in app.items if item.exploration_id == "1")
         node_header_console.print(render_proposal_view(app.details, node_1))
@@ -16964,7 +17048,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "vs #2" not in merged_text
             or "+20% (1000)" not in merged_text
             or "-4% (1250)" not in merged_text
-            or "(150 ref)" not in merged_text
+            or "(150)" not in merged_text
+            or "Screen reference" not in merged_text
         ):
             raise AssertionError(
                 f"Expected `#0` and direct-parent comparison columns on `#3`, got:\n{merged_text}"
