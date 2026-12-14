@@ -382,6 +382,7 @@ def commit_supervision_turn(
                     f"Candidate #{clean_obs} workflow directory failed load verification: {error}"
                 ) from error
 
+    revision = workflow.task.current_task
     clean_stop = (
         raw.confirmed_stop_condition.strip()
         if raw.confirmed_stop_condition and raw.confirmed_stop_condition.strip()
@@ -393,7 +394,6 @@ def commit_supervision_turn(
                 "`confirmed_stop_condition` may only be set with `action='promote_candidate'` "
                 "or `action='finish'`."
             )
-        revision = workflow.task.current_task
         declared = (
             revision.task_submission.constraints.stop_conditions if revision is not None else ()
         )
