@@ -309,7 +309,11 @@ def render_comparisons(
         base_meta = replace(base_meta, total_explorations=total_explorations)
     for key, observations in sorted(groups.items()):
         condition, metric, unit, direction = key
-        objective = "Higher is better" if direction == "higher" else "Lower is better"
+        objective = (
+            ("越高越好" if direction == "higher" else "越低越好")
+            if is_zh
+            else ("Higher is better" if direction == "higher" else "Lower is better")
+        )
         title = f"{condition} · {metric} ({unit})"
         stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)

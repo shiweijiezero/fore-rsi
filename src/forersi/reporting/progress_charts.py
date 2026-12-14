@@ -49,6 +49,7 @@ from .chart_layout import (
     has_meaningful_time_axis,
     humanize_identifier,
     infer_fallback_meta,
+    localize_metric_identifier,
     place_milestone_callouts,
     place_search_callouts,
     resolve_milestone_coordinates,
@@ -187,7 +188,7 @@ def render_chart_pair(
     )
     time_cap = round(meta.active_seconds) if meta.active_seconds is not None else None
     milestones_key = (
-        "milestones-kinetic-v14",
+        "milestones-kinetic-v15",
         milestones_axis,
         base_sig,
         meta.total_explorations,
@@ -195,7 +196,7 @@ def render_chart_pair(
         time_cap,
     )
     search_key = (
-        "search-kinetic-v14",
+        "search-kinetic-v15",
         search_axis,
         base_sig,
         meta.total_explorations,
@@ -1264,13 +1265,17 @@ def set_editorial_header(
 ) -> None:
     """Render a clean, understated single-line title aligned with the left plot boundary."""
     if meta.metric:
-        metric_txt = humanize_identifier(meta.metric)
+        metric_txt = localize_metric_identifier(meta.metric, is_zh=meta.is_zh)
         cond_txt = (
             humanize_identifier(meta.condition)
             if meta.condition and meta.condition.lower() != "default"
             else ""
         )
-        main_title = f"{metric_txt} ({cond_txt})" if cond_txt else metric_txt
+        main_title = (
+            f"{metric_txt}（{cond_txt}）"
+            if (cond_txt and meta.is_zh)
+            else (f"{metric_txt} ({cond_txt})" if cond_txt else metric_txt)
+        )
     else:
         main_title = fallback_title
     if visual_text_units(main_title) > 36.0:

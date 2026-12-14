@@ -104,7 +104,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 
     parts: list[RenderableType] = []
 
-    # Section 0: Prominent pause / quota / budget recovery card when session is not actively running.
+    # Section 0: Clean left-accented pause / quota / budget recovery card when session is paused.
     if pause_diag is not None and pause_diag.kind in (
         "quota",
         "auth",
@@ -124,31 +124,38 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
             if pause_diag.kind == "operator"
             else ("■" if pause_diag.kind in ("budget", "deadline") else "!")
         )
-        head = Text()
+        head = ProseText()
         head.append(f"{glyph} {pause_diag.title}  ", style=f"bold {accent}")
         head.append(pause_diag.detail)
-        parts.append(MaxWidthBlock(head, max_width=PROSE_MAX_WIDTH))
+        callout_lines: list[RenderableType] = [head]
         if not is_terminal_op:
             actions = Text()
-            actions.append("  ")
             actions.append(
-                f"▶ {app.tr('Retry resume')}",
+                f"[▶ {app.tr('Retry resume')}]",
                 style=Style(
                     color=COLOR_GREEN,
                     bold=True,
                     meta={"@click": "app.resume_viewed_session"},
                 ),
             )
-            actions.append("    ")
+            actions.append("   ")
             actions.append(
-                f"⚙ {app.tr('Models & budgets')} (b) →",
+                f"[⚙ {app.tr('Models & budgets')} (b)]",
                 style=Style(
                     color=COLOR_BLUE,
                     bold=True,
                     meta={"@click": "app.open_budget_settings"},
                 ),
             )
-            parts.append(MaxWidthBlock(actions, max_width=PROSE_MAX_WIDTH))
+            callout_lines.append(actions)
+        parts.append(
+            OverviewNoteBlock(
+                Group(*callout_lines),
+                max_width=PROSE_MAX_WIDTH,
+                rail_text="▍ ",
+                rail_style=Style(color=accent),
+            )
+        )
     elif app.show_live_progress and app.team_snapshot.quota_notices:
         for qn in app.team_snapshot.quota_notices:
             h_badge = "agy" if qn.harness == "antigravity" else qn.harness
@@ -613,7 +620,9 @@ def render_overview_measurements(
                 cond, metric, unit, direction = key
                 arrow = "↑" if direction == "higher" else "↓"
                 short_unit = compact_metric_unit(unit)
-                col_title = format_metric_column_header(metric, short_unit, arrow)
+                col_title = format_metric_column_header(
+                    metric, short_unit, arrow, is_zh=(app.language == "zh")
+                )
                 click_action = (
                     f"app.open_metric_chart_png({cond!r}, {metric!r}, {unit!r}, {direction!r})"
                 )

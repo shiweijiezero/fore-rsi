@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Zero-LLM modal dialog for editing whole-task budgets, per-harness caps, and role models/quotas."""
+"""Zero-LLM modal hub for subscription accounts, 1-click sign-in, backend caps, and role models."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import re
+import shlex
+import subprocess
+import sys
+import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -20,14 +27,23 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Static
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.authentication import AUTH_PROBE_CACHE_FILENAME
+from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
     format_token_count,
     format_usd,
 )
-from forersi.config import AgentHarness, ReasoningEffort, UiLanguage, WorkflowConfig
+from forersi.config import (
+    AgentHarness,
+    ReasoningEffort,
+    UiLanguage,
+    WorkflowConfig,
+    user_state_dir,
+)
 from forersi.utils.paths import write_private_text
+from forersi.utils.terminal import call_terminal_rpc, ensure_terminal_pane, run_terminal
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -38,29 +54,43 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from .agent_team_graph import QuotaNoticeSnapshot
 from .i18n import (
     COLOR_AMBER,
+    COLOR_GREEN,
     COLOR_ROSE,
     PauseDiagnostic,
     display_harness_badge,
     localize_role_noun,
 )
 
+COLOR_SLATE = "#64748b"
+
 __all__ = [
     "BudgetHarnessModal",
     "BudgetModalOutcome",
+    "HarnessAccountStatus",
     "format_allocation_spec",
     "parse_duration_input",
     "parse_role_allocations_spec",
     "parse_token_input",
     "parse_usd_input",
+    "probe_harness_account_status",
 ]
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
+HARNESS_PROVIDER_LABELS: dict[str, tuple[str, str]] = {
+    "antigravity": ("Google Antigravity (agy)", "Google Antigravity (agy)"),
+    "codex": ("OpenAI Codex", "OpenAI Codex"),
+    "claude": ("Claude Code", "Claude Code"),
+    "pi": ("Pi Agent", "Pi Agent"),
+}
 DEFAULT_HARNESS_MODELS: dict[str, str] = {
     "antigravity": "gemini-4-neon",
     "codex": "gpt-5.4",
     "claude": "claude-sonnet-4-6",
     "pi": "gpt-5.4",
 }
+LEAD_REVIEW_ROLES: frozenset[str] = frozenset(
+    {"coordinator", "supervisor", "checker", "watchdog", "auditor"}
+)
 VALID_EFFORTS: frozenset[str] = frozenset(
     {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
@@ -76,6 +106,19 @@ ALLOC_TOKEN_RE = re.compile(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class HarnessAccountStatus:
+    """Fast local subscription & CLI sign-in snapshot for one agent backend."""
+
+    harness: str
+    provider_title: str
+    status_badge: str
+    status_color: str
+    cli_installed: bool
+    signed_in: bool
+    subscription_detected: bool
+
+
 class BudgetModalOutcome:
     """Result returned to `WorkProgressApp` when `BudgetHarnessModal` closes."""
 
@@ -83,6 +126,320 @@ class BudgetModalOutcome:
         self.saved = saved
         self.resume_requested = resume_requested
         self.message = message
+
+
+def mask_email_short(email: str) -> str:
+    """Shorten `shiweijie0311@gmail.com` into `shi…@gmail.com` for compact UI display."""
+    cleaned = email.strip()
+    if "@" not in cleaned:
+        return cleaned[:16]
+    local, domain = cleaned.split("@", 1)
+    prefix = local[:3] + "…" if len(local) > 4 else local
+    return f"{prefix}@{domain}"
+
+
+def read_json_dict(path: Path) -> dict[str, object]:
+    """Read `path` as a JSON object, returning `{}` when absent or malformed."""
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def probe_harness_account_status(
+    harness_key: str,
+    *,
+    is_zh: bool,
+    quota_notice: QuotaNoticeSnapshot | None = None,
+    pause_diag: PauseDiagnostic | None = None,
+) -> HarnessAccountStatus:
+    """Inspect local CLI binary and credential metadata in <3ms without spawning subprocesses."""
+    hk = normalize_budget_harness_key(harness_key)
+    en_title, zh_title = HARNESS_PROVIDER_LABELS.get(hk, (hk, hk))
+    title = zh_title if is_zh else en_title
+    home = Path.home()
+    state_dir = user_state_dir()
+    probe_cache = read_json_dict(state_dir / AUTH_PROBE_CACHE_FILENAME)
+
+    if hk == "antigravity":
+        exe = find_installed_cli(
+            "agy",
+            home / ".local" / "bin" / ("agy.cmd" if os.name == "nt" else "agy"),
+        )
+        agy_stamp = read_json_dict(state_dir / "agy_headless_auth.json")
+        has_stamp_ok = any(
+            isinstance(v, Mapping) and v.get("status") == "ok" for v in agy_stamp.values()
+        )
+        has_unauth = any(
+            isinstance(v, Mapping) and v.get("status") == "unauthenticated"
+            for v in agy_stamp.values()
+        )
+        has_cache_ok = any(str(k).startswith("agy:") for k in probe_cache)
+        has_cli_state = (home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt").is_file()
+        has_env = bool(
+            os.environ.get("AGY_ADC_AUTH", "").lower() == "true" or os.environ.get("GEMINI_API_KEY")
+        )
+        signed_in = has_env or ((has_stamp_ok or has_cache_ok or has_cli_state) and not has_unauth)
+        gemini_quota_hit = quota_notice is not None or (
+            pause_diag is not None
+            and pause_diag.kind == "quota"
+            and any(
+                tok in (pause_diag.title + " " + pause_diag.detail).lower()
+                for tok in ("agy", "antigravity", "gemini")
+            )
+        )
+        if exe is None:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "○ 未安装 CLI" if is_zh else "○ CLI not installed",
+                COLOR_SLATE,
+                False,
+                False,
+                False,
+            )
+        if gemini_quota_hit and signed_in:
+            partial_pool = quota_notice is None or not quota_notice.whole_harness
+            msg = (
+                "! Gemini 限流中 · Claude 池可用"
+                if (is_zh and partial_pool)
+                else (
+                    "! 当前账号限流 · 可换号"
+                    if is_zh
+                    else (
+                        "! Gemini quota hit · Claude pool ready"
+                        if partial_pool
+                        else "! Quota hit · switch account"
+                    )
+                )
+            )
+            return HarnessAccountStatus(hk, title, msg, COLOR_AMBER, True, True, True)
+        if signed_in:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "✓ Google 账号已登录" if is_zh else "✓ Google signed in",
+                COLOR_GREEN,
+                True,
+                True,
+                True,
+            )
+        return HarnessAccountStatus(
+            hk,
+            title,
+            "○ 未登录 Google 账号" if is_zh else "○ Not signed in",
+            COLOR_AMBER,
+            True,
+            False,
+            False,
+        )
+
+    if hk == "codex":
+        exe = find_installed_cli(
+            "codex",
+            home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
+        )
+        codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
+        auth_data = read_json_dict(codex_home / "auth.json")
+        auth_mode = str(auth_data.get("auth_mode") or "").strip().lower()
+        tokens = auth_data.get("tokens")
+        has_chatgpt = auth_mode == "chatgpt" or (isinstance(tokens, Mapping) and bool(tokens))
+        has_apikey = bool(auth_data.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY"))
+        if exe is None and not has_chatgpt and not has_apikey:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "○ 未安装 CLI" if is_zh else "○ CLI not installed",
+                COLOR_SLATE,
+                False,
+                False,
+                False,
+            )
+        if quota_notice is not None and (has_chatgpt or has_apikey):
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "! 订阅限流中 · 可换号" if is_zh else "! Quota hit · switch account",
+                COLOR_AMBER,
+                exe is not None,
+                True,
+                has_chatgpt,
+            )
+        if has_chatgpt:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "✓ ChatGPT 订阅已登录" if is_zh else "✓ ChatGPT sub signed in",
+                COLOR_GREEN,
+                exe is not None,
+                True,
+                True,
+            )
+        if has_apikey:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "✓ API Key 已配置" if is_zh else "✓ API key configured",
+                COLOR_GREEN,
+                exe is not None,
+                True,
+                False,
+            )
+        return HarnessAccountStatus(
+            hk,
+            title,
+            "○ 未登录 ChatGPT 订阅" if is_zh else "○ Not signed in",
+            COLOR_AMBER,
+            exe is not None,
+            False,
+            False,
+        )
+
+    if hk == "claude":
+        exe = find_installed_cli(
+            "claude",
+            home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
+        )
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        claude_cfg = (
+            Path(cfg_dir).expanduser() / ".claude.json" if cfg_dir else (home / ".claude.json")
+        )
+        cdata = read_json_dict(claude_cfg)
+        oauth = cdata.get("oauthAccount")
+        has_oauth = isinstance(oauth, Mapping) and bool(
+            oauth.get("accountUuid") or oauth.get("emailAddress")
+        )
+        has_apikey = bool(os.environ.get("ANTHROPIC_API_KEY"))
+        if exe is None and not has_oauth and not has_apikey:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "○ 未安装 CLI" if is_zh else "○ CLI not installed",
+                COLOR_SLATE,
+                False,
+                False,
+                False,
+            )
+        if has_oauth and isinstance(oauth, Mapping):
+            tier_raw = (
+                f"{oauth.get('userRateLimitTier') or ''} "
+                f"{oauth.get('organizationRateLimitTier') or ''} "
+                f"{oauth.get('seatTier') or ''}"
+            ).lower()
+            tier = "Max " if "max" in tier_raw else ("Pro " if "pro" in tier_raw else "")
+            email = str(oauth.get("emailAddress") or "").strip()
+            email_sfx = f" ({mask_email_short(email)})" if email else ""
+            if quota_notice is not None:
+                return HarnessAccountStatus(
+                    hk,
+                    title,
+                    f"! Claude {tier}限流中{email_sfx}"
+                    if is_zh
+                    else f"! Claude {tier}quota hit{email_sfx}",
+                    COLOR_AMBER,
+                    exe is not None,
+                    True,
+                    True,
+                )
+            badge = f"✓ Claude {tier}订阅{email_sfx}" if is_zh else f"✓ Claude {tier}sub{email_sfx}"
+            return HarnessAccountStatus(hk, title, badge, COLOR_GREEN, exe is not None, True, True)
+        if has_apikey:
+            return HarnessAccountStatus(
+                hk,
+                title,
+                "✓ API Key 已配置" if is_zh else "✓ API key configured",
+                COLOR_GREEN,
+                exe is not None,
+                True,
+                False,
+            )
+        return HarnessAccountStatus(
+            hk,
+            title,
+            "○ 未登录 Claude 订阅" if is_zh else "○ Not signed in",
+            COLOR_AMBER,
+            exe is not None,
+            False,
+            False,
+        )
+
+    exe = find_installed_cli(
+        "pi",
+        home / ".pi" / "agent" / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+    )
+    if exe is not None:
+        return HarnessAccountStatus(
+            hk,
+            title,
+            "✓ CLI 已就绪" if is_zh else "✓ CLI ready",
+            COLOR_GREEN,
+            True,
+            True,
+            False,
+        )
+    return HarnessAccountStatus(
+        hk,
+        title,
+        "○ 未安装 CLI" if is_zh else "○ CLI not installed",
+        COLOR_SLATE,
+        False,
+        False,
+        False,
+    )
+
+
+def build_interactive_login_script(harness_key: str, *, is_zh: bool) -> list[str]:
+    """Build a self-contained Python interactive login command that installs/signs in & clears auth cache."""
+    hk = normalize_budget_harness_key(harness_key)
+    done_msg = (
+        "\\n✓ 账号授权流程已结束。请点击左侧边栏「工作进展」返回，打开「⚙ 订阅账号与预算」切换或恢复运行。\\n按回车键关闭提示…"
+        if is_zh
+        else "\\n✓ Sign-in flow finished. Click 'Work progress' in the left sidebar to switch models or resume.\\nPress Enter…"
+    )
+    code = f"""
+import asyncio, subprocess, sys
+from pathlib import Path
+from forersi.config import user_state_dir
+from forersi.agent_runtimes.authentication import AUTH_PROBE_CACHE_FILENAME
+
+hk = {hk!r}
+async def main() -> None:
+    if hk == "antigravity":
+        from forersi.agent_runtimes.antigravity.runtime import AntigravityRuntime
+        exe = await AntigravityRuntime.ensure_installed()
+        cmd = [str(exe), "acp", "--login"]
+    elif hk == "codex":
+        from forersi.agent_runtimes.codex.runtime import CodexRuntime
+        exe = await CodexRuntime.ensure_installed()
+        cmd = [str(exe), "login"]
+    elif hk == "claude":
+        from forersi.agent_runtimes.claude_code.runtime import ClaudeCodeRuntime
+        exe = await ClaudeCodeRuntime.ensure_installed()
+        cmd = [str(exe), "auth", "login"]
+    else:
+        from forersi.agent_runtimes.pi.runtime import PiRuntime
+        exe = await PiRuntime.ensure_installed()
+        await PiRuntime.ensure_authenticated(exe)
+        cmd = []
+    if cmd:
+        subprocess.call(cmd)
+    sd = user_state_dir()
+    for fname in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
+        try:
+            (sd / fname).unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        input("{done_msg}")
+    except EOFError:
+        pass
+
+asyncio.run(main())
+"""
+    return [sys.executable, "-c", code.strip()]
 
 
 def parse_duration_input(raw: str) -> float | None:
@@ -233,7 +590,7 @@ def parse_role_allocations_spec(
 
 
 class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
-    """Zero-LLM modal for editing whole-task budgets, per-harness caps, and role harness/models."""
+    """Zero-LLM modal hub for subscription accounts, 1-click sign-in, backend caps, and role models."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False),
@@ -245,21 +602,28 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         background: rgba(0, 0, 0, 0.45);
     }
     #budget-dialog {
-        width: 96;
+        width: 108;
         max-width: 96%;
         height: auto;
-        max-height: 90%;
+        max-height: 92%;
         background: $background;
-        border: tall $surface-lighten-1;
+        border: round $surface-lighten-2;
         padding: 1 2;
     }
+    #budget-title-row {
+        height: 1;
+        margin-bottom: 1;
+    }
     #budget-title {
+        width: 1fr;
         text-style: bold;
+    }
+    #budget-banner {
         margin-bottom: 1;
     }
     #budget-scroll {
         height: auto;
-        max-height: 34;
+        max-height: 36;
     }
     .section-title {
         text-style: bold;
@@ -270,14 +634,56 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         margin-bottom: 1;
     }
     .field-row {
-        height: 3;
+        height: 1;
+        margin-bottom: 1;
         align-vertical: middle;
     }
-    .field-label {
-        width: 22;
+    .account-card {
+        height: auto;
+        margin-bottom: 1;
+        padding: 0 1;
+        border-left: thick $surface-lighten-2;
+    }
+    .account-top-row {
+        height: 1;
+        align-vertical: middle;
+    }
+    .account-cap-row {
+        height: 1;
+        align-vertical: middle;
+    }
+    .account-title {
+        width: 1fr;
+        height: 1;
+        content-align: left middle;
+    }
+    .cap-label {
+        width: 14;
         color: $text-muted;
         content-align: left middle;
-        height: 3;
+        height: 1;
+    }
+    .field-label {
+        width: 18;
+        color: $text-muted;
+        content-align: left middle;
+        height: 1;
+    }
+    BudgetHarnessModal Input {
+        height: 1;
+        border: none;
+        padding: 0 1;
+        background: $surface;
+    }
+    BudgetHarnessModal Input:focus {
+        background: $surface-lighten-1;
+        color: $text;
+    }
+    BudgetHarnessModal Checkbox {
+        height: 1;
+        border: none;
+        padding: 0 1;
+        background: transparent;
     }
     .compact-input {
         width: 22;
@@ -291,7 +697,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     }
     .quick-btn {
         min-width: 7;
-        height: 3;
+        height: 1;
+        padding: 0 1;
         margin-left: 1;
         background: $surface;
         border: none;
@@ -299,28 +706,29 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     .quick-btn:hover {
         color: #2f6fed;
     }
-    #harness-header {
+    .login-btn {
+        min-width: 12;
         height: 1;
-        color: $text-muted;
-    }
-    .harness-name {
-        width: 24;
-        height: 3;
-        content-align: left middle;
+        padding: 0 1;
+        margin-left: 1;
+        background: $surface;
+        color: #2f6fed;
+        text-style: bold;
+        border: none;
     }
     #budget-error {
         color: #e11d48;
         height: auto;
-        margin-top: 1;
     }
     #budget-footer {
-        height: 3;
+        height: 1;
         margin-top: 1;
         align-horizontal: right;
     }
     #budget-footer > Button {
         margin-left: 1;
-        height: 3;
+        height: 1;
+        padding: 0 2;
         border: none;
     }
     #btn-save-resume {
@@ -347,9 +755,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         workflow_state: WorkflowState | None,
         pause_diag: PauseDiagnostic | None,
         quota_notices: tuple[QuotaNoticeSnapshot, ...] = (),
+        root_session_directory: Path | None = None,
     ) -> None:
         super().__init__()
         self.session_directory = session_directory
+        self.root_session_directory = root_session_directory or session_directory
         self.output_dir = output_dir
         self.language = language
         self.usage_summary = usage_summary
@@ -364,6 +774,15 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             if self.latest_revision is not None
             else []
         )
+        self.account_statuses: dict[str, HarnessAccountStatus] = {
+            hk: probe_harness_account_status(
+                hk,
+                is_zh=(language == "zh"),
+                quota_notice=next((q for q in quota_notices if q.harness == hk), None),
+                pause_diag=pause_diag,
+            )
+            for hk in ALL_HARNESS_KEYS
+        }
 
     @property
     def is_zh(self) -> bool:
@@ -376,12 +795,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def compose(self) -> ComposeResult:
         is_zh = self.is_zh
         title = (
-            f"模型、多 Harness 与预算设置  ·  {self.session_directory.name}"
+            f"订阅账号、模型与预算设置  ·  {self.session_directory.name}"
             if is_zh
-            else f"Models, Harnesses & Budgets  ·  {self.session_directory.name}"
+            else f"Subscriptions, Models & Budgets  ·  {self.session_directory.name}"
         )
         with Vertical(id="budget-dialog"):
-            yield Static(title, id="budget-title")
+            with Horizontal(id="budget-title-row"):
+                yield Static(title, id="budget-title")
+                yield Button(
+                    "↻ 刷新登录状态" if is_zh else "↻ Refresh status",
+                    id="btn-refresh-auth",
+                    classes="quick-btn",
+                )
             if self.pause_diag is not None and self.pause_diag.kind in (
                 "quota",
                 "auth",
@@ -391,209 +816,264 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             ):
                 banner = Text()
                 col = COLOR_ROSE if self.pause_diag.kind == "fault" else COLOR_AMBER
-                banner.append(f"! {self.pause_diag.title}：", style=f"bold {col}")
+                sep = "：" if is_zh else ": "
+                banner.append(f"! {self.pause_diag.title}{sep}", style=f"bold {col}")
                 banner.append(self.pause_diag.detail)
                 yield Static(banner, id="budget-banner")
 
-            if self.latest_revision is None:
-                msg = (
-                    "当前会话尚未生成初始任务修订（revision_1.json），请先启动或等待协调者完成立项。"
-                    if is_zh
-                    else "No accepted task revision exists yet for this session."
-                )
-                yield Static(msg, classes="section-hint")
-                with Horizontal(id="budget-footer"):
-                    yield Button("关闭" if is_zh else "Close", id="btn-cancel")
-                return
-
-            sub = self.latest_revision.task_submission
-            c = sub.constraints
-            tot = self.usage_summary.total
-            elapsed_str = format_seconds(round(self.task_store.elapsed_seconds))
-            spent_str = format_usd(tot.cost_usd)
-            tok_str = format_token_count(tot.total_tokens)
-
             with VerticalScroll(id="budget-scroll"):
                 yield Static(
-                    (
-                        f"全局预算（已运行 {elapsed_str} · 已消耗 {spent_str} · {tok_str} Token）"
-                        if is_zh
-                        else f"Session budgets (elapsed {elapsed_str} · spent {spent_str} · {tok_str} tokens)"
-                    ),
-                    classes="section-title",
-                )
-                with Horizontal(classes="field-row"):
-                    yield Label("运行时间上限" if is_zh else "Time limit", classes="field-label")
-                    yield Input(
-                        value=format_duration_input(c.time_budget),
-                        placeholder="不限 (如 6h / 90m)" if is_zh else "Unlimited (e.g. 6h)",
-                        id="in-time-budget",
-                        classes="compact-input",
-                    )
-                    yield Button("+2h", id="bump-time-2h", classes="quick-btn")
-                    yield Button("+6h", id="bump-time-6h", classes="quick-btn")
-                    yield Button("不限" if is_zh else "None", id="clear-time", classes="quick-btn")
-
-                with Horizontal(classes="field-row"):
-                    yield Label(
-                        "总费用上限 (USD)" if is_zh else "Total USD cap", classes="field-label"
-                    )
-                    yield Input(
-                        value=f"{c.cost_budget:g}" if c.cost_budget is not None else "",
-                        placeholder="不限 (如 800)" if is_zh else "Unlimited (e.g. 800)",
-                        id="in-cost-budget",
-                        classes="compact-input",
-                    )
-                    yield Button("+$200", id="bump-cost-200", classes="quick-btn")
-                    yield Button("+$500", id="bump-cost-500", classes="quick-btn")
-                    yield Button("不限" if is_zh else "None", id="clear-cost", classes="quick-btn")
-
-                with Horizontal(classes="field-row"):
-                    yield Label(
-                        "总 Token 上限" if is_zh else "Total token cap", classes="field-label"
-                    )
-                    yield Input(
-                        value=format_token_input(c.token_budget),
-                        placeholder="不限 (如 2B / 500M)" if is_zh else "Unlimited (e.g. 2B)",
-                        id="in-token-budget",
-                        classes="compact-input",
-                    )
-                    yield Button("不限" if is_zh else "None", id="clear-token", classes="quick-btn")
-
-                yield Static(
-                    "多 Harness 独立预算与订阅豁免"
+                    "1. 订阅账号、一键登录与分后端限额"
                     if is_zh
-                    else "Per-harness caps & subscription exemption",
+                    else "1. Subscription accounts, sign-in & backend caps",
                     classes="section-title",
                 )
                 yield Static(
                     (
-                        "单个 Harness 达上限时会自动切换到其余可用 Harness；取消勾选「计入总费用」可豁免包月订阅虚拟金额。"
+                        "点击任意后端右侧「登录 / 换号」可在当前工作区直接打开授权终端；勾选「包月订阅免计费」后，该订阅消耗不计入总预算上限。"
                         if is_zh
-                        else "Reaching a per-harness cap automatically fails over to healthy harnesses; uncheck 'Count in total' for flat-rate subscriptions."
+                        else "Click 'Sign in / Switch' to open an interactive auth pane right in this workspace; check 'Flat-rate sub' so monthly subscriptions do not count against total USD budget."
                     ),
                     classes="section-hint",
                 )
-                norm_h_budgets: dict[str, HarnessBudget] = {
-                    normalize_budget_harness_key(k): v for k, v in c.harness_budgets.items()
-                }
+
+                sub = (
+                    self.latest_revision.task_submission
+                    if self.latest_revision is not None
+                    else None
+                )
+                norm_h_budgets: dict[str, HarnessBudget] = (
+                    {
+                        normalize_budget_harness_key(k): v
+                        for k, v in sub.constraints.harness_budgets.items()
+                    }
+                    if sub is not None
+                    else {}
+                )
+
                 for hk in ALL_HARNESS_KEYS:
-                    badge = display_harness_badge(hk)
+                    acct = self.account_statuses[hk]
                     hu = self.usage_summary.by_harness.get(hk, TokenUsage())
                     hb = norm_h_budgets.get(hk)
-                    qn = next((q for q in self.quota_notices if q.harness == hk), None)
-                    status_tag = ""
-                    if qn is not None:
-                        status_tag = (
-                            " [部分限流]"
-                            if (is_zh and not qn.whole_harness)
-                            else (" [额度已满]" if is_zh else " [quota]")
+                    head_txt = Text(no_wrap=True)
+                    head_txt.append(acct.provider_title, style="bold")
+                    head_txt.append("   ")
+                    head_txt.append(acct.status_badge, style=f"bold {acct.status_color}")
+                    if hu.total_tokens > 0 or hu.cost_usd > 0:
+                        head_txt.append(
+                            f"   ({format_usd(hu.cost_usd)} · {format_token_count(hu.total_tokens)})",
+                            style="dim",
                         )
-                    h_label = f"{badge}{status_tag}  ({format_usd(hu.cost_usd)} · {format_token_count(hu.total_tokens)})"
-                    with Horizontal(classes="field-row"):
-                        yield Label(h_label, classes="harness-name")
-                        yield Input(
-                            value=f"{hb.cost_budget:g}"
-                            if (hb and hb.cost_budget is not None)
-                            else "",
-                            placeholder="USD 不限" if is_zh else "USD none",
-                            id=f"in-hcost-{hk}",
-                            classes="harness-input",
-                        )
-                        yield Input(
-                            value=format_token_input(hb.token_budget if hb else None),
-                            placeholder="Token 不限" if is_zh else "Tokens none",
-                            id=f"in-htok-{hk}",
-                            classes="harness-input",
-                        )
-                        yield Checkbox(
-                            "计入总费用" if is_zh else "Count in total",
-                            value=(hb.count_toward_total_cost if hb is not None else True),
-                            id=f"chk-hcount-{hk}",
-                        )
-
-                yield Static(
-                    "角色模型与跨 Harness 备用自动切换"
-                    if is_zh
-                    else "Role models & cross-harness failover",
-                    classes="section-title",
-                )
-                yield Static(
-                    (
-                        "格式：harness/model@effort x 并发数（追加 `, codex/gpt-5.4@high x 0` 可作为额度用尽时的自动备用槽位）。"
+                    login_lbl = (
+                        ("登录 / 换号" if acct.signed_in else "立即登录")
                         if is_zh
-                        else "Format: harness/model@effort x quota (append `, codex/gpt-5.4@high x 0` for automatic standby failover)."
-                    ),
-                    classes="section-hint",
-                )
-                with Horizontal(classes="field-row"):
-                    yield Label("快捷操作" if is_zh else "Quick switch", classes="field-label")
-                    yield Button(
-                        "+codex 备用" if is_zh else "+codex standby",
-                        id="quick-standby-codex",
-                        classes="quick-btn",
+                        else ("Sign in / Switch" if acct.signed_in else "Sign in")
                     )
-                    yield Button(
-                        "+claude 备用" if is_zh else "+claude standby",
-                        id="quick-standby-claude",
-                        classes="quick-btn",
-                    )
-                    yield Button(
-                        "全切 codex" if is_zh else "All codex",
-                        id="quick-switch-codex",
-                        classes="quick-btn",
-                    )
-                    yield Button(
-                        "全切 claude" if is_zh else "All claude",
-                        id="quick-switch-claude",
-                        classes="quick-btn",
-                    )
-                    yield Button(
-                        "全切 agy" if is_zh else "All agy",
-                        id="quick-switch-agy",
-                        classes="quick-btn",
-                    )
+                    with Vertical(classes="account-card"):
+                        with Horizontal(classes="account-top-row"):
+                            yield Static(head_txt, id=f"acct-head-{hk}", classes="account-title")
+                            yield Button(
+                                login_lbl,
+                                id=f"btn-login-{hk}",
+                                classes="login-btn",
+                            )
+                        if sub is not None:
+                            exempt_val = (
+                                (not hb.count_toward_total_cost) if hb is not None else False
+                            )
+                            with Horizontal(classes="account-cap-row"):
+                                yield Label(
+                                    "限额 / 计费" if is_zh else "Caps / billing",
+                                    classes="cap-label",
+                                )
+                                yield Input(
+                                    value=f"{hb.cost_budget:g}"
+                                    if (hb and hb.cost_budget is not None)
+                                    else "",
+                                    placeholder="USD 不限" if is_zh else "USD none",
+                                    id=f"in-hcost-{hk}",
+                                    classes="harness-input",
+                                )
+                                yield Input(
+                                    value=format_token_input(hb.token_budget if hb else None),
+                                    placeholder="Token 不限" if is_zh else "Tokens none",
+                                    id=f"in-htok-{hk}",
+                                    classes="harness-input",
+                                )
+                                yield Checkbox(
+                                    "包月订阅免计费" if is_zh else "Flat-rate sub (exempt)",
+                                    value=exempt_val,
+                                    id=f"chk-hexempt-{hk}",
+                                )
 
-                for idx, role_name in enumerate(self.role_keys):
-                    allocs = sub.agent_team.roles[role_name]
-                    disp_role = (
-                        f"{localize_role_noun(role_name, 'zh')} ({role_name})"
+                if sub is None:
+                    msg = (
+                        "当前会话尚未生成初始任务修订，完成上方账号登录后返回即可启动立项。"
                         if is_zh
-                        else role_name
+                        else "No task revision exists yet; sign in above and return to start."
+                    )
+                    yield Static(msg, classes="section-hint")
+                else:
+                    yield Static(
+                        "2. 角色模型分配与一键切流"
+                        if is_zh
+                        else "2. Role models & one-click subscription routing",
+                        classes="section-title",
+                    )
+                    yield Static(
+                        (
+                            "支持整队一键切到已登录的订阅后端，或追加 `x 0` 自动兜底槽位（主账号限流时零中断自动接力）。"
+                            if is_zh
+                            else "Switch all roles to a signed-in subscription in one click, or append `x 0` standby failover slots."
+                        ),
+                        classes="section-hint",
                     )
                     with Horizontal(classes="field-row"):
-                        yield Label(disp_role, classes="field-label")
+                        yield Label(
+                            "一键切换订阅" if is_zh else "Switch to sub", classes="field-label"
+                        )
+                        yield Button(
+                            "切至 Codex 订阅" if is_zh else "Use Codex sub",
+                            id="preset-switch-codex",
+                            classes="quick-btn",
+                        )
+                        yield Button(
+                            "切至 Claude 订阅" if is_zh else "Use Claude sub",
+                            id="preset-switch-claude",
+                            classes="quick-btn",
+                        )
+                        yield Button(
+                            "切至 agy (Claude 池)" if is_zh else "Use agy Claude",
+                            id="preset-switch-agy-claude",
+                            classes="quick-btn",
+                        )
+                        yield Button(
+                            "切至 agy (Gemini)" if is_zh else "Use agy Gemini",
+                            id="preset-switch-agy-gemini",
+                            classes="quick-btn",
+                        )
+                    with Horizontal(classes="field-row"):
+                        yield Label(
+                            "自动兜底槽位" if is_zh else "Auto failover", classes="field-label"
+                        )
+                        yield Button(
+                            "+Codex 自动兜底" if is_zh else "+Codex failover",
+                            id="quick-standby-codex",
+                            classes="quick-btn",
+                        )
+                        yield Button(
+                            "+Claude 自动兜底" if is_zh else "+Claude failover",
+                            id="quick-standby-claude",
+                            classes="quick-btn",
+                        )
+
+                    for idx, role_name in enumerate(self.role_keys):
+                        allocs = sub.agent_team.roles[role_name]
+                        disp_role = localize_role_noun(role_name, "zh") if is_zh else role_name
+                        with Horizontal(classes="field-row"):
+                            yield Label(disp_role, classes="field-label")
+                            yield Input(
+                                value=format_allocation_spec(
+                                    allocs, default_harness=self.default_harness
+                                ),
+                                id=f"in-role-{idx}",
+                                classes="role-input",
+                            )
+
+                    c = sub.constraints
+                    tot = self.usage_summary.total
+                    elapsed_str = format_seconds(round(self.task_store.elapsed_seconds))
+                    spent_str = format_usd(tot.cost_usd)
+                    tok_str = format_token_count(tot.total_tokens)
+                    yield Static(
+                        (
+                            f"3. 全局时长与预算上限（已运行 {elapsed_str} · 累计 {spent_str} · {tok_str} Token）"
+                            if is_zh
+                            else f"3. Session limits (elapsed {elapsed_str} · spent {spent_str} · {tok_str} tokens)"
+                        ),
+                        classes="section-title",
+                    )
+                    with Horizontal(classes="field-row"):
+                        yield Label(
+                            "运行时间上限" if is_zh else "Time limit", classes="field-label"
+                        )
                         yield Input(
-                            value=format_allocation_spec(
-                                allocs, default_harness=self.default_harness
-                            ),
-                            id=f"in-role-{idx}",
-                            classes="role-input",
+                            value=format_duration_input(c.time_budget),
+                            placeholder="不限 (如 6h / 90m)" if is_zh else "Unlimited (e.g. 6h)",
+                            id="in-time-budget",
+                            classes="compact-input",
+                        )
+                        yield Button("+2h", id="bump-time-2h", classes="quick-btn")
+                        yield Button("+6h", id="bump-time-6h", classes="quick-btn")
+                        yield Button(
+                            "不限" if is_zh else "None", id="clear-time", classes="quick-btn"
+                        )
+
+                    with Horizontal(classes="field-row"):
+                        yield Label(
+                            "总费用上限 (USD)" if is_zh else "Total USD cap",
+                            classes="field-label",
+                        )
+                        yield Input(
+                            value=f"{c.cost_budget:g}" if c.cost_budget is not None else "",
+                            placeholder="不限 (如 800)" if is_zh else "Unlimited (e.g. 800)",
+                            id="in-cost-budget",
+                            classes="compact-input",
+                        )
+                        yield Button("+$200", id="bump-cost-200", classes="quick-btn")
+                        yield Button("+$500", id="bump-cost-500", classes="quick-btn")
+                        yield Button(
+                            "不限" if is_zh else "None", id="clear-cost", classes="quick-btn"
+                        )
+
+                    with Horizontal(classes="field-row"):
+                        yield Label(
+                            "总 Token 上限" if is_zh else "Total token cap",
+                            classes="field-label",
+                        )
+                        yield Input(
+                            value=format_token_input(c.token_budget),
+                            placeholder="不限 (如 2B / 500M)" if is_zh else "Unlimited (e.g. 2B)",
+                            id="in-token-budget",
+                            classes="compact-input",
+                        )
+                        yield Button(
+                            "不限" if is_zh else "None", id="clear-token", classes="quick-btn"
                         )
 
             yield Static("", id="budget-error")
             with Horizontal(id="budget-footer"):
-                yield Button("取消 (Esc)" if is_zh else "Cancel (Esc)", id="btn-cancel")
-                if self.workflow_state == WorkflowState.RUNNING:
-                    yield Button(
-                        "保存并热生效" if is_zh else "Save & Apply Live",
-                        id="btn-save-only",
-                    )
+                if self.latest_revision is None:
+                    yield Button("关闭 (Esc)" if is_zh else "Close (Esc)", id="btn-cancel")
                 else:
-                    yield Button("仅保存" if is_zh else "Save Only", id="btn-save-only")
-                    yield Button(
-                        "▶ 保存并恢复运行" if is_zh else "▶ Save & Resume",
-                        id="btn-save-resume",
-                    )
+                    yield Button("取消 (Esc)" if is_zh else "Cancel (Esc)", id="btn-cancel")
+                    if self.workflow_state == WorkflowState.RUNNING:
+                        yield Button(
+                            "保存并热生效" if is_zh else "Save & Apply Live",
+                            id="btn-save-only",
+                        )
+                    else:
+                        yield Button("仅保存" if is_zh else "Save Only", id="btn-save-only")
+                        yield Button(
+                            "▶ 保存并恢复运行" if is_zh else "▶ Save & Resume",
+                            id="btn-save-resume",
+                        )
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
     @on(Button.Pressed)
-    def handle_button(self, event: Button.Pressed) -> None:
+    async def handle_button(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
         if bid == "btn-cancel":
             self.dismiss(None)
+            return
+        if bid == "btn-refresh-auth":
+            self.refresh_account_statuses()
+            return
+        if bid.startswith("btn-login-"):
+            hk = bid.removeprefix("btn-login-")
+            await self.launch_harness_login(hk)
             return
         if bid == "bump-time-2h":
             self.bump_time_hours(2.0)
@@ -620,15 +1100,135 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             target_h = bid.removeprefix("quick-standby-")
             self.append_standby_harness(target_h)
             return
-        if bid.startswith("quick-switch-"):
-            target_h = bid.removeprefix("quick-switch-")
-            self.switch_all_roles_harness(target_h)
+        if bid == "preset-switch-codex":
+            self.apply_subscription_preset("codex", lead_model="gpt-5.4", pool_model="gpt-5.4")
+            return
+        if bid == "preset-switch-claude":
+            self.apply_subscription_preset(
+                "claude",
+                lead_model="claude-opus-4-6",
+                pool_model="claude-sonnet-4-6",
+            )
+            return
+        if bid == "preset-switch-agy-claude":
+            self.apply_subscription_preset(
+                "antigravity",
+                lead_model="claude-opus-5-5",
+                pool_model="claude-sonnet-5-5",
+            )
+            return
+        if bid == "preset-switch-agy-gemini":
+            self.apply_subscription_preset(
+                "antigravity",
+                lead_model="gemini-4-carbon",
+                pool_model="gemini-4-neon",
+            )
             return
         if bid == "btn-save-only":
             self.commit_changes(resume_after=False)
             return
         if bid == "btn-save-resume":
             self.commit_changes(resume_after=True)
+
+    def refresh_account_statuses(self) -> None:
+        """Re-probe local CLI subscription & auth status in place without closing the modal."""
+        is_zh = self.is_zh
+        for hk in ALL_HARNESS_KEYS:
+            acct = probe_harness_account_status(
+                hk,
+                is_zh=is_zh,
+                quota_notice=next((q for q in self.quota_notices if q.harness == hk), None),
+                pause_diag=self.pause_diag,
+            )
+            self.account_statuses[hk] = acct
+            hu = self.usage_summary.by_harness.get(hk, TokenUsage())
+            head_txt = Text(no_wrap=True)
+            head_txt.append(acct.provider_title, style="bold")
+            head_txt.append("   ")
+            head_txt.append(acct.status_badge, style=f"bold {acct.status_color}")
+            if hu.total_tokens > 0 or hu.cost_usd > 0:
+                head_txt.append(
+                    f"   ({format_usd(hu.cost_usd)} · {format_token_count(hu.total_tokens)})",
+                    style="dim",
+                )
+            self.query_one(f"#acct-head-{hk}", Static).update(head_txt)
+            self.query_one(f"#btn-login-{hk}", Button).label = (
+                ("登录 / 换号" if acct.signed_in else "立即登录")
+                if is_zh
+                else ("Sign in / Switch" if acct.signed_in else "Sign in")
+            )
+
+    async def launch_harness_login(self, harness_key: str) -> None:
+        """Open and focus an interactive sign-in / account-switch terminal pane for `harness_key`."""
+        hk = normalize_budget_harness_key(harness_key)
+        badge = display_harness_badge(hk)
+        login_argv = build_interactive_login_script(hk, is_zh=self.is_zh)
+        term_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+        workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or None
+        pane_label = f"登录 {badge}" if self.is_zh else f"login-{badge}"
+        pane_key = f"forersi.login.{badge}.{int(time.time())}"
+
+        try:
+            pane = await ensure_terminal_pane(
+                term_session,
+                key=pane_key,
+                working_directory=self.root_session_directory,
+                workspace_id=workspace_id,
+                label=pane_label,
+                command=login_argv,
+                tokens={
+                    "forersi_group": "global",
+                    "forersi_group_order": "0",
+                    "forersi_member": pane_label,
+                    "forersi_state": "running",
+                },
+            )
+            focused = await call_terminal_rpc(
+                term_session, "pane.focus", {"pane_id": pane["pane_id"]}
+            )
+            if focused is None:
+                await run_terminal(
+                    ["pane", "focus", pane["pane_id"]], term_session, capture_output=True
+                )
+            msg = (
+                f"已打开 {badge} 登录窗格，完成授权后点击左侧「工作进展」即可返回。"
+                if self.is_zh
+                else f"Opened {badge} sign-in pane; click 'Work progress' in the sidebar once done."
+            )
+            self.dismiss(BudgetModalOutcome(saved=False, resume_requested=False, message=msg))
+            return
+        except Exception:
+            pass
+
+        if sys.platform == "darwin":
+            quoted = shlex.join(login_argv)
+            ghostty = Path("/Applications/Ghostty.app")
+            try:
+                if ghostty.is_dir():
+                    await asyncio.to_thread(
+                        subprocess.Popen,
+                        ["open", "-na", str(ghostty), "--args", "-e", "/bin/zsh", "-lc", quoted],
+                    )
+                else:
+                    osa = f'tell application "Terminal" to do script {json.dumps(quoted)}\ntell application "Terminal" to activate'
+                    await asyncio.to_thread(subprocess.Popen, ["osascript", "-e", osa])
+                msg = (
+                    f"已在新终端窗口打开 {badge} 登录流程，完成后重新打开「⚙ 订阅与预算」即可生效。"
+                    if self.is_zh
+                    else f"Opened {badge} sign-in in a new terminal window."
+                )
+                self.dismiss(BudgetModalOutcome(saved=False, resume_requested=False, message=msg))
+                return
+            except OSError as exc:
+                self.query_one("#budget-error", Static).update(str(exc))
+                return
+
+        err_msg = (
+            f"请在新终端运行授权命令：{badge} login"
+            if self.is_zh
+            else f"Run `{badge} login` in a terminal to sign in."
+        )
+        self.query_one("#budget-error", Static).update(err_msg)
 
     def bump_time_hours(self, delta_hours: float) -> None:
         inp = self.query_one("#in-time-budget", Input)
@@ -657,12 +1257,20 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             inp = self.query_one(f"#in-role-{idx}", Input)
             if f"{badge}/" not in inp.value:
                 inp.value = f"{inp.value.strip()}, {suffix}" if inp.value.strip() else suffix
+        acct = self.account_statuses.get(canon_h)
+        if acct is not None and acct.subscription_detected:
+            self.query_one(f"#chk-hexempt-{canon_h}", Checkbox).value = True
 
-    def switch_all_roles_harness(self, short_h: str) -> None:
+    def apply_subscription_preset(
+        self,
+        short_h: str,
+        *,
+        lead_model: str,
+        pool_model: str,
+    ) -> None:
         if self.latest_revision is None:
             return
         canon_h = normalize_budget_harness_key(short_h)
-        model = DEFAULT_HARNESS_MODELS.get(canon_h, "gpt-5.4")
         badge = display_harness_badge(canon_h)
         sub = self.latest_revision.task_submission
         for idx, role_name in enumerate(self.role_keys):
@@ -683,7 +1291,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     break
                 total_q = int(total_q) + int(item.quota)
             q_str = "∞" if total_q == "unlimited" else str(max(1, int(total_q)))
-            inp.value = f"{badge}/{model}@{effort} x {q_str}"
+            chosen_model = (
+                lead_model if role_name.strip().lower() in LEAD_REVIEW_ROLES else pool_model
+            )
+            inp.value = f"{badge}/{chosen_model}@{effort} x {q_str}"
+        acct = self.account_statuses.get(canon_h)
+        if acct is not None and acct.subscription_detected:
+            self.query_one(f"#chk-hexempt-{canon_h}", Checkbox).value = True
 
     def commit_changes(self, *, resume_after: bool) -> None:
         err_widget = self.query_one("#budget-error", Static)
@@ -699,7 +1313,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             for hk in ALL_HARNESS_KEYS:
                 h_cost = parse_usd_input(self.query_one(f"#in-hcost-{hk}", Input).value)
                 h_tok = parse_token_input(self.query_one(f"#in-htok-{hk}", Input).value)
-                h_count = self.query_one(f"#chk-hcount-{hk}", Checkbox).value
+                h_exempt = self.query_one(f"#chk-hexempt-{hk}", Checkbox).value
+                h_count = not h_exempt
                 if h_cost is not None or h_tok is not None or not h_count:
                     new_h_budgets[display_harness_badge(hk)] = HarnessBudget(
                         token_budget=h_tok,
@@ -746,7 +1361,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             return
 
         msg = (
-            f"已保存第 {rev.revision_number} 版配置"
+            f"已保存第 {rev.revision_number} 版订阅与模型配置"
             if self.is_zh
             else f"Saved task revision {rev.revision_number}"
         )

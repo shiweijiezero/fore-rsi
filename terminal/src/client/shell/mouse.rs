@@ -87,6 +87,37 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
+        if super::contains(self.hits.sidebar_budget, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some((pane_id, root_dir)) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::budget_button_target)
+                .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+            {
+                if super::render::sidebar_fore_rsi::request_fore_rsi_open_budget(&root_dir).is_err()
+                {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法打开订阅与预算设置"
+                        } else {
+                            "Cannot open accounts & budgets dialog"
+                        },
+                    );
+                } else {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id,
+                        }),
+                        outcome,
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
         if super::contains(self.hits.sidebar_detach, point) {
             self.overlay = None;
             self.record_binding(

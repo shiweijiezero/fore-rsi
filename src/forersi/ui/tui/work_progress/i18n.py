@@ -22,6 +22,7 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
+from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -784,7 +785,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Est. cost": "估算成本",
     "Members": "按成员查看",
     "Member": "成员",
-    "Harness": "后端",
+    "Harness": "运行后端",
     "{tokens} tok": "{tokens} Token",
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
@@ -946,19 +947,22 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Blocked": "受阻",
     "Not adopted": "未采纳",
     "Mature": "已成熟",
-    "Models & budgets": "配置模型与预算",
+    "ref": "快筛",
+    "Subscriptions & budgets": "订阅与预算",
+    "Models & budgets": "订阅账号与预算",
     "Retry resume": "立即重试恢复",
-    "By harness & budget": "按 Harness 统计与预算",
+    "By harness & budget": "按订阅与后端统计",
     "Cap": "预算上限",
-    "Counts to total": "计入总费用",
+    "Counts to total": "计入总预算",
     "Yes": "计入",
-    "Exempt": "订阅豁免",
+    "Exempt": "包月免计",
     "Unlimited": "不限",
     "Healthy": "正常",
     "Quota out": "额度用尽",
     "Cap reached": "已达上限",
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
+    "Click any member card to open its terminal": "点击成员卡片可直达对话终端",
 }
 
 QUOTA_MEMBER_MODEL_RE = re.compile(
@@ -987,6 +991,26 @@ def compact_reset_eta(raw_eta: str) -> str:
     return compact
 
 
+def format_member_actor_zh(raw_member: str) -> str:
+    """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
+    cleaned = raw_member.strip()
+    if not cleaned:
+        return ""
+    agent = cleaned.rsplit("/", 1)[-1]
+    role_prefix = agent.split("-", 1)[0]
+    role_zh = localize_role_noun(role_prefix, "zh")
+    if role_zh and role_zh != role_prefix:
+        return f"{role_zh} {agent}"
+    return agent
+
+
+def strip_raw_json_diagnostics(raw: str) -> str:
+    """Remove raw JSON RPC payloads and ephemeral terminal pane IDs from user-facing messages."""
+    no_json = re.sub(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
+    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", no_json)
+    return " ".join(no_term.split()).strip(" :;,-")
+
+
 def summarize_pause_reason(
     *,
     state_value: str | None,
@@ -1001,14 +1025,15 @@ def summarize_pause_reason(
     is_zh = language == "zh"
     raw = " ".join((task_stop_reason or stop_reason or "").split()).strip()
     lower = raw.lower()
+    clean_raw = strip_raw_json_diagnostics(raw)
 
     if task_stop_cause == "deadline":
         title = "运行时间已达上限" if is_zh else "Time budget reached"
         short = "运行时间已达上限" if is_zh else "Time budget reached"
         detail = (
-            f"{raw} 可点击「配置模型与预算」延长时限并恢复运行。"
+            "已达到设定的运行时间上限。点击「订阅账号与预算」可一键延长时限（+2h / +6h）并恢复运行。"
             if is_zh
-            else f"{raw} Open Models & budgets to extend the time limit and resume."
+            else f"{clean_raw} Open Subscriptions & budgets to extend the time limit and resume."
         )
         return PauseDiagnostic("deadline", "stopped_deadline", short, title, detail, detail)
 
@@ -1016,21 +1041,26 @@ def summarize_pause_reason(
         title = "预算已达上限" if is_zh else "Cost / token budget reached"
         short = "预算已达上限" if is_zh else "Budget limit reached"
         detail = (
-            f"{raw} 可点击「配置模型与预算」上调上限（或将订阅制 Harness 设为豁免总费用）后恢复运行。"
+            "已达到设定的费用或 Token 上限。点击「订阅账号与预算」可上调预算，或勾选「包月订阅免计费」后恢复运行。"
             if is_zh
-            else f"{raw} Open Models & budgets to raise the limit or exempt subscription harnesses, then resume."
+            else f"{clean_raw} Open Subscriptions & budgets to raise the cap or exempt flat-rate subscriptions."
         )
         return PauseDiagnostic("budget", "stopped_budget", short, title, detail, detail)
 
     if task_stop_cause == "condition":
         title = "已达标停止" if is_zh else "Stop condition met"
         return PauseDiagnostic(
-            "condition", "stopped_condition", title, title, raw or title, raw or title
+            "condition", "stopped_condition", title, title, clean_raw or title, clean_raw or title
         )
 
     if state_value == "completed":
         title = "任务已完成" if is_zh else "Session completed"
-        return PauseDiagnostic("completed", "completed", title, title, raw or title, raw or title)
+        msg = (
+            "工作流已正常结项。"
+            if (is_zh and not contains_cjk(clean_raw))
+            else (clean_raw or title)
+        )
+        return PauseDiagnostic("completed", "completed", title, title, msg, msg)
 
     if any(
         kw in lower
@@ -1049,34 +1079,33 @@ def summarize_pause_reason(
         eta_m = QUOTA_RESET_ETA_RE.search(raw)
         eta = compact_reset_eta(eta_m.group(1)) if eta_m else None
         if is_zh:
-            title = "模型额度已用尽"
+            title = "当前订阅额度已满"
             eta_part = f"（约 {eta} 后重置）" if eta else ""
-            short = f"模型额度已用尽 · {model}{eta_part}" if model else f"模型额度已用尽{eta_part}"
-            who = f"{member} 使用的 {model}" if (member and model) else (model or "当前模型")
+            short = f"额度已满 · {model}{eta_part}" if model else f"当前订阅额度已满{eta_part}"
+            actor_zh = format_member_actor_zh(member)
+            who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
             detail = (
-                f"{who} 已触发当前账号额度上限{eta_part}。"
-                "切换有额度的账号（或等待重置）后点「立即重试恢复」，或点「配置模型与预算」切换其他 Harness / 模型继续。"
+                f"{who} 触发了当前账号额度上限{eta_part}。"
+                "点击「订阅账号与预算」可一键登录新账号换号，或切至 Codex / Claude / agy 其他可用订阅池继续。"
             )
             toast = (
-                f"未能恢复：{model or '当前模型'} 账号额度仍未重置{eta_part}。"
-                "请先切换账号，或点「配置模型与预算」改用其他 Harness / 模型。"
+                f"未能直接恢复：{model or '当前模型'} 额度尚未重置{eta_part}。"
+                "请点「订阅账号与预算」一键换号或切换其他已登录订阅。"
             )
         else:
             title = "Model quota reached"
             eta_part = f" (resets in {eta})" if eta else ""
             short = (
-                f"Model quota reached · {model}{eta_part}"
-                if model
-                else f"Model quota reached{eta_part}"
+                f"Quota reached · {model}{eta_part}" if model else f"Model quota reached{eta_part}"
             )
             who = f"{model} on {member}" if (member and model) else (model or "Active model")
             detail = (
                 f"{who} hit its account quota limit{eta_part}. "
-                "Switch to an account with available quota and click Retry resume, or open Models & budgets to switch harness/model."
+                "Open Subscriptions & budgets to sign into another account or switch to Codex / Claude."
             )
             toast = (
                 f"Still out of quota: {model or 'active model'}{eta_part}. "
-                "Switch accounts first or open Models & budgets to change harness/model."
+                "Open Subscriptions & budgets to switch accounts or models."
             )
         return PauseDiagnostic(
             "quota",
@@ -1101,11 +1130,11 @@ def summarize_pause_reason(
             "unauthorized",
         )
     ):
-        title = "需要登录账号" if is_zh else "Sign-in required"
+        title = "需要登录订阅账号" if is_zh else "Sign-in required"
         detail = (
-            f"{raw} 请在终端完成账号登录后点「立即重试恢复」，或点「配置模型与预算」改用其他已登录的 Harness。"
+            "当前运行后端需要完成账号授权。点击「订阅账号与预算」在对应后端右侧点「立即登录」，或一键切至其他已登录订阅。"
             if is_zh
-            else f"{raw} Sign in from a terminal and click Retry resume, or open Models & budgets to switch harness."
+            else "Click Subscriptions & budgets -> Sign in on the active backend, or switch to another signed-in subscription."
         )
         return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
 
@@ -1119,9 +1148,9 @@ def summarize_pause_reason(
         if is_zh:
             title = "已手动终止" if is_term else "已暂停"
             detail = (
-                "会话已终止。"
+                "会话已手动终止。"
                 if is_term
-                else "会话处于暂停待命状态，点击「立即重试恢复」或左侧「恢复运行」即可继续。"
+                else "会话处于暂停待命状态，点击「立即重试恢复」或左侧「▶ 恢复运行」即可继续。"
             )
         else:
             title = "Terminated" if is_term else "Paused"
@@ -1132,17 +1161,45 @@ def summarize_pause_reason(
             )
         return PauseDiagnostic("operator", tok, title, title, detail, detail)
 
+    if any(
+        kw in lower
+        for kw in (
+            "server_not_running",
+            "turn interrupted",
+            "failed to submit",
+            "connection reset",
+            "broken pipe",
+        )
+    ):
+        sidebar_tok = "interrupted" if state_value == "interrupted" else "paused_fault"
+        if is_zh:
+            title = "终端连接曾中断"
+            detail = (
+                "工作区终端重连期间中断了正在执行的对话轮次，所有已完成节点与检查点均完好保留。"
+                "点击「立即重试恢复」即可重连继续；若原模型限流，也可点「订阅账号与预算」切换订阅。"
+            )
+        else:
+            title = "Workspace connection interrupted"
+            detail = (
+                "An in-flight agent turn was interrupted when the terminal workspace disconnected. "
+                "All checkpoints are intact — click Retry resume to reconnect and continue."
+            )
+        return PauseDiagnostic("fault", sidebar_tok, title, title, detail, detail)
+
     sidebar_tok = (
         "failed"
         if state_value == "failed"
         else ("interrupted" if state_value == "interrupted" else "paused_fault")
     )
     title = "运行异常暂停" if is_zh else "Paused on runtime error"
-    short_raw = raw if len(raw) <= 64 else f"{raw[:61]}..."
+    display_err = clean_raw if (not is_zh or contains_cjk(clean_raw)) else ""
+    short_raw = display_err if len(display_err) <= 56 else f"{display_err[:53]}..."
     short = f"{title} · {short_raw}" if short_raw else title
-    detail = (
-        f"{raw} 可直接点击「立即重试恢复」，或打开「配置模型与预算」调整团队配置后恢复。"
-        if is_zh
-        else f"{raw} Click Retry resume to continue from checkpoint, or open Models & budgets."
-    )
+    if is_zh:
+        prefix = f"{display_err} " if display_err else "运行过程中遇到临时异常，检查点已保存。"
+        detail = (
+            f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开「订阅账号与预算」调整模型配置。"
+        )
+    else:
+        detail = f"{clean_raw} Click Retry resume to continue from checkpoint, or open Subscriptions & budgets."
     return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)

@@ -1612,8 +1612,26 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "{focused_zh_text}"
         );
         assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
+        assert!(
+            focused_zh_text.contains("⚙ 订阅账号与预算") || focused_zh_text.contains("⚙ 订阅与预算"),
+            "{focused_zh_text}"
+        );
+        assert!(!state.hits.sidebar_budget.is_empty());
         assert!(!state.hits.sidebar_resume.is_empty());
         assert!(state.hits.sidebar_resume.y < state.hits.language_toggle.y);
+
+        let budget_hit = state.hits.sidebar_budget;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: budget_hit.x + 1,
+            row: budget_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written open_budget view request"),
+            "open_budget\n"
+        );
 
         let resume_hit = state.hits.sidebar_resume;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {

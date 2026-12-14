@@ -172,6 +172,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         Binding("escape", "return_parent_session", show=False),
         Binding("backspace", "return_parent_session", show=False),
         Binding("b", "open_budget_settings", show=False),
+        Binding("r", "resume_viewed_session", show=False),
+        Binding("1", "switch_upper_view('exploration')", show=False),
+        Binding("2", "switch_upper_view('team')", show=False),
+        Binding("3", "switch_upper_view('charts')", show=False),
+        Binding("o", "open_detail_tab('overview-tab')", show=False),
+        Binding("c", "open_detail_tab('cost-tab')", show=False),
+        Binding("m", "open_detail_tab('shared-tab')", show=False),
+        Binding("k", "open_detail_tab('knowledge-tab')", show=False),
         Binding("h,left_square_bracket", "pan_graph_horizontal(-16)", show=False),
         Binding("l,right_square_bracket", "pan_graph_horizontal(16)", show=False),
         Binding("H", "pan_graph_horizontal(-40)", show=False),
@@ -571,6 +579,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         if payload == "reload":
             self.exit("reload")
+            return
+        if payload == "open_budget":
+            if not isinstance(self.screen, BudgetHarnessModal):
+                self.action_open_budget_settings()
             return
         if payload == "root":
             if not self.view_stack:
@@ -1377,6 +1389,71 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         self.apply_split()
 
+    def action_switch_upper_view(self, mode: str) -> None:
+        """Switch the upper canvas via `1` (`Exploration graph`), `2` (`Agent team`), or `3` (`Charts`)."""
+        tab_map = {
+            "exploration": "exploration-graph-tab",
+            "team": "team-graph-tab",
+            "charts": "charts-graph-tab",
+        }
+        target_id = tab_map.get(mode)
+        if not target_id:
+            return
+        if mode == "charts" and not self.charts_tab.display:
+            return
+        tabs = self.query_one("#graph-tabs", Tabs)
+        tabs.active = target_id
+
+    async def action_activate_team_member(
+        self,
+        workgroup: str,
+        agent: str,
+        fallback_item_id: str = "",
+    ) -> None:
+        """Focus `(workgroup, agent)`'s live or dormant terminal pane when clicked in `Agent team`."""
+        from forersi.utils.terminal import (
+            call_terminal_rpc,
+            run_terminal,
+            terminal_session_snapshot,
+        )
+
+        term_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+        viewed_inner = "" if self.is_root_view else self.session_directory.name
+        snapshot = await terminal_session_snapshot(term_session)
+        if isinstance(snapshot, Mapping):
+            panes = snapshot.get("panes")
+            if isinstance(panes, list):
+                for raw_pane in panes:
+                    if not isinstance(raw_pane, Mapping):
+                        continue
+                    pane_id = str(raw_pane.get("pane_id") or "").strip()
+                    raw_tokens = raw_pane.get("tokens")
+                    if not pane_id or not isinstance(raw_tokens, list):
+                        continue
+                    tok_map = {
+                        str(pair[0]): str(pair[1])
+                        for pair in raw_tokens
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    }
+                    if (
+                        tok_map.get("forersi_group") == workgroup
+                        and tok_map.get("forersi_member") == agent
+                        and tok_map.get("forersi_inner_session", "") == viewed_inner
+                    ):
+                        focused = await call_terminal_rpc(
+                            term_session, "pane.focus", {"pane_id": pane_id}
+                        )
+                        if focused is None:
+                            with suppress(OSError, subprocess.CalledProcessError):
+                                await run_terminal(
+                                    ["pane", "focus", pane_id],
+                                    term_session,
+                                    capture_output=True,
+                                )
+                        return
+        if fallback_item_id:
+            await self.action_jump_to_node(fallback_item_id, "proposal-tab")
+
     def action_select_chart_metric(self, index: int) -> None:
         """Select metric pill `index` inside `ProgressChartsView`."""
         self.charts_view.select_metric_index(index)
@@ -1537,9 +1614,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.details.refresh_file()
 
     def action_open_budget_settings(self) -> None:
-        """Open the zero-LLM modal for editing whole-task budgets, per-harness caps, and role models."""
+        """Open the zero-LLM modal for editing subscriptions, sign-in, per-backend caps, and role models."""
+        if isinstance(self.screen, BudgetHarnessModal):
+            return
         modal = BudgetHarnessModal(
             session_directory=self.session_directory,
+            root_session_directory=self.root_session_directory,
             output_dir=self.root_session_directory.parent,
             language=self.language,
             usage_summary=self.usage_summary,
@@ -1550,8 +1630,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.push_screen(modal, self.on_budget_modal_closed)
 
     async def on_budget_modal_closed(self, outcome: BudgetModalOutcome | None) -> None:
-        """Refresh budgets immediately after saving and optionally resume the viewed session."""
-        if outcome is None or not outcome.saved:
+        """Refresh budgets immediately after saving and optionally resume or notify login handoff."""
+        if outcome is None:
+            return
+        if not outcome.saved:
+            if outcome.message:
+                self.notify(outcome.message, timeout=7.0)
             return
         self.task_goal_sig = None
         await self.refresh_items()
@@ -2020,12 +2104,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             col = COLOR_ROSE if pause_diag.kind == "fault" else COLOR_AMBER
             glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
             p_seg = Text(no_wrap=True)
-            p_seg.append(f"{glyph} {pause_diag.short_masthead}", style=f"bold {col}")
-            p_seg.append("  ")
             p_seg.append(
-                f"[⚙ {self.tr('Models & budgets')}]",
+                f"{glyph} {pause_diag.short_masthead}",
                 style=Style(
-                    color=COLOR_BLUE,
+                    color=col,
                     bold=True,
                     meta={"@click": "app.open_budget_settings"},
                 ),
@@ -2051,12 +2133,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     else f"! {h_badge} partial quota reached{eta}"
                 )
             q_seg = Text(no_wrap=True)
-            q_seg.append(q_txt, style=f"bold {COLOR_AMBER}")
-            q_seg.append("  ")
             q_seg.append(
-                f"[⚙ {self.tr('Models & budgets')}]",
+                q_txt,
                 style=Style(
-                    color=COLOR_BLUE,
+                    color=COLOR_AMBER,
                     bold=True,
                     meta={"@click": "app.open_budget_settings"},
                 ),
@@ -2094,21 +2174,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.update_cost_badge()
 
     def update_cost_badge(self) -> None:
-        """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
+        """Render the right-aligned clickable `#session-cost` summary and `⚙` subscription trigger."""
         badge_widget = self.query_one("#session-cost", Static)
         tot = self.usage_summary.total
         budgets = self.task_budgets
         has_token_or_cost_cap = budgets.cost_budget is not None or budgets.token_budget is not None
-        if (
-            tot.total_tokens <= 0
-            and self.usage_summary.experiment_seconds <= 0
-            and not has_token_or_cost_cap
-        ):
-            badge_widget.display = False
-            return
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
+        budget_click = {"@click": "app.open_budget_settings"}
         badge = Text(no_wrap=True)
+        has_usage_segment = (
+            tot.total_tokens > 0
+            or has_token_or_cost_cap
+            or self.usage_summary.experiment_seconds > 0
+        )
         if tot.total_tokens > 0 or has_token_or_cost_cap:
             show_cost = tot.has_cost or budgets.cost_budget is not None
             if show_cost:
@@ -2141,11 +2220,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     f" ({tot.cache_hit_rate * 100:.0f}% {self.tr('cache')})",
                     Style(dim=True, meta=click),
                 )
-        else:
+        elif self.usage_summary.experiment_seconds > 0:
             badge.append(
                 f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
                 Style(color=COLOR_AMBER, meta=click),
             )
+        if has_usage_segment:
+            badge.append("  ", Style(dim=True))
+        badge.append(
+            f"[⚙ {self.tr('Subscriptions & budgets')}]",
+            Style(color=COLOR_BLUE, bold=True, meta=budget_click),
+        )
         badge_widget.update(badge)
 
         tooltip_lines = [self.tr("Click for cost & usage details")]

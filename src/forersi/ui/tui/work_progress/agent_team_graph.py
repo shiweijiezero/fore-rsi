@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
-from textual.geometry import Region, Size
+from textual import events
+from textual.geometry import Offset, Region, Size
 from textual.strip import Strip
 from textual.timer import Timer
 
@@ -150,6 +151,7 @@ class TeamPlacedCard:
     height: int
     working: bool
     baked: BakedCometBox
+    member: AgentMemberSnapshot | None = None
     painted_tick: int | None = field(default=None, repr=False)
 
 
@@ -177,6 +179,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         self.arrows_right: set[tuple[int, int]] = set()
         self.cards: list[TeamPlacedCard] = []
         self.active_nodes: list[TeamPlacedCard] = []
+        self.member_regions: dict[Region, AgentMemberSnapshot] = {}
         self.canvas_rows: list[Text] = []
         self.row_strips: list[Strip | None] = []
         self.anim_tick = 0
@@ -206,6 +209,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         self.arrows_right = set()
         self.cards = []
         self.active_nodes = []
+        self.member_regions = {}
         self.header_row = None
 
         if not snapshot.members and snapshot.pending_explorer_slots <= 0:
@@ -634,11 +638,17 @@ class AgentTeamGraph(CanvasPanScrollView):
             working=working,
             interior_builder=build_interior,
             header_left="",
-            header_right=model_tag,
+            header_right=f"{model_tag} ↗" if model_tag else "↗",
             header_right_style="dim",
         )
         return TeamPlacedCard(
-            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+            x=x,
+            y=y,
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            working=working,
+            baked=baked,
+            member=member,
         )
 
     def build_aux_pool_card(
@@ -709,11 +719,17 @@ class AgentTeamGraph(CanvasPanScrollView):
             working=working,
             interior_builder=build_interior,
             header_left="",
-            header_right=model_tag,
+            header_right=f"{model_tag} ↗" if model_tag else "↗",
             header_right_style="dim",
         )
         return TeamPlacedCard(
-            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+            x=x,
+            y=y,
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            working=working,
+            baked=baked,
+            member=member,
         )
 
     def build_pool_worker_card(
@@ -810,7 +826,7 @@ class AgentTeamGraph(CanvasPanScrollView):
             working=working,
             interior_builder=build_interior,
             header_left="",
-            header_right=ex_model_tag,
+            header_right=f"{ex_model_tag} ↗" if ex_model_tag else "↗",
             header_right_style="dim",
         )
         wire_ids = (
@@ -820,7 +836,13 @@ class AgentTeamGraph(CanvasPanScrollView):
         )
         return (
             TeamPlacedCard(
-                x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+                x=x,
+                y=y,
+                width=width,
+                height=TEAM_CARD_HEIGHT,
+                working=working,
+                baked=baked,
+                member=member,
             ),
             wire_ids,
         )
@@ -912,11 +934,17 @@ class AgentTeamGraph(CanvasPanScrollView):
             working=working,
             interior_builder=build_interior,
             header_left="",
-            header_right=model_tag,
+            header_right=f"{model_tag} ↗" if model_tag else "↗",
             header_right_style="dim",
         )
         return TeamPlacedCard(
-            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+            x=x,
+            y=y,
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            working=working,
+            baked=baked,
+            member=member,
         )
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
@@ -940,7 +968,28 @@ class AgentTeamGraph(CanvasPanScrollView):
         self.cards.append(card)
         if card.working:
             self.active_nodes.append(card)
+        if card.member is not None:
+            self.member_regions[Region(card.x, card.y, card.width, card.height)] = card.member
         self.paint_card(card)
+
+    async def on_click(self, event: events.Click) -> None:
+        """Focus the clicked team member's terminal pane (or jump to its active node)."""
+        if self.pan_suppress_click:
+            self.pan_suppress_click = False
+            return
+        point = Offset(
+            event.x + int(self.scroll_offset.x),
+            event.y + int(self.scroll_offset.y) - self.vertical_pad_offset(),
+        )
+        for region, member in self.member_regions.items():
+            if region.contains_point(point):
+                fallback_item = member.item_ids[0] if member.item_ids else ""
+                await self.app.action_activate_team_member(
+                    member.workgroup,
+                    member.agent,
+                    fallback_item,
+                )
+                return
 
     def paint_card(self, card: TeamPlacedCard) -> None:
         """Write `card`'s O(1) pre-baked lines for `self.anim_tick` into `self.box_lines`."""
