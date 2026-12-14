@@ -101,7 +101,7 @@ impl ClientShellState {
                 {
                     self.set_endpoint_error(
                         if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
-                            "无法打开订阅与预算设置"
+                            "无法打开账号与预算设置"
                         } else {
                             "Cannot open accounts & budgets dialog"
                         },

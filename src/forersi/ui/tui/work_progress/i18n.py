@@ -948,14 +948,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Not adopted": "未采纳",
     "Mature": "已成熟",
     "ref": "快筛",
-    "Subscriptions & budgets": "订阅与预算",
-    "Models & budgets": "订阅账号与预算",
+    "Subscriptions & budgets": "账号与预算",
+    "Accounts & budgets": "账号与预算",
+    "Models & budgets": "账号与预算",
     "Retry resume": "立即重试恢复",
-    "By harness & budget": "按订阅与后端统计",
-    "Cap": "预算上限",
-    "Counts to total": "计入总预算",
-    "Yes": "计入",
-    "Exempt": "包月免计",
+    "By harness & budget": "按后端统计",
+    "Cap": "分项上限",
     "Unlimited": "不限",
     "Healthy": "正常",
     "Quota out": "额度用尽",
@@ -1031,9 +1029,9 @@ def summarize_pause_reason(
         title = "运行时间已达上限" if is_zh else "Time budget reached"
         short = "运行时间已达上限" if is_zh else "Time budget reached"
         detail = (
-            "已达到设定的运行时间上限。点击「订阅账号与预算」可一键延长时限（+2h / +6h）并恢复运行。"
+            "已达到设定的运行时间上限。点击左侧「账号与预算」可延长时限（+2h / +6h）并恢复运行。"
             if is_zh
-            else f"{clean_raw} Open Subscriptions & budgets to extend the time limit and resume."
+            else f"{clean_raw} Open Accounts & budgets to extend the time limit and resume."
         )
         return PauseDiagnostic("deadline", "stopped_deadline", short, title, detail, detail)
 
@@ -1041,9 +1039,9 @@ def summarize_pause_reason(
         title = "预算已达上限" if is_zh else "Cost / token budget reached"
         short = "预算已达上限" if is_zh else "Budget limit reached"
         detail = (
-            "已达到设定的费用或 Token 上限。点击「订阅账号与预算」可上调预算，或勾选「包月订阅免计费」后恢复运行。"
+            "已达到设定的费用或 Token 上限。点击左侧「账号与预算」可上调预算后恢复运行。"
             if is_zh
-            else f"{clean_raw} Open Subscriptions & budgets to raise the cap or exempt flat-rate subscriptions."
+            else f"{clean_raw} Open Accounts & budgets to raise the cap and resume."
         )
         return PauseDiagnostic("budget", "stopped_budget", short, title, detail, detail)
 
@@ -1079,18 +1077,18 @@ def summarize_pause_reason(
         eta_m = QUOTA_RESET_ETA_RE.search(raw)
         eta = compact_reset_eta(eta_m.group(1)) if eta_m else None
         if is_zh:
-            title = "当前订阅额度已满"
+            title = "当前模型额度已用尽"
             eta_part = f"（约 {eta} 后重置）" if eta else ""
-            short = f"额度已满 · {model}{eta_part}" if model else f"当前订阅额度已满{eta_part}"
+            short = f"额度已用尽 · {model}{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
             actor_zh = format_member_actor_zh(member)
             who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
             detail = (
-                f"{who} 触发了当前账号额度上限{eta_part}。"
-                "点击「订阅账号与预算」可一键登录新账号换号，或切至 Codex / Claude / agy 其他可用订阅池继续。"
+                f"{who} 触发了当前账号或模型额度上限{eta_part}。"
+                "点击左侧「账号与预算」可切换账号、更换模型或切至其他已登录后端继续。"
             )
             toast = (
                 f"未能直接恢复：{model or '当前模型'} 额度尚未重置{eta_part}。"
-                "请点「订阅账号与预算」一键换号或切换其他已登录订阅。"
+                "请点左侧「账号与预算」换号或切换模型。"
             )
         else:
             title = "Model quota reached"
@@ -1100,12 +1098,12 @@ def summarize_pause_reason(
             )
             who = f"{model} on {member}" if (member and model) else (model or "Active model")
             detail = (
-                f"{who} hit its account quota limit{eta_part}. "
-                "Open Subscriptions & budgets to sign into another account or switch to Codex / Claude."
+                f"{who} hit its account or model quota limit{eta_part}. "
+                "Open Accounts & budgets to switch accounts or models."
             )
             toast = (
                 f"Still out of quota: {model or 'active model'}{eta_part}. "
-                "Open Subscriptions & budgets to switch accounts or models."
+                "Open Accounts & budgets to switch accounts or models."
             )
         return PauseDiagnostic(
             "quota",
@@ -1130,11 +1128,11 @@ def summarize_pause_reason(
             "unauthorized",
         )
     ):
-        title = "需要登录订阅账号" if is_zh else "Sign-in required"
+        title = "需要完成账号登录" if is_zh else "Sign-in required"
         detail = (
-            "当前运行后端需要完成账号授权。点击「订阅账号与预算」在对应后端右侧点「立即登录」，或一键切至其他已登录订阅。"
+            "当前运行后端需要完成账号授权。点击左侧「账号与预算」在对应后端右侧点「立即登录」，或切至其他已登录后端。"
             if is_zh
-            else "Click Subscriptions & budgets -> Sign in on the active backend, or switch to another signed-in subscription."
+            else "Open Accounts & budgets -> Sign in on the active backend, or switch to another signed-in backend."
         )
         return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
 
@@ -1176,7 +1174,7 @@ def summarize_pause_reason(
             title = "终端连接曾中断"
             detail = (
                 "工作区终端重连期间中断了正在执行的对话轮次，所有已完成节点与检查点均完好保留。"
-                "点击「立即重试恢复」即可重连继续；若原模型限流，也可点「订阅账号与预算」切换订阅。"
+                "点击「立即重试恢复」即可重连继续；若原模型限流，也可点左侧「账号与预算」切换模型。"
             )
         else:
             title = "Workspace connection interrupted"
@@ -1198,8 +1196,8 @@ def summarize_pause_reason(
     if is_zh:
         prefix = f"{display_err} " if display_err else "运行过程中遇到临时异常，检查点已保存。"
         detail = (
-            f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开「订阅账号与预算」调整模型配置。"
+            f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开左侧「账号与预算」调整模型配置。"
         )
     else:
-        detail = f"{clean_raw} Click Retry resume to continue from checkpoint, or open Subscriptions & budgets."
+        detail = f"{clean_raw} Click Retry resume to continue from checkpoint, or open Accounts & budgets."
     return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)

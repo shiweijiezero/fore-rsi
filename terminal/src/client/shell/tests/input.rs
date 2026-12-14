@@ -1613,8 +1613,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         );
         assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
         assert!(
-            focused_zh_text.contains("⚙ 订阅账号与预算")
-                || focused_zh_text.contains("⚙ 订阅与预算"),
+            focused_zh_text.contains("⚙ 账号与预算"),
             "{focused_zh_text}"
         );
         assert!(!state.hits.sidebar_budget.is_empty());

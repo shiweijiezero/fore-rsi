@@ -134,7 +134,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         max_kpi_width = min(TABLE_MAX_WIDTH, details.available_content_width())
         parts.extend(layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
 
-    # Section 1b: Per-harness spend, cap, total-cost exemption, and live quota status.
+    # Section 1b: Per-harness spend, optional cap, and live quota status.
     harness_keys = list(
         dict.fromkeys([*summary.by_harness.keys(), *budgets.harness_budgets.keys()])
     )
@@ -280,7 +280,7 @@ def build_harness_budget_table(
     summary: SessionUsageSummary,
     harness_keys: list[str],
 ) -> Table:
-    """Render per-harness usage, configured USD/token caps, exemption status, and quota health."""
+    """Render per-harness usage, configured USD/token caps, and quota health."""
     app = details.app
     budgets = app.task_budgets
     pause_diag = app.current_pause_diagnostic()
@@ -296,7 +296,6 @@ def build_harness_budget_table(
     table.add_column(app.tr("Estimated cost"), justify="right", no_wrap=True)
     table.add_column(app.tr("Total tokens"), justify="right", no_wrap=True)
     table.add_column(app.tr("Cap"), justify="right", no_wrap=True)
-    table.add_column(app.tr("Counts to total"), justify="right", no_wrap=True)
     table.add_column("", no_wrap=True)
     for hk in harness_keys:
         u = summary.by_harness.get(hk, TokenUsage())
@@ -312,8 +311,6 @@ def build_harness_budget_table(
             if u.total_tokens >= hb.token_budget:
                 cap_reached = True
         cap_text = " · ".join(cap_parts) if cap_parts else app.tr("Unlimited")
-        counts_flag = True if hb is None else hb.count_toward_total_cost
-        counts_text = app.tr("Yes") if counts_flag else app.tr("Exempt")
         live_qn = next(
             (q for q in app.team_snapshot.quota_notices if q.harness == hk),
             None,
@@ -343,7 +340,6 @@ def build_harness_budget_table(
             format_usd(u.cost_usd),
             format_token_count(u.total_tokens),
             Text(cap_text, style="dim" if not cap_parts else ""),
-            Text(counts_text, style="dim" if counts_flag else COLOR_BLUE),
             status_cell,
         )
     return table

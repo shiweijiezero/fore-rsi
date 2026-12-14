@@ -105,7 +105,7 @@ class Resource(BaseModel):
 
 
 class HarnessBudget(BaseModel):
-    """Per-harness LLM token/USD cap and total-cost inclusion policy."""
+    """Optional per-harness LLM token and USD caps."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -116,13 +116,6 @@ class HarnessBudget(BaseModel):
     cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
         description="Optional cumulative USD limit for this harness; hitting it fails over to remaining healthy harnesses.",
-    )
-    count_toward_total_cost: bool = Field(
-        default=True,
-        description=(
-            "Whether this harness's virtual API-equivalent USD spend counts toward constraints.cost_budget "
-            "(set false for fixed-fee subscription harnesses paired with metered API harnesses)."
-        ),
     )
 
 
@@ -343,9 +336,8 @@ class Task:
                 f"constraints.token_budget above {self.used_tokens} or set it to null to continue."
             )
         cost_budget = task_submission.constraints.cost_budget
-        effective_cost = self.effective_cost_for_constraints(task_submission.constraints)
-        if cost_budget is not None and effective_cost >= cost_budget:
-            bound = format_usd_bound(effective_cost)
+        if cost_budget is not None and self.used_cost_usd >= cost_budget:
+            bound = format_usd_bound(self.used_cost_usd)
             raise ValueError(
                 f"Session estimated cost has already reached ${bound}; increase "
                 f"constraints.cost_budget above {bound} or set it to null to continue."
@@ -471,24 +463,6 @@ class Task:
         self.sync_usage(total_tokens=total_tokens, cost_usd=cost_usd, by_harness=by_harness)
         return self.stop_decision
 
-    def effective_cost_for_constraints(self, constraints: TaskConstraints) -> float:
-        """Return total USD spend counting toward `constraints.cost_budget` after subscription exclusions."""
-        if not constraints.harness_budgets or not self.by_harness_usage:
-            return self.used_cost_usd
-        excluded_harnesses = {
-            normalize_budget_harness_key(raw_h)
-            for raw_h, spec in constraints.harness_budgets.items()
-            if not spec.count_toward_total_cost
-        }
-        if not excluded_harnesses:
-            return self.used_cost_usd
-        excluded_cost = sum(
-            usage.cost_usd
-            for hk, usage in self.by_harness_usage.items()
-            if hk in excluded_harnesses
-        )
-        return max(0.0, self.used_cost_usd - excluded_cost)
-
     def exhausted_harness_budgets(self) -> dict[str, str]:
         """Return `{canonical_harness: reason}` for harnesses exceeding their per-harness cap."""
         revision = self.current_task
@@ -532,9 +506,7 @@ class Task:
             c = loaded.task_submission.constraints
             time_ok = c.time_budget is None or self.elapsed_seconds < c.time_budget
             tok_ok = c.token_budget is None or self.used_tokens < c.token_budget
-            cost_ok = (
-                c.cost_budget is None or self.effective_cost_for_constraints(c) < c.cost_budget
-            )
+            cost_ok = c.cost_budget is None or self.used_cost_usd < c.cost_budget
             if time_ok and tok_ok and cost_ok:
                 self.clear_stop()
         if self.auto_start_clock and self.recorded_stop is None:
@@ -672,15 +644,14 @@ class Task:
                 )
             elif (
                 constraints.cost_budget is not None
-                and (eff_cost := self.effective_cost_for_constraints(constraints))
-                >= constraints.cost_budget
+                and self.used_cost_usd >= constraints.cost_budget
             ):
                 self.record_stop(
                     TaskStop(
                         "budget",
                         (
                             "Task cost budget exhausted "
-                            f"({format_usd(eff_cost)} / {format_usd(constraints.cost_budget)})."
+                            f"({format_usd(self.used_cost_usd)} / {format_usd(constraints.cost_budget)})."
                         ),
                         revision.revision_number,
                     )

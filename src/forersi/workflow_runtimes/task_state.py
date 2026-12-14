@@ -44,11 +44,10 @@ def normalize_budget_harness_key(raw_name: str) -> str:
 
 @dataclass(frozen=True)
 class HarnessBudgetSpec:
-    """Optional per-harness token/USD budget cap and total-cost inclusion flag."""
+    """Optional per-harness token and USD budget caps."""
 
     token_budget: int | None = None
     cost_budget: float | None = None
-    count_toward_total_cost: bool = True
 
 
 @dataclass(frozen=True)
@@ -106,22 +105,21 @@ def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
             h_key = normalize_budget_harness_key(raw_key)
             h_tok = raw_val.get("token_budget")
             h_cost = raw_val.get("cost_budget")
-            h_count = raw_val.get("count_toward_total_cost", True)
-            harness_budgets[h_key] = HarnessBudgetSpec(
-                token_budget=(
-                    int(h_tok)
-                    if isinstance(h_tok, int) and not isinstance(h_tok, bool) and h_tok > 0
-                    else None
-                ),
-                cost_budget=(
-                    float(h_cost)
-                    if isinstance(h_cost, (int, float))
-                    and not isinstance(h_cost, bool)
-                    and h_cost > 0
-                    else None
-                ),
-                count_toward_total_cost=(bool(h_count) if isinstance(h_count, bool) else True),
+            tok_val = (
+                int(h_tok)
+                if isinstance(h_tok, int) and not isinstance(h_tok, bool) and h_tok > 0
+                else None
             )
+            cost_val = (
+                float(h_cost)
+                if isinstance(h_cost, (int, float)) and not isinstance(h_cost, bool) and h_cost > 0
+                else None
+            )
+            if tok_val is not None or cost_val is not None:
+                harness_budgets[h_key] = HarnessBudgetSpec(
+                    token_budget=tok_val,
+                    cost_budget=cost_val,
+                )
     return TaskBudgets(
         time_budget=(
             float(raw_time)
