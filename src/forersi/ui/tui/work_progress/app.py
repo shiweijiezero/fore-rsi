@@ -60,7 +60,11 @@ from forersi.reporting import (
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.paths import write_private_text
-from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
+from forersi.utils.terminal import (
+    call_terminal_rpc,
+    ensure_terminal_pane,
+    report_terminal_metadata,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -238,7 +242,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #graph-zoom > #graph-zoom-reset { width: 6; min-width: 6; }
     #toggle-details:hover, #graph-zoom > Button:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
-    #graphs { height: 1fr; padding: 0 2; }
+    #graphs { height: 1fr; padding: 0 2; overflow: hidden; }
     #details { height: 1fr; }
     #empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
     #panel-divider { height: 1; }
@@ -349,6 +353,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details_visible = True
         self.split_ratio = 0.42
         self.applied_split_key: tuple[int, bool, int] | None = None
+        self.resizing_split = False
         self.initial_redraw_done = False
         self.pointer_down_offset: tuple[int, int] | None = None
         self.pointer_button_down = False
@@ -356,6 +361,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pointer_dragged = False
         self.last_mouseup_was_drag = False
         self.deferred_refresh_after_drag = False
+        self.viewer_active = True
+        self.presence_poll_tick = 0
         self._disable_tooltips = True
 
     def _set_pointer_shape(self, shape: str) -> None:
@@ -421,12 +428,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.team_graph = self.query_one(AgentTeamGraph)
         self.charts_view = self.query_one(ProgressChartsView)
         self.details = self.query_one(ProgressDetails)
+        await self.sync_terminal_client_presence()
         await self.refresh_items()
         if not self.initial_redraw_done:
             self.redraw()
         if self.graph.display:
             self.graph.focus()
-        self.set_interval(1.5, self.refresh_items)
+        self.set_interval(1.0, self.refresh_items)
         self.set_interval(0.4, self.poll_ui_controls)
         self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
@@ -656,6 +664,39 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.language_mtime_ns = mtime_ns
         return read_ui_language(self.language_path)
 
+    def set_viewer_active(self, active: bool) -> None:
+        """Resume 14.3 FPS animations immediately when viewed; pause to 0 FPS when detached/hidden."""
+        if active == self.viewer_active:
+            return
+        self.viewer_active = active
+        if hasattr(self, "graph"):
+            self.graph.sync_animation_timer()
+        if hasattr(self, "team_graph"):
+            self.team_graph.sync_animation_timer()
+
+    def on_app_focus(self, _event: events.AppFocus) -> None:
+        """Resume smooth animations the instant the user focuses or switches to `Work progress`."""
+        self.set_viewer_active(True)
+
+    def on_app_blur(self, _event: events.AppBlur) -> None:
+        """Pause background animations when the host window blurs or switches to an agent pane."""
+        self.set_viewer_active(False)
+
+    async def sync_terminal_client_presence(self) -> None:
+        """Query `herdr.sock` keepalive RPC to pause 14.3 FPS timers on detached background servers."""
+        herdr_pane = os.environ.get("HERDR_PANE_ID")
+        if not herdr_pane or not inside_forersi_pane():
+            return
+        herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+        with suppress(Exception):
+            res = await call_terminal_rpc(herdr_session, "session.snapshot")
+            if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
+                clients = snap.get("attached_clients")
+                attached = int(clients) > 0 if isinstance(clients, int) else True
+                viewed = snap.get("viewed_pane_ids")
+                pane_visible = (not isinstance(viewed, list)) or (herdr_pane in viewed)
+                self.set_viewer_active(attached and pane_visible)
+
     async def poll_ui_controls(self) -> None:
         """Coalesce language sync and sidebar request-file checks into one low-CPU timer tick."""
         self.sync_language()
@@ -677,6 +718,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pointer_down_at = 0.0
         if getattr(self.screen, "_selecting", False):
             self.screen._selecting = False  # type: ignore[attr-defined]
+        self.end_split_drag()
         if self.deferred_refresh_after_drag:
             self.deferred_refresh_after_drag = False
             self.call_later(self.refresh_items)
@@ -971,11 +1013,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.redraw()
         elif clock_changed:
             self.update_cost_badge()
-            if self.active_graph_mode == "charts":
-                self.charts_view.refresh()
             if self.details_visible and self.details.tab == "cost-tab":
                 self.details.show_selection()
         await self.sync_sidebar_resume_metadata()
+        self.presence_poll_tick += 1
+        if self.presence_poll_tick >= 3:
+            self.presence_poll_tick = 0
+            await self.sync_terminal_client_presence()
         if self.root_inner_sessions or self.mounted_inner_pane_terminals:
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
@@ -2276,6 +2320,35 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     # Panel split sizing, detail collapse/expand, and bilingual localization
     # -------------------------------------------------------------------------
 
+    def begin_split_drag(self) -> None:
+        """Suspend Kitty PNG placements while dragging `ProgressDivider` so resizing stays lag-free."""
+        if self.resizing_split:
+            return
+        self.resizing_split = True
+        if hasattr(self, "charts_view"):
+            self.charts_view.hide_overlay()
+            if self.charts_view.display:
+                self.charts_view.refresh()
+
+    def end_split_drag(self) -> None:
+        """Restore post-layout Kitty PNG placement once `ProgressDivider` drag finishes."""
+        was_resizing = self.resizing_split
+        self.resizing_split = False
+        with suppress(Exception):
+            divider = self.query_one(ProgressDivider)
+            if divider.dragging:
+                divider.dragging = False
+                divider.remove_class("-dragging")
+                divider.release_mouse()
+                divider.refresh()
+        if was_resizing:
+            self.call_after_refresh(self.sync_charts_after_split)
+
+    def sync_charts_after_split(self) -> None:
+        """Re-render and publish clamped Kitty PNG coordinates after Textual commits split geometry."""
+        if not self.resizing_split and hasattr(self, "charts_view") and self.charts_view.display:
+            self.charts_view.refresh()
+
     def apply_split(self) -> None:
         """Partition vertical height between `#graphs` and `#details`, skipping redundant updates."""
         panels = self.query_one("#progress-panels")
@@ -2299,6 +2372,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         graphs.styles.height = upper
         if show_details:
             details.styles.height = available - upper
+        if not self.resizing_split and hasattr(self, "charts_view") and self.charts_view.display:
+            self.call_after_refresh(self.sync_charts_after_split)
 
     def resize_panels(self, screen_y: int) -> None:
         """Recompute `self.split_ratio` from a mouse-drag `screen_y` coordinate on `ProgressDivider`."""
@@ -2308,6 +2383,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         available = max(1, panels.content_size.height - 1)
         minimum = min(6, available // 2)
         upper = max(minimum, min(available - minimum, screen_y - panels.content_region.y))
+        if self.applied_split_key == (available, self.details_visible, upper):
+            return
         self.split_ratio = upper / available
         self.apply_split()
 
@@ -2461,6 +2538,7 @@ class ProgressDivider(Static):
         if event.button == 1 and not self.disabled:
             self.dragging = True
             self.add_class("-dragging")
+            self.progress_app.begin_split_drag()
             self.capture_mouse()
             self.refresh()
             event.stop()
@@ -2478,6 +2556,7 @@ class ProgressDivider(Static):
             self.remove_class("-dragging")
             self.progress_app.resize_panels(event.screen_offset.y)
             self.release_mouse()
+            self.progress_app.end_split_drag()
             self.refresh()
             event.stop()
 
@@ -2486,6 +2565,7 @@ class ProgressDivider(Static):
         if self.dragging:
             self.dragging = False
             self.remove_class("-dragging")
+            self.progress_app.end_split_drag()
             self.refresh()
 
 

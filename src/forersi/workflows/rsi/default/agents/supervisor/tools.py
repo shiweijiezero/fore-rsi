@@ -314,8 +314,6 @@ async def create_workflow_candidate(
             register_managed=True,
         )
     if assigned_id == BASELINE_ID:
-        for ref in workflow.reference_sessions:
-            workflow.record_candidate_inner_session(BASELINE_ID, ref.name)
         workflow.checkpoint.cold_start_baseline = not is_seeded_baseline
     if not is_seeded_baseline:
         supervisor.active_candidate_id = assigned_id

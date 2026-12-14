@@ -972,8 +972,10 @@ def record_operator_intent(
     *,
     source: str,
     note: str,
+    interpreted_intent: str | None = None,
+    expanded_checks: Sequence[str] | None = None,
 ) -> Path | None:
-    """Append a verbatim user-to-Coordinator note to `<session>/shared/operator_intent.md`."""
+    """Append verbatim user words, interpreted motivation, and expanded checks to `shared/operator_intent.md`."""
     cleaned = note.strip()
     if not cleaned:
         return None
@@ -982,16 +984,36 @@ def record_operator_intent(
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (
         "# Operator Intent & Extrapolated Verification Ledger\n\n"
-        "Durable log of operator-to-Coordinator instructions, preferences, and inferred sibling "
-        "invariants. `Supervisor`, `Watchdog`, and blind `Checker` re-verify every entry across "
-        "all subsequent turns and milestone promotions.\n"
+        "Durable log of operator-to-Coordinator remarks, interpreted underlying motivations, and "
+        "expanded symmetric/sibling acceptance checks. Users often speak concisely by pointing at "
+        "one visible symptom—`Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
+        "and re-verify every entry across all subsequent turns and milestone promotions.\n"
     )
     existing = ""
     if target.is_file():
         with suppress(OSError):
             existing = target.read_text(encoding="utf-8")
     body = existing.rstrip() if existing.strip() else header.rstrip()
-    entry = f"\n\n## [{stamp}] {source}\n\n{cleaned}\n"
+
+    clean_intent = (interpreted_intent or "").strip()
+    clean_checks = [
+        item.strip() for item in (expanded_checks or ()) if isinstance(item, str) and item.strip()
+    ]
+    sections: list[str] = [f"### Verbatim operator input\n\n{cleaned}"]
+    if clean_intent:
+        sections.append(f"### Interpreted underlying intent\n\n{clean_intent}")
+    if clean_checks:
+        bullets = "\n".join(f"- {chk}" for chk in clean_checks)
+        sections.append(f"### Expanded symmetric & sibling checks\n\n{bullets}")
+    if not clean_intent or not clean_checks:
+        sections.append(
+            "### Required downstream expansion\n\n"
+            "- Infer the deeper quality bar and root tension behind this concise operator remark, "
+            "expand it in place across all sibling surfaces and symmetric lifecycle states, and "
+            "re-verify every item against primary evidence on subsequent turns."
+        )
+    joined_sections = "\n\n".join(sections)
+    entry = f"\n\n## [{stamp}] {source}\n\n{joined_sections}\n"
     with suppress(OSError):
         write_private_text(target, body + entry)
         return target

@@ -102,6 +102,7 @@ class ProgressDetails(Vertical):
         self.markdown_cache: dict[str, Markdown] = {}
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
+        self.last_resize_width: int = -1
         self.read_error = ""
 
     @property
@@ -234,8 +235,11 @@ class ProgressDetails(Vertical):
             with tabs.prevent(Tabs.TabActivated):
                 tabs.active = self.tab
 
-    def on_resize(self) -> None:
-        """Reflow responsive `Overview` and `Experiments` tables when the pane width changes."""
+    def on_resize(self, event: events.Resize) -> None:
+        """Reflow responsive `Overview` and `Experiments` tables only when the pane width changes."""
+        if event.size.width <= 0 or event.size.width == self.last_resize_width:
+            return
+        self.last_resize_width = event.size.width
         if self.is_mounted and self.tab in ("overview-tab", "experiment"):
             self.show_selection()
 

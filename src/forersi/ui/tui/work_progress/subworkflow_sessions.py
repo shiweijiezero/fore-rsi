@@ -139,6 +139,7 @@ def resolve_node_inner_sessions(
         if sub.node_id and sub.node_id in node_ids:
             explicit_by_node.setdefault(sub.node_id, []).append(sub.name)
 
+    excluded_refs = excluded_reference_session_names(session_root, raw_checkpoint)
     collect_checkpoint_bindings(
         raw_checkpoint,
         session_root=session_root,
@@ -146,11 +147,16 @@ def resolve_node_inner_sessions(
         node_ids=node_ids,
         candidate_dirs=candidate_dirs,
         explicit_by_node=explicit_by_node,
+        excluded_names=excluded_refs,
     )
     if has_rsi_ckpt or has_workflow_workspace:
         with suppress(OSError):
             for sib in sorted(output_root.iterdir()):
-                if sib != session_root and (sib / "runtime" / "workflow.json").is_file():
+                if (
+                    sib != session_root
+                    and sib.name not in excluded_refs
+                    and (sib / "runtime" / "workflow.json").is_file()
+                ):
                     candidate_dirs.setdefault(sib.name, sib.resolve())
 
     live_by_node, historical_by_node = classify_candidate_directories(
@@ -411,6 +417,44 @@ def resolve_session_ref_dir(
     return target_dir
 
 
+def excluded_reference_session_names(
+    session_root: Path,
+    raw_checkpoint: Mapping[str, Any] | None,
+) -> set[str]:
+    """Return CLI `--reference` archive names that are not managed child sessions of `session_root`."""
+    raw_wf = read_raw_workflow_record(session_root)
+    if not isinstance(raw_wf, Mapping):
+        return set()
+    ref_names: set[str] = set()
+    for key in ("references", "reference_sessions"):
+        raw_refs = raw_wf.get(key)
+        if not isinstance(raw_refs, list):
+            continue
+        for entry in raw_refs:
+            if isinstance(entry, Mapping):
+                nm = str(entry.get("name") or "").strip()
+                if nm:
+                    ref_names.add(nm)
+                raw_dir = str(entry.get("directory") or "").strip()
+                if raw_dir:
+                    ref_names.add(Path(raw_dir).name)
+            elif isinstance(entry, str) and entry.strip():
+                ref_names.add(Path(entry.strip()).name)
+    if not ref_names:
+        return set()
+    managed: set[str] = set()
+    if isinstance(raw_checkpoint, Mapping):
+        act = raw_checkpoint.get("active_inner_session")
+        if isinstance(act, str) and act.strip():
+            managed.add(Path(act.strip()).name)
+        mlist = raw_checkpoint.get("managed_inner_sessions")
+        if isinstance(mlist, list):
+            for item in mlist:
+                if isinstance(item, str) and item.strip():
+                    managed.add(Path(item.strip()).name)
+    return ref_names - managed
+
+
 def collect_checkpoint_bindings(
     raw_checkpoint: Mapping[str, Any] | None,
     *,
@@ -419,13 +463,15 @@ def collect_checkpoint_bindings(
     node_ids: set[str],
     candidate_dirs: dict[str, Path],
     explicit_by_node: dict[str, list[str]],
+    excluded_names: set[str] | None = None,
 ) -> None:
     """Populate `candidate_dirs` and `explicit_by_node` from `RsiCheckpoint` fields when present."""
     if not isinstance(raw_checkpoint, Mapping):
         return
     sub_root = (session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
+    skip_names = excluded_names or set()
 
-    def register_ref(raw_ref: str | None) -> str | None:
+    def register_ref(raw_ref: str | None, *, allow_excluded: bool = False) -> str | None:
         target_dir = resolve_session_ref_dir(
             raw_ref,
             session_root=session_root,
@@ -433,6 +479,8 @@ def collect_checkpoint_bindings(
             sub_root=sub_root,
         )
         if target_dir is None:
+            return None
+        if not allow_excluded and target_dir.name in skip_names:
             return None
         candidate_dirs.setdefault(target_dir.name, target_dir)
         return target_dir.name
@@ -446,12 +494,14 @@ def collect_checkpoint_bindings(
                     if isinstance(entry, str) and (sname := register_ref(entry)):
                         explicit_by_node.setdefault(cid, []).append(sname)
     active_ref = raw_checkpoint.get("active_inner_session")
-    active_name = register_ref(active_ref) if isinstance(active_ref, str) else None
+    active_name = (
+        register_ref(active_ref, allow_excluded=True) if isinstance(active_ref, str) else None
+    )
     managed_list = raw_checkpoint.get("managed_inner_sessions")
     if isinstance(managed_list, list):
         for entry in managed_list:
             if isinstance(entry, str):
-                register_ref(entry)
+                register_ref(entry, allow_excluded=True)
     obs_cid = str(raw_checkpoint.get("observing_candidate_id") or "").strip()
     if obs_cid in node_ids and active_name:
         explicit_by_node.setdefault(obs_cid, []).append(active_name)

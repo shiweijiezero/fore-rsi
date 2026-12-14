@@ -914,6 +914,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Completed": "已完成",
     "Interrupted": "已中断",
     "Best vs #0": "当前最优",
+    "new": "本轮",
+    "Release divider to fit chart": "松开分隔条后自动适配图表",
+    "Expand upper pane to view chart": "拉高上方区域以查看图表",
     "{count} messages": "消息 {count} 条",
     "{count} shared files": "共享基建 {count} 项",
     "{count} knowledge articles": "知识沉淀 {count} 篇",
@@ -1227,11 +1230,15 @@ def summarize_pause_reason(
         else ("interrupted" if state_value == "interrupted" else "paused_fault")
     )
     title = "运行异常暂停" if is_zh else "Paused on runtime error"
-    display_err = clean_raw if (not is_zh or contains_cjk(clean_raw)) else ""
-    short_raw = display_err if len(display_err) <= 56 else f"{display_err[:53]}..."
+    short_raw = clean_raw if len(clean_raw) <= 56 else f"{clean_raw[:53]}..."
     short = f"{title} · {short_raw}" if short_raw else title
     if is_zh:
-        prefix = f"{display_err} " if display_err else "运行过程中遇到临时异常，检查点已保存。"
+        if clean_raw and contains_cjk(clean_raw):
+            prefix = f"{clean_raw}。检查点已保存，"
+        elif clean_raw:
+            prefix = f"异常原因：{clean_raw}（详见 runtime/workflow.log）。检查点已保存，"
+        else:
+            prefix = "运行过程中遇到临时异常，检查点已保存。"
         detail = (
             f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开左侧「账号与预算」调整模型配置。"
         )

@@ -131,12 +131,16 @@ async def stop_workflow(
 
 async def request_exploration_direction(
     direction: RequiredText,
+    interpreted_intent: str | None = None,
+    expanded_checks: list[str] | None = None,
     *,
     workflow: "TaskDefaultWorkflow",
 ) -> dict[str, str]:
-    """Request an additional independent investigation and explain what the next Explorer should examine.
+    """Request an additional independent investigation and persist interpreted operator intent.
 
-    Use this for a concrete line of work, not to change parallelism.
+    Pass the user's request in `direction`, explain the underlying motivation in `interpreted_intent`,
+    and list implied sibling/symmetric verification checks in `expanded_checks` so
+    `shared/operator_intent.md` guides `Explorer`, `Watchdog`, and blind `Checker`.
     """
     # Guard against pre-startup or stopped-session direction requests before waking `ExplorationSubflow`.
     if (stop_reason := workflow.task.stop_reason) is not None:
@@ -148,6 +152,8 @@ async def request_exploration_direction(
         workflow.session_directory,
         source="Operator exploration direction (`Coordinator`)",
         note=direction,
+        interpreted_intent=interpreted_intent,
+        expanded_checks=expanded_checks,
     )
     workflow.exploration.request_direction(direction)
     return {"requested_direction": direction}

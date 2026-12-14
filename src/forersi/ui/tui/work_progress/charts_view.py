@@ -106,6 +106,7 @@ class ProgressChartsView(Static):
     ProgressChartsView {
         height: 1fr;
         width: 1fr;
+        overflow: hidden;
     }
     """
 
@@ -487,23 +488,49 @@ class ProgressChartsView(Static):
         self,
         placements: list[tuple[Path, int, int, int, int]],
     ) -> None:
-        """Write pane-relative PNG placement coordinates to `<root_session>/runtime/.charts-overlay.json`."""
-        root_dir = self.progress_app.root_session_directory
+        """Write pane-relative PNG placement coordinates clamped strictly inside `#graphs`."""
+        app = self.progress_app
+        if getattr(app, "resizing_split", False) or not self.display or not placements:
+            self.hide_overlay()
+            return
+        root_dir = app.root_session_directory
         overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
         origin_x = self.region.x
         origin_y = self.region.y
+        clip_rect = self.region
+        clip_left, clip_top = clip_rect.x, clip_rect.y
+        clip_right, clip_bottom = clip_rect.right, clip_rect.bottom
+        with suppress(Exception):
+            graphs_rect = app.query_one("#graphs").region
+            clip_left = max(clip_left, graphs_rect.x)
+            clip_top = max(clip_top, graphs_rect.y)
+            clip_right = min(clip_right, graphs_rect.right)
+            clip_bottom = min(clip_bottom, graphs_rect.bottom)
+
+        clamped_charts: list[dict[str, object]] = []
+        for png_path, rx, ry, rw, rh in placements:
+            x0 = max(0, clip_left, origin_x + rx)
+            y0 = max(0, clip_top, origin_y + ry)
+            x1 = min(clip_right, origin_x + rx + max(1, rw))
+            y1 = min(clip_bottom, origin_y + ry + max(1, rh))
+            cw = x1 - x0
+            ch = y1 - y0
+            if cw >= 8 and ch >= 4:
+                clamped_charts.append(
+                    {
+                        "path": str(png_path.resolve()),
+                        "x": x0,
+                        "y": y0,
+                        "width": cw,
+                        "height": ch,
+                    }
+                )
+        if not clamped_charts:
+            self.hide_overlay()
+            return
         data = {
-            "visible": bool(placements and self.display),
-            "charts": [
-                {
-                    "path": str(png_path.resolve()),
-                    "x": max(0, origin_x + rx),
-                    "y": max(0, origin_y + ry),
-                    "width": max(1, rw),
-                    "height": max(1, rh),
-                }
-                for png_path, rx, ry, rw, rh in placements
-            ],
+            "visible": True,
+            "charts": clamped_charts,
         }
         serialized = json.dumps(data, ensure_ascii=False)
         if serialized == self.last_overlay_payload:
@@ -543,7 +570,7 @@ class ProgressChartsView(Static):
         """Render the metric/axis selector bar above the full-width Kitty PNG overlay frame."""
         app = self.progress_app
         width = max(40, self.content_size.width or (app.size.width - 4))
-        height = max(6, self.content_size.height or 14)
+        raw_h = self.content_size.height if self.content_size.height > 0 else 14
         key = self.sync_selection()
         if key is None or not self.client_kitty_active():
             self.hide_overlay()
@@ -556,20 +583,39 @@ class ProgressChartsView(Static):
         has_time = has_meaningful_time_axis(observations, baseline, meta)
         active_axis = self.effective_axis(observations, baseline, meta)
         toolbar = self.build_toolbar_line(width, active_axis)
-        avail_h = max(5, height - 1)
+        if raw_h < 5:
+            self.hide_overlay()
+            return toolbar
 
-        milestones_png, search_png = self.find_existing_png_pair(
-            key,
-            active_axis,
-            has_time=has_time,
+        avail_h = raw_h - 1
+        resizing_split = bool(getattr(app, "resizing_split", False))
+        milestones_png, search_png = (
+            (None, None)
+            if resizing_split
+            else self.find_existing_png_pair(
+                key,
+                active_axis,
+                has_time=has_time,
+            )
         )
         active_png = milestones_png if self.chart_kind == "milestones" else search_png
-        if active_png is None:
+        if active_png is None and not resizing_split:
             self.schedule_background_png_render(key, active_axis)
 
-        kitty_ready = (
-            self.display and self.region.width > 0 and active_png is not None and avail_h >= 6
+        layout_settled = (
+            self.content_size.height <= 0 or self.region.height == self.content_size.height
         )
+        kitty_ready = (
+            not resizing_split
+            and layout_settled
+            and self.display
+            and self.region.width > 0
+            and active_png is not None
+            and avail_h >= 6
+        )
+        if not resizing_split and not layout_settled and self.display:
+            app.call_after_refresh(self.refresh)
+
         right_rail = self.build_right_rail(
             key,
             observations,
@@ -581,10 +627,17 @@ class ProgressChartsView(Static):
         inner_h = max(1, avail_h - 2)
         inner_rows = [Text(" " * inner_w, no_wrap=True) for _ in range(inner_h)]
         if not kitty_ready and inner_h >= 1:
-            loading = app.tr("Rendering chart PNG…")
-            pad_left = max(0, (inner_w - cell_len(loading)) // 2)
-            msg = Text(" " * pad_left + loading, style="dim", no_wrap=True)
-            inner_rows[inner_h // 2] = msg
+            hint = (
+                app.tr("Release divider to fit chart")
+                if resizing_split
+                else (
+                    app.tr("Expand upper pane to view chart")
+                    if avail_h < 6
+                    else app.tr("Rendering chart PNG…")
+                )
+            )
+            pad_left = max(0, (inner_w - cell_len(hint)) // 2)
+            inner_rows[inner_h // 2] = Text(" " * pad_left + hint, style="dim", no_wrap=True)
 
         rows: list[Text] = [
             toolbar,
@@ -599,7 +652,7 @@ class ProgressChartsView(Static):
             self.publish_overlay([(active_png, 1, 2, inner_w, inner_h)])
         else:
             self.hide_overlay()
-        return Text("\n", no_wrap=True).join(rows)
+        return Text("\n", no_wrap=True).join(rows[:raw_h])
 
     def build_right_rail(
         self,

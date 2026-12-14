@@ -1150,10 +1150,10 @@ class AgentTeamGraph(CanvasPanScrollView):
     # ------------------------------------------------------------------
 
     def sync_animation_timer(self) -> None:
-        """Run the periodic animation timer only while visible and at least one card is active."""
+        """Run the 14.3 FPS animation timer only while viewed by an active terminal client."""
         if self.anim_timer is None:
             return
-        if self.active_nodes and self.display:
+        if self.active_nodes and self.display and getattr(self.app, "viewer_active", True):
             self.anim_timer.resume()
         else:
             self.anim_timer.pause()
@@ -1195,7 +1195,11 @@ class AgentTeamGraph(CanvasPanScrollView):
 
     def advance_animation(self) -> None:
         """Advance pre-baked comets and spinners ONLY on cards overlapping the visible viewport."""
-        if not self.active_nodes or not self.display:
+        if (
+            not self.active_nodes
+            or not self.display
+            or not getattr(self.app, "viewer_active", True)
+        ):
             if self.anim_timer is not None:
                 self.anim_timer.pause()
             return

@@ -595,6 +595,17 @@ def render_inner_experiment_pulse(
             node_cell = Text(no_wrap=True)
             if row.best_item_id == BASELINE_ID:
                 node_cell.append("#0", style="dim")
+                if row.best_new_item_id and row.best_new_value is not None:
+                    mark = "✓" if row.best_new_mature else "◌"
+                    new_val = format_overview_number(row.best_new_value)
+                    node_cell.append(" · ", style="dim")
+                    node_cell.append(
+                        f"{app.tr('new')} {mark} #{row.best_new_item_id} ({new_val})",
+                        style=Style(
+                            color=COLOR_BLUE if row.best_new_mature else COLOR_SKY,
+                            meta=open_meta,
+                        ),
+                    )
             elif row.best_item_mature:
                 node_cell.append(
                     f"✓ #{row.best_item_id}",

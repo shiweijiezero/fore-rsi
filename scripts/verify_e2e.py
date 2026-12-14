@@ -8434,24 +8434,78 @@ async def verify_directory_workflow_and_live_switching() -> None:
         from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
 
         await outer_wf.deliver_lead_steering(
-            "Verify every stage settles mature promptly and check all sibling UI states."
+            "Verify every stage settles mature promptly and check all sibling UI states.",
+            interpreted_intent="Settle each verified milestone before branching further and audit sibling UI paths.",
+            expanded_checks="1. Promote verified candidates promptly.\n2. Audit running/paused and light/dark UI states.",
         )
         outer_wf.checkpoint.pending_feedback = None
         outer_wf.checkpoint.pending_wake_reasons.clear()
         outer_intent_file = operator_intent_file_path(outer_wf.session_directory)
+        outer_intent_body = (
+            outer_intent_file.read_text(encoding="utf-8") if outer_intent_file.is_file() else ""
+        )
         outer_mon_ctx = build_monitored_session_context(
             outer_wf.session_directory.parent,
             outer_wf.session_directory.name,
         )
         if (
             not outer_intent_file.is_file()
-            or "Verify every stage settles mature promptly"
-            not in outer_intent_file.read_text(encoding="utf-8")
+            or "Verify every stage settles mature promptly" not in outer_intent_body
+            or "### Interpreted underlying intent" not in outer_intent_body
+            or "### Expanded symmetric & sibling checks" not in outer_intent_body
             or not outer_mon_ctx
             or outer_mon_ctx.get("operator_intent_path") != str(outer_intent_file)
         ):
             raise AssertionError(
-                f"Expected durable `shared/operator_intent.md` persistence & context exposure: {outer_mon_ctx}"
+                f"Expected structured `shared/operator_intent.md` persistence & context exposure: {outer_intent_body!r}"
+            )
+
+        # Verify Jinja2 `| tojson` serializes Pydantic `ExperimentMetricResult` in Layer-2 `check_workflow.j2`.
+        from forersi.workflow_runtimes import ExperimentMetricResult
+
+        rendered_check_prompt = outer_wf.render_role_prompt(
+            "checker/check_workflow.j2",
+            {
+                "revision": ev_rev.revision_number,
+                "task_file": ev_rev.revision_file_path.resolve(),
+                "is_finish": False,
+                "candidate": outer_wf.exploration_pool.get("0"),
+                "record_path": outer_wf.session_directory / "record.md",
+                "analysis_summary": "Verified stage milestone.",
+                "experiment_summary": "Completed parity run.",
+                "proposed_measurements": [
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="output_throughput",
+                        value=312.5,
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        evidence="benchmark.json",
+                    )
+                ],
+                "confirmed_stop_condition": None,
+                "stop_conditions": (),
+                "active_inner_session": inner_live_name,
+                "output_directory": outer_wf.session_directory.parent.resolve(),
+                "managed_inner_sessions": (inner_live_name,),
+                "candidate_inner_sessions": {"0": [inner_live_name]},
+                "operator_intent_path": outer_intent_file,
+                "coordinator_transcript_paths": (),
+                "spend_telemetry": {},
+                "inner_snapshot": None,
+                "inner_context": None,
+                "baseline_path": outer_wf.baseline_workspace_path(),
+                "pool_items": outer_wf.exploration_pool.list(),
+                "tool": "submit_workflow_check",
+            },
+        )
+        if (
+            '"output_throughput"' not in rendered_check_prompt
+            or "312.5" not in rendered_check_prompt
+        ):
+            raise AssertionError(
+                f"Expected `check_workflow.j2` to serialize `ExperimentMetricResult` cleanly:\n{rendered_check_prompt}"
             )
 
         # Drive unified `Supervisor` + independent `Checker` loop:
@@ -8984,6 +9038,99 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 raise AssertionError(
                     f"Expected Layer-2 Chinese Cost & Overview resource/experiment telemetry:\nCOST:\n{zh_cost_txt}\nOV:\n{zh_ov_txt}"
                 )
+
+            # Verify 14.3 FPS active animation + 0 FPS detached pause, Chinese runtime error diagnostic,
+            # `--reference` archive exclusion, and lag-free `ProgressDivider` chart overlay clamping.
+            from forersi.ui.tui.work_progress.exploration_graph import ANIMATION_INTERVAL_SECONDS
+            from forersi.ui.tui.work_progress.i18n import summarize_pause_reason
+            from forersi.ui.tui.work_progress.subworkflow_sessions import (
+                excluded_reference_session_names,
+            )
+
+            if ANIMATION_INTERVAL_SECONDS != 0.07:
+                raise AssertionError(
+                    f"Expected smooth 14.3 FPS (`0.07s`) active animation interval, got {ANIMATION_INTERVAL_SECONDS}"
+                )
+            ev_app.set_viewer_active(False)
+            if (
+                ev_app.graph.anim_timer is not None and ev_app.graph.anim_timer._active.is_set()
+            ) or (
+                ev_app.team_graph.anim_timer is not None
+                and ev_app.team_graph.anim_timer._active.is_set()
+            ):
+                raise AssertionError(
+                    "Expected background/blurred viewer (`set_viewer_active(False)`) to pause 14.3 FPS timers."
+                )
+            ev_app.set_viewer_active(True)
+
+            zh_err_diag = summarize_pause_reason(
+                state_value="failed",
+                stop_reason="Object of type ExperimentMetricResult is not JSON serializable",
+                task_stop_cause=None,
+                task_stop_reason=None,
+                language="zh",
+            )
+            if zh_err_diag is None or "ExperimentMetricResult" not in zh_err_diag.detail:
+                raise AssertionError(
+                    f"Expected Chinese runtime fault diagnostic to surface root exception string: {zh_err_diag!r}"
+                )
+
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".client-kitty",
+                "1\n",
+            )
+            ev_app.active_graph_mode = "charts"
+            ev_app.charts_view.display = True
+            await pilot.pause()
+            dummy_png = outer_wf.session_directory / "runtime" / "dummy.png"
+            dummy_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            ev_app.begin_split_drag()
+            ev_app.charts_view.publish_overlay([(dummy_png, 1, 2, 80, 999)])
+            overlay_json_path = outer_wf.session_directory / "runtime" / ".charts-overlay.json"
+            drag_overlay = json.loads(overlay_json_path.read_text(encoding="utf-8"))
+            if drag_overlay.get("visible") is not False:
+                raise AssertionError(
+                    f"Expected Kitty chart overlay hidden during divider drag: {drag_overlay}"
+                )
+            ev_app.end_split_drag()
+            await pilot.pause()
+            ev_app.charts_view.publish_overlay([(dummy_png, 1, 2, 80, 999)])
+            clamped_overlay = json.loads(overlay_json_path.read_text(encoding="utf-8"))
+            graphs_bottom = ev_app.query_one("#graphs").region.bottom
+            for ch_box in clamped_overlay.get("charts", ()):
+                if int(ch_box["y"]) + int(ch_box["height"]) > graphs_bottom:
+                    raise AssertionError(
+                        f"Chart overlay spilled past `#graphs.bottom` ({graphs_bottom}): {clamped_overlay}"
+                    )
+
+            ref_probe_dir = outer_wf.session_directory.parent / "ref-exclusion-probe"
+            (ref_probe_dir / "runtime").mkdir(parents=True, exist_ok=True)
+            (ref_probe_dir / "runtime" / "workflow.json").write_text(
+                json.dumps(
+                    {
+                        "workflow_name": "rsi-default",
+                        "references": [{"name": "old-archive-v1"}, {"name": inner_live_name}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            excl = excluded_reference_session_names(
+                ref_probe_dir,
+                {
+                    "active_inner_session": inner_live_name,
+                    "managed_inner_sessions": [inner_live_name],
+                },
+            )
+            if excl != {"old-archive-v1"}:
+                raise AssertionError(
+                    f"Expected only unmanaged CLI references excluded, got {excl!r}"
+                )
+
+            from forersi.ui.tui.tui_runner import resolve_forersi_macos_icon
+
+            bundled_icon = resolve_forersi_macos_icon()
+            if bundled_icon is None or not bundled_icon.is_file():
+                raise AssertionError("Expected packaged `forersi-macos-icon.png` asset to resolve.")
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
         # built-in `rsi-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`

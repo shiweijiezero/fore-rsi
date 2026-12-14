@@ -105,6 +105,9 @@ class InnerFrontierMetricRow:
     gain_pct: float | None
     best_item_id: str
     best_item_mature: bool
+    best_new_item_id: str | None = None
+    best_new_value: float | None = None
+    best_new_mature: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,11 +342,12 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
     items_by_id = {it.exploration_id: it for it in inner_items if it.exploration_id}
     by_cond_rows: dict[str, list[InnerFrontierMetricRow]] = {}
     for key, observations in comparable.items():
-        condition, metric, unit, _ = key
+        condition, metric, unit, direction = key
         baseline = baselines.get(key)
         base_val = float(baseline.value) if baseline is not None else None
         best_obs: Observation | None = None
         best_gain: float | None = None
+        best_new_obs: Observation | None = None
         for obs in observations:
             if (
                 obs.exploration_id == BASELINE_ID
@@ -351,6 +355,15 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
                 or obs.measurement.value is None
             ):
                 continue
+            val = float(obs.measurement.value)
+            if best_new_obs is None or best_new_obs.measurement.value is None:
+                best_new_obs = obs
+            else:
+                prev_val = float(best_new_obs.measurement.value)
+                if (direction == "higher" and val > prev_val) or (
+                    direction != "higher" and val < prev_val
+                ):
+                    best_new_obs = obs
             gain = improvement_percent(obs.measurement, baseline)
             if (gain is not None and gain > 0.0 and (best_gain is None or gain > best_gain)) or (
                 base_val is None and best_obs is None
@@ -371,6 +384,9 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
             )
             by_cond_rows.setdefault(condition, []).append(row)
         elif base_val is not None:
+            new_owner = (
+                items_by_id.get(best_new_obs.exploration_id) if best_new_obs is not None else None
+            )
             row = InnerFrontierMetricRow(
                 condition=condition,
                 metric=metric,
@@ -380,6 +396,17 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
                 gain_pct=None,
                 best_item_id=BASELINE_ID,
                 best_item_mature=True,
+                best_new_item_id=(
+                    best_new_obs.exploration_id
+                    if best_new_obs is not None and best_new_obs.measurement.value is not None
+                    else None
+                ),
+                best_new_value=(
+                    float(best_new_obs.measurement.value)
+                    if best_new_obs is not None and best_new_obs.measurement.value is not None
+                    else None
+                ),
+                best_new_mature=bool(new_owner and new_owner.status == "mature"),
             )
             by_cond_rows.setdefault(condition, []).append(row)
 

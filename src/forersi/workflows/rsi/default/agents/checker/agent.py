@@ -124,7 +124,7 @@ class CheckerAgent(BaseAgent):
                 "record_path": record_path,
                 "analysis_summary": decision.analysis_summary,
                 "experiment_summary": decision.experiment_summary,
-                "proposed_measurements": list(decision.measurements),
+                "proposed_measurements": [m.model_dump(mode="json") for m in decision.measurements],
                 "confirmed_stop_condition": decision.confirmed_stop_condition,
                 "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
                 "active_inner_session": primary_inner,
