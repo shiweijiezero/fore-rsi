@@ -46,8 +46,8 @@ const RESUME_LABEL: &str = "▶ Resume";
 const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
 const RESUMING_LABEL: &str = "↻ Resuming…";
 const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
-const PAUSE_LABEL: &str = "⏸ Pause";
-const PAUSE_LABEL_ZH: &str = "⏸ 暂停";
+const PAUSE_LABEL: &str = "|| Pause";
+const PAUSE_LABEL_ZH: &str = "|| 暂停";
 const PAUSING_LABEL: &str = "↻ Pausing…";
 const PAUSING_LABEL_ZH: &str = "↻ 暂停中…";
 const FINISH_LABEL: &str = "■ Terminate";
@@ -2645,8 +2645,23 @@ fn render_fore_rsi_workflow_status(
             config.palette.green,
         ),
         "paused" => (
-            "⏸",
+            "||",
             if is_zh { "已暂停" } else { "Paused" },
+            config.palette.yellow,
+        ),
+        "paused_quota" => (
+            "!",
+            if is_zh { "额度用尽" } else { "Quota out" },
+            config.palette.yellow,
+        ),
+        "paused_auth" => (
+            "!",
+            if is_zh { "需要登录" } else { "Sign in" },
+            config.palette.yellow,
+        ),
+        "paused_fault" => (
+            "!",
+            if is_zh { "异常暂停" } else { "Fault pause" },
             config.palette.yellow,
         ),
         "stopped_deadline" => (
@@ -2734,7 +2749,7 @@ fn render_fore_rsi_workflow_status(
     );
 }
 
-/// Render the pinned `▶ Resume` / `⏸ Pause` / `■ Terminate` row above the left-sidebar footer.
+/// Render the pinned `▶ Resume` / `|| Pause` / `■ Terminate` row above the left-sidebar footer.
 fn render_fore_rsi_control_bar(
     buffer: &mut Buffer,
     area: Rect,
@@ -2855,25 +2870,29 @@ fn render_fore_rsi_control_bar(
             let pad = u16::from(area.width > 16);
             let l_w = display_width(l_label).min(area.width.saturating_sub(pad));
             let l_x = area.x.saturating_add(pad);
-            let l_rect = Rect::new(l_x, area.y, l_w, 1);
-            if is_resume {
-                hits.sidebar_resume = l_rect;
-            } else {
-                hits.sidebar_pause = l_rect;
-            }
             put_text(buffer, l_x, area.y, l_w, l_label, l_style);
 
             let r_w = display_width(r_label);
             let avail_after_left = area
                 .right()
                 .saturating_sub(l_x.saturating_add(l_w).saturating_add(2));
+            let mut l_hit_right = l_x.saturating_add(l_w).saturating_add(1).min(area.right());
             if avail_after_left >= r_w && r_w > 0 {
                 let r_x = area
                     .right()
                     .saturating_sub(r_w.saturating_add(pad))
                     .max(l_x + l_w + 2);
-                hits.sidebar_finish = Rect::new(r_x, area.y, r_w, 1);
+                let r_hit_x = r_x.saturating_sub(1).max(l_x.saturating_add(l_w));
+                l_hit_right = l_hit_right.min(r_hit_x);
+                hits.sidebar_finish =
+                    Rect::new(r_hit_x, area.y, area.right().saturating_sub(r_hit_x), 1);
                 put_text(buffer, r_x, area.y, r_w, r_label, r_style);
+            }
+            let l_rect = Rect::new(area.x, area.y, l_hit_right.saturating_sub(area.x), 1);
+            if is_resume {
+                hits.sidebar_resume = l_rect;
+            } else {
+                hits.sidebar_pause = l_rect;
             }
         }
         (None, None) => {}

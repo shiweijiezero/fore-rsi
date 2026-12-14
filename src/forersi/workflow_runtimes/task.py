@@ -28,6 +28,7 @@ from forersi.agent_runtimes.pricing import (
 )
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
+    TokenUsage,
     format_token_count,
     format_usd,
     read_saved_session_usage,
@@ -39,8 +40,10 @@ from forersi.workflow_runtimes.task_state import (
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TASK_STOP_FILENAME,
+    HarnessBudgetSpec,
     TaskBudgets,
     TaskStop,
+    normalize_budget_harness_key,
     parse_task_budgets,
     read_task_budgets,
     read_task_stop,
@@ -59,6 +62,8 @@ __all__ = [
     "TASK_STOP_FILENAME",
     "AgentTeam",
     "ExperimentResources",
+    "HarnessBudget",
+    "HarnessBudgetSpec",
     "ReferenceBenchmark",
     "Resource",
     "Task",
@@ -99,6 +104,28 @@ class Resource(BaseModel):
     experiment_resources: ExperimentResources
 
 
+class HarnessBudget(BaseModel):
+    """Per-harness LLM token/USD cap and total-cost inclusion policy."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    token_budget: PositiveInt | None = Field(
+        default=None,
+        description="Optional cumulative token limit for this harness; hitting it fails over to remaining healthy harnesses.",
+    )
+    cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
+        default=None,
+        description="Optional cumulative USD limit for this harness; hitting it fails over to remaining healthy harnesses.",
+    )
+    count_toward_total_cost: bool = Field(
+        default=True,
+        description=(
+            "Whether this harness's virtual API-equivalent USD spend counts toward constraints.cost_budget "
+            "(set false for fixed-fee subscription harnesses paired with metered API harnesses)."
+        ),
+    )
+
+
 class TaskConstraints(BaseModel):
     """Task constraints, resource budgets, whole-task stop conditions, and time/token/cost budgets."""
 
@@ -129,6 +156,13 @@ class TaskConstraints(BaseModel):
         description=(
             "Maximum cumulative estimated LLM cost in USD across all roles for the entire session. "
             "Revisions do not reset prior spend. Use null for no USD cost limit."
+        ),
+    )
+    harness_budgets: dict[RequiredText, HarnessBudget] = Field(
+        default_factory=dict,
+        description=(
+            "Optional per-harness token/cost caps and total-cost inclusion flags keyed by harness name "
+            "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
         ),
     )
 
@@ -260,6 +294,7 @@ class Task:
         self.base_elapsed_seconds = 0.0
         self.used_tokens = 0
         self.used_cost_usd = 0.0
+        self.by_harness_usage: dict[str, TokenUsage] = {}
         self.active_since: float | None = None
         self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
@@ -308,8 +343,9 @@ class Task:
                 f"constraints.token_budget above {self.used_tokens} or set it to null to continue."
             )
         cost_budget = task_submission.constraints.cost_budget
-        if cost_budget is not None and self.used_cost_usd >= cost_budget:
-            bound = format_usd_bound(self.used_cost_usd)
+        effective_cost = self.effective_cost_for_constraints(task_submission.constraints)
+        if cost_budget is not None and effective_cost >= cost_budget:
+            bound = format_usd_bound(effective_cost)
             raise ValueError(
                 f"Session estimated cost has already reached ${bound}; increase "
                 f"constraints.cost_budget above {bound} or set it to null to continue."
@@ -398,19 +434,113 @@ class Task:
         self.record_stop(stop)
         return stop
 
-    def sync_usage(self, *, total_tokens: int, cost_usd: float) -> None:
-        """Sync cumulative session token count and USD spend without evaluating `stop_decision`."""
+    def sync_usage(
+        self,
+        *,
+        total_tokens: int,
+        cost_usd: float,
+        by_harness: Mapping[str, TokenUsage] | None = None,
+    ) -> None:
+        """Sync cumulative session token count, USD spend, and per-harness usage without latching stop."""
         self.used_tokens = max(self.used_tokens, int(total_tokens))
         self.used_cost_usd = max(self.used_cost_usd, float(cost_usd))
+        if by_harness is not None:
+            merged: dict[str, TokenUsage] = dict(self.by_harness_usage)
+            for raw_h, h_usage in by_harness.items():
+                hk = normalize_budget_harness_key(raw_h)
+                prior = merged.get(hk)
+                if prior is None or (h_usage.total_tokens, h_usage.cost_usd) >= (
+                    prior.total_tokens,
+                    prior.cost_usd,
+                ):
+                    merged[hk] = h_usage
+            self.by_harness_usage = merged
 
-    def record_usage(self, *, total_tokens: int, cost_usd: float) -> TaskStop | None:
+    def record_usage(
+        self,
+        *,
+        total_tokens: int,
+        cost_usd: float,
+        by_harness: Mapping[str, TokenUsage] | None = None,
+    ) -> TaskStop | None:
         """Update cumulative session token/USD usage and latch a `budget` stop if exceeded.
 
         Called on the event loop thread by `TaskDefaultWorkflow.on_usage_updated` after each settled
         turn or live report refresh so `wait_for_stop()` wakes immediately when a cap is reached.
         """
-        self.sync_usage(total_tokens=total_tokens, cost_usd=cost_usd)
+        self.sync_usage(total_tokens=total_tokens, cost_usd=cost_usd, by_harness=by_harness)
         return self.stop_decision
+
+    def effective_cost_for_constraints(self, constraints: TaskConstraints) -> float:
+        """Return total USD spend counting toward `constraints.cost_budget` after subscription exclusions."""
+        if not constraints.harness_budgets or not self.by_harness_usage:
+            return self.used_cost_usd
+        excluded_harnesses = {
+            normalize_budget_harness_key(raw_h)
+            for raw_h, spec in constraints.harness_budgets.items()
+            if not spec.count_toward_total_cost
+        }
+        if not excluded_harnesses:
+            return self.used_cost_usd
+        excluded_cost = sum(
+            usage.cost_usd
+            for hk, usage in self.by_harness_usage.items()
+            if hk in excluded_harnesses
+        )
+        return max(0.0, self.used_cost_usd - excluded_cost)
+
+    def exhausted_harness_budgets(self) -> dict[str, str]:
+        """Return `{canonical_harness: reason}` for harnesses exceeding their per-harness cap."""
+        revision = self.current_task
+        if revision is None or not revision.task_submission.constraints.harness_budgets:
+            return {}
+        out: dict[str, str] = {}
+        for raw_h, spec in revision.task_submission.constraints.harness_budgets.items():
+            hk = normalize_budget_harness_key(raw_h)
+            usage = self.by_harness_usage.get(hk)
+            if usage is None:
+                continue
+            if spec.cost_budget is not None and usage.cost_usd >= spec.cost_budget:
+                out[hk] = (
+                    f"{raw_h} cost budget reached "
+                    f"({format_usd(usage.cost_usd)} / {format_usd(spec.cost_budget)})"
+                )
+            elif spec.token_budget is not None and usage.total_tokens >= spec.token_budget:
+                out[hk] = (
+                    f"{raw_h} token budget reached "
+                    f"({format_token_count(usage.total_tokens)} / {format_token_count(spec.token_budget)} tokens)"
+                )
+        return out
+
+    def reload_external_revisions(self) -> TaskRevision | None:
+        """Load any new `revision_<N>.json` written externally by TUI controls and wake observers."""
+        next_num = len(self.task_revisions) + 1
+        loaded: TaskRevision | None = None
+        while (path := self.directory / f"revision_{next_num}.json").is_file():
+            try:
+                submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                break
+            loaded = TaskRevision(next_num, path, submission)
+            self.task_revisions.append(loaded)
+            next_num += 1
+        if loaded is None:
+            return None
+        if self.recorded_stop is not None and not (self.directory / TASK_STOP_FILENAME).is_file():
+            self.recorded_stop = None
+        elif self.recorded_stop is not None and self.recorded_stop.is_budget_limit:
+            c = loaded.task_submission.constraints
+            time_ok = c.time_budget is None or self.elapsed_seconds < c.time_budget
+            tok_ok = c.token_budget is None or self.used_tokens < c.token_budget
+            cost_ok = (
+                c.cost_budget is None or self.effective_cost_for_constraints(c) < c.cost_budget
+            )
+            if time_ok and tok_ok and cost_ok:
+                self.clear_stop()
+        if self.auto_start_clock and self.recorded_stop is None:
+            self.start_clock()
+        self.notify_observers()
+        return loaded
 
     def close_submissions(self) -> None:
         """Pause the active clock, close task intake, and wake pending `wait_for_revision` callers."""
@@ -542,14 +672,15 @@ class Task:
                 )
             elif (
                 constraints.cost_budget is not None
-                and self.used_cost_usd >= constraints.cost_budget
+                and (eff_cost := self.effective_cost_for_constraints(constraints))
+                >= constraints.cost_budget
             ):
                 self.record_stop(
                     TaskStop(
                         "budget",
                         (
                             "Task cost budget exhausted "
-                            f"({format_usd(self.used_cost_usd)} / {format_usd(constraints.cost_budget)})."
+                            f"({format_usd(eff_cost)} / {format_usd(constraints.cost_budget)})."
                         ),
                         revision.revision_number,
                     )
@@ -597,6 +728,7 @@ class Task:
         if saved_usage is not None:
             self.used_tokens = saved_usage.total.total_tokens
             self.used_cost_usd = saved_usage.total.cost_usd
+            self.by_harness_usage = dict(saved_usage.by_harness)
         elapsed_path = self.directory / TASK_ELAPSED_FILENAME
         if elapsed_path.is_file():
             data = json.loads(elapsed_path.read_text(encoding="utf-8"))

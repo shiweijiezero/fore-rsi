@@ -98,10 +98,57 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     app = details.app
     items: list[ExplorationItem] = app.items
     goal = clean_goal_display(app.task_goal)
-    if not goal and not items and not app.root_inner_sessions:
+    pause_diag = app.current_pause_diagnostic()
+    if not goal and not items and not app.root_inner_sessions and pause_diag is None:
         return Text(app.empty_message(), style="dim")
 
     parts: list[RenderableType] = []
+
+    # Section 0: Prominent pause / quota / budget recovery card when session is not actively running.
+    if pause_diag is not None and pause_diag.kind in (
+        "quota",
+        "auth",
+        "budget",
+        "deadline",
+        "fault",
+        "operator",
+    ):
+        is_terminal_op = pause_diag.sidebar_token == "stopped"
+        accent = (
+            COLOR_ROSE
+            if pause_diag.kind == "fault"
+            else (COLOR_BLUE if pause_diag.kind == "operator" else COLOR_AMBER)
+        )
+        glyph = (
+            "||"
+            if pause_diag.kind == "operator"
+            else ("■" if pause_diag.kind in ("budget", "deadline") else "!")
+        )
+        head = Text()
+        head.append(f"{glyph} {pause_diag.title}  ", style=f"bold {accent}")
+        head.append(pause_diag.detail)
+        parts.append(MaxWidthBlock(head, max_width=PROSE_MAX_WIDTH))
+        if not is_terminal_op:
+            actions = Text()
+            actions.append("  ")
+            actions.append(
+                f"▶ {app.tr('Retry resume')}",
+                style=Style(
+                    color=COLOR_GREEN,
+                    bold=True,
+                    meta={"@click": "app.resume_viewed_session"},
+                ),
+            )
+            actions.append("    ")
+            actions.append(
+                f"⚙ {app.tr('Models & budgets')} (b) →",
+                style=Style(
+                    color=COLOR_BLUE,
+                    bold=True,
+                    meta={"@click": "app.open_budget_settings"},
+                ),
+            )
+            parts.append(MaxWidthBlock(actions, max_width=PROSE_MAX_WIDTH))
 
     # Section 1: Actionable resource-cleanup callout (shown only when active).
     pending_cleanup = [

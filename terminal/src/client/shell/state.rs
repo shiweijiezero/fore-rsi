@@ -944,6 +944,7 @@ pub(crate) struct ClientShellState {
     pub(super) overlay: Option<ClientShellOverlay>,
     pub(super) previous_pane_id: Option<String>,
     pub(super) pane_mouse_gesture: Option<ClientPaneMouseGesture>,
+    pub(super) last_pane_hover: Option<(bool, String, u16, u16, u8)>,
     pub(super) link_hover: Option<super::link_hover::LinkHover>,
     pub(super) url_click_consumes_until_up: bool,
     /// The host terminal reports key releases (Kitty event types), so text
@@ -1124,6 +1125,7 @@ impl ClientShellState {
             overlay,
             previous_pane_id: None,
             pane_mouse_gesture: None,
+            last_pane_hover: None,
             link_hover: None,
             url_click_consumes_until_up: false,
             host_reports_key_releases: false,
@@ -1365,6 +1367,7 @@ impl ClientShellState {
             .then_some(ClientShellOverlay::Onboarding);
         self.previous_pane_id = None;
         self.pane_mouse_gesture = None;
+        self.last_pane_hover = None;
         self.link_hover = None;
         self.url_click_consumes_until_up = false;
         self.replaying_url_click = false;
@@ -1794,6 +1797,7 @@ impl ClientShellState {
             }) {
                 self.pane_mouse_gesture = None;
             }
+            self.last_pane_hover = None;
             self.hits.popup = None;
             self.endpoint_error = None;
             self.endpoint_error_deadline = None;
