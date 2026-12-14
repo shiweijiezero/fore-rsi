@@ -368,7 +368,7 @@ class ExplorerPoolBase:
         return max(1, int(self.workflow.config.max_rounds_without_progress))
 
     def can_start_new_direction(self) -> bool:
-        """Apply async queue backpressure only once a deep multi-wave buffer of unmeasured items waits."""
+        """Apply async queue backpressure once a full replacement wave of unstarted items waits."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
@@ -380,7 +380,13 @@ class ExplorerPoolBase:
             return False
         eff_units = max(1, len(exp_subflow.resource_units))
         slot_count = quota if isinstance(quota, int) else max(4, len(self.slots))
-        return waiting < max(24, eff_units * 6, slot_count * 5)
+        return waiting < max(4, slot_count, eff_units * 2)
+
+    def max_elastic_explorer_slots(self, quota: Quota) -> int | None:
+        """Bound total non-dormant Explorer slots (working + awaiting experiment) to `2 * quota`."""
+        if quota == "unlimited":
+            return None
+        return max(0, quota * 2)
 
     async def reconcile_explorer_pool(
         self,
@@ -557,6 +563,8 @@ class ExplorerPoolBase:
             if can_open
             else 0
         )
+        max_total_slots = self.max_elastic_explorer_slots(quota)
+        occupied_slots = sum(1 for s in self.slots.values() if not s.dormant)
         target_count = (
             max(
                 1,
@@ -590,6 +598,16 @@ class ExplorerPoolBase:
             )
             if over_quota and claim_conclude is None:
                 break
+            for_conclude = claim_conclude is not None
+            if (
+                not for_conclude
+                and max_total_slots is not None
+                and (
+                    occupied_slots >= max_total_slots
+                    or (dormant_match_idx is None and len(self.slots) >= max_total_slots)
+                )
+            ):
+                break
             claim_impl = (
                 None
                 if claim_conclude is not None or over_quota
@@ -610,7 +628,6 @@ class ExplorerPoolBase:
                 and self.has_idle_search_slots()
             ):
                 break
-            for_conclude = claim_conclude is not None
             if dormant_match_idx is not None:
                 slot = dormant_candidates.pop(dormant_match_idx)
                 slot.dormant = False
@@ -622,6 +639,7 @@ class ExplorerPoolBase:
                 slot = await self.allocate_new_slot(allow_over_quota=for_conclude)
                 if slot is None:
                     break
+            occupied_slots += 1
             if claim_conclude is not None:
                 claimed_conclude_ids.add(claim_conclude)
                 assignment = NewExplorationRound()

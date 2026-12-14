@@ -14769,6 +14769,42 @@ async def verify_checker_pool_and_subagents() -> None:
                     raise AssertionError(
                         f"Expected elastic spawn of explorer-5..7 while explorer-1..3 await queued experiments, got {spawned_drivers}"
                     )
+                # Verify `2 * quota` (`8` total slots for `quota=4`) ceiling prevents unbounded
+                # `explorer-9+` spawning when all `8` slots enter `awaiting_experiment_id`.
+                for s_name in ("explorer-4", "explorer-5", "explorer-6", "explorer-7"):
+                    s_cur = elastic_sub.slots[s_name]
+                    if s_cur.driver_task is not None and not s_cur.driver_task.done():
+                        s_cur.driver_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await s_cur.driver_task
+                    s_cur.driver_task = None
+                    qid_next = elastic_wf.exploration_pool.add(
+                        ExplorationItem(
+                            name=f"Queued {s_name}",
+                            description=f"Queued branch for {s_name}",
+                            parent_exploration_ids=["0"],
+                            status="queued_for_experiment",
+                            explorer_name=s_name,
+                        ),
+                        task_revision_number=1,
+                    )
+                    s_cur.awaiting_experiment_id = qid_next
+                    await elastic_sub.park_slot_waiting(s_cur)
+                await elastic_sub.reconcile_explorer_pool(4, el_tg)
+                await asyncio.sleep(0.02)
+                if (
+                    spawned_drivers
+                    != [
+                        "explorer-5",
+                        "explorer-6",
+                        "explorer-7",
+                        "explorer-8",
+                    ]
+                    or "explorer-9" in elastic_sub.slots
+                ):
+                    raise AssertionError(
+                        f"Expected `2 * quota` cap (explorer-8 max) to block unbounded spawning, got {spawned_drivers}, slots={list(elastic_sub.slots)}"
+                    )
                 for s_obj in list(elastic_sub.slots.values()):
                     if s_obj.driver_task is not None and not s_obj.driver_task.done():
                         s_obj.driver_task.cancel()
