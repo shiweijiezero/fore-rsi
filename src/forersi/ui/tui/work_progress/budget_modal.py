@@ -535,7 +535,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     DEFAULT_CSS = """
     BudgetHarnessModal {
         align: center middle;
-        background: rgba(0, 0, 0, 0.45);
+        background: transparent;
     }
     #budget-dialog {
         width: 108;
@@ -543,7 +543,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         height: auto;
         max-height: 92%;
         background: $background;
-        border: round $surface-lighten-2;
+        color: $text;
+        border: round $text-muted;
         padding: 1 2;
     }
     #budget-title-row {
@@ -594,11 +595,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         height: 1;
         border: none;
         padding: 0 1;
-        background: $surface;
+        background: $background;
+        color: $text;
+        text-style: underline;
     }
     BudgetHarnessModal Input:focus {
-        background: $surface-lighten-1;
-        color: $text;
+        background: $background;
+        color: #2f6fed;
+        text-style: bold underline;
     }
     .compact-input {
         width: 22;
@@ -615,18 +619,20 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         height: 1;
         padding: 0 1;
         margin-left: 1;
-        background: $surface;
+        background: $background;
+        color: $text-muted;
         border: none;
     }
     .quick-btn:hover {
         color: #2f6fed;
+        text-style: bold;
     }
     .login-btn {
         min-width: 12;
         height: 1;
         padding: 0 1;
         margin-left: 1;
-        background: $surface;
+        background: $background;
         color: #2f6fed;
         text-style: bold;
         border: none;
@@ -652,7 +658,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         text-style: bold;
     }
     #btn-save-only {
-        background: $surface;
+        background: $background;
+        color: $text;
+        text-style: bold;
     }
     #btn-cancel {
         background: transparent;

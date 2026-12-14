@@ -231,6 +231,59 @@ def resolve_macos_gpu_terminal_app(preference: str) -> tuple[str, Path] | None:
     return None
 
 
+def ghostty_has_explicit_theme() -> bool:
+    """Return True when the user's Ghostty config already sets `theme` or `background`."""
+    candidates = (
+        Path.home()
+        / "Library"
+        / "Application Support"
+        / "com.mitchellh.ghostty"
+        / "config.ghostty",
+        Path.home() / "Library" / "Application Support" / "com.mitchellh.ghostty" / "config",
+        Path.home() / ".config" / "ghostty" / "config.ghostty",
+        Path.home() / ".config" / "ghostty" / "config",
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, val = stripped.split("=", 1)
+                if key.strip() in ("theme", "background") and val.strip():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def calling_apple_terminal_is_light() -> bool:
+    """Detect whether macOS `Terminal.app` uses a light profile (such as default `Basic`)."""
+    colorfgbg = os.environ.get("COLORFGBG", "").strip()
+    if ";" in colorfgbg:
+        bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
+        if bg_code in ("7", "15"):
+            return True
+        if bg_code in ("0", "8"):
+            return False
+    try:
+        proc = subprocess.run(
+            ["defaults", "read", "com.apple.Terminal", "Default Window Settings"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        profile = proc.stdout.strip().lower()
+        if profile in ("basic", "novel", "ocean", "grass", "man page", "red sands", "clear light"):
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
 def maybe_handoff_to_gpu_terminal(
     session_name: str,
     arguments: Sequence[str],
@@ -266,15 +319,41 @@ def maybe_handoff_to_gpu_terminal(
 
     try:
         if kind == "ghostty":
+            ghostty_args = [
+                f"--working-directory={cwd}",
+                "--confirm-close-surface=false",
+            ]
+            if (
+                term_program == "Apple_Terminal"
+                and calling_apple_terminal_is_light()
+                and not ghostty_has_explicit_theme()
+            ):
+                ghostty_args.extend(
+                    [
+                        "--theme=Apple System Colors Light",
+                        "--window-theme=light",
+                        "--background=#ffffff",
+                        "--foreground=#000000",
+                    ]
+                )
+            quoted_cmd = " ".join(shlex.quote(part) for part in inner_cmd)
+            guarded_shell = (
+                f"{quoted_cmd}; rc=$?; "
+                'if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then '
+                'printf "\\n[forersi exited with status %s — press Enter to close] " "$rc"; '
+                "read -r _; fi; exit $rc"
+            )
             subprocess.run(
                 [
                     "open",
                     "-na",
                     str(app_path),
                     "--args",
-                    f"--working-directory={cwd}",
+                    *ghostty_args,
                     "-e",
-                    *inner_cmd,
+                    "/bin/sh",
+                    "-c",
+                    guarded_shell,
                 ],
                 check=True,
             )
