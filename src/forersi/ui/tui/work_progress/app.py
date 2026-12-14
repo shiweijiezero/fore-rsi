@@ -2174,20 +2174,21 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.update_cost_badge()
 
     def update_cost_badge(self) -> None:
-        """Render the right-aligned clickable `#session-cost` summary and `⚙` subscription trigger."""
+        """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
         badge_widget = self.query_one("#session-cost", Static)
         tot = self.usage_summary.total
         budgets = self.task_budgets
         has_token_or_cost_cap = budgets.cost_budget is not None or budgets.token_budget is not None
+        if (
+            tot.total_tokens <= 0
+            and self.usage_summary.experiment_seconds <= 0
+            and not has_token_or_cost_cap
+        ):
+            badge_widget.display = False
+            return
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
-        budget_click = {"@click": "app.open_budget_settings"}
         badge = Text(no_wrap=True)
-        has_usage_segment = (
-            tot.total_tokens > 0
-            or has_token_or_cost_cap
-            or self.usage_summary.experiment_seconds > 0
-        )
         if tot.total_tokens > 0 or has_token_or_cost_cap:
             show_cost = tot.has_cost or budgets.cost_budget is not None
             if show_cost:
@@ -2220,17 +2221,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     f" ({tot.cache_hit_rate * 100:.0f}% {self.tr('cache')})",
                     Style(dim=True, meta=click),
                 )
-        elif self.usage_summary.experiment_seconds > 0:
+        else:
             badge.append(
                 f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
                 Style(color=COLOR_AMBER, meta=click),
             )
-        if has_usage_segment:
-            badge.append("  ", Style(dim=True))
-        badge.append(
-            f"[⚙ {self.tr('Subscriptions & budgets')}]",
-            Style(color=COLOR_BLUE, bold=True, meta=budget_click),
-        )
         badge_widget.update(badge)
 
         tooltip_lines = [self.tr("Click for cost & usage details")]
