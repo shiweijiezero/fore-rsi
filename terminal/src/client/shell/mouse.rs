@@ -1045,7 +1045,11 @@ impl ClientShellState {
                 let skip_duplicate_cell_drag = matches!(mouse.kind, MouseEventKind::Drag(_))
                     && matches!(position, ClientMousePosition::Cell { .. })
                     && position == gesture.last_position
-                    && modifiers == gesture.last_event.modifiers.difference(gesture.stripped_modifiers);
+                    && modifiers
+                        == gesture
+                            .last_event
+                            .modifiers
+                            .difference(gesture.stripped_modifiers);
                 if let Some(gesture) = self.pane_mouse_gesture.as_mut() {
                     gesture.last_event = mouse;
                     gesture.last_position = position;
