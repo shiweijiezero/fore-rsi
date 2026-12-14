@@ -311,10 +311,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """
         if self.cached_standby_targets is not None:
             return self.cached_standby_targets
-        if (
-            os.environ.get("FORERSI_SANDBOX_ID")
-            and os.environ.get("FORERSI_ENABLE_STANDBY_FAILOVER") != "1"
-        ):
+        if os.environ.get("FORERSI_ENABLE_STANDBY_FAILOVER") != "1":
             self.cached_standby_targets = ()
             return ()
 
