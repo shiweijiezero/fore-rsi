@@ -14323,7 +14323,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 nonlocal max_pre_baseline_explorers, proposed_candidate
                 if not self.workflow.exploration.baseline_settled:
                     live_slots = sum(
-                        1 for s in self.workflow.exploration.slots.values() if not s.dormant
+                        1 for s in self.workflow.exploration.slots.values() if s.is_working_slot()
                     )
                     max_pre_baseline_explorers = max(max_pre_baseline_explorers, live_slots)
                 propose_calls_by_agent[self.agent_name] = (
@@ -14681,7 +14681,7 @@ async def verify_checker_pool_and_subagents() -> None:
             or sorted(reviewed_pub_ids) != ["0", "1"]
             or max_pre_baseline_explorers < 1
             or max_pre_baseline_explorers > 4
-            or len(propose_calls_by_agent) != 4
+            or not (4 <= len(propose_calls_by_agent) <= 5)
             or explorer_reset_calls != 0
             or "host=zxcpu1 CUDA_VISIBLE_DEVICES=2 port=30102" not in warm_notes
             or not settled_1.code_workspace_path
@@ -14695,6 +14695,90 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"resets={explorer_reset_calls}, warm_notes={warm_notes}, "
                 f"entries={list(sub_wf.experiments.entries)}"
             )
+
+        # Verify elastic active-worker spawning: when `explorer-1..3` wait on queued experiments
+        # (`awaiting_experiment_id`), `reconcile_explorer_pool` releases their active reservations
+        # and opens new `explorer-5+` workers so `quota` Explorers stay actively working.
+        elastic_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            sess.parent / "elastic-queued-spawn-check",
+            cache_directory=cache,
+        )
+        elastic_wf.exploration = ExplorationSubflow(elastic_wf, "")
+        elastic_sub = elastic_wf.exploration
+        elastic_sub.baseline_initialized = True
+        elastic_sub.baseline_settled = True
+        elastic_wf.shared_directory.mkdir(parents=True, exist_ok=True)
+        write_private_text(elastic_wf.shared_directory / "target_profile.md", "# Target Profile\n")
+        async with elastic_wf.agent_scheduler.role_quota_update(
+            {ExplorerAgent.role_name: [AgentAllocation(model="gpt-5.4", effort="high", quota=4)]}
+        ):
+            pass
+        elastic_orig_create = elastic_wf.agent_scheduler.create_agent
+
+        async def create_elastic_agent(**kwargs: Any) -> Any:
+            target_cls = kwargs.get("agent_class")
+            if target_cls is ExplorerAgent:
+                elastic_wf.agent_scheduler.quotas[SlotExplorer] = elastic_wf.agent_scheduler.quotas[
+                    ExplorerAgent
+                ]
+                created = await elastic_orig_create(**{**kwargs, "agent_class": SlotExplorer})
+                entry = elastic_wf.agent_scheduler.active_agents.pop(created)
+                elastic_wf.agent_scheduler.active_agents[created] = (ExplorerAgent, entry[1])
+                elastic_wf.agent_scheduler.quotas.pop(SlotExplorer, None)
+                return created
+            return await elastic_orig_create(**kwargs)
+
+        elastic_wf.agent_scheduler.create_agent = create_elastic_agent  # type: ignore[method-assign]
+        elastic_wf.exploration_pool.add(
+            ExplorationItem(name="Baseline", description="#0", status="mature"),
+            task_revision_number=1,
+        )
+        for q_idx in (1, 2, 3):
+            qid = elastic_wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Queued {q_idx}",
+                    description=f"Queued branch {q_idx}",
+                    parent_exploration_ids=["0"],
+                    status="queued_for_experiment",
+                    explorer_name=f"explorer-{q_idx}",
+                ),
+                task_revision_number=1,
+            )
+            q_slot = await elastic_sub.allocate_new_slot()
+            assert q_slot is not None
+            q_slot.awaiting_experiment_id = qid
+            await elastic_sub.park_slot_waiting(q_slot)
+        w_slot4 = await elastic_sub.allocate_new_slot()
+        assert w_slot4 is not None
+        w_slot4.driver_task = asyncio.create_task(asyncio.sleep(30))
+        spawned_drivers: list[str] = []
+
+        async def stub_run_elastic_slot(slot_arg: Any) -> None:
+            spawned_drivers.append(slot_arg.explorer_name)
+            await asyncio.sleep(30)
+
+        elastic_sub.run_slot = stub_run_elastic_slot  # type: ignore[method-assign]
+        try:
+            async with asyncio.TaskGroup() as el_tg:
+                await elastic_sub.reconcile_explorer_pool(4, el_tg)
+                await asyncio.sleep(0.02)
+                if spawned_drivers != ["explorer-5", "explorer-6", "explorer-7"] or (
+                    sum(1 for s in elastic_sub.slots.values() if s.is_working_slot()) != 4
+                ):
+                    raise AssertionError(
+                        f"Expected elastic spawn of explorer-5..7 while explorer-1..3 await queued experiments, got {spawned_drivers}"
+                    )
+                for s_obj in list(elastic_sub.slots.values()):
+                    if s_obj.driver_task is not None and not s_obj.driver_task.done():
+                        s_obj.driver_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await s_obj.driver_task
+        finally:
+            if w_slot4.driver_task is not None and not w_slot4.driver_task.done():
+                w_slot4.driver_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await w_slot4.driver_task
 
         # Verify file-pointer conclusion context (`exploration_record_path`, `code_workspace_path`)
         # renders primary paths and continuation guidance without inlining truncated file bodies.
