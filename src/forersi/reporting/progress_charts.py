@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import threading
+import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from matplotlib.transforms import Bbox
 
 __all__ = [
+    "CHART_BUNDLE_CACHE",
     "ChartSessionMeta",
     "ChartXAxis",
     "build_chart_scale",
@@ -224,16 +226,22 @@ def render_chart_pair(
 
     families = resolve_chart_fonts()
     scale = build_chart_scale(direction, observations, baseline, meta)
-    with rc_context(
-        {
-            "font.family": "sans-serif",
-            "font.sans-serif": families,
-            "axes.unicode_minus": False,
-            "mathtext.fontset": "dejavusans",
-            "mathtext.default": "regular",
-            "svg.fonttype": "none",
-        }
+    with (
+        rc_context(
+            {
+                "font.family": "sans-serif",
+                "font.sans-serif": families,
+                "axes.unicode_minus": False,
+                "mathtext.fontset": "dejavusans",
+                "mathtext.default": "regular",
+                "svg.fonttype": "none",
+            }
+        ),
+        warnings.catch_warnings(),
     ):
+        warnings.filterwarnings(
+            "ignore", message=r"Glyph .* missing from font", category=UserWarning
+        )
         if cached_milestones is not None:
             m_bundle = cached_milestones
         else:
@@ -1434,7 +1442,11 @@ def resolve_chart_fonts() -> list[str]:
         "PingFang SC",
         "Hiragino Sans GB",
         "Noto Sans CJK SC",
+        "Noto Sans CJK JP",
         "Source Han Sans SC",
+        "WenQuanYi Micro Hei",
+        "WenQuanYi Zen Hei",
+        "Droid Sans Fallback",
         "Microsoft YaHei",
         "Heiti SC",
         "STHeiti",

@@ -104,53 +104,40 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 
     parts: list[RenderableType] = []
 
-    # Section 0: Clean left-accented pause / quota / budget recovery card when session is paused.
+    # Section 0: Clean left-accented recovery callout when paused by a quota, auth, budget, or runtime fault.
     if pause_diag is not None and pause_diag.kind in (
         "quota",
         "auth",
         "budget",
         "deadline",
         "fault",
-        "operator",
     ):
-        is_terminal_op = pause_diag.sidebar_token == "stopped"
-        accent = (
-            COLOR_ROSE
-            if pause_diag.kind == "fault"
-            else (COLOR_BLUE if pause_diag.kind == "operator" else COLOR_AMBER)
-        )
-        glyph = (
-            "||"
-            if pause_diag.kind == "operator"
-            else ("■" if pause_diag.kind in ("budget", "deadline") else "!")
-        )
+        accent = COLOR_ROSE if pause_diag.kind == "fault" else COLOR_AMBER
+        glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
         head = ProseText()
         head.append(f"{glyph} {pause_diag.title}  ", style=f"bold {accent}")
         head.append(pause_diag.detail)
-        callout_lines: list[RenderableType] = [head]
-        if not is_terminal_op:
-            actions = Text()
-            actions.append(
-                f"[▶ {app.tr('Retry resume')}]",
-                style=Style(
-                    color=COLOR_GREEN,
-                    bold=True,
-                    meta={"@click": "app.resume_viewed_session"},
-                ),
-            )
-            actions.append("   ")
-            actions.append(
-                f"[⚙ {app.tr('Models & budgets')} (b)]",
-                style=Style(
-                    color=COLOR_BLUE,
-                    bold=True,
-                    meta={"@click": "app.open_budget_settings"},
-                ),
-            )
-            callout_lines.append(actions)
+        actions = Text()
+        actions.append(
+            f"[▶ {app.tr('Retry resume')}]",
+            style=Style(
+                color=COLOR_GREEN,
+                bold=True,
+                meta={"@click": "app.resume_viewed_session"},
+            ),
+        )
+        actions.append("   ")
+        actions.append(
+            f"[⚙ {app.tr('Models & budgets')} (b)]",
+            style=Style(
+                color=COLOR_BLUE,
+                bold=True,
+                meta={"@click": "app.open_budget_settings"},
+            ),
+        )
         parts.append(
             OverviewNoteBlock(
-                Group(*callout_lines),
+                Group(head, actions),
                 max_width=PROSE_MAX_WIDTH,
                 rail_text="▍ ",
                 rail_style=Style(color=accent),
