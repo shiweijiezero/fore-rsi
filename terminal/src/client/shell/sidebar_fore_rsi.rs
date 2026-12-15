@@ -650,7 +650,7 @@ fn effective_viewed_inner_session(snapshot: &ClientShellSnapshot) -> Option<Stri
     (!resolved.is_empty()).then_some(resolved)
 }
 
-/// Return `(progress_pane_id, root_session_dir)` for the left-sidebar `⚙ 订阅账号与预算` button.
+/// Return `(progress_pane_id, root_session_dir)` for the left-sidebar `账号与预算` / `Accounts & budgets` button.
 pub(in crate::client::shell) fn budget_button_target(
     snapshot: &ClientShellSnapshot,
 ) -> Option<(&str, Cow<'_, str>)> {
@@ -3166,6 +3166,7 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
         "watchdogs" => Cow::Borrowed("巡检池"),
         "auditors" => Cow::Borrowed("稽核池"),
         "supervisors" => Cow::Borrowed("监督池"),
+        "maintainers" => Cow::Borrowed("维护池"),
         "explorers" => Cow::Borrowed("探索池"),
         "curators" => Cow::Borrowed("编纂池"),
         "verifiers" => Cow::Borrowed("核验池"),

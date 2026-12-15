@@ -78,7 +78,9 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeEntry,
 )
 from forersi.workflow_runtimes.quota_recovery import (
+    is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
+    read_saved_paused_at_epoch,
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -688,7 +690,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.set_viewer_active(True)
 
     def on_app_blur(self, _event: events.AppBlur) -> None:
-        """Pause background animations when the host window blurs or switches to an agent pane."""
+        """Pause background animations and release any active drag latches when focus leaves."""
+        self.release_stale_pointer_drag()
+        if hasattr(self, "graph"):
+            self.graph.cancel_active_pan()
+        if hasattr(self, "team_graph"):
+            self.team_graph.cancel_active_pan()
         self.set_viewer_active(False)
 
     async def sync_terminal_client_presence(self) -> None:
@@ -1051,13 +1058,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             subwf_root = (
                 self.root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
             ).resolve()
+            root_auto_resume = is_quota_auto_resume_enabled(self.root_session_directory)
             for child in self.root_inner_sessions:
                 if child.live or child.state != WorkflowState.STOPPED.value:
                     continue
                 child_dir = child.directory.resolve()
                 if child_dir.parent == subwf_root:
                     continue
-                due_sig = quota_auto_resume_due_signature(child_dir)
+                due_sig = quota_auto_resume_due_signature(
+                    child_dir,
+                    fallback_enabled=root_auto_resume,
+                )
                 if (
                     due_sig is not None
                     and (child.name, due_sig) not in self.auto_resumed_child_quota_sigs
@@ -1794,11 +1805,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the currently viewed session."""
-        paused_at = (
-            self.last_workflow_sig[0] / 1_000_000_000.0
-            if self.last_workflow_sig is not None
-            else None
-        )
+        paused_at = read_saved_paused_at_epoch(self.session_directory)
+        if paused_at is None and self.last_workflow_sig is not None:
+            paused_at = self.last_workflow_sig[0] / 1_000_000_000.0
         return summarize_pause_reason(
             state_value=self.workflow_state.value if self.workflow_state is not None else None,
             stop_reason=self.stop_reason,
@@ -1806,6 +1815,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_stop_reason=self.task_stop.reason if self.task_stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
+            auto_resume_enabled=is_quota_auto_resume_enabled(self.session_directory),
         )
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -1814,7 +1824,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         st = self.effective_root_workflow_state
         reason = self.stop_reason if self.is_root_view else self.root_stop_reason
         sig = self.last_workflow_sig if self.is_root_view else self.last_root_workflow_sig
-        paused_at = sig[0] / 1_000_000_000.0 if sig is not None else None
+        paused_at = read_saved_paused_at_epoch(self.root_session_directory)
+        if paused_at is None and sig is not None:
+            paused_at = sig[0] / 1_000_000_000.0
         return summarize_pause_reason(
             state_value=st.value if st is not None else None,
             stop_reason=reason,
@@ -1822,6 +1834,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_stop_reason=stop.reason if stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
+            auto_resume_enabled=is_quota_auto_resume_enabled(self.root_session_directory),
         )
 
     async def action_show_cost(self) -> None:
@@ -2531,30 +2544,47 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Pan the active upper graph horizontally from anywhere in `Work progress` via `h`/`l` or `[`/`]`."""
         self.pan_active_graph_horizontal(delta_x)
 
+    def is_pointer_over_upper_graphs(self, event: events.MouseEvent) -> bool:
+        """Return `True` only when the mouse/trackpad event originated inside the upper `#graphs` pane."""
+        if len(self.screen_stack) > 1:
+            return False
+        with suppress(Exception):
+            graphs = self.query_one("#graphs")
+            return graphs.display and graphs.region.contains(event.screen_x, event.screen_y)
+        return False
+
     def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
-        """Route unhandled horizontal trackpad scroll-left anywhere on the page to the active graph."""
-        if self.pan_active_graph_horizontal(-HORIZONTAL_WHEEL_CELLS):
-            event.prevent_default()
-            event.stop()
-
-    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
-        """Route unhandled horizontal trackpad scroll-right anywhere on the page to the active graph."""
-        if self.pan_active_graph_horizontal(HORIZONTAL_WHEEL_CELLS):
-            event.prevent_default()
-            event.stop()
-
-    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        """Route unhandled `Shift`/`Ctrl`/`Option` + wheel-up anywhere on the page to horizontal pan."""
-        if (event.shift or event.ctrl or event.meta) and self.pan_active_graph_horizontal(
+        """Route horizontal trackpad scroll-left inside `#graphs` to the active upper graph."""
+        if self.is_pointer_over_upper_graphs(event) and self.pan_active_graph_horizontal(
             -HORIZONTAL_WHEEL_CELLS
         ):
             event.prevent_default()
             event.stop()
 
-    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        """Route unhandled `Shift`/`Ctrl`/`Option` + wheel-down anywhere on the page to horizontal pan."""
-        if (event.shift or event.ctrl or event.meta) and self.pan_active_graph_horizontal(
+    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        """Route horizontal trackpad scroll-right inside `#graphs` to the active upper graph."""
+        if self.is_pointer_over_upper_graphs(event) and self.pan_active_graph_horizontal(
             HORIZONTAL_WHEEL_CELLS
+        ):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Route `Shift`/`Ctrl`/`Option` + wheel-up inside `#graphs` to horizontal pan."""
+        if (
+            self.is_pointer_over_upper_graphs(event)
+            and (event.shift or event.ctrl or event.meta)
+            and self.pan_active_graph_horizontal(-HORIZONTAL_WHEEL_CELLS)
+        ):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Route `Shift`/`Ctrl`/`Option` + wheel-down inside `#graphs` to horizontal pan."""
+        if (
+            self.is_pointer_over_upper_graphs(event)
+            and (event.shift or event.ctrl or event.meta)
+            and self.pan_active_graph_horizontal(HORIZONTAL_WHEEL_CELLS)
         ):
             event.prevent_default()
             event.stop()

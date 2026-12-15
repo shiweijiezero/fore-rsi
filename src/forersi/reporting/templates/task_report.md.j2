@@ -100,7 +100,7 @@
 {{ '暂无探索记录。' if is_zh else 'No explorations recorded yet.' }}
 {% endif -%}
 {% if knowledge_entries or meta_knowledge_entries %}
-## {{ '知识库沉淀' if is_zh else 'Knowledge base' }}
+## {{ '任务知识库' if is_zh else 'Knowledge base' }}
 {% if knowledge_entries %}
 ### {{ '知识' if is_zh else 'Knowledge' }}
 
@@ -117,7 +117,7 @@
 {% endif -%}
 {% endif -%}
 {% if comparisons %}
-## {{ '实测对比' if is_zh else 'Measurements' }}
+## {{ '实验对比' if is_zh else 'Measurements' }}
 {% for cond_table in condition_tables %}
 {% if condition_tables | length > 1 %}
 ### {{ markdown_cell(cond_table.condition) }}

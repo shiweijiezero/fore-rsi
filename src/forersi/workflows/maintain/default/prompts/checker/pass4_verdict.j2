@@ -1,0 +1,19 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Blind Checker Pass 4/4 (Local Verification Gates, Remote-PR Authorization & Final Verdict) for revision {{ revision }} (`{{ task_file }}`).
+- Maintenance mode: `{{ maintenance_mode | default("evolve") }}`
+{% if pass1 is defined and pass1 %}- Pass-1 functional & symmetry findings: `{{ pass1 | tojson }}`
+{% endif %}{% if pass2 is defined and pass2 %}- Pass-2 architecture & task-agnosticism findings: `{{ pass2 | tojson }}`
+{% endif %}{% if pass3 is defined and pass3 %}- Pass-3 code, UI & bilingual docs craft findings: `{{ pass3 | tojson }}`
+{% endif %}- Remote PR actions authorized: `{{ (allow_remote_pr_actions | default(false)) | tojson }}`
+{% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | list | tojson }}`
+{% endif %}{% if confirmed_stop_condition is defined and confirmed_stop_condition %}- Proposed `confirmed_stop_condition`: `{{ confirmed_stop_condition }}`
+{% endif %}
+
+Re-anchor Pass 4 on principal-gatekeeper integrity before calling `{{ tool }}(approved=..., reason=..., confirmed_stop_condition=...)`:
+1. Verify local verification gates (linters, 3-OS typechecks, Rust/native tests, `validate_knowledge_tree`, packaging, coarse-grained `scripts/verify_e2e.py`, and clean removal of temporary `dist/`/`build/`/`*.egg-info` directories) genuinely hold inside `{{ candidate.code_workspace_path if (candidate is defined and candidate and candidate.code_workspace_path) else repository_root }}` (or, in read-only `audit` / `review_pr` mode, confirm `Maintainer` executed and reported the target's real check outcomes accurately without mutating the target).
+2. Confirm zero unauthorized `git push` or `gh pr` commands ran when `allow_remote_pr_actions` is `false` (and when authorized, confirm one or more bracket tags `[Tag] [Module]... Summary` without parenthesized `type(scope):` prefixes and zero `Co-Authored-By` attribution).
+3. Set `approved=false` with actionable, consolidated rework instructions across Passes 1–4 whenever ANY earlier pass failed an applicable gate or recorded any entry in `pass1_defects`, `pass2_defects`, or `pass3_defects`; set `approved=true` ONLY when every single pass is 100% defect-free.

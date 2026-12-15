@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import os
+import time
 from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -143,6 +144,29 @@ class WorkflowRunner:
         self.workflow.bind_reference_sessions(self.reference_sessions)
         self.workflow.resume = resume
         self.workflow.standby = standby
+        if resume and not standby:
+            from forersi.workflow_runtimes.task import Task
+
+            task_store = getattr(self.workflow, "task", None)
+            if isinstance(task_store, Task) and (cur_rev := task_store.current_task) is not None:
+                saved_auto = record.get("auto_resume_on_quota_reset")
+                if (
+                    saved_auto != workflow_config.auto_resume_on_quota_reset
+                    and cur_rev.task_submission.constraints.auto_resume_on_quota_reset
+                    != workflow_config.auto_resume_on_quota_reset
+                ):
+                    task_store.publish_task(
+                        cur_rev.task_submission.model_copy(
+                            update={
+                                "constraints": cur_rev.task_submission.constraints.model_copy(
+                                    update={
+                                        "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset
+                                    }
+                                )
+                            }
+                        ),
+                        allow_clear_stop=True,
+                    )
         self.workflow.prior_state = self.prior_state
         if standby and isinstance(saved_reason, str) and saved_reason:
             self.workflow.stop_reason = saved_reason
@@ -561,6 +585,19 @@ class WorkflowRunner:
                     )
                 )
             ),
+            auto_resume_on_quota_reset=(
+                overrides.auto_resume_on_quota_reset
+                if (
+                    "--auto-resume-on-quota-reset" in supplied_options
+                    or "--no-auto-resume-on-quota-reset" in supplied_options
+                )
+                else bool(
+                    record.get(
+                        "auto_resume_on_quota_reset",
+                        overrides.auto_resume_on_quota_reset,
+                    )
+                )
+            ),
         )
         return state, workflow_spec, merged, resolved_cache
 
@@ -761,16 +798,38 @@ class WorkflowRunner:
                     pending_dirs.extend(
                         p for p in sorted(sub_root.iterdir()) if p.is_dir() and not p.is_symlink()
                     )
+        from forersi.workflow_runtimes.exploration_pool import (
+            EXPLORATION_DB_FILENAME,
+            EXPLORATIONS_DIR_NAME,
+            ExplorationPool,
+        )
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            prune_git_common_dir,
+            resolve_git_common_dir,
+        )
+
+        external_git_common_dirs: set[Path] = set()
         for target_dir in cleanup_targets:
             harnesses_root = WorkflowRunner.harnesses_directory(target_dir)
             if harnesses_root.is_dir():
                 for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
                     if (harnesses_root / storage_dir).is_dir():
                         runtime_classes.add(get_agent_runtime_class(harness_key))
+            if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
+                with suppress(OSError, ValueError):
+                    for item in ExplorationPool(target_dir, read_only=True).list():
+                        if item.code_workspace_path:
+                            common = resolve_git_common_dir(Path(item.code_workspace_path))
+                            if common is not None and not common.is_relative_to(
+                                session_dir.resolve()
+                            ):
+                                external_git_common_dirs.add(common)
         for target_dir in cleanup_targets:
             for runtime_class in runtime_classes:
                 await runtime_class.remove_workflow_storage(target_dir)
         remove_directory_tree(session_dir)
+        for common_dir in external_git_common_dirs:
+            prune_git_common_dir(common_dir)
         cache_root = (
             Path(saved_cache_dir).expanduser().resolve()
             if isinstance(saved_cache_dir, str) and saved_cache_dir
@@ -953,7 +1012,41 @@ class WorkflowRunner:
         standby: bool = False,
     ) -> None:
         """Atomically write `runtime/workflow.json` with session identity, paths, config, and host PID."""
+        from forersi.workflow_runtimes.task import Task
+
         cfg = self.workflow.config
+        task_store = getattr(self.workflow, "task", None)
+        if isinstance(task_store, Task):
+            task_store.reload_external_revisions()
+            if (current_revision := task_store.current_task) is not None:
+                revision_auto_resume = (
+                    current_revision.task_submission.constraints.auto_resume_on_quota_reset
+                )
+                if revision_auto_resume is not None:
+                    cfg.auto_resume_on_quota_reset = bool(revision_auto_resume)
+                revision_elastic = current_revision.task_submission.agent_team.elastic_slots
+                if revision_elastic is not None:
+                    cfg.elastic_slots = bool(revision_elastic)
+
+        prior_paused_at: float | None = None
+        if state != WorkflowState.RUNNING and self.record_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                prior_stat = self.record_path.stat()
+                prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
+                if isinstance(prior_raw, dict) and str(prior_raw.get("state") or "") != (
+                    WorkflowState.RUNNING.value
+                ):
+                    saved_paused_at = prior_raw.get("paused_at")
+                    if (
+                        isinstance(saved_paused_at, int | float)
+                        and not isinstance(saved_paused_at, bool)
+                        and math.isfinite(float(saved_paused_at))
+                        and float(saved_paused_at) > 0.0
+                    ):
+                        prior_paused_at = float(saved_paused_at)
+                    else:
+                        prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
+
         record: dict[str, object] = {
             "session_name": self.session_name,
             "workflow_name": self.workflow.workflow_name,
@@ -964,6 +1057,7 @@ class WorkflowRunner:
             "max_attempts": cfg.max_attempts,
             "max_rounds_without_progress": cfg.max_rounds_without_progress,
             "elastic_slots": cfg.elastic_slots,
+            "auto_resume_on_quota_reset": cfg.auto_resume_on_quota_reset,
             "task": str(cfg.task) if cfg.task is not None else None,
             "cache_dir": str(self.workflow.cache_directory),
             "working_directory": str(self.working_directory),
@@ -976,8 +1070,17 @@ class WorkflowRunner:
                 {"name": ref.name, "directory": str(ref.directory)}
                 for ref in self.reference_sessions
             ]
-        if state != WorkflowState.RUNNING and self.workflow.stop_reason:
-            record["stop_reason"] = self.workflow.stop_reason
+        if state != WorkflowState.RUNNING:
+            if self.workflow.stop_reason:
+                record["stop_reason"] = self.workflow.stop_reason
+            record["paused_at"] = (
+                prior_paused_at
+                if (
+                    prior_paused_at is not None
+                    and (standby or process is None or self.workflow.standby)
+                )
+                else time.time()
+            )
         if standby and process is not None:
             record["standby_pid"] = process.pid
             record["standby_created_at"] = process_create_time(process)

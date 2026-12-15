@@ -587,21 +587,20 @@ def reclaim_retired_workspaces(
         patch_file = item_dir / "workspace.patch"
         if item_dir.is_dir() and not patch_file.exists():
             base_checkout: Path | None = None
-            if not (resolved / ".git").exists():
-                candidate_parent_ids = list(item.parent_exploration_ids)
-                if item.exploration_id != BASELINE_ID and BASELINE_ID not in candidate_parent_ids:
-                    candidate_parent_ids.append(BASELINE_ID)
-                for pid in candidate_parent_ids:
-                    parent_item = items_by_id.get(pid)
-                    if parent_item is None or not parent_item.code_workspace_path:
-                        continue
-                    raw_parent = Path(parent_item.code_workspace_path)
-                    if raw_parent.is_symlink() or not raw_parent.is_dir():
-                        continue
-                    resolved_parent = raw_parent.resolve()
-                    if not same_directory(resolved, resolved_parent):
-                        base_checkout = resolved_parent
-                        break
+            candidate_parent_ids = list(item.parent_exploration_ids)
+            if item.exploration_id != BASELINE_ID and BASELINE_ID not in candidate_parent_ids:
+                candidate_parent_ids.append(BASELINE_ID)
+            for pid in candidate_parent_ids:
+                parent_item = items_by_id.get(pid)
+                if parent_item is None or not parent_item.code_workspace_path:
+                    continue
+                raw_parent = Path(parent_item.code_workspace_path)
+                if raw_parent.is_symlink() or not raw_parent.is_dir():
+                    continue
+                resolved_parent = raw_parent.resolve()
+                if not same_directory(resolved, resolved_parent):
+                    base_checkout = resolved_parent
+                    break
             archive_retired_workspace(resolved, patch_file, base_checkout=base_checkout)
         if (resolved / ".git").is_file():
             pruned_git = True
@@ -632,6 +631,43 @@ def archive_retired_workspace(
         untracked_rel_paths: list[str] = []
 
         if (checkout_root / ".git").exists():
+            diff_ref = "HEAD"
+            if (
+                base_checkout is not None
+                and not base_checkout.is_symlink()
+                and base_checkout.is_dir()
+                and (base_checkout / ".git").exists()
+            ):
+                base_rev = subprocess.run(
+                    ["git", "-C", str(base_checkout.resolve()), "rev-parse", "HEAD"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                cand_base = base_rev.stdout.strip() if base_rev.returncode == 0 else ""
+                if cand_base:
+                    has_base = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(checkout_root),
+                            "cat-file",
+                            "-e",
+                            f"{cand_base}^{{commit}}",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                        creationflags=BACKGROUND_PROCESS_FLAGS,
+                    )
+                    if has_base.returncode == 0:
+                        diff_ref = cand_base
             status_proc = subprocess.run(
                 [
                     "git",
@@ -660,7 +696,7 @@ def archive_retired_workspace(
                     "-C",
                     str(checkout_root),
                     "diff",
-                    "HEAD",
+                    diff_ref,
                     "--no-ext-diff",
                 ],
                 stdin=subprocess.DEVNULL,

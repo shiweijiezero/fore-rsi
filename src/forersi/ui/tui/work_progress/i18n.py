@@ -319,6 +319,7 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Auditor": "稽核者",
     "Verifier": "核验者",
     "Supervisor": "监督者",
+    "Maintainer": "维护者",
     "Curator": "编纂者",
     "Designer": "设计者",
 }
@@ -333,6 +334,7 @@ WORKGROUP_NAMES_ZH: dict[str, str] = {
     "auditors": "稽核组",
     "verifiers": "核验组",
     "supervisors": "监督组",
+    "maintainers": "维护组",
     "curators": "编纂组",
     "designers": "设计组",
 }
@@ -364,6 +366,7 @@ def localize_workgroup_name(workgroup: str, language: UiLanguage) -> str:
         "auditors": "Auditors",
         "verifiers": "Verifiers",
         "supervisors": "Supervisors",
+        "maintainers": "Maintainers",
         "curators": "Curators",
         "designers": "Designers",
     }
@@ -691,7 +694,7 @@ def read_saved_agent_model(
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
-    "No measured metrics to plot yet": "暂无可绘制的实测指标",
+    "No measured metrics to plot yet": "暂无可绘制的实验指标",
     "Zoom out (-)": "缩小进展图 (-)",
     "Reset zoom (0)": "重置进展图缩放 (0)",
     "Zoom in (+)": "放大进展图 (+)",
@@ -712,7 +715,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Explorations": "探索进展",
     "Unadopted": "未采纳",
     "Unadopted ({count})": "未采纳（{count}）",
-    "Benchmark comparison": "实测对比",
+    "Benchmark comparison": "实验对比",
     "Subworkflows": "子工作流",
     "{count} runs": "共 {count} 个",
     "{count} articles": "{count} 篇知识",
@@ -762,7 +765,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Meta-knowledge ({count})": "元知识（{count} 篇）",
     "+{count} files": "+{count} 个文件",
     "Companion files ({count})": "配套文件（{count}）",
-    "No knowledge entries yet": "暂无知识沉淀",
+    "No knowledge entries yet": "暂无知识条目",
     "No token or experiment usage recorded yet": "暂无模型 Token 或实验算力记录",
     "Estimated cost": "估算成本",
     "Unpriced": "未定价",
@@ -813,7 +816,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experiment running…": "评测运行中…",
     "Duration": "耗时",
     "estimated {duration}": "预计 {duration}",
-    "actual {duration}": "实测 {duration}",
+    "actual {duration}": "实际 {duration}",
     "prior stages: {stages}": "前序阶段：{stages}",
     "prior stages: {count}": "已完成 {count} 个前序阶段",
     "Adopted conditions": "采纳工况",
@@ -894,7 +897,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Conclusion": "方案结论",
     "Experiment request": "实验需求",
     "Commands": "执行命令",
-    "Parent controls": "父节点实测对照",
+    "Parent controls": "父节点实验对照",
     "Measurements": "测量指标",
     "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",
@@ -911,7 +914,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Unadopted branch": "未采纳",
     "Published": "已发布",
     "Metric": "指标",
-    "Measured value": "实测值",
+    "Measured value": "实验值",
     "Baseline": "基线",
     "vs #{id}": "较 #{id}",
     "Control baseline": "对照基线",
@@ -932,7 +935,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Expand upper pane to view chart": "拉高上方区域以查看图表",
     "{count} messages": "消息 {count} 条",
     "{count} shared files": "共享基建 {count} 项",
-    "{count} knowledge articles": "知识沉淀 {count} 篇",
+    "{count} knowledge articles": "知识条目 {count} 篇",
     "Doc": "文档",
     "Config": "配置",
     "Data": "数据",
@@ -1082,6 +1085,7 @@ def summarize_pause_reason(
     language: UiLanguage,
     paused_at_epoch: float | None = None,
     now_epoch: float | None = None,
+    auto_resume_enabled: bool = False,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
     if state_value in (None, "running", "unknown"):
@@ -1165,7 +1169,9 @@ def summarize_pause_reason(
             rem_secs = effective_eta_secs - elapsed
             if rem_secs <= 0.0:
                 reset_due = True
-                auto_resume_ready = (-rem_secs) >= QUOTA_AUTO_RESUME_GRACE_SECONDS
+                auto_resume_ready = (
+                    (-rem_secs) >= QUOTA_AUTO_RESUME_GRACE_SECONDS if auto_resume_enabled else False
+                )
                 eta = None
             else:
                 eta = format_remaining_eta(rem_secs) if init_eta_secs is not None else None
@@ -1180,20 +1186,36 @@ def summarize_pause_reason(
                 who = (
                     f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
                 )
-                detail = (
-                    f"{who} 此前触发额度上限，预计滚动重置时间已到。"
-                    "正在自动尝试恢复，也可直接点击「立即重试恢复」或左侧「▶ 恢复运行」继续。"
-                )
-                toast = f"{model or '当前模型'} 预计额度重置时间已到，正在从断点恢复运行…"
+                if auto_resume_enabled:
+                    detail = (
+                        f"{who} 此前触发额度上限，预计滚动重置时间已到。"
+                        "正在自动尝试恢复，也可直接点击「立即重试恢复」或左侧「▶ 恢复运行」继续。"
+                    )
+                    toast = f"{model or '当前模型'} 预计额度重置时间已到，正在从断点恢复运行…"
+                else:
+                    detail = (
+                        f"{who} 此前触发额度上限，预计滚动重置时间已到。"
+                        "点击左侧「▶ 恢复运行」继续，或在「账号与预算」开启额度重置自动续跑。"
+                    )
+                    toast = (
+                        f"{model or '当前模型'} 预计额度重置时间已到，可点击「▶ 恢复运行」继续。"
+                    )
             else:
                 title = "Quota reset window reached"
                 short = f"Quota reset ready · {model}" if model else "Quota reset ready"
                 who = f"{model} on {member}" if (member and model) else (model or "Active model")
-                detail = (
-                    f"{who} passed its scheduled quota reset window. "
-                    "Auto-resuming from checkpoint, or click Retry resume to continue."
-                )
-                toast = f"{model or 'Active model'} quota reset window reached; resuming…"
+                if auto_resume_enabled:
+                    detail = (
+                        f"{who} passed its scheduled quota reset window. "
+                        "Auto-resuming from checkpoint, or click Retry resume to continue."
+                    )
+                    toast = f"{model or 'Active model'} quota reset window reached; resuming…"
+                else:
+                    detail = (
+                        f"{who} passed its scheduled quota reset window. "
+                        "Click Resume to continue, or enable quota auto-resume in Accounts & budgets."
+                    )
+                    toast = f"{model or 'Active model'} quota reset window reached; click Resume to continue."
             return PauseDiagnostic(
                 "quota",
                 "paused_quota",
@@ -1261,9 +1283,9 @@ def summarize_pause_reason(
     ):
         title = "需要完成账号登录" if is_zh else "Sign-in required"
         detail = (
-            "当前运行后端需要完成账号授权。点击左侧「账号与预算」在对应后端右侧点「立即登录」，或切至其他已登录后端。"
+            "当前运行后端需要完成账号授权。点击左侧「账号与预算」，在对应后端右侧点「登录」或「换号」，或切至其他已登录后端。"
             if is_zh
-            else "Open Accounts & budgets -> Sign in on the active backend, or switch to another signed-in backend."
+            else "Open Accounts & budgets -> Sign in / Switch on the active backend, or switch to another signed-in backend."
         )
         return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
 

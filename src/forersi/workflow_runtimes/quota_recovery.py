@@ -21,6 +21,7 @@ recovers automatically across three symmetric execution modes without burning id
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -41,10 +42,12 @@ __all__ = [
     "QUOTA_AUTO_RESUME_GRACE_SECONDS",
     "QUOTA_AUTO_RESUME_LOCK_NAME",
     "QUOTA_RESET_ETA_RE",
+    "is_quota_auto_resume_enabled",
     "is_rolling_quota_stop_reason",
     "parse_reset_eta_seconds",
     "quota_auto_resume_due_signature",
     "quota_reset_remaining_seconds",
+    "read_saved_paused_at_epoch",
     "spawn_detached_quota_resume_watcher",
     "spawn_detached_session_resume",
 ]
@@ -91,6 +94,44 @@ def is_rolling_quota_stop_reason(stop_reason: str | None) -> bool:
     return any(kw in lower for kw in ROLLING_QUOTA_KEYWORDS)
 
 
+def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
+    """Return whether `raw_record` currently has an attached live `WorkProgressApp` standby host."""
+    if raw_record.get("standby_live"):
+        return True
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    standby_pid = raw_record.get("standby_pid")
+    standby_created_at = raw_record.get("standby_created_at")
+    if not WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at):
+        return False
+    assert isinstance(standby_pid, int) and isinstance(standby_created_at, int | float)
+    return (
+        WorkflowRunner.matching_workflow_process(standby_pid, float(standby_created_at)) is not None
+    )
+
+
+def read_saved_paused_at_epoch(session_directory: Path) -> float | None:
+    """Return explicit `paused_at` epoch seconds from `runtime/workflow.json`, or `mtime` fallback."""
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    try:
+        record_stat = record_path.stat()
+        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if isinstance(raw_record, dict):
+        saved_paused_at = raw_record.get("paused_at")
+        if (
+            isinstance(saved_paused_at, int | float)
+            and not isinstance(saved_paused_at, bool)
+            and math.isfinite(float(saved_paused_at))
+            and float(saved_paused_at) > 0.0
+        ):
+            return float(saved_paused_at)
+    return record_stat.st_mtime_ns / 1_000_000_000.0
+
+
 def quota_reset_remaining_seconds(
     session_directory: Path,
     *,
@@ -109,7 +150,7 @@ def quota_reset_remaining_seconds(
         return None
     if str(raw_record.get("state") or "") != WorkflowState.STOPPED.value:
         return None
-    if raw_record.get("standby_live"):
+    if is_standby_viewer_live(raw_record):
         return None
     if read_task_stop(session_directory) is not None:
         return None
@@ -122,18 +163,80 @@ def quota_reset_remaining_seconds(
     wait_window = (
         parsed_eta if parsed_eta is not None else DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
     ) + QUOTA_AUTO_RESUME_GRACE_SECONDS
-    paused_at = st.st_mtime_ns / 1_000_000_000.0
+    saved_paused_at = raw_record.get("paused_at")
+    if (
+        isinstance(saved_paused_at, int | float)
+        and not isinstance(saved_paused_at, bool)
+        and math.isfinite(float(saved_paused_at))
+        and float(saved_paused_at) > 0.0
+    ):
+        paused_at = float(saved_paused_at)
+    else:
+        paused_at = st.st_mtime_ns / 1_000_000_000.0
     now_ts = time.time() if now_epoch is None else now_epoch
     remaining = wait_window - max(0.0, now_ts - paused_at)
     return remaining, (st.st_mtime_ns, st.st_size)
+
+
+def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
+    """Return whether `session_directory` opted into automatic resume after a quota reset window."""
+    rev_flag: bool | None = None
+    rev_mtime = -1
+    task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if task_dir.is_dir():
+        best_num = -1
+        best_path: Path | None = None
+        with suppress(OSError):
+            for entry in task_dir.iterdir():
+                if entry.name.startswith("revision_") and entry.name.endswith(".json"):
+                    stem_num = entry.name.removeprefix("revision_").removesuffix(".json")
+                    if stem_num.isdecimal() and int(stem_num) > best_num:
+                        best_num = int(stem_num)
+                        best_path = entry
+        if best_path is not None:
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                rev_mtime = best_path.stat().st_mtime_ns
+                rev_raw = json.loads(best_path.read_text(encoding="utf-8"))
+                if isinstance(rev_raw, dict):
+                    sub = rev_raw.get("task_submission", rev_raw)
+                    if isinstance(sub, dict):
+                        constraints = sub.get("constraints")
+                        if isinstance(constraints, dict) and isinstance(
+                            constraints.get("auto_resume_on_quota_reset"), bool
+                        ):
+                            rev_flag = bool(constraints["auto_resume_on_quota_reset"])
+
+    rec_flag: bool | None = None
+    rec_mtime = -1
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        rec_mtime = record_path.stat().st_mtime_ns
+        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+        if isinstance(raw_record, dict) and isinstance(
+            raw_record.get("auto_resume_on_quota_reset"), bool
+        ):
+            rec_flag = bool(raw_record["auto_resume_on_quota_reset"])
+
+    if rev_flag is not None and rec_flag is not None:
+        return rec_flag if rec_mtime >= rev_mtime else rev_flag
+    if rev_flag is not None:
+        return rev_flag
+    if rec_flag is not None:
+        return rec_flag
+    return False
 
 
 def quota_auto_resume_due_signature(
     session_directory: Path,
     *,
     now_epoch: float | None = None,
+    fallback_enabled: bool = False,
 ) -> tuple[int, int] | None:
-    """Return `workflow.json` `(mtime_ns, size)` when a quota-paused session is due to auto-resume."""
+    """Return `workflow.json` `(mtime_ns, size)` when an opted-in quota-paused session is due to resume."""
+    if not (is_quota_auto_resume_enabled(session_directory) or fallback_enabled):
+        return None
     info = quota_reset_remaining_seconds(session_directory, now_epoch=now_epoch)
     if info is None:
         return None
@@ -173,6 +276,8 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
         return False
     # Internal `<parent>/subworkflows/<name>` sidecars are owned in-process by their parent session.
     if session_directory.resolve().parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        return False
+    if not is_quota_auto_resume_enabled(session_directory):
         return False
     info = quota_reset_remaining_seconds(session_directory)
     if info is None:
@@ -225,6 +330,8 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     deadline = time.monotonic() + MAX_QUOTA_WATCHER_WAIT_SECONDS
     try:
         while time.monotonic() < deadline:
+            if not is_quota_auto_resume_enabled(session_dir):
+                return 0
             info = quota_reset_remaining_seconds(session_dir)
             if info is None:
                 return 0

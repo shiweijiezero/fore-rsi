@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI CLI Reference
 
 English | [简体中文](cli_zh.md)
@@ -8,7 +13,7 @@ Reference for `forersi` commands, options, exit codes, and session files. For ta
 
 ```text
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--elastic-slots] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--output-dir PATH] list
 forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -139,11 +144,11 @@ forersi delete --session sglang-throughput
 
 ### Workflow options
 
-`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, `--elastic-slots`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
+`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, `--elastic-slots`, `--auto-resume-on-quota-reset`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | Self-declared built-in workflow (`task-default`, `task-inference`, `rsi-default`, `sidecar-checker`, `sidecar-watchdog`, or `sidecar-knowledge`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | Self-declared built-in workflow (`task-default`, `task-inference`, `rsi-default`, `maintain-default`, `sidecar-checker`, `sidecar-watchdog`, or `sidecar-knowledge`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can seed `#0` directly from the strongest compatible node (reconstructing reclaimed checkouts from `workspace.patch` when needed without re-running `#0` benchmarks), adopt complementary `mature` frontier nodes and `knowledge_base/` entries, or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
@@ -152,6 +157,7 @@ forersi delete --session sglang-throughput
 | `--max-attempts INT` | `3` | Maximum attempts (minimum `1`, including the initial try) per required tool submission, direction proposal round, implementation review, or cumulative workgroup finish review |
 | `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `task-default` |
 | `--elastic-slots` | `false` | Allow role pools whose members passively wait on downstream work to open elastic slots up to `2 * quota` (can also be overridden per team via `agent_team.elastic_slots` or per role via `AgentAllocation.elastic_slots`) |
+| `--auto-resume-on-quota-reset` | `false` | Automatically resume a quota-paused session once the model's rolling quota reset window arrives (`--no-auto-resume-on-quota-reset` keeps it disabled so fresh quota is never consumed unattended; also toggleable live in Accounts & budgets or via `constraints.auto_resume_on_quota_reset`) |
 
 ### Logging options
 

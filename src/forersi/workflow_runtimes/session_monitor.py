@@ -479,6 +479,7 @@ def build_monitored_session_context(
                     "cost_usd": round(nu.cost_usd, 4) if nu is not None else 0.0,
                     "author": it.explorer_name,
                     "model": it.explorer_model,
+                    "workflow_source": it.workflow_source,
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
@@ -498,6 +499,13 @@ def build_monitored_session_context(
             for p in raw_paths
             if isinstance(p, str)
         ]
+        all_transcript_paths = [
+            p
+            for row in conversations
+            if isinstance(raw_paths := row.get("all_transcript_paths"), list)
+            for p in raw_paths
+            if isinstance(p, str)
+        ]
         intent_file = (session_dir / "shared" / "operator_intent.md").resolve()
         disk_free_gib: float | None = None
         with suppress(OSError):
@@ -513,6 +521,7 @@ def build_monitored_session_context(
             "shared_directory": str((session_dir / "shared").resolve()),
             "operator_intent_path": str(intent_file) if intent_file.is_file() else None,
             "coordinator_transcript_paths": coord_transcripts,
+            "all_transcript_paths": all_transcript_paths,
             "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "watchdog_report_paths": watchdog_paths,

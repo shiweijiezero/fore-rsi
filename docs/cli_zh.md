@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI CLI 参考
 
 [English](cli.md) | 简体中文
@@ -8,7 +13,7 @@
 
 ```text
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--elastic-slots] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--output-dir PATH] list
 forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -137,11 +142,11 @@ forersi delete --session sglang-throughput
 
 ### 工作流参数
 
-`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--elastic-slots` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值。与 `list`、`stop`、`delete` 同传时以退出码 `2` 报错。
+`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--elastic-slots`、`--auto-resume-on-quota-reset` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值。与 `list`、`stop`、`delete` 同传时以退出码 `2` 报错。
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | 自声明内置工作流名（`task-default`、`task-inference`、`rsi-default`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | 自声明内置工作流名（`task-default`、`task-inference`、`rsi-default`、`maintain-default`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后交由入口 Agent 读取执行 |
 | `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 自动还原，免重测 `#0`）并迁入前沿节点与知识条目。支持 `--reference s1 s2` 或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定后端的角色默认使用的 CLI 后端（兼容 `antigravity` 别名） |
@@ -150,6 +155,7 @@ forersi delete --session sglang-throughput
 | `--max-attempts INT` | `3` | 单步工具提交、方向提议、实现审查与工作组结项审查的最大尝试次数（最小 `1`） |
 | `--max-rounds-without-progress N` | `3` | 分支连续多少轮未取得经确认的实质进展后自动停止（正整数） |
 | `--elastic-slots` | `false` | 允许成员在被动等待下游执行时将角色槽位弹性扩展至 `2 * quota`（也可在任务声明中按团队设置 `agent_team.elastic_slots` 或按单角色设置 `AgentAllocation.elastic_slots`） |
+| `--auto-resume-on-quota-reset` | `false` | 模型达到滚动额度上限暂停后，在预计重置时间到达时自动从断点恢复运行（默认关闭，避免后台自动消耗新重置额度；也可在「账号与预算」弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关） |
 
 ### 日志参数
 
@@ -227,7 +233,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 
 | 路径 | 内容说明 |
 | --- | --- |
-| `report.md` | 实时更新的任务汇总报告，包含核心指标进展、实测对比表、探索总表与趋势图 |
+| `report.md` | 实时更新的任务汇总报告，包含核心指标进展、实验对比表、探索总表与趋势图 |
 | `report_assets/` | 自动生成的采纳里程碑图与搜索历史图（PNG） |
 | `explorations/lineage.sqlite3` | 探索图节点、测量指标与调度状态 SQLite 数据库；同目录 `frontier_brief.md` 汇总前沿节点、在途分支与合并参考 |
 | `explorations/<id>-<name>/` | 单节点记录目录，含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、`artifacts/`，以及回收退役目录时保存的 `workspace.patch` |
@@ -235,7 +241,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 | `workspaces/<id>-<name>/` | 与节点编号一一对应的候选代码工作区或候选工作流目录 |
 | `subworkflows/` | 会话内挂载的伴随子工作流（`sidecar-checker`、`sidecar-watchdog`）与子任务工作流会话目录 |
 | `watchdog/` | `published.json` 顺序索引与历次巡查报告 `<watchdog>-review-<n>.md` |
-| `knowledge_base/` | 会话内沉淀的领域知识 `knowledge/` 与方法经验 `meta-knowledge/` |
+| `knowledge_base/` | 会话内整理的领域知识 `knowledge/` 与方法经验 `meta-knowledge/` |
 | `runtime/workflow.json` | 会话元数据、工作流路径、后端、参考会话列表、运行状态及宿主 PID |
 | `runtime/workflow.log` | 后台工作流宿主的 Python 诊断日志 |
 | `runtime/usage.json` | 去重 Token 用量、按成员/角色/模型拆分的估算美元成本、活跃时长与实验算力汇总 |

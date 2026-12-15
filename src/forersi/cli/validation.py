@@ -25,6 +25,10 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--effort",
         "--max-attempts",
         "--max-rounds-without-progress",
+        "--elastic-slots",
+        "--no-elastic-slots",
+        "--auto-resume-on-quota-reset",
+        "--no-auto-resume-on-quota-reset",
     }
 )
 

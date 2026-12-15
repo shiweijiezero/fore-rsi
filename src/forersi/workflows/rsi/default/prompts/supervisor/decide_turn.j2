@@ -1,0 +1,20 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Supervision Settlement Step (Commit Turn Settlement) for task revision {{ revision }} (`{{ task_file }}`).
+- Step-1 evidence: `{{ evidence | tojson }}`
+- Step-2 diagnosis: `{{ diagnosis | tojson }}`
+{% if excavation %}- Deep-sweep excavation: `{{ excavation | tojson }}`
+{% endif %}{% if design_plan %}- Blank-slate design plan: `{{ design_plan | tojson }}`
+{% endif %}{% if evolution %}- Workflow repair & verification: `{{ evolution | tojson }}`
+{% endif %}- Review report path (optional, write concise summary here when notable diagnosis or workflow evolution landed): `{{ review_path }}`
+- Whole-task `stop_conditions`: `{{ (stop_conditions | default([])) | list | tojson }}`
+- Combined budget status: `{{ budget_status | tojson }}`
+
+Re-anchor turn settlement on zero-human-babysitting ownership and stage-by-stage `mature` discipline (never leave verified candidates unsettled in long chains, and never rest in `'observe'` while inner progress stagnates or human-facing deliverables/code remain rough), then finalize via `{{ tool }}`:
+- `'observe'`: monitor `active_inner_session` on `observing_candidate_id` until the next concrete inflection point (`next_check_after_seconds`, `wake_after_inner_events`);
+- `'retire_candidate'`: retire a falsified or superseded `candidate_id` (`continue_immediately=true` to branch a replacement right away);
+- `'promote_candidate'`: settle each verified workflow milestone `candidate_id` into `'mature'` promptly via independent blind `Checker` verification (`continue_immediately=true` to branch the next stage immediately once approved);
+- `'finish'`: request blind `Checker` sign-off once at least one `'mature'` workflow has resolved the core research-velocity, code-craft, and deliverable gaps (setting `confirmed_stop_condition` only when an exact string in `stop_conditions` holds).

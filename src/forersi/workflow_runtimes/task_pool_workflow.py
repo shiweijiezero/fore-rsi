@@ -84,7 +84,7 @@ CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
-    {"Supervisor", "Checker", "Verifier", "Watchdog", "Auditor", "Curator"}
+    {"Supervisor", "Maintainer", "Checker", "Verifier", "Watchdog", "Auditor", "Curator"}
 )
 
 __all__ = [
@@ -401,6 +401,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
         sub = revision.task_submission
         team = sub.agent_team
+        if sub.constraints.auto_resume_on_quota_reset is not None:
+            self.config.auto_resume_on_quota_reset = bool(
+                sub.constraints.auto_resume_on_quota_reset
+            )
+        if team.elastic_slots is not None:
+            self.config.elastic_slots = bool(team.elastic_slots)
         effective = await self.with_standby_harness_allocations(
             self.effective_team_roles(team.roles),
             constraints=sub.constraints,
@@ -1032,6 +1038,18 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate pricing, custom pre-checks, and backend auth, then commit quotas and `TaskRevision`."""
+    if (
+        workflow.task.current_task is None
+        and workflow.config.auto_resume_on_quota_reset
+        and not task_submission.constraints.auto_resume_on_quota_reset
+    ):
+        task_submission = task_submission.model_copy(
+            update={
+                "constraints": task_submission.constraints.model_copy(
+                    update={"auto_resume_on_quota_reset": True}
+                )
+            }
+        )
     usage_summary = workflow.collect_usage()
     workflow.task.sync_usage(
         total_tokens=usage_summary.total.total_tokens,
@@ -1071,6 +1089,12 @@ async def commit_coordinator_task_submission(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
             )
+            if task_submission.constraints.auto_resume_on_quota_reset is not None:
+                workflow.config.auto_resume_on_quota_reset = bool(
+                    task_submission.constraints.auto_resume_on_quota_reset
+                )
+            if team.elastic_slots is not None:
+                workflow.config.elastic_slots = bool(team.elastic_slots)
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
     record_task_submission_intent(workflow.session_directory, previous, revision)

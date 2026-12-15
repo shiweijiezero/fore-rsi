@@ -14,11 +14,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 目录结构应直观反映职责边界，让维护者无需逐个翻看文件就能找到入口和所属模块：
 
 - 包根只放顶层入口：`src/forersi/` 根下仅保留应用入口、进程配置和按需导出的公开 SDK（`main.py`、`__main__.py`、`config.py`、`logging.py`、`__init__.py`），不把子系统实现散落在包根。
-- 同领域模块归入子包：按领域与生命周期划分子包（`cli/`、`sessions/`、`workflow_runtimes/`、`workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`、`utils/`）。内置工作流在 `workflows/{task,rsi,sidecar}/` 下按三类职责划分并自声明 `workflow_name`，各包内部统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 分层，不将角色文件平铺在根目录。
+- 同领域模块归入子包：按领域与生命周期划分子包（`cli/`、`sessions/`、`workflow_runtimes/`、`workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`、`utils/`）。内置工作流在 `workflows/{task,rsi,maintain,sidecar}/` 下按四类职责划分并自声明 `workflow_name`，各包内部统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 分层，不将角色文件平铺在根目录。
 - 明确职责边界与最简 MCP 工具：`workflow_runtimes/` 与具体工作流解耦，`agent_runtimes/` 只做原生 CLI 薄适配，`ui/tui/` 只读读取会话存储。MCP 工具仅用于工作流状态推进、跨工作组唤醒与共享存储写入；Agent 自带 Bash、Python 与文件工具即可完成的操作不再额外包装，也不在 `terminal/vendor/` 第三方源码中写入业务逻辑。
 - 顺着执行逻辑审视代码价值：有调用和测试不代表代码值得保留。应顺着真实执行路径检查每个模块、钩子与状态字段是否对迭代质量、推进速度或资源开销有通用收益，删除静态预检套组、假状态渲染或重复的生命周期胶水。
 - 修改前先核查历史成因：重构或删除既有代码前，先查 `git log`（`-L` / `-S`）与历史 PR，确认当初解决的跨平台、后端差异、额度恢复或存储约束，在更干净的职责边界上保留必要保护。
-- 动笔前先理清全流程与冷分支：无论修改核心底座、候选工作流还是任务代码库，先明确状态流转、单一负责方与异常回滚路径；结合全仓调用方检索与静态类型检查（`ty check`）排查冷分支，及时删净被替代的旧逻辑。
+- 动笔前先理清全流程与冷分支：无论修改核心运行时、候选工作流还是任务代码库，先明确状态流转、单一负责方与异常回滚路径；结合全仓调用方检索与静态类型检查（`ty check`）排查冷分支，及时删净被替代的旧逻辑。
 
 ## 核心逻辑前置
 

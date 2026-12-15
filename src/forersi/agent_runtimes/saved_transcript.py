@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import tempfile
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
@@ -38,13 +39,17 @@ from forersi.config import (
 from forersi.utils.terminal import ensure_terminal_pane
 
 __all__ = [
+    "DORMANT_FOLD_OSC_PREFIX",
     "discover_saved_members",
+    "encode_dormant_fold_marker",
     "format_dormant_member_transcript",
+    "format_jsonl_sequence",
     "infer_member_role_name",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
     "normalize_model_and_effort",
     "normalize_transcript_model_label",
+    "read_tail_lines",
     "render_saved_member_transcript",
     "workgroup_order",
 ]
@@ -195,8 +200,8 @@ def normalize_transcript_model_label(
     return f"{model} · {effort}" if effort else model
 
 
-DORMANT_RENDER_CHAR_CAP = 32_768
-DORMANT_JSONL_TAIL_BYTES = 131_072
+DORMANT_RENDER_CHAR_CAP = 4_194_304
+DORMANT_JSONL_TAIL_BYTES = 4_194_304
 TRANSCRIPT_FILE_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(file://[^()\s]+\)")
 
 
@@ -214,8 +219,6 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, saved transcript body, and optional live footer."""
-    from forersi.ui.tui.work_progress.detail_widgets import render_markdown_math
-
     clean_model = normalize_transcript_model_label(model_label)
     badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
@@ -225,8 +228,14 @@ def format_dormant_member_transcript(
         split_at = tail.find("\n\n")
         if split_at != -1:
             tail = tail[split_at + 2 :]
+        elif (nl := tail.find("\n")) != -1:
+            tail = tail[nl + 1 :]
+        bel_idx = tail.find("\x07")
+        esc_idx = tail.find("\x1b]")
+        if bel_idx != -1 and (esc_idx == -1 or bel_idx < esc_idx):
+            tail = tail[bel_idx + 1 :]
         raw_body = "\x1b[2m… (earlier conversation turns omitted)\x1b[0m\n\n" + tail
-    body = clean_transcript_links(render_markdown_math(raw_body)) if raw_body else ""
+    body = raw_body
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
         live_notice = (
@@ -302,47 +311,57 @@ def render_saved_member_transcript(
                 for owned_dir in owned_dirs:
                     if owned_dir.name not in candidate_ids:
                         candidate_ids.append(owned_dir.name)
-            for conversation_id in candidate_ids:
+            segments: list[str] = []
+            next_fold_id = 1
+            for conversation_id in reversed(candidate_ids):
                 if text := format_native_transcript(
                     conversation_id,
                     agy_dir=id_path.parent,
                     member_stem=id_path.stem,
+                    fold_id_start=next_fold_id,
                 ):
-                    return text
+                    next_fold_id += text.count("\x1b]777;fold;") + 1
+                    segments.append(text)
+            if segments:
+                return "\n\n".join(segments)
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
-            record = member_dir / "session.jsonl"
-            if record.is_file() and (text := format_jsonl_messages(record)):
-                return text
+            pi_paths: list[Path] = []
             if member_dir.is_dir():
-                archives = sorted(
-                    [
-                        *member_dir.glob("scope-*.jsonl"),
-                        *member_dir.glob("archive-*.jsonl"),
-                    ],
-                    key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
-                    reverse=True,
+                pi_paths.extend(
+                    sorted(
+                        [
+                            *member_dir.glob("scope-*.jsonl"),
+                            *member_dir.glob("archive-*.jsonl"),
+                        ],
+                        key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                    )
                 )
-                for archive_file in archives:
-                    if text := format_jsonl_messages(archive_file):
-                        return text
+            record = member_dir / "session.jsonl"
+            if record.is_file():
+                pi_paths.append(record)
+            if text := format_jsonl_sequence(pi_paths):
+                return text
         elif runtime_cls.harness_name == "claude":
             session_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".session"
             )
             conv_ids: list[str] = []
-            if session_file.is_file():
-                try:
-                    conv_id = json.loads(session_file.read_text(encoding="utf-8")).get("id")
-                    if isinstance(conv_id, str) and conv_id:
-                        conv_ids.append(conv_id)
-                except (OSError, ValueError):
-                    pass
+            history_file = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".history-sessions"
+            )
+            if history_file.is_file():
+                for raw_line in history_file.read_text(encoding="utf-8").splitlines():
+                    try:
+                        hist_id = json.loads(raw_line).get("id")
+                        if isinstance(hist_id, str) and hist_id and hist_id not in conv_ids:
+                            conv_ids.append(hist_id)
+                    except (OSError, ValueError):
+                        continue
             if session_file.parent.is_dir():
                 scope_files = sorted(
                     session_file.parent.glob(f"{session_file.stem}.scope-*.session"),
                     key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
-                    reverse=True,
                 )
                 for scope_file in scope_files:
                     try:
@@ -351,30 +370,30 @@ def render_saved_member_transcript(
                             conv_ids.append(scope_id)
                     except (OSError, ValueError):
                         continue
-            history_file = runtime_cls.member_file_path(
-                session_directory, workgroup_name, agent_name, ".history-sessions"
-            )
-            if history_file.is_file():
-                for raw_line in reversed(history_file.read_text(encoding="utf-8").splitlines()):
-                    try:
-                        hist_id = json.loads(raw_line).get("id")
-                        if isinstance(hist_id, str) and hist_id:
-                            conv_ids.append(hist_id)
-                    except (OSError, ValueError):
-                        continue
-            for conv_id in conv_ids:
-                for candidate in session_file.parent.rglob(f"{conv_id}.jsonl"):
-                    if text := format_jsonl_messages(candidate):
-                        return text
+            if session_file.is_file():
+                try:
+                    conv_id = json.loads(session_file.read_text(encoding="utf-8")).get("id")
+                    if isinstance(conv_id, str) and conv_id:
+                        if conv_id in conv_ids:
+                            conv_ids.remove(conv_id)
+                        conv_ids.append(conv_id)
+                except (OSError, ValueError):
+                    pass
+            claude_paths: list[Path] = []
+            if session_file.parent.is_dir():
+                for conv_id in conv_ids:
+                    for candidate in sorted(session_file.parent.rglob(f"{conv_id}.jsonl")):
+                        claude_paths.append(candidate)
+            if text := format_jsonl_sequence(claude_paths):
+                return text
         elif runtime_cls.harness_name == "codex":
             from forersi.agent_runtimes.codex.threads import member_record_files
 
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            for rollout in reversed(member_record_files(session_directory, id_path)):
-                if text := format_jsonl_messages(rollout):
-                    return text
+            if text := format_jsonl_sequence(member_record_files(session_directory, id_path)):
+                return text
 
     checkpoint_path = (
         session_directory
@@ -387,10 +406,17 @@ def render_saved_member_transcript(
             retired = json.loads(checkpoint_path.read_text(encoding="utf-8")).get(
                 "retired_records", {}
             )
+            retired_segments: list[str] = []
+            next_fold_id = 1
+            seen_retired: set[Path] = set()
             for raw in retired.get(f"{workgroup_name}/{agent_name}", ()):
                 candidate = Path(raw)
                 if not candidate.is_file():
                     continue
+                resolved = candidate.resolve()
+                if resolved in seen_retired:
+                    continue
+                seen_retired.add(resolved)
                 if candidate.name == "transcript.jsonl" and ".system_generated" in candidate.parts:
                     from forersi.agent_runtimes.antigravity.transcript_view import (
                         format_native_transcript,
@@ -407,10 +433,16 @@ def render_saved_member_transcript(
                         if text := format_native_transcript(
                             candidate.parts[sys_idx - 1],
                             agy_dir=agy_root if agy_root.is_dir() else None,
+                            fold_id_start=next_fold_id,
                         ):
-                            return text
-                if text := format_jsonl_messages(candidate):
-                    return text
+                            next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
+                            retired_segments.append(text)
+                            continue
+                if text := format_jsonl_messages(candidate, fold_id_start=next_fold_id):
+                    next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
+                    retired_segments.append(text)
+            if retired_segments:
+                return "\n\n".join(retired_segments)
         except (OSError, ValueError):
             pass
     return ""
@@ -625,6 +657,7 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     role_rank = {
         "coordinator": 0,
         "supervisor": 1,
+        "maintainer": 1,
         "watchdog": 1,
         "explorer": 2,
         "checker": 3,
@@ -636,17 +669,133 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     return (role_rank.get(agent_name, 9), agent_name, 0)
 
 
-def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_TAIL_BYTES) -> str:
-    """Extract readable user prompts, assistant turns, reasoning hints, and tool calls from JSONL."""
-    from forersi.agent_runtimes.antigravity.transcript_view import read_tail_lines
+DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
+MAX_FOLD_DETAIL_LINES = 160
+MAX_FOLD_DETAIL_CHARS = 12_000
 
+
+def encode_dormant_fold_marker(fold_id: int, detail_lines: Sequence[str]) -> str:
+    """Encode an OSC-777 foldable detail block ignored by legacy terminals and expandable in ForeRSI."""
+    cleaned: list[str] = []
+    total_chars = 0
+    truncated = False
+    for raw in detail_lines:
+        for sub in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            safe = sub.replace("\x1b]", "").replace("\x07", "")
+            if (
+                len(cleaned) >= MAX_FOLD_DETAIL_LINES
+                or total_chars + len(safe) > MAX_FOLD_DETAIL_CHARS
+            ):
+                truncated = True
+                break
+            cleaned.append(f"    \x1b[2m│\x1b[0m {safe}")
+            total_chars += len(safe) + 1
+        if truncated:
+            break
+    if not cleaned:
+        return ""
+    if truncated:
+        cleaned.append("    \x1b[2m│ …\x1b[0m")
+    payload = "\n".join(cleaned).encode("utf-8", errors="replace")
+    b64 = base64.standard_b64encode(payload).decode("ascii")
+    return f"{DORMANT_FOLD_OSC_PREFIX}{fold_id};{b64}\x07"
+
+
+def read_tail_lines(path: Path, max_bytes: int | None) -> tuple[list[str], bool]:
+    """Read UTF-8 lines from `path`, seeking to the last `max_bytes` when larger."""
+    if max_bytes is None or max_bytes <= 0:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines(), False
+    with path.open("rb") as handle:
+        handle.seek(0, 2)
+        size = handle.tell()
+        if size <= max_bytes:
+            handle.seek(0)
+            return handle.read().decode("utf-8", errors="replace").splitlines(), False
+        handle.seek(size - max_bytes)
+        chunk = handle.read()
+    newline_idx = chunk.find(b"\n")
+    if newline_idx != -1:
+        chunk = chunk[newline_idx + 1 :]
+    return chunk.decode("utf-8", errors="replace").splitlines(), True
+
+
+def format_jsonl_sequence(
+    paths: Sequence[Path],
+    *,
+    max_total_bytes: int = DORMANT_JSONL_TAIL_BYTES,
+) -> str:
+    """Concatenate chronological JSONL transcript segments up to `max_total_bytes` with unique fold IDs."""
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for raw_path in paths:
+        if not raw_path.is_file():
+            continue
+        resolved = raw_path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            deduped.append(raw_path)
+    if not deduped:
+        return ""
+
+    selected_reversed: list[tuple[Path, int]] = []
+    remaining = max_total_bytes
+    for path in reversed(deduped):
+        if remaining <= 0:
+            break
+        try:
+            fsize = path.stat().st_size
+        except OSError:
+            continue
+        budget = min(fsize, remaining)
+        selected_reversed.append((path, max(1, budget)))
+        remaining -= fsize
+
+    segments: list[str] = []
+    next_fold_id = 1
+    for path, budget in reversed(selected_reversed):
+        if text := format_jsonl_messages(path, max_bytes=budget, fold_id_start=next_fold_id):
+            next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
+            segments.append(text)
+    return "\n\n".join(segments)
+
+
+def format_jsonl_messages(
+    path: Path,
+    *,
+    max_bytes: int | None = DORMANT_JSONL_TAIL_BYTES,
+    fold_id_start: int = 1,
+) -> str:
+    """Extract readable user prompts, assistant turns, expandable reasoning, and tool calls/outputs from JSONL."""
     chunks: list[str] = []
     codex_event_fallback: list[str] = []
     has_codex_response_items = False
+    fold_id = max(1, fold_id_start)
+
+    def next_fold(detail_lines: list[str]) -> str:
+        nonlocal fold_id
+        marker = encode_dormant_fold_marker(fold_id, detail_lines)
+        if marker:
+            fold_id += 1
+        return marker
+
+    def format_user_block(raw_text: str) -> str:
+        full_lines = [ln.rstrip() for ln in raw_text.splitlines()]
+        non_empty = [ln.strip() for ln in full_lines if ln.strip()]
+        if not non_empty:
+            return ""
+        head = non_empty[0][:140]
+        if len(non_empty) == 1 and len(non_empty[0]) <= 140:
+            return f"\x1b[1;36m❯ {head}\x1b[0m"
+        extra = f" \x1b[2m(+{len(non_empty) - 1} lines)\x1b[0m" if len(non_empty) > 1 else ""
+        marker = next_fold(full_lines)
+        return f"{marker}\x1b[1;36m❯ {head}\x1b[0m{extra}"
+
     try:
         lines, truncated = read_tail_lines(path, max_bytes)
         if truncated:
             chunks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
+        parsed_entries: list[dict[str, object]] = []
+        tool_outputs_by_id: dict[str, str] = {}
         for raw in lines:
             raw = raw.strip()
             if not raw:
@@ -657,21 +806,55 @@ def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_T
                 continue
             if not isinstance(entry, dict):
                 continue
+            parsed_entries.append(entry)
+            rec_type = entry.get("type")
+            payload = entry.get("payload")
+            if (
+                rec_type == "response_item"
+                and isinstance(payload, dict)
+                and payload.get("type") in ("function_call_output", "custom_tool_call_output")
+            ):
+                cid = str(payload.get("call_id") or "").strip()
+                out = payload.get("output")
+                if cid and out is not None:
+                    tool_outputs_by_id[cid] = (
+                        out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+                    )
+            msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
+            content_list = msg.get("content")
+            if isinstance(content_list, list):
+                for block in content_list:
+                    if isinstance(block, dict) and block.get("type") in (
+                        "tool_result",
+                        "toolResult",
+                    ):
+                        tid = str(block.get("tool_use_id") or block.get("toolCallId") or "").strip()
+                        out_txt = extract_plain_tool_output(block.get("content"))
+                        if tid and out_txt:
+                            tool_outputs_by_id[tid] = out_txt
+
+        coalesced_entries = coalesce_streaming_message_entries(parsed_entries)
+        for entry in coalesced_entries:
             rec_type = entry.get("type")
             payload = entry.get("payload")
             if rec_type == "response_item" and isinstance(payload, dict):
                 ptype = payload.get("type")
                 if ptype == "message":
                     role = payload.get("role")
-                    text = extract_content_text(payload.get("content"))
+                    is_assistant = role in ("assistant", "agent")
+                    text = extract_content_text(
+                        payload.get("content"),
+                        tool_outputs_by_id=tool_outputs_by_id,
+                        make_fold=next_fold,
+                        render_prose_math=is_assistant,
+                    )
                     if not text:
                         continue
                     if role == "user":
                         has_codex_response_items = True
-                        chunks.append(
-                            "\n".join(f"\x1b[1;36m> {ln}\x1b[0m" for ln in text.splitlines())
-                        )
-                    elif role in ("assistant", "agent"):
+                        if rendered_user := format_user_block(text):
+                            chunks.append(rendered_user)
+                    elif is_assistant:
                         has_codex_response_items = True
                         chunks.append(text)
                 elif ptype in ("function_call", "custom_tool_call") and isinstance(
@@ -686,7 +869,13 @@ def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_T
                         except ValueError:
                             parsed_args = None
                     hint = format_tool_input_hint(parsed_args)
-                    chunks.append(f"  \x1b[32m• {tname}\x1b[0m{hint}")
+                    cid = str(payload.get("call_id") or "").strip()
+                    detail_lines = build_generic_tool_detail(
+                        parsed_args if parsed_args is not None else raw_args,
+                        tool_outputs_by_id.get(cid, ""),
+                    )
+                    marker = next_fold(detail_lines) if detail_lines else ""
+                    chunks.append(f"{marker}  \x1b[32m• {tname}\x1b[0m{hint}")
                 elif ptype == "reasoning":
                     summary_txt = extract_content_text(payload.get("summary"))
                     if summary_txt:
@@ -695,32 +884,42 @@ def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_T
                         ]
                         if summary_lines:
                             has_codex_response_items = True
-                            chunks.append(f"  \x1b[2;3m· {summary_lines[-1][:120]}\x1b[0m")
+                            marker = (
+                                next_fold([ln.rstrip() for ln in summary_txt.splitlines()])
+                                if len(summary_lines) > 1 or len(summary_lines[-1]) > 120
+                                else ""
+                            )
+                            chunks.append(f"{marker}  \x1b[2;3m· {summary_lines[-1][:120]}\x1b[0m")
                 continue
             if rec_type == "event_msg" and isinstance(payload, dict):
                 ev_type = payload.get("type")
                 ev_msg = payload.get("message")
                 if isinstance(ev_msg, str) and ev_msg.strip():
                     if ev_type == "user_message":
-                        codex_event_fallback.append(
-                            "\n".join(
-                                f"\x1b[1;36m> {ln}\x1b[0m" for ln in ev_msg.strip().splitlines()
-                            )
-                        )
+                        if rendered_user := format_user_block(ev_msg.strip()):
+                            codex_event_fallback.append(rendered_user)
                     elif ev_type == "agent_message":
-                        codex_event_fallback.append(ev_msg.strip())
+                        codex_event_fallback.append(format_prose_block(ev_msg.strip()))
                 continue
 
-            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
             role = msg.get("role") or entry.get("type")
             raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
-            text = extract_content_text(raw_content)
+            if role == "toolResult" and isinstance(msg.get("toolCallId"), str):
+                continue
+            is_assistant = role in ("assistant", "agent")
+            text = extract_content_text(
+                raw_content,
+                tool_outputs_by_id=tool_outputs_by_id,
+                make_fold=next_fold,
+                render_prose_math=is_assistant,
+            )
             if not text:
                 continue
             if role == "user":
-                quoted = "\n".join(f"\x1b[1;36m> {line}\x1b[0m" for line in text.splitlines())
-                chunks.append(quoted)
-            elif role in ("assistant", "agent"):
+                if rendered_user := format_user_block(text):
+                    chunks.append(rendered_user)
+            elif is_assistant:
                 chunks.append(text)
     except OSError:
         return ""
@@ -729,39 +928,211 @@ def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_T
     return "\n\n".join(chunks)
 
 
-def format_tool_input_hint(raw_in: object) -> str:
-    """Format a compact one-field argument preview for a tool call block."""
-    if isinstance(raw_in, dict):
-        for key in ("file_path", "path", "command", "pattern", "description", "session_name"):
-            if isinstance(val := raw_in.get(key), str) and val.strip():
-                return f" \x1b[2m{val.strip()[:72]}\x1b[0m"
+def extract_plain_tool_output(raw_content: object) -> str:
+    """Extract plain text from a structured `tool_result` content field."""
+    if isinstance(raw_content, str):
+        return raw_content.strip()
+    if isinstance(raw_content, list):
+        out: list[str] = []
+        for entry in raw_content:
+            if isinstance(entry, str) and entry.strip():
+                out.append(entry.strip())
+            elif (
+                isinstance(entry, dict)
+                and isinstance(txt := entry.get("text"), str)
+                and txt.strip()
+            ):
+                out.append(txt.strip())
+        return "\n".join(out)
     return ""
 
 
-def extract_content_text(content: object) -> str:
-    """Flatten string or structured content-block arrays into plain trimmed text."""
+def build_generic_tool_detail(raw_in: object, raw_out: str) -> list[str]:
+    """Format expandable argument + execution output lines for a JSONL tool call."""
+    lines: list[str] = []
+    if isinstance(raw_in, dict) and raw_in:
+        if isinstance(cmd := raw_in.get("command") or raw_in.get("cmd"), str) and cmd.strip():
+            for idx, ln in enumerate(cmd.strip().splitlines()):
+                lines.append(f"\x1b[36m{'$ ' if idx == 0 else '  '}{ln}\x1b[0m")
+        else:
+            lines.extend(json.dumps(raw_in, ensure_ascii=False, indent=2).splitlines())
+    elif isinstance(raw_in, str) and raw_in.strip():
+        lines.extend(raw_in.strip().splitlines())
+    if raw_out and raw_out.strip():
+        if lines:
+            lines.append("\x1b[2m── output ──\x1b[0m")
+        lines.extend(raw_out.strip().splitlines())
+    return lines
+
+
+def format_tool_input_hint(raw_in: object) -> str:
+    """Format a compact one-field argument preview for a tool call block."""
+    if isinstance(raw_in, dict):
+        for key in (
+            "file_path",
+            "path",
+            "command",
+            "cmd",
+            "pattern",
+            "description",
+            "session_name",
+        ):
+            if isinstance(val := raw_in.get(key), str) and val.strip():
+                first = " ".join(val.strip().splitlines()[0].split())
+                return f" \x1b[2m{first[:72]}\x1b[0m"
+    return ""
+
+
+def coalesce_streaming_message_entries(
+    entries: Sequence[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Merge streaming Claude Code JSONL rows sharing `message.id` without duplicating or dropping blocks."""
+    result: list[dict[str, object]] = []
+    index_by_message_id: dict[str, int] = {}
+    for entry in entries:
+        raw_message = entry.get("message")
+        if not isinstance(raw_message, dict):
+            result.append(entry)
+            continue
+        role = raw_message.get("role") or entry.get("type")
+        message_id = str(raw_message.get("id") or "").strip()
+        content = raw_message.get("content")
+        if role not in ("assistant", "agent") or not message_id or not isinstance(content, list):
+            result.append(entry)
+            continue
+        existing_idx = index_by_message_id.get(message_id)
+        if existing_idx is None:
+            copied_message = {**raw_message, "content": list(content)}
+            index_by_message_id[message_id] = len(result)
+            result.append({**entry, "message": copied_message})
+            continue
+        existing_entry = result[existing_idx]
+        existing_message = existing_entry.get("message")
+        if not isinstance(existing_message, dict) or not isinstance(
+            existing_blocks := existing_message.get("content"), list
+        ):
+            result[existing_idx] = entry
+            continue
+        merged_blocks = merge_streaming_content_blocks(existing_blocks, content)
+        result[existing_idx] = {
+            **existing_entry,
+            **entry,
+            "message": {**existing_message, **raw_message, "content": merged_blocks},
+        }
+    return result
+
+
+def merge_streaming_content_blocks(
+    prior_blocks: Sequence[object],
+    incoming_blocks: Sequence[object],
+) -> list[object]:
+    """Merge cumulative or per-block streamed `content` arrays for one `message.id`."""
+    merged = list(prior_blocks)
+    for block in incoming_blocks:
+        if not isinstance(block, dict):
+            if block not in merged:
+                merged.append(block)
+            continue
+        block_type = block.get("type")
+        if block_type in ("tool_use", "toolCall"):
+            tool_id = str(block.get("id") or "").strip()
+            replaced = False
+            if tool_id:
+                for idx, existing in enumerate(merged):
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("type") in ("tool_use", "toolCall")
+                        and str(existing.get("id") or "").strip() == tool_id
+                    ):
+                        merged[idx] = block
+                        replaced = True
+                        break
+            if not replaced:
+                merged.append(block)
+        elif block_type == "thinking":
+            new_thought = str(block.get("thinking") or "")
+            replaced = False
+            for idx, existing in enumerate(merged):
+                if isinstance(existing, dict) and existing.get("type") == "thinking":
+                    old_thought = str(existing.get("thinking") or "")
+                    if new_thought.startswith(old_thought) or old_thought.startswith(new_thought):
+                        merged[idx] = block if len(new_thought) >= len(old_thought) else existing
+                        replaced = True
+                        break
+            if not replaced:
+                merged.append(block)
+        elif block_type == "text":
+            new_text = str(block.get("text") or "")
+            replaced = False
+            for idx, existing in enumerate(merged):
+                if isinstance(existing, dict) and existing.get("type") == "text":
+                    old_text = str(existing.get("text") or "")
+                    if new_text.startswith(old_text) or old_text.startswith(new_text):
+                        merged[idx] = block if len(new_text) >= len(old_text) else existing
+                        replaced = True
+                        break
+            if not replaced:
+                merged.append(block)
+        elif block not in merged:
+            merged.append(block)
+    return merged
+
+
+def format_prose_block(raw_prose: str) -> str:
+    """Format assistant prose with inline math and file-link cleanup without touching tool payloads."""
+    from forersi.ui.tui.work_progress.detail_widgets import render_markdown_math
+
+    return clean_transcript_links(render_markdown_math(raw_prose.strip()))
+
+
+def extract_content_text(
+    content: object,
+    *,
+    tool_outputs_by_id: Mapping[str, str] | None = None,
+    make_fold: object = None,
+    render_prose_math: bool = False,
+) -> str:
+    """Flatten string or structured content-block arrays into trimmed text with optional fold markers."""
     if isinstance(content, str):
-        return content.strip()
+        stripped = content.strip()
+        if not stripped:
+            return ""
+        return format_prose_block(stripped) if render_prose_math else stripped
     if isinstance(content, list):
         parts: list[str] = []
+        outputs = tool_outputs_by_id or {}
+        fold_fn = make_fold if callable(make_fold) else None
         for item in content:
             if isinstance(item, str) and item.strip():
-                parts.append(item.strip())
+                parts.append(format_prose_block(item) if render_prose_math else item.strip())
             elif isinstance(item, dict):
                 block_type = item.get("type")
+                if block_type in ("tool_result", "toolResult"):
+                    continue
                 if block_type == "thinking" and isinstance(thought := item.get("thinking"), str):
                     lines = [ln.strip() for ln in thought.splitlines() if ln.strip()]
                     if lines:
-                        parts.append(f"  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
+                        marker = ""
+                        if fold_fn is not None and (len(lines) > 1 or len(lines[-1]) > 120):
+                            marker = str(fold_fn([ln.rstrip() for ln in thought.splitlines()]))
+                        parts.append(f"{marker}  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
                 elif block_type in ("tool_use", "toolCall") and isinstance(
                     tool_name := item.get("name"), str
                 ):
                     raw_in = item.get("input") or item.get("arguments")
                     hint = format_tool_input_hint(raw_in)
-                    parts.append(f"  \x1b[32m• {tool_name}\x1b[0m{hint}")
+                    tid = str(item.get("id") or "").strip()
+                    marker = ""
+                    if fold_fn is not None:
+                        details = build_generic_tool_detail(raw_in, outputs.get(tid, ""))
+                        if details:
+                            marker = str(fold_fn(details))
+                    parts.append(f"{marker}  \x1b[32m• {tool_name}\x1b[0m{hint}")
                 else:
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():
-                        parts.append(text.strip())
+                        parts.append(
+                            format_prose_block(text) if render_prose_math else text.strip()
+                        )
         return "\n".join(parts)
     return ""

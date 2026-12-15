@@ -1,0 +1,17 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Maintainer Step 7 (Commit Settlement) for revision {{ revision }} (`{{ task_file }}`).
+{% if excavation is defined and excavation %}- Step-2 deep-sweep excavation: `{{ excavation | tojson }}`
+{% endif %}{% if craft_audit is defined and craft_audit %}- Step-5 craft & symmetry self-audit: `{{ craft_audit | tojson }}`
+{% endif %}{% if verification is defined and verification %}- Step-6 worktree verification: `{{ verification | tojson }}`
+{% endif %}- Optional review report path: `{{ review_path }}`
+- Declared `stop_conditions`: `{{ stop_conditions | list | tojson }}`
+
+Re-anchor Step 7 on principal-maintainer accountability and zero human babysitting (confirm zero unmerged `--reference` sibling wins, zero unresolved Step-5 craft or task-agnosticism defects in `evolve` mode, 100% green Step-6 local gates, clean SSD/worktree hygiene, and strict adherence to `allow_remote_pr_actions`), then submit `{{ tool }}`:
+- `'promote_candidate'`: send verified candidate{% if verification %} `#{{ verification.candidate_id }}`{% endif %} to independent 4-pass blind `Checker` review (set `finalize_session=true` when this candidate completes the entire maintenance task so the session concludes cleanly once approved);
+- `'continue_iteration'`: run another refinement cycle immediately if any local gate, symmetric path, or craft detail is not yet at final-state quality;
+- `'retire_candidate'`: archive `workspace.patch` and remove a superseded candidate worktree;
+- `'finish'`: request final blind `Checker` sign-off on an already-`'mature'` candidate worktree once zero authorized work remains.

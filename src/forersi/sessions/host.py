@@ -675,6 +675,7 @@ def deserialize_host_config(payload: str) -> Config:
             max_attempts=int(wf["max_attempts"]),
             max_rounds_without_progress=int(wf["max_rounds_without_progress"]),
             elastic_slots=bool(wf.get("elastic_slots", False)),
+            auto_resume_on_quota_reset=bool(wf.get("auto_resume_on_quota_reset", False)),
         ),
         logging=LoggingConfig(
             level=lg["level"],

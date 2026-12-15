@@ -73,7 +73,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (task-default, task-inference, rsi-default, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (task-default, task-inference, rsi-default, maintain-default, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
@@ -101,6 +101,8 @@ class WorkflowConfig:
     max_rounds_without_progress: Annotated[int, arg(prefix_name=False, metavar="N")] = 3
     # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
+    # Automatically resume a quota-paused session once the provider's rolling quota reset window elapses.
+    auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
         """Validate positive retry/progress thresholds and normalize comma-separated `--reference` names."""

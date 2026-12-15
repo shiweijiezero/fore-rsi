@@ -1290,6 +1290,7 @@ class BaseWorkflow(ABC):
             max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
             max_rounds_without_progress=self.config.max_rounds_without_progress,
             elastic_slots=self.config.elastic_slots,
+            auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
         )
         runner = WorkflowRunner(
             workflow_class=workflow_cls,

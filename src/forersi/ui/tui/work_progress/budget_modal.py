@@ -13,7 +13,6 @@ import re
 import shlex
 import subprocess
 import sys
-import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -48,8 +47,12 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import call_terminal_rpc, ensure_terminal_pane, run_terminal
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.quota_recovery import (
+    is_quota_auto_resume_enabled,
+    spawn_detached_quota_resume_watcher,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.task import HarnessBudget, Task
+from forersi.workflow_runtimes.task import HarnessBudget, Task, TaskRevision
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -75,6 +78,8 @@ __all__ = [
     "parse_token_input",
     "parse_usd_input",
     "probe_harness_account_status",
+    "read_agy_account_email",
+    "resolve_paused_quota_harnesses",
 ]
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
@@ -91,7 +96,7 @@ DEFAULT_HARNESS_MODELS: dict[str, str] = {
     "pi": "gpt-5.4",
 }
 LEAD_REVIEW_ROLES: frozenset[str] = frozenset(
-    {"coordinator", "supervisor", "checker", "watchdog", "auditor"}
+    {"coordinator", "supervisor", "maintainer", "checker", "watchdog", "auditor"}
 )
 VALID_EFFORTS: frozenset[str] = frozenset(
     {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -130,6 +135,10 @@ class BudgetModalOutcome:
 
 
 EMAIL_TOKEN_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+AGY_CLI_OAUTH_EMAIL_RE = re.compile(
+    r"(?:applyAuthResult:\s*email=|authenticated successfully as\s+)"
+    r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+)
 
 
 def mask_email_short(email: str) -> str:
@@ -147,11 +156,52 @@ def mask_email_short(email: str) -> str:
 
 def read_agy_account_email(home: Path) -> str:
     """Extract the active Google Antigravity (`agy`) signed-in email in <1ms without subprocesses."""
-    jetski = read_json_dict(home / ".gemini" / "jetski-standalone-oauth-token-unified")
-    for key in ("id_token_email", "email", "user_email"):
-        val = str(jetski.get(key) or "").strip()
-        if "@" in val:
-            return val
+    jetski_path = home / ".gemini" / "jetski-standalone-oauth-token-unified"
+    jetski_mtime = -1
+    jetski_email = ""
+    if jetski_path.is_file():
+        with suppress(OSError):
+            jetski_mtime = jetski_path.stat().st_mtime_ns
+        jetski = read_json_dict(jetski_path)
+        for key in ("id_token_email", "email", "user_email"):
+            val = str(jetski.get(key) or "").strip()
+            if "@" in val:
+                jetski_email = val
+                break
+    cli_logs = sorted(
+        (
+            p
+            for p in (
+                home / ".gemini" / "antigravity-cli" / "cli.log",
+                home / ".gemini" / "antigravity" / "cli.log",
+            )
+            if p.is_file()
+        ),
+        key=lambda p: p.stat().st_mtime_ns,
+        reverse=True,
+    )
+    for log_path in cli_logs:
+        try:
+            log_mtime = log_path.stat().st_mtime_ns
+            if jetski_email and jetski_mtime > log_mtime:
+                return jetski_email
+            with log_path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536), os.SEEK_SET)
+                tail = fh.read().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        auth_matches = list(AGY_CLI_OAUTH_EMAIL_RE.finditer(tail))
+        if not auth_matches:
+            continue
+        last_auth = auth_matches[-1]
+        last_logged_out_pos = tail.rfind("You are not logged into Antigravity")
+        if last_logged_out_pos > last_auth.end():
+            continue
+        return last_auth.group(1)
+    if jetski_email:
+        return jetski_email
     for pbtxt in (
         home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt",
         home / ".gemini" / "antigravity" / "antigravity_state.pbtxt",
@@ -211,7 +261,7 @@ def format_signed_in_badge(
         detail = f" ({mask_email_short(email)} · {tag})" if email else f" ({tag})"
         return (f"{base_label}{detail}", COLOR_GREEN)
     tag = "额度受限" if is_zh else "Quota hit"
-    return (f"{base_label} · ! {tag}{email_sfx}", COLOR_AMBER)
+    return (f"{base_label}{email_sfx} · ! {tag}", COLOR_AMBER)
 
 
 def read_json_dict(path: Path) -> dict[str, object]:
@@ -225,12 +275,78 @@ def read_json_dict(path: Path) -> dict[str, object]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def resolve_paused_quota_harnesses(
+    *,
+    pause_diag: PauseDiagnostic | None,
+    latest_revision: TaskRevision | None = None,
+    default_harness: str = "agy",
+    stop_reason: str | None = None,
+) -> set[str]:
+    """Resolve which normalized harness key(s) triggered a rolling-quota pause across all 4 backends."""
+    if pause_diag is None or pause_diag.kind != "quota":
+        return set()
+    matched: set[str] = set()
+    combined = " ".join(
+        part
+        for part in (
+            stop_reason or "",
+            pause_diag.title,
+            pause_diag.detail,
+            pause_diag.exhausted_model or "",
+        )
+        if part
+    ).lower()
+    exhausted_model = (pause_diag.exhausted_model or "").strip().lower()
+    fallback_harness = normalize_budget_harness_key(default_harness)
+
+    if latest_revision is not None:
+        for allocations in latest_revision.task_submission.agent_team.roles.values():
+            for allocation in allocations:
+                alloc_harness = normalize_budget_harness_key(allocation.harness or fallback_harness)
+                alloc_model = (allocation.model or "").strip().lower()
+                if (
+                    exhausted_model
+                    and alloc_model
+                    and (
+                        alloc_model == exhausted_model
+                        or alloc_model.endswith(f"/{exhausted_model}")
+                        or exhausted_model.endswith(f"/{alloc_model}")
+                    )
+                ):
+                    matched.add(alloc_harness)
+
+    if any(token in combined for token in ("antigravity", "agy/", " agy ")):
+        matched.add("antigravity")
+    if any(token in combined for token in ("codex", "chatgpt")):
+        matched.add("codex")
+    if any(token in combined for token in ("claude code", "claude_code", "anthropic")):
+        matched.add("claude")
+    if any(token in combined for token in ("pi agent", "pi/")):
+        matched.add("pi")
+
+    if not matched:
+        if any(token in combined for token in ("gemini", "claude-sonnet-5", "claude-opus-5")):
+            matched.add("antigravity")
+        elif any(token in combined for token in ("gpt-", "o3", "o4")):
+            matched.add(fallback_harness if fallback_harness in ("codex", "pi") else "codex")
+        elif "claude-" in combined:
+            matched.add(
+                fallback_harness
+                if fallback_harness in ("claude", "pi", "antigravity")
+                else "claude"
+            )
+        else:
+            matched.add(fallback_harness)
+    return matched
+
+
 def probe_harness_account_status(
     harness_key: str,
     *,
     is_zh: bool,
     quota_notice: QuotaNoticeSnapshot | None = None,
     pause_diag: PauseDiagnostic | None = None,
+    paused_on_quota: bool | None = None,
 ) -> HarnessAccountStatus:
     """Inspect local CLI binary and credential metadata in <3ms without spawning subprocesses."""
     hk = normalize_budget_harness_key(harness_key)
@@ -239,6 +355,11 @@ def probe_harness_account_status(
     home = Path.home()
     state_dir = user_state_dir()
     probe_cache = read_json_dict(state_dir / AUTH_PROBE_CACHE_FILENAME)
+    effective_paused_on_quota = (
+        paused_on_quota
+        if paused_on_quota is not None
+        else (hk in resolve_paused_quota_harnesses(pause_diag=pause_diag))
+    )
 
     if hk == "antigravity":
         exe = find_installed_cli(
@@ -259,35 +380,28 @@ def probe_harness_account_status(
             or (home / ".gemini" / "antigravity" / "antigravity_state.pbtxt").is_file()
             or (home / ".gemini" / "jetski-standalone-oauth-token-unified").is_file()
         )
+        has_oauth_state = (has_stamp_ok or has_cache_ok or has_cli_state) and not has_unauth
         has_env = bool(
             os.environ.get("AGY_ADC_AUTH", "").lower() == "true" or os.environ.get("GEMINI_API_KEY")
         )
-        signed_in = has_env or ((has_stamp_ok or has_cache_ok or has_cli_state) and not has_unauth)
-        paused_on_agy_quota = (
-            pause_diag is not None
-            and pause_diag.kind == "quota"
-            and any(
-                tok in (pause_diag.title + " " + pause_diag.detail).lower()
-                for tok in ("agy", "antigravity", "gemini", "claude-sonnet-5", "claude-opus-5")
-            )
-        )
+        signed_in = has_env or has_oauth_state
         if exe is None:
             return HarnessAccountStatus(
                 hk, title, "○ 未安装" if is_zh else "○ Not installed", COLOR_SLATE, False, False
             )
         if signed_in:
-            email = read_agy_account_email(home)
+            email = read_agy_account_email(home) if has_oauth_state else ""
             base_lbl = (
-                ("✓ API Key" if (has_env and not has_cli_state) else "✓ 已登录")
+                ("✓ API Key" if (has_env and not has_oauth_state) else "✓ 已登录")
                 if is_zh
-                else ("✓ API key" if (has_env and not has_cli_state) else "✓ Signed in")
+                else ("✓ API key" if (has_env and not has_oauth_state) else "✓ Signed in")
             )
             badge, col = format_signed_in_badge(
                 is_zh=is_zh,
                 base_label=base_lbl,
                 email=email,
                 quota_notice=quota_notice,
-                paused_on_quota=paused_on_agy_quota,
+                paused_on_quota=effective_paused_on_quota,
             )
             return HarnessAccountStatus(hk, title, badge, col, True, True)
         return HarnessAccountStatus(
@@ -322,7 +436,7 @@ def probe_harness_account_status(
                 base_label=base_lbl,
                 email=email,
                 quota_notice=quota_notice,
-                paused_on_quota=False,
+                paused_on_quota=effective_paused_on_quota,
             )
             return HarnessAccountStatus(hk, title, badge, col, exe is not None, True)
         return HarnessAccountStatus(
@@ -370,7 +484,7 @@ def probe_harness_account_status(
                 base_label=base_lbl,
                 email=email,
                 quota_notice=quota_notice,
-                paused_on_quota=False,
+                paused_on_quota=effective_paused_on_quota,
             )
             return HarnessAccountStatus(hk, title, badge, col, exe is not None, True)
         return HarnessAccountStatus(
@@ -399,7 +513,7 @@ def probe_harness_account_status(
             base_label="✓ 已登录" if is_zh else "✓ Signed in",
             email="",
             quota_notice=quota_notice,
-            paused_on_quota=False,
+            paused_on_quota=effective_paused_on_quota,
         )
         return HarnessAccountStatus(hk, title, badge, col, True, True)
     return HarnessAccountStatus(
@@ -475,6 +589,18 @@ async def main() -> None:
         exe = await rt_cls.ensure_installed()
         if hk == "antigravity":
             rc = subprocess.call([str(exe), "acp", "--login"])
+            if rc == 0:
+                try:
+                    subprocess.run(
+                        [str(exe), "models"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=8,
+                        check=False,
+                    )
+                except Exception:
+                    pass
         elif hk == "codex":
             rc = subprocess.call([str(exe), "login"])
         elif hk == "claude":
@@ -507,9 +633,18 @@ async def main() -> None:
                 (sd / fname).unlink(missing_ok=True)
             except OSError:
                 pass
-        if not cancelled and not term_session:
+        if not cancelled and (not term_session or rc != 0):
+            prompt_msg = (
+                (
+                    f"\\n! 登录未完成 (退出码 {{rc}})，按回车键返回「工作进展」…"
+                    if {is_zh!r}
+                    else f"\\n! Sign-in exited with code {{rc}}. Press Enter to return to Work progress…"
+                )
+                if rc != 0
+                else {done_msg!r}
+            )
             try:
-                input({done_msg!r})
+                input(prompt_msg)
             except (EOFError, KeyboardInterrupt):
                 pass
     except KeyboardInterrupt:
@@ -857,21 +992,35 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self.quota_notices = quota_notices
         self.task_store = Task(session_directory, auto_start_clock=False)
         self.latest_revision = self.task_store.current_task
+        self.auto_resume_on_quota = is_quota_auto_resume_enabled(session_directory)
         self.default_harness = self.read_default_harness()
         self.role_keys: list[str] = (
             list(self.latest_revision.task_submission.agent_team.roles.keys())
             if self.latest_revision is not None
             else []
         )
+        paused_harnesses = self.current_paused_quota_harnesses()
         self.account_statuses: dict[str, HarnessAccountStatus] = {
             hk: probe_harness_account_status(
                 hk,
                 is_zh=(language == "zh"),
                 quota_notice=next((q for q in quota_notices if q.harness == hk), None),
                 pause_diag=pause_diag,
+                paused_on_quota=(hk in paused_harnesses),
             )
             for hk in ALL_HARNESS_KEYS
         }
+
+    def current_paused_quota_harnesses(self) -> set[str]:
+        """Return the set of normalized harness keys currently paused on rolling quota."""
+        wf = WorkflowRunner.read_workflow_session(self.session_directory) or {}
+        raw_stop_reason = str(wf.get("stop_reason") or "").strip() or None
+        return resolve_paused_quota_harnesses(
+            pause_diag=self.pause_diag,
+            latest_revision=self.latest_revision,
+            default_harness=self.default_harness,
+            stop_reason=raw_stop_reason,
+        )
 
     @property
     def is_zh(self) -> bool:
@@ -1112,6 +1261,17 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             "不限" if is_zh else "None", id="clear-token", classes="quick-btn"
                         )
 
+                    with Horizontal(classes="field-row"):
+                        yield Label(
+                            "额度重置自动续跑" if is_zh else "Quota auto-resume",
+                            classes="field-label",
+                        )
+                        yield Button(
+                            self.auto_resume_toggle_label(),
+                            id="toggle-quota-autoresume",
+                            classes="quick-btn",
+                        )
+
             yield Static("", id="budget-error")
             with Horizontal(id="budget-footer"):
                 if self.latest_revision is None:
@@ -1171,6 +1331,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         if bid == "clear-token":
             self.query_one("#in-token-budget", Input).value = ""
             return
+        if bid == "toggle-quota-autoresume":
+            self.auto_resume_on_quota = not self.auto_resume_on_quota
+            self.query_one(
+                "#toggle-quota-autoresume", Button
+            ).label = self.auto_resume_toggle_label()
+            return
         if bid.startswith("quick-standby-"):
             target_h = bid.removeprefix("quick-standby-")
             self.append_standby_harness(target_h)
@@ -1209,12 +1375,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def refresh_account_statuses(self) -> None:
         """Re-probe local CLI auth status in place without closing the modal."""
         is_zh = self.is_zh
+        paused_harnesses = self.current_paused_quota_harnesses()
         for hk in ALL_HARNESS_KEYS:
             acct = probe_harness_account_status(
                 hk,
                 is_zh=is_zh,
                 quota_notice=next((q for q in self.quota_notices if q.harness == hk), None),
                 pause_diag=self.pause_diag,
+                paused_on_quota=(hk in paused_harnesses),
             )
             self.account_statuses[hk] = acct
             self.query_one(f"#acct-head-{hk}", Static).update(self.render_account_head(hk))
@@ -1305,7 +1473,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         term_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
         workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or None
         pane_label = f"登录 {badge}" if self.is_zh else f"login-{badge}"
-        pane_key = f"forersi.login.{badge}.{int(time.time())}"
+        pane_key = f"forersi.login.{badge}"
         login_argv = build_interactive_login_script(
             hk,
             is_zh=self.is_zh,
@@ -1314,6 +1482,20 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
 
         try:
+            listing = await call_terminal_rpc(term_session, "pane.list", {})
+            raw_panes = listing.get("panes") if isinstance(listing, dict) else None
+            existing_panes = raw_panes if isinstance(raw_panes, list) else []
+            for existing_pane in existing_panes:
+                if not isinstance(existing_pane, dict):
+                    continue
+                managed_key = str(
+                    existing_pane.get("managed_key") or existing_pane.get("key") or ""
+                )
+                existing_id = existing_pane.get("pane_id")
+                if existing_id and (
+                    managed_key == pane_key or managed_key.startswith(f"{pane_key}.")
+                ):
+                    await call_terminal_rpc(term_session, "pane.close", {"pane_id": existing_id})
             pane = await ensure_terminal_pane(
                 term_session,
                 key=pane_key,
@@ -1374,6 +1556,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             else f"Run `{badge} login` in a terminal to sign in."
         )
         self.query_one("#budget-error", Static).update(err_msg)
+
+    def auto_resume_toggle_label(self) -> str:
+        """Render the current state of the rolling-quota reset auto-resume toggle button."""
+        if self.is_zh:
+            return "✓ 已开启" if self.auto_resume_on_quota else "○ 已关闭"
+        return "✓ Enabled" if self.auto_resume_on_quota else "○ Disabled"
 
     def bump_time_hours(self, delta_hours: float) -> None:
         inp = self.query_one("#in-time-budget", Input)
@@ -1475,6 +1663,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     "cost_budget": new_cost,
                     "token_budget": new_tokens,
                     "harness_budgets": new_h_budgets,
+                    "auto_resume_on_quota_reset": self.auto_resume_on_quota,
                 }
             )
             updated_team = sub.agent_team.model_copy(update={"roles": new_roles})
@@ -1492,7 +1681,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 by_harness=self.usage_summary.by_harness,
             )
             rev = fresh_task.publish_task(updated_sub, allow_clear_stop=True)
+            self.sync_session_record_flags()
             self.sync_entry_harness_if_migrated(new_roles)
+            if (
+                self.auto_resume_on_quota
+                and not resume_after
+                and self.workflow_state != WorkflowState.RUNNING
+                and self.pause_diag is not None
+                and self.pause_diag.kind == "quota"
+            ):
+                spawn_detached_quota_resume_watcher(
+                    self.session_directory.name, self.session_directory
+                )
         except Exception as exc:
             err_widget.update(str(exc))
             return
@@ -1503,6 +1703,35 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             else f"Saved task revision {rev.revision_number}"
         )
         self.dismiss(BudgetModalOutcome(saved=True, resume_requested=resume_after, message=msg))
+
+    def sync_session_record_flags(self) -> None:
+        """Persist `auto_resume_on_quota_reset` into `runtime/workflow.json` without clobbering pause `mtime`."""
+        preserve_mtime = self.workflow_state != WorkflowState.RUNNING
+        seen: set[Path] = set()
+        for candidate in (
+            WorkflowRunner.runtime_directory(self.session_directory)
+            / WorkflowConfig.SESSION_RECORD_NAME,
+            WorkflowRunner.session_record_path(self.output_dir, self.session_directory.name),
+        ):
+            if not candidate.is_file():
+                continue
+            path = candidate.resolve()
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                orig_stat = path.stat()
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                if raw.get("auto_resume_on_quota_reset") == self.auto_resume_on_quota:
+                    continue
+                raw["auto_resume_on_quota_reset"] = self.auto_resume_on_quota
+                write_private_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
+                if preserve_mtime:
+                    os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            except (OSError, ValueError):
+                continue
 
     def sync_entry_harness_if_migrated(
         self,
@@ -1527,19 +1756,26 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             return
         next_canon, next_model = active_pairs[0]
         next_h = "agy" if next_canon == "antigravity" else next_canon
-        for path in (
+        seen: set[Path] = set()
+        for candidate in (
             WorkflowRunner.runtime_directory(self.session_directory)
             / WorkflowConfig.SESSION_RECORD_NAME,
             WorkflowRunner.session_record_path(self.output_dir, self.session_directory.name),
         ):
-            if not path.is_file():
+            if not candidate.is_file():
                 continue
+            path = candidate.resolve()
+            if path in seen:
+                continue
+            seen.add(path)
             try:
+                orig_stat = path.stat()
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     continue
                 raw["harness"] = next_h
                 raw["entry_model"] = next_model
                 write_private_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
+                os.utime(path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
             except (OSError, ValueError):
                 continue

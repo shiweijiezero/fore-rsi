@@ -1,0 +1,16 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Maintainer Step 1 (Archaeology, Proactive Problem Discovery & Symmetric Impact Audit) for revision {{ revision }} (`{{ task_file }}`).
+- ForeRSI repository root: `{{ repository_root }}` (`allow_remote_pr_actions={{ (allow_remote_pr_actions | default(false)) | tojson }}`)
+- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
+{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger (`exists={{ (operator_intent_exists | default(false)) | tojson }}`): `{{ operator_intent_path }}`
+{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcripts: `{{ coordinator_transcript_paths | tojson }}`
+{% endif %}{% if feedback is defined and feedback %}
+Feedback to address:
+{{ feedback }}
+{% endif %}
+
+Re-anchor Step 1 on principal-maintainer ownership (choose `mode='evolve'` when shipping workflow/knowledge/project upgrades, `'audit'` for read-only proactive diagnosis, or `'review_pr'` for read-only PR review): inspect `{{ task_file }}`, `coordinator_transcript_paths` (extrapolating terse user remarks across all implied sibling surfaces{% if operator_intent_path is defined and operator_intent_path %} into `{{ operator_intent_path }}`{% endif %}), any attached `--reference` or referenced `outputs/<session>` raw transcripts (`runtime/harnesses/`), `explorations/lineage.sqlite3`, `runtime/usage.json`, `watchdog/` reviews, and evolved `workspaces/<id>/` workflows (identifying why runs stalled, where roles cut corners, and every orthogonal verified win or reusable `knowledge_base/` lesson so none are dropped), `git log -S/-L`, recent failed CI runs, repository style/architecture guides (including nested `AGENTS.md` and `knowledge_base/`), and complete owning/caller modules. Identify every historical invariant to protect, every symmetric sibling surface (lifecycle modes, live/dormant views, horizontal/vertical controls, 4 harnesses, 3 OSes, manifests, `knowledge_base/` indices, and paired EN/ZH docs) to sweep together, and EVERY concrete bug, lazy single-step prompt, task-bias leak, or craft defect uncovered (`initial_issues_found`), then call `{{ step_tool }}`.

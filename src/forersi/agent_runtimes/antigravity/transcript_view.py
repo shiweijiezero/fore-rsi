@@ -9,6 +9,7 @@ import json
 from contextlib import suppress
 from pathlib import Path
 
+from forersi.agent_runtimes.saved_transcript import encode_dormant_fold_marker, read_tail_lines
 from forersi.ui.tui.work_progress.detail_widgets import clean_inline_latex
 
 from .acp import extract_user_request, format_tool_label
@@ -18,33 +19,34 @@ __all__ = [
     "DORMANT_TRANSCRIPT_TAIL_BYTES",
     "compact_transcript_path",
     "decode_transcript_arg",
+    "encode_dormant_fold_marker",
     "extract_thinking_headline",
     "format_native_transcript",
+    "format_tool_call_detail_lines",
     "format_transcript_tool_call",
     "read_tail_lines",
+    "strip_generic_timestamps",
     "summarize_mcp_arguments",
 ]
 
 
-DORMANT_TRANSCRIPT_TAIL_BYTES = 131_072
+DORMANT_TRANSCRIPT_TAIL_BYTES = 4_194_304
 
 
-def read_tail_lines(path: Path, max_bytes: int | None) -> tuple[list[str], bool]:
-    """Read UTF-8 lines from `path`, seeking to the last `max_bytes` when larger."""
-    if max_bytes is None or max_bytes <= 0:
-        return path.read_text(encoding="utf-8", errors="replace").splitlines(), False
-    with path.open("rb") as handle:
-        handle.seek(0, 2)
-        size = handle.tell()
-        if size <= max_bytes:
-            handle.seek(0)
-            return handle.read().decode("utf-8", errors="replace").splitlines(), False
-        handle.seek(size - max_bytes)
-        chunk = handle.read()
-    newline_idx = chunk.find(b"\n")
-    if newline_idx != -1:
-        chunk = chunk[newline_idx + 1 :]
-    return chunk.decode("utf-8", errors="replace").splitlines(), True
+def strip_generic_timestamps(raw_output: str) -> list[str]:
+    """Strip `agy` internal `Created At:` / `Completed At:` headers from `GENERIC` tool outputs."""
+    lines = raw_output.replace("\r\n", "\n").splitlines()
+    idx = 0
+    while idx < len(lines) and (
+        lines[idx].startswith("Created At: ")
+        or lines[idx].startswith("Completed At: ")
+        or not lines[idx].strip()
+    ):
+        idx += 1
+    body = lines[idx:]
+    while body and not body[-1].strip():
+        body.pop()
+    return body
 
 
 def format_native_transcript(
@@ -54,31 +56,47 @@ def format_native_transcript(
     agy_dir: Path | None = None,
     member_stem: str | None = None,
     max_bytes: int | None = DORMANT_TRANSCRIPT_TAIL_BYTES,
+    fold_id_start: int = 1,
 ) -> str:
-    """Reconstruct chronological user prompts, thoughts, detailed tool steps, and responses."""
+    """Reconstruct chronological user prompts, expandable thoughts, tool calls/outputs, and responses."""
     tp = find_agy_transcript(conversation_id, agy_dir=agy_dir, member_stem=member_stem)
-    candidates = [tp] if tp is not None else []
+    candidates: list[Path] = []
+    if tp is not None:
+        full_tp = tp.with_name("transcript_full.jsonl")
+        if full_tp.is_file() and (
+            max_bytes is None or max_bytes <= 0 or full_tp.stat().st_size <= max_bytes
+        ):
+            candidates.append(full_tp)
+        candidates.append(tp)
+    fold_id = max(1, fold_id_start)
     for transcript_path in candidates:
-        if transcript_path is None or not transcript_path.is_file():
+        if not transcript_path.is_file():
             continue
         try:
             raw_lines, truncated = read_tail_lines(transcript_path, max_bytes)
         except OSError:
             continue
-        blocks: list[str] = []
-        if truncated:
-            blocks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
-        tool_group: list[str] = []
+        entries: list[dict[str, object]] = []
         for raw_line in raw_lines:
             stripped_line = raw_line.strip()
             if not stripped_line:
                 continue
             try:
-                entry = json.loads(stripped_line)
+                parsed = json.loads(stripped_line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(entry, dict):
-                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+
+        blocks: list[str] = []
+        if truncated:
+            blocks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
+        tool_group: list[str] = []
+        idx = 0
+        total_entries = len(entries)
+        while idx < total_entries:
+            entry = entries[idx]
+            idx += 1
             entry_type = entry.get("type")
             if entry_type == "USER_INPUT":
                 raw_content = entry.get("content")
@@ -86,13 +104,15 @@ def format_native_transcript(
                     if tool_group:
                         blocks.append("\n".join(tool_group))
                         tool_group.clear()
-                    prompt_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
+                    full_lines = [ln.rstrip() for ln in prompt.splitlines()]
+                    prompt_lines = [ln.strip() for ln in full_lines if ln.strip()]
                     if prompt_lines:
                         head_line = next(
                             (
                                 ln.lstrip("# ").strip()
                                 for ln in prompt_lines
                                 if not ln.startswith("Read only the primary files")
+                                and not ln.startswith("Read only the task declaration")
                             ),
                             prompt_lines[0],
                         )
@@ -102,24 +122,55 @@ def format_native_transcript(
                             if len(prompt_lines) > 1
                             else ""
                         )
-                        blocks.append(f"\x1b[1;36m❯ {head}\x1b[0m{extra}")
+                        marker = ""
+                        if len(prompt_lines) > 1 or len(head_line) > 140:
+                            marker = encode_dormant_fold_marker(fold_id, full_lines)
+                            if marker:
+                                fold_id += 1
+                        blocks.append(f"{marker}\x1b[1;36m❯ {head}\x1b[0m{extra}")
             elif entry_type == "PLANNER_RESPONSE":
                 raw_thinking = entry.get("thinking")
                 raw_content = entry.get("content")
                 has_content = isinstance(raw_content, str) and bool(raw_content.strip())
-                if (
-                    isinstance(raw_thinking, str)
-                    and not has_content
-                    and (thought := extract_thinking_headline(raw_thinking))
+                if isinstance(raw_thinking, str) and (
+                    thought := extract_thinking_headline(raw_thinking)
                 ):
-                    tool_group.append(f"  \x1b[2;3m· {thought}\x1b[0m")
+                    thought_lines = [
+                        clean_inline_latex(ln.rstrip()) for ln in raw_thinking.strip().splitlines()
+                    ]
+                    non_empty_thoughts = [ln for ln in thought_lines if ln.strip()]
+                    marker = ""
+                    if len(non_empty_thoughts) > 1 or len(raw_thinking.strip()) > 120:
+                        marker = encode_dormant_fold_marker(fold_id, thought_lines)
+                        if marker:
+                            fold_id += 1
+                    tool_group.append(f"{marker}  \x1b[2;3m· {thought}\x1b[0m")
+
                 tool_calls = entry.get("tool_calls")
-                if isinstance(tool_calls, list):
-                    for call in tool_calls:
-                        if isinstance(call, dict) and (
-                            bullet := format_transcript_tool_call(call, server_name=server_name)
-                        ):
-                            tool_group.append(bullet)
+                valid_calls = (
+                    [c for c in tool_calls if isinstance(c, dict)]
+                    if isinstance(tool_calls, list)
+                    else []
+                )
+                generic_outputs: list[str] = []
+                while idx < total_entries and entries[idx].get("type") == "GENERIC":
+                    gen_content = entries[idx].get("content")
+                    generic_outputs.append(gen_content if isinstance(gen_content, str) else "")
+                    idx += 1
+
+                for call_idx, call in enumerate(valid_calls):
+                    bullet = format_transcript_tool_call(call, server_name=server_name)
+                    if not bullet:
+                        continue
+                    raw_out = generic_outputs[call_idx] if call_idx < len(generic_outputs) else ""
+                    detail_lines = format_tool_call_detail_lines(call, raw_out)
+                    marker = ""
+                    if detail_lines:
+                        marker = encode_dormant_fold_marker(fold_id, detail_lines)
+                        if marker:
+                            fold_id += 1
+                    tool_group.append(f"{marker}{bullet}")
+
                 if has_content:
                     if tool_group:
                         blocks.append("\n".join(tool_group))
@@ -218,6 +269,45 @@ def format_transcript_tool_call(call: dict[str, object], *, server_name: str = "
     if not summary and raw_name:
         summary = format_tool_label(raw_name, mcp_server_name=server_name)
     return f"  • {summary}" if summary else ""
+
+
+def format_tool_call_detail_lines(call: dict[str, object], raw_output: str) -> list[str]:
+    """Build expandable detail lines containing full tool arguments and stripped execution output."""
+    raw_name = str(call.get("name") or "").strip()
+    if raw_name in ("update_focus", "update_steps"):
+        return []
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    assert isinstance(args, dict)
+    lines: list[str] = []
+    if raw_name == "run_command":
+        cmd = decode_transcript_arg(str(args.get("CommandLine") or ""))
+        if cmd:
+            for idx, ln in enumerate(cmd.splitlines()):
+                prefix = "$ " if idx == 0 else "  "
+                lines.append(f"\x1b[36m{prefix}{ln}\x1b[0m")
+    elif raw_name == "call_mcp_tool":
+        mcp_name = decode_transcript_arg(str(args.get("ToolName") or raw_name))
+        raw_mcp_args = args.get("Arguments")
+        decoded_args = (
+            decode_transcript_arg(raw_mcp_args)
+            if isinstance(raw_mcp_args, str)
+            else json.dumps(raw_mcp_args, ensure_ascii=False, indent=2)
+        )
+        lines.append(f"\x1b[35m{mcp_name}\x1b[0m")
+        if decoded_args and decoded_args != "null":
+            lines.extend(decoded_args.splitlines())
+    elif args:
+        for key, val in args.items():
+            decoded = decode_transcript_arg(str(val)) if isinstance(val, str) else str(val)
+            if decoded:
+                for idx, ln in enumerate(decoded.splitlines()):
+                    lines.append(f"\x1b[2m{key}=\x1b[0m{ln}" if idx == 0 else f"  {ln}")
+    out_lines = strip_generic_timestamps(raw_output) if raw_output else []
+    if out_lines:
+        if lines:
+            lines.append("\x1b[2m── output ──\x1b[0m")
+        lines.extend(out_lines)
+    return lines
 
 
 def compact_transcript_path(raw_path: str) -> str:
