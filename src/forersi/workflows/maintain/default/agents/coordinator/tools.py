@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers exposed exclusively to `MaintainDefaultWorkflow`'s Coordinator."""
+"""MCP tool handlers exposed exclusively to `ForersiMaintainWorkflow`'s Coordinator."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
-    from ...workflow import MaintainDefaultWorkflow
+    from ...workflow import ForersiMaintainWorkflow
 
 __all__ = [
     "authorize_remote_pr_actions",
@@ -34,7 +34,7 @@ async def submit_task(
     task_submission: TaskSubmission,
     allow_remote_pr_actions: bool = False,
     *,
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
 ) -> dict[str, object]:
     """Publish a repository consolidation or PR review task declaration (`Maintainer` + `Checker`).
 
@@ -65,7 +65,7 @@ async def authorize_remote_pr_actions(
     authorized: bool,
     note: RequiredText,
     *,
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
 ) -> dict[str, object]:
     """Enable or revoke permission for `Maintainer` to push branches or create/update/review GitHub PRs."""
     workflow.checkpoint.allow_remote_pr_actions = bool(authorized)
@@ -90,7 +90,7 @@ async def steer_maintainer(
     interpreted_intent: str | None = None,
     expanded_checks: list[str] | None = None,
     *,
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
 ) -> dict[str, str]:
     """Deliver an immediate operator steering instruction and expanded verification checks to Maintainer."""
     return await steer_lead_member_tool(
@@ -101,8 +101,8 @@ async def steer_maintainer(
     )
 
 
-async def resume_workflow(*, workflow: MaintainDefaultWorkflow) -> dict[str, object]:
-    """Resume execution of a paused, stopped, or standby `maintain-default` session."""
+async def resume_workflow(*, workflow: ForersiMaintainWorkflow) -> dict[str, object]:
+    """Resume execution of a paused, stopped, or standby `forersi-maintain` session."""
     revision = await resume_pool_workflow(workflow)
     await workflow.activate_from_coordinator()
     workflow.notify_operator_interrupt()
@@ -113,7 +113,7 @@ async def stop_workflow(
     reason: RequiredText,
     finish_task: bool = False,
     *,
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
 ) -> dict[str, object]:
-    """Pause (`finish_task=False`) or conclude (`finish_task=True`) the `maintain-default` session."""
+    """Pause (`finish_task=False`) or conclude (`finish_task=True`) the `forersi-maintain` session."""
     return stop_pool_workflow(workflow, reason, finish_task=finish_task)

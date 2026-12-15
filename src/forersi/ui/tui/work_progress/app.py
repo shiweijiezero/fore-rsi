@@ -33,8 +33,10 @@ from forersi.agent_runtimes.base_runtime import (
     member_pane_key,
 )
 from forersi.agent_runtimes.saved_transcript import (
+    agent_sort_key,
     discover_saved_members,
     format_dormant_member_transcript,
+    list_saved_member_transcript_files,
     workgroup_order,
 )
 from forersi.agent_runtimes.usage import (
@@ -64,6 +66,7 @@ from forersi.utils.terminal import (
     call_terminal_rpc,
     ensure_terminal_pane,
     report_terminal_metadata,
+    run_terminal,
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -81,14 +84,17 @@ from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     read_saved_paused_at_epoch,
+    spawn_detached_quota_resume_watcher,
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
+from forersi.workflow_runtimes.task import HarnessBudget, Task
 from forersi.workflow_runtimes.task_state import (
     TASK_DIR_NAME,
     TaskBudgets,
     TaskStop,
+    normalize_budget_harness_key,
     parse_task_budgets,
     read_task_stop,
 )
@@ -236,6 +242,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #toggle-details.-active,
     #toggle-details:focus,
     #graph-zoom > Button,
+    #graph-zoom > Button:hover,
+    #graph-zoom > Button:focus,
+    #graph-zoom > Button.-active,
     #graph-zoom > Button:disabled {
         height: 1;
         border: none !important;
@@ -246,7 +255,67 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #graph-zoom { width: auto; height: 1; padding: 0 1; }
     #toggle-details, #graph-zoom > Button { width: 3; min-width: 3; padding: 0; color: $text-muted; }
     #graph-zoom > #graph-zoom-reset { width: 6; min-width: 6; }
-    #toggle-details:hover, #graph-zoom > Button:hover { color: #2f6fed; }
+    #toggle-details:hover, #graph-zoom > Button:hover {
+        background: #eff6ff !important;
+        color: #1d4ed8 !important;
+    }
+    #pause-bar {
+        height: 1;
+        margin: 0 2 1 2;
+        padding: 0 1;
+        background: #fffbeb;
+        color: #78350f;
+        align-vertical: middle;
+    }
+    #pause-bar.-fault {
+        background: #fff1f2;
+        color: #881337;
+    }
+    #pause-bar-text {
+        width: 1fr;
+        min-width: 0;
+        height: 1;
+        color: #78350f;
+        content-align: left middle;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #pause-bar.-fault > #pause-bar-text {
+        color: #881337;
+    }
+    #pause-bar > Button,
+    #pause-bar > Button:hover,
+    #pause-bar > Button:focus,
+    #pause-bar > Button.-active {
+        height: 1;
+        min-height: 1;
+        margin-left: 1;
+        padding: 0 1;
+        border: none !important;
+        tint: transparent;
+    }
+    #pause-btn-primary {
+        background: #2563eb !important;
+        color: #ffffff !important;
+        text-style: bold;
+    }
+    #pause-btn-primary:hover,
+    #pause-btn-primary:focus,
+    #pause-btn-primary.-active {
+        background: #1d4ed8 !important;
+        color: #ffffff !important;
+    }
+    .pause-secondary-btn {
+        background: #f1f5f9 !important;
+        color: #334155 !important;
+    }
+    .pause-secondary-btn:hover,
+    .pause-secondary-btn:focus,
+    .pause-secondary-btn.-active {
+        background: #dbeafe !important;
+        color: #1d4ed8 !important;
+        text-style: bold;
+    }
     #progress-panels { height: 1fr; }
     #graphs { height: 1fr; padding: 0 2; overflow: hidden; }
     #details { height: 1fr; }
@@ -287,7 +356,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
         self.inner_stats_cache: ChildSessionStatsCache = {}
         self.mounted_inner_pane_sigs: dict[str, object] = {}
+        self.mounted_inner_member_sigs: dict[tuple[str, str, str], object] = {}
         self.mounted_inner_pane_terminals: dict[str, dict[str, str]] = {}
+        self.mounted_inner_live_coordinators: dict[str, str] = {}
         self.task_report_path = self.session_directory / "report.md"
         self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
         self.checkpoint_path = (
@@ -341,7 +412,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.auto_pinned_pause_overview = False
         self.resuming_session = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
-        self.published_controls: tuple[bool, bool, bool, str, str, str] | None = None
+        self.published_controls: tuple[bool, bool, bool, str, str, str, str] | None = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.watchdog_reports = WatchdogReports(self.session_directory)
@@ -402,6 +473,29 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             cost_badge.auto_links = False
             cost_badge.display = False
             yield cost_badge
+        pause_bar = Horizontal(id="pause-bar")
+        pause_bar.display = False
+        with pause_bar:
+            pause_txt = Static(id="pause-bar-text", markup=False)
+            pause_txt.auto_links = False
+            yield pause_txt
+            primary_btn = Button("▶ 恢复运行", id="pause-btn-primary")
+            primary_btn.can_focus = False
+            yield primary_btn
+            auto_btn = Button(
+                "○ 自动续跑",
+                id="pause-btn-autoresume",
+                classes="pause-secondary-btn",
+            )
+            auto_btn.can_focus = False
+            yield auto_btn
+            cfg_btn = Button(
+                "账号与模型",
+                id="pause-btn-settings",
+                classes="pause-secondary-btn",
+            )
+            cfg_btn.can_focus = False
+            yield cfg_btn
         with ProgressPanels(id="progress-panels"):
             with Vertical(id="graphs"):
                 yield EmptyBrandState(self.tr("No explorations to display"), id="empty")
@@ -1002,11 +1096,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.last_pause_masthead = cur_masthead
             changed = True
         if pause_diag is not None and pause_diag.kind in ("quota", "auth", "budget", "deadline"):
-            if not self.auto_pinned_pause_overview:
-                self.auto_pinned_pause_overview = True
-                self.details.tab = "overview-tab"
-                self.details.pinned_session_tab = True
-                changed = True
             if (
                 prev_wf_sig is not None
                 and cur_wf_sig != prev_wf_sig
@@ -1736,25 +1825,53 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.details.refresh_file()
         self.details.show_selection()
 
-    def action_open_budget_settings(self) -> None:
+    def action_open_budget_settings(self, target_dir: Path | None = None) -> None:
         """Open the zero-LLM modal for editing subscriptions, sign-in, per-backend caps, and role models."""
         if isinstance(self.screen, BudgetHarnessModal):
             return
+        active_target = (target_dir or self.session_directory).resolve()
+        if active_target == self.session_directory:
+            target_usage = self.usage_summary
+            target_state = self.workflow_state
+            target_diag = self.current_pause_diagnostic()
+            target_notices = self.team_snapshot.quota_notices
+        else:
+            target_usage = collect_session_usage(active_target)
+            workflow_record = WorkflowRunner.read_workflow_session(active_target) or {}
+            raw_state = str(workflow_record.get("state") or "")
+            target_state = (
+                WorkflowState(raw_state) if raw_state in {s.value for s in WorkflowState} else None
+            )
+            task_stop = Task(active_target, auto_start_clock=False).recorded_stop
+            target_diag = summarize_pause_reason(
+                state_value=target_state.value if target_state is not None else None,
+                stop_reason=cast("str | None", workflow_record.get("stop_reason")),
+                task_stop_cause=task_stop.cause if task_stop is not None else None,
+                task_stop_reason=task_stop.reason if task_stop is not None else None,
+                language=self.language,
+                paused_at_epoch=read_saved_paused_at_epoch(active_target),
+                auto_resume_enabled=is_quota_auto_resume_enabled(active_target),
+            )
+            target_notices = ()
         modal = BudgetHarnessModal(
-            session_directory=self.session_directory,
+            session_directory=active_target,
             root_session_directory=self.root_session_directory,
+            child_session_directories=[s.directory for s in self.root_inner_sessions],
             output_dir=self.root_session_directory.parent,
             language=self.language,
-            usage_summary=self.usage_summary,
-            workflow_state=self.workflow_state,
-            pause_diag=self.current_pause_diagnostic(),
-            quota_notices=self.team_snapshot.quota_notices,
+            usage_summary=target_usage,
+            workflow_state=target_state,
+            pause_diag=target_diag,
+            quota_notices=target_notices,
         )
         self.push_screen(modal, self.on_budget_modal_closed)
 
     async def on_budget_modal_closed(self, outcome: BudgetModalOutcome | None) -> None:
-        """Refresh budgets immediately after saving and optionally resume or notify login handoff."""
+        """Refresh budgets immediately after saving and optionally resume, switch session, or notify login."""
         if outcome is None:
+            return
+        if outcome.switch_session_dir is not None:
+            self.call_later(self.action_open_budget_settings, outcome.switch_session_dir)
             return
         if not outcome.saved:
             if outcome.message:
@@ -1766,6 +1883,148 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.action_resume_viewed_session()
         elif outcome.message:
             self.notify(outcome.message)
+
+    def exhausted_budget_axes(self) -> tuple[bool, bool]:
+        """Return `(cost_exhausted, token_exhausted)` across global and per-backend caps."""
+        cost_hit = False
+        token_hit = False
+        total_cost = self.usage_summary.total.cost_usd
+        total_tokens = self.usage_summary.total.total_tokens
+        if (
+            self.task_budgets.cost_budget is not None
+            and total_cost >= self.task_budgets.cost_budget
+        ):
+            cost_hit = True
+        if (
+            self.task_budgets.token_budget is not None
+            and total_tokens >= self.task_budgets.token_budget
+        ):
+            token_hit = True
+        for raw_key, harness_cap in self.task_budgets.harness_budgets.items():
+            norm_key = normalize_budget_harness_key(raw_key)
+            used_harness = self.usage_summary.by_harness.get(norm_key)
+            used_h_cost = used_harness.cost_usd if used_harness is not None else 0.0
+            used_h_tokens = used_harness.total_tokens if used_harness is not None else 0
+            if harness_cap.cost_budget is not None and used_h_cost >= harness_cap.cost_budget:
+                cost_hit = True
+            if harness_cap.token_budget is not None and used_h_tokens >= harness_cap.token_budget:
+                token_hit = True
+        if not cost_hit and not token_hit:
+            if self.task_budgets.token_budget is not None and self.task_budgets.cost_budget is None:
+                return (False, True)
+            return (True, False)
+        return (cost_hit, token_hit)
+
+    @on(Button.Pressed, "#pause-btn-primary")
+    async def handle_pause_bar_primary(self) -> None:
+        """Execute the 1-click primary recovery action from `#pause-bar`."""
+        diag = self.current_pause_diagnostic()
+        if diag is not None and diag.kind == "auth":
+            self.action_open_budget_settings()
+            return
+        if diag is not None and diag.kind in ("deadline", "budget"):
+            task_store = Task(self.session_directory, auto_start_clock=False)
+            cur = task_store.current_task
+            if cur is not None:
+                c = cur.task_submission.constraints
+                if diag.kind == "deadline":
+                    next_time = max(c.time_budget or 0.0, task_store.elapsed_seconds) + 7200.0
+                    updated_c = c.model_copy(update={"time_budget": round(next_time, 1)})
+                else:
+                    total_cost = self.usage_summary.total.cost_usd
+                    total_tokens = self.usage_summary.total.total_tokens
+                    updates: dict[str, object] = {}
+                    cost_hit, token_hit = self.exhausted_budget_axes()
+                    if (c.cost_budget is not None and total_cost >= c.cost_budget) or (
+                        cost_hit and c.cost_budget is not None
+                    ):
+                        updates["cost_budget"] = round(max(c.cost_budget, total_cost) + 200.0, 2)
+                    if (c.token_budget is not None and total_tokens >= c.token_budget) or (
+                        token_hit and c.token_budget is not None
+                    ):
+                        updates["token_budget"] = max(c.token_budget, total_tokens) + 500_000_000
+                    updated_h_budgets: dict[str, HarnessBudget] = {}
+                    mutated_harness = False
+                    for raw_hk, hb in c.harness_budgets.items():
+                        norm_hk = normalize_budget_harness_key(raw_hk)
+                        used_h = self.usage_summary.by_harness.get(norm_hk)
+                        h_cost = used_h.cost_usd if used_h is not None else 0.0
+                        h_tok = used_h.total_tokens if used_h is not None else 0
+                        hb_updates: dict[str, object] = {}
+                        if hb.cost_budget is not None and h_cost >= hb.cost_budget:
+                            hb_updates["cost_budget"] = round(
+                                max(hb.cost_budget, h_cost) + 200.0, 2
+                            )
+                        if hb.token_budget is not None and h_tok >= hb.token_budget:
+                            hb_updates["token_budget"] = max(hb.token_budget, h_tok) + 500_000_000
+                        if hb_updates:
+                            mutated_harness = True
+                            updated_h_budgets[raw_hk] = hb.model_copy(update=hb_updates)
+                        else:
+                            updated_h_budgets[raw_hk] = hb
+                    if mutated_harness:
+                        updates["harness_budgets"] = updated_h_budgets
+                    if not updates:
+                        if c.token_budget is not None and c.cost_budget is None:
+                            updates["token_budget"] = (
+                                max(c.token_budget, total_tokens) + 500_000_000
+                            )
+                        else:
+                            updates["cost_budget"] = round(
+                                max(c.cost_budget or 0.0, total_cost) + 200.0, 2
+                            )
+                    updated_c = c.model_copy(update=updates)
+                task_store.sync_usage(
+                    total_tokens=self.usage_summary.total.total_tokens,
+                    cost_usd=self.usage_summary.total.cost_usd,
+                    by_harness=self.usage_summary.by_harness,
+                )
+                try:
+                    task_store.publish_task(
+                        cur.task_submission.model_copy(update={"constraints": updated_c}),
+                        allow_clear_stop=True,
+                    )
+                except ValueError as error:
+                    self.notify(str(error), severity="error", timeout=6.0)
+                    return
+        await self.action_resume_viewed_session()
+
+    @on(Button.Pressed, "#pause-btn-autoresume")
+    async def handle_pause_bar_autoresume(self) -> None:
+        """Toggle `auto_resume_on_quota_reset` in 1 click directly on `#pause-bar`."""
+        next_val = not is_quota_auto_resume_enabled(self.session_directory)
+        task_store = Task(self.session_directory, auto_start_clock=False)
+        if (cur := task_store.current_task) is not None:
+            updated_c = cur.task_submission.constraints.model_copy(
+                update={"auto_resume_on_quota_reset": next_val}
+            )
+            with suppress(ValueError):
+                task_store.publish_task(
+                    cur.task_submission.model_copy(update={"constraints": updated_c}),
+                    allow_clear_stop=True,
+                )
+        wf_path = (
+            WorkflowRunner.runtime_directory(self.session_directory)
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if wf_path.is_file():
+            with suppress(OSError, ValueError):
+                orig_stat = wf_path.stat()
+                raw = json.loads(wf_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    raw["auto_resume_on_quota_reset"] = next_val
+                    write_private_text(
+                        wf_path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+                    )
+                    os.utime(wf_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        if next_val:
+            spawn_detached_quota_resume_watcher(self.session_directory.name, self.session_directory)
+        self.show_session_status()
+
+    @on(Button.Pressed, "#pause-btn-settings")
+    def handle_pause_bar_settings(self) -> None:
+        """Open `BudgetHarnessModal` from `#pause-bar`."""
+        self.action_open_budget_settings()
 
     async def action_resume_viewed_session(self) -> None:
         """Resume either the root interactive session or the currently viewed detached inner session."""
@@ -1906,6 +2165,35 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return "interrupted"
         return ""
 
+    def sidebar_budget_attention(self) -> str:
+        """Return sidebar attention tag (`'auth'`, `'ready'`, `'action'`, or `''`) for `账号与预算`."""
+        for diag in (self.root_pause_diagnostic(), self.current_pause_diagnostic()):
+            if diag is None:
+                continue
+            if diag.kind == "auth":
+                return "auth"
+            if diag.kind == "quota":
+                return "ready" if diag.quota_reset_due else "action"
+            if diag.kind in ("budget", "deadline"):
+                return "action"
+        if any(not qn.active_fallbacks for qn in self.team_snapshot.quota_notices):
+            return "action"
+        for child in self.root_inner_sessions:
+            if not child.live and child.state in ("stopped", "paused", "failed"):
+                child_stop = read_task_stop(child.directory)
+                child_wf = WorkflowRunner.read_workflow_session(child.directory) or {}
+                child_reason = str(
+                    (child_stop.reason if child_stop is not None else "")
+                    or child_wf.get("stop_reason")
+                    or ""
+                ).lower()
+                if (child_stop is not None and child_stop.is_budget_limit) or any(
+                    kw in child_reason
+                    for kw in ("quota", "rate limit", "billing", "usage limit", "budget")
+                ):
+                    return "action"
+        return ""
+
     async def sync_sidebar_resume_metadata(self) -> None:
         """Publish root workflow status, nested session catalog, and `can_resume/pause/finish` tokens."""
         can_resume = (
@@ -1916,9 +2204,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.can_finish_session and not self.resuming_session and self.stopping_mode is None
         )
         workflow_status = self.sidebar_workflow_status()
+        budget_attention = self.sidebar_budget_attention()
         viewed_inner = "" if self.is_root_view else self.session_directory.name
         catalog = format_inner_session_catalog_token(self.root_inner_sessions)
-        controls = (can_resume, can_pause, can_finish, workflow_status, viewed_inner, catalog)
+        controls = (
+            can_resume,
+            can_pause,
+            can_finish,
+            workflow_status,
+            budget_attention,
+            viewed_inner,
+            catalog,
+        )
         if controls == self.published_controls:
             return
         herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
@@ -1937,6 +2234,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     "forersi_viewed_inner_session": viewed_inner,
                     "forersi_inner_catalog": catalog,
                     "forersi_workflow_status": workflow_status,
+                    "forersi_budget_attention": budget_attention,
                     "forersi_can_resume": "1" if can_resume else "0",
                     "forersi_can_pause": "1" if can_pause else "0",
                     "forersi_can_finish": "1" if can_finish else "0",
@@ -1962,10 +2260,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if stale_name not in active_inner_names:
                 stale_map = self.mounted_inner_pane_terminals.pop(stale_name, {})
                 self.mounted_inner_pane_sigs.pop(stale_name, None)
+                self.mounted_inner_live_coordinators.pop(stale_name, None)
+                for member_key in tuple(self.mounted_inner_member_sigs):
+                    if member_key[0] == stale_name:
+                        self.mounted_inner_member_sigs.pop(member_key, None)
                 for pkey, tid in stale_map.items():
                     with suppress(OSError, subprocess.CalledProcessError):
-                        from forersi.utils.terminal import call_terminal_rpc, run_terminal
-
                         removed = await call_terminal_rpc(
                             herdr_session,
                             "pane.remove",
@@ -2010,7 +2310,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.mounted_inner_pane_sigs.get(sess.name) == combined_sig:
                 continue
 
-            member_meta: dict[tuple[str, str], tuple[str, str]] = {}
+            member_meta: dict[tuple[str, str], tuple[str, str, str]] = {}
             if isinstance(raw_states, Mapping):
                 for entry in raw_states.get("members", ()) or ():
                     if not isinstance(entry, Mapping):
@@ -2022,51 +2322,117 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     st = str(entry.get("state") or "").strip().lower()
                     if not sess.live and st in ("running", "queued", "ready", "sleeping"):
                         st = "paused" if sess.state in ("stopped", "paused") else "retired"
+                    elif (
+                        sess.live
+                        and wg == "global"
+                        and ag == "coordinator"
+                        and st in ("", "sleeping")
+                    ):
+                        st = "ready"
                     mdl = str(entry.get("model") or "").strip()
                     eff = str(entry.get("effort") or "").strip()
                     mdl_lbl = format_model_effort_badge(mdl, eff)
-                    member_meta[wg, ag] = (st or ("sleeping" if sess.live else "retired"), mdl_lbl)
+                    tp_str = str(entry.get("transcript_path") or "").strip()
+                    default_st = (
+                        ("ready" if (wg == "global" and ag == "coordinator") else "sleeping")
+                        if sess.live
+                        else "retired"
+                    )
+                    member_meta[wg, ag] = (st or default_st, mdl_lbl, tp_str)
 
             saved_pairs = await asyncio.to_thread(discover_saved_members, sdir)
             all_pairs = sorted(
                 set(saved_pairs) | set(member_meta),
-                key=lambda pair: (int(workgroup_order(pair[0])), pair[0], pair[1]),
+                key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
+            )
+            has_live_roster = sess.live and bool(member_meta)
+            console_env = (
+                {"PYTHONPATH": str(self.entry_archive_path)}
+                if self.entry_archive_path is not None
+                else None
             )
             for wg, ag in all_pairs:
-                st, mdl_lbl = member_meta.get(
-                    (wg, ag),
-                    ("sleeping" if sess.live else "retired", ""),
-                )
-                live_headless = sess.live and st == "running" and wg != "global"
-                rendered = await asyncio.to_thread(
-                    format_dormant_member_transcript,
-                    sdir,
-                    wg,
-                    ag,
-                    model_label=mdl_lbl,
-                    live_headless=live_headless,
-                )
+                if wg == "global" and ag == "coordinator":
+                    fallback_st = "ready" if sess.live else "retired"
+                elif has_live_roster or not sess.live:
+                    fallback_st = "retired"
+                else:
+                    fallback_st = "sleeping"
+                st, mdl_lbl, tp_str = member_meta.get((wg, ag), (fallback_st, "", ""))
+                is_live_coord = sess.live and wg == "global" and ag == "coordinator"
+                tp_sig = file_stat_signature(Path(tp_str)) if tp_str else None
+                if tp_sig is None and not is_live_coord:
+                    saved_files = await asyncio.to_thread(
+                        list_saved_member_transcript_files, sdir, wg, ag
+                    )
+                    tp_sig = tuple(file_stat_signature(p) for p in saved_files[-2:])
+                member_sig = (sess.live, is_live_coord, st, mdl_lbl, self.language, tp_sig)
+                if self.mounted_inner_member_sigs.get((sess.name, wg, ag)) == member_sig:
+                    continue
+                pkey = f"forersi.inner.{sess.name}.{member_pane_key(wg, ag)}"
+                tokens = {
+                    "forersi_inner_session": sess.name,
+                    "forersi_group": wg,
+                    "forersi_group_order": workgroup_order(wg),
+                    "forersi_member": ag,
+                    AGENT_STATE_METADATA_KEY: st,
+                }
                 try:
-                    pkey = f"forersi.inner.{sess.name}.{member_pane_key(wg, ag)}"
+                    if is_live_coord:
+                        existing_pid = self.mounted_inner_live_coordinators.get(sess.name)
+                        if existing_pid:
+                            await report_terminal_metadata(
+                                herdr_session, "pane", existing_pid, tokens
+                            )
+                        else:
+                            pane_loc = await ensure_terminal_pane(
+                                herdr_session,
+                                key=pkey,
+                                working_directory=cwd,
+                                workspace_id=workspace_id,
+                                label=f"{sess.name}:{wg}/{ag}",
+                                command=[
+                                    sys.executable,
+                                    "-P",
+                                    "-m",
+                                    "forersi.ui.tui.work_progress.inner_coordinator_console",
+                                    str(sdir),
+                                ],
+                                environment=console_env,
+                                tokens=tokens,
+                            )
+                            self.mounted_inner_live_coordinators[sess.name] = pane_loc["pane_id"]
+                            self.mounted_inner_pane_terminals.setdefault(sess.name, {})[pkey] = (
+                                pane_loc["terminal_id"]
+                            )
+                        self.mounted_inner_member_sigs[sess.name, wg, ag] = member_sig
+                        continue
+
+                    if wg == "global" and ag == "coordinator":
+                        self.mounted_inner_live_coordinators.pop(sess.name, None)
+                    live_headless = sess.live and st == "running" and wg != "global"
+                    rendered = await asyncio.to_thread(
+                        format_dormant_member_transcript,
+                        sdir,
+                        wg,
+                        ag,
+                        model_label=mdl_lbl,
+                        live_headless=live_headless,
+                    )
                     pane_loc = await ensure_terminal_pane(
                         herdr_session,
                         key=pkey,
                         working_directory=cwd,
                         workspace_id=workspace_id,
                         label=f"{sess.name}:{wg}/{ag}",
-                        tokens={
-                            "forersi_inner_session": sess.name,
-                            "forersi_group": wg,
-                            "forersi_group_order": workgroup_order(wg),
-                            "forersi_member": ag,
-                            AGENT_STATE_METADATA_KEY: st,
-                        },
+                        tokens=tokens,
                         dormant=True,
                         dormant_text=rendered,
                     )
                     self.mounted_inner_pane_terminals.setdefault(sess.name, {})[pkey] = pane_loc[
                         "terminal_id"
                     ]
+                    self.mounted_inner_member_sigs[sess.name, wg, ag] = member_sig
                 except (OSError, subprocess.CalledProcessError) as error:
                     logger.debug(
                         "Skipping inner pane mount for {}/{}/{}: {}", sess.name, wg, ag, error
@@ -2189,30 +2555,82 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.resuming_session = False
             await self.sync_sidebar_resume_metadata()
 
+    def update_pause_action_bar(self, pause_diag: PauseDiagnostic | None) -> bool:
+        """Show or hide `#pause-bar` with co-located 1-click recovery buttons."""
+        pause_bar = self.query_one("#pause-bar", Horizontal)
+        if (
+            self.show_live_progress
+            or pause_diag is None
+            or pause_diag.kind not in ("quota", "auth", "budget", "deadline", "fault")
+            or (
+                inside_forersi_pane() and pause_diag.kind in ("quota", "auth") and self.is_root_view
+            )
+        ):
+            pause_bar.display = False
+            return False
+
+        is_zh = self.language == "zh"
+        is_fault = pause_diag.kind == "fault"
+        pause_bar.set_class(is_fault, "-fault")
+        col = COLOR_ROSE if is_fault else COLOR_AMBER
+        glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
+        detail_color = "#881337" if is_fault else "#78350f"
+        headline = pause_diag.short_masthead or pause_diag.title
+        msg = Text(no_wrap=True)
+        msg.append(f"{glyph} {headline}", style=f"bold {col}")
+        if is_fault and pause_diag.detail and pause_diag.detail != headline:
+            msg.append(f"  {pause_diag.detail}", style=detail_color)
+        elif pause_diag.kind == "quota" and pause_diag.reset_eta:
+            eta_note = (
+                f"预计 {pause_diag.reset_eta} 后恢复"
+                if is_zh
+                else f"resets in {pause_diag.reset_eta}"
+            )
+            msg.append(f"  ({eta_note})", style=detail_color)
+        self.query_one("#pause-bar-text", Static).update(msg)
+
+        primary_btn = self.query_one("#pause-btn-primary", Button)
+        auto_btn = self.query_one("#pause-btn-autoresume", Button)
+        cfg_btn = self.query_one("#pause-btn-settings", Button)
+
+        if pause_diag.kind == "deadline":
+            primary_btn.label = "+2h 并恢复" if is_zh else "+2h & Resume"
+        elif pause_diag.kind == "budget":
+            cost_hit, token_hit = self.exhausted_budget_axes()
+            if cost_hit and token_hit:
+                primary_btn.label = "+$200/+500M 并恢复" if is_zh else "+$200/+500M & Resume"
+            elif token_hit:
+                primary_btn.label = "+500M 并恢复" if is_zh else "+500M & Resume"
+            else:
+                primary_btn.label = "+$200 并恢复" if is_zh else "+$200 & Resume"
+        elif pause_diag.kind == "auth":
+            primary_btn.label = "去登录 / 换号" if is_zh else "Sign in / Switch"
+        else:
+            primary_btn.label = "▶ 恢复运行" if is_zh else "▶ Resume"
+
+        if pause_diag.kind == "quota":
+            auto_on = is_quota_auto_resume_enabled(self.session_directory)
+            auto_btn.label = (
+                ("✓ 自动续跑" if auto_on else "○ 自动续跑")
+                if is_zh
+                else ("✓ Auto-resume" if auto_on else "○ Auto-resume")
+            )
+            auto_btn.display = True
+        else:
+            auto_btn.display = False
+
+        cfg_btn.display = pause_diag.kind != "auth"
+        cfg_btn.label = "账号与模型" if is_zh else "Accounts & models"
+        pause_bar.display = True
+        return True
+
     def show_session_status(self) -> None:
-        """Render concise quota, auth, or experiment-blocker alerts in `#session-status`."""
+        """Render concise live notices in `#session-status` and paused actions in `#pause-bar`."""
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
-
-        if (
-            not self.show_live_progress
-            and (pause_diag := self.current_pause_diagnostic()) is not None
-            and pause_diag.kind in ("quota", "auth", "budget", "deadline", "fault")
-        ):
-            col = COLOR_ROSE if pause_diag.kind == "fault" else COLOR_AMBER
-            glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
-            p_seg = Text(no_wrap=True)
-            p_seg.append(
-                f"{glyph} {pause_diag.short_masthead}",
-                style=Style(
-                    color=col,
-                    bold=True,
-                    meta={"@click": "app.open_budget_settings"},
-                ),
-            )
-            segments.append(p_seg)
-            details.append(pause_diag.detail)
+        pause_diag = None if self.show_live_progress else self.current_pause_diagnostic()
+        self.update_pause_action_bar(pause_diag)
 
         if self.show_live_progress and self.team_snapshot.quota_notices:
             qn = self.team_snapshot.quota_notices[0]

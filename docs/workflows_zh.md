@@ -17,10 +17,10 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | --- | --- | --- | --- | --- |
 | 任务工作流（`workflows/task/`） | 具体业务代码库、算法或研究课题 | `--workflow task-default` / `--workflow task-inference` / `--workflow <dir>` | `Coordinator` / `Explorer` / `Experimenter`（自动挂载伴随 `Checker` 与 `Watchdog` 子工作流） | 经实验验证的代码方案、汇总报告 `report.md` 与领域 `knowledge_base/` |
 | RSI 工作流（`workflows/rsi/`） | 任务工作流本身（`workflow.py`、角色提示词、校验钩子与知识库） | `--workflow rsi-default`（及 `rsi-<domain>`） | `Coordinator` / `Supervisor` / `Checker` | 经真实任务会话验收的可复用工作流目录（可直接用 `--workflow <dir>` 加载或热切换） |
-| 仓库维护工作流（`workflows/maintain/`） | ForeRSI 仓库代码的整理合并、重构与四遍完整模块 PR 审查 | `--workflow maintain-default`（配套跨工具独立技能 `.agents/skills/maintain-default/SKILL.md`） | `Coordinator` / `Maintainer` / `Checker` | 独立 Git worktree 中通过全套本地门禁与四遍盲审的仓库改动或审查报告（仅在用户明确授权时推送或提交 PR） |
+| 仓库维护工作流（`workflows/maintain/`） | ForeRSI 仓库代码的整理合并、重构与四遍完整模块 PR 审查 | `--workflow forersi-maintain`（配套跨工具独立技能 `.agents/skills/forersi-maintain/SKILL.md`） | `Coordinator` / `Maintainer` / `Checker` | 独立 Git worktree 中通过全套本地门禁与四遍盲审的仓库改动或审查报告（仅在用户明确授权时推送或提交 PR） |
 | 伴随子工作流（`workflows/sidecar/`） | 会话内的独立验证盲审、轨迹巡检纠偏或知识编纂 | `--workflow sidecar-checker` / `--workflow sidecar-watchdog` / `--workflow sidecar-knowledge` | `Coordinator` + 主责角色（`Verifier` / `Auditor` / `Curator`）+ 独立盲审 `Checker` | 节点晋级审查结论、巡查报告与干预操作、或校验通过的 `knowledge_base/` 目录 |
 
-四类工作流模块化组合：任务工作流在求解具体课题时，将验证盲审与轨迹巡检委托给单一归属的伴随子工作流（挂载在 `<session>/subworkflows/sidecar-checker/` 与 `<session>/subworkflows/sidecar-watchdog/` 下，也可通过 `--workflow sidecar-* --reference <session>` 独立运行）；当多次运行暴露出共性流程瓶颈时，启动 RSI 工作流将该任务工作流作为 `#0` 诊断演进，产出收敛更快的新工作流目录；当需要把迭代成果整理合并回 ForeRSI 仓库或按严格工程规范审查 PR 时，使用 `maintain-default` 在独立 Git worktree 中完成全套本地门禁与四遍完整模块盲审。
+四类工作流模块化组合：任务工作流在求解具体课题时，将验证盲审与轨迹巡检委托给单一归属的伴随子工作流（挂载在 `<session>/subworkflows/sidecar-checker/` 与 `<session>/subworkflows/sidecar-watchdog/` 下，也可通过 `--workflow sidecar-* --reference <session>` 独立运行）；当多次运行暴露出共性流程瓶颈时，启动 RSI 工作流将该任务工作流作为 `#0` 诊断演进，产出收敛更快的新工作流目录；当需要把迭代成果整理合并回 ForeRSI 仓库或按严格工程规范审查 PR 时，使用 `forersi-maintain` 在独立 Git worktree 中完成全套本地门禁与四遍完整模块盲审。
 
 ## 运行时架构概览
 
@@ -153,19 +153,19 @@ forersi --session sglang-next \
 - 多步架构演进、遇问题全面深挖、按原则设计与三遍独立盲审：`Supervisor` 按多步状态机运作（一手证据核查 `PrimaryEvidenceCheck` -> 四维诊断 `ResearchDynamicsDiagnosis` -> 只要发现任何单点问题、异常、停滞或纠偏即开启全面深挖步骤 `DeepIssueExcavation` 排查更早漏掉的协同角色与历史节点问题 -> 按原则从零设计步骤 `WorkflowDesignPlan` -> 修改与本地校验部署步骤 `WorkflowChangeExecution` -> 结项决策 `SupervisionTurnDecision`），在 `workspaces/<id>-<name>/` 中一次性修透并在本地预检；申请晋级 `mature` 或结束会话时唤醒独立 `Checker` 按三步顺序核验（工作流代码与规范 `WorkflowCodeAndCraftAudit` -> 内层一手实验记录与推进效率 `InnerEvidenceAndDynamicsAudit` -> 跨步零缺陷硬拦截终审 `WorkflowCheckDecision`）。
 - 平滑热切换与独立目录复用：`Supervisor` 仅通过会话边界操控内层任务，支持向 `<inner>/runtime/.workflow-switch` 写入路径完成在线热切换（旧版自动备份，异常毫秒级回退），确保每个晋级 `mature` 的工作流目录都能通过 `forersi --workflow <dir>` 独立稳定运行。
 
-## 仓库维护工作流：内置 `maintain-default`
+## 仓库维护工作流：内置 `forersi-maintain`
 
-`MaintainDefaultWorkflow`（`--workflow maintain-default`，位于 `forersi/workflows/maintain/default/`，配套可在 Antigravity、Codex、Claude Code、Pi 独立调用的 `.agents/skills/maintain-default/SKILL.md`）由 `Coordinator`、`Maintainer`、`Checker` 三角色协同承担日常第三层四项核心工作：主动排查 `outputs/<session>` 运行轨迹与仓库深层问题（`audit` 与 `evolve`）、打磨内置工作流与多步防偷懒状态机、将可复用知识与诊断工具整理固化到经 `validate_knowledge_tree` 校验的正式 `knowledge_base/` 与归属模块、全栈完善运行时/TUI/终端/双语文档代码，以及执行四遍完整模块 PR 审查（`review_pr`）：
+`ForersiMaintainWorkflow`（`--workflow forersi-maintain`，位于 `forersi/workflows/maintain/default/`，配套可在 Antigravity、Codex、Claude Code、Pi 独立调用的 `.agents/skills/forersi-maintain/SKILL.md`）由 `Coordinator`、`Maintainer`、`Checker` 三角色协同承担日常第三层四项核心工作：主动排查 `outputs/<session>` 运行轨迹与仓库深层问题（`audit` 与 `evolve`）、打磨内置工作流与多步防偷懒状态机、将可复用知识与诊断工具整理固化到经 `validate_knowledge_tree` 校验的正式 `knowledge_base/` 与归属模块、全栈完善运行时/TUI/终端/双语文档代码，以及执行四遍完整模块 PR 审查（`review_pr`）：
 
 ```bash
 forersi --session consolidate-runtime \
-  --workflow maintain-default \
+  --workflow forersi-maintain \
   --reference rsi-inference
 ```
 
 - 七步独立 worktree 维护状态机：`Maintainer` 严格逐步推进，把实现、自审与测试门禁彻底分开（历史与对称影响面排查 `HistoryAndImpactAudit` -> 发现任一问题即全局深挖 `MaintenanceDeepIssueExcavation` -> 按原则从零设计 `BlankSlateDesignPlan` -> 独立 Git worktree 代码实现与旧路径清理 `WorktreeImplementationReport` -> 五维命令级规范与对称性自审 `CraftAndSymmetrySelfAudit` -> 全套本地门禁执行 `WorktreeVerificationReport` -> 结项提交 `MaintenanceTurnDecision`），所有操作均在 `workspaces/<id>-<slug>/` 隔离执行，绝不触碰主工作区未提交文件。
 - 四遍完整模块独立盲审与显式 PR 授权边界：`Checker` 在全新上下文中依次执行功能与对称路径完整模块核查（`Pass1FunctionalReview`）、历史不变量与目录职责及优化任务无关性核查（`Pass2ArchitectureAndAgnosticismReview`）、命令级代码风格与界面文案及双语无粗体文档核查（`Pass3CraftUiAndDocsReview`）、以及本地门禁与跨步零缺陷硬拦截终审（`MaintenanceCheckDecision`）。远端 `git push` 与 `gh pr` 变更默认严格拦截（`allow_remote_pr_actions=false`），仅在用户明确指示时执行。
-- 无需启动 `forersi` 的独立 Skill 等价用法：在 Antigravity、Codex、Claude Code 或 Pi 中直接对话时，可不启动 `forersi --workflow maintain-default`，直接触发仓库内置的 `.agents/skills/maintain-default/SKILL.md`（无论是否关联 `outputs/<session>` 历史会话），按完全一致的 7 步顺序执行清单、五维命令级自审与 4 遍独立盲审子代理循环完成仓库代码整理、重构或 PR 审查。
+- 无需启动 `forersi` 的独立 Skill 等价用法：在 Antigravity、Codex、Claude Code 或 Pi 中直接对话时，可不启动 `forersi --workflow forersi-maintain`，直接触发仓库内置的 `.agents/skills/forersi-maintain/SKILL.md`（无论是否关联 `outputs/<session>` 历史会话），按完全一致的 7 步顺序执行清单、五维命令级自审与 4 遍独立盲审子代理循环完成仓库代码整理、重构或 PR 审查。
 
 ## 编写自定义工作流
 

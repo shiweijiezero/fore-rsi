@@ -31,7 +31,7 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from ...workflow import MaintainDefaultWorkflow
+    from ...workflow import ForersiMaintainWorkflow
     from ..maintainer.tools import MaintenanceTurnDecision
 
 __all__ = ["CheckerAgent"]
@@ -69,7 +69,7 @@ class CheckerAgent(BaseAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: MaintainDefaultWorkflow,
+        workflow: ForersiMaintainWorkflow,
     ) -> None:
         """Register 4-pass blind review schemas and render Checker system instructions."""
         self.workflow = workflow

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""`MaintainerAgent` and multi-step repository maintenance/review schemas for `MaintainDefaultWorkflow`."""
+"""`MaintainerAgent` and multi-step repository maintenance/review schemas for `ForersiMaintainWorkflow`."""
 
 from .agent import MaintainerAgent
 from .tools import (

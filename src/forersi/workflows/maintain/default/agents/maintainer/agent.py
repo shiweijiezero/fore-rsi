@@ -39,7 +39,7 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from ...workflow import MaintainDefaultWorkflow
+    from ...workflow import ForersiMaintainWorkflow
 
 __all__ = ["MaintainerAgent"]
 
@@ -86,7 +86,7 @@ class MaintainerAgent(BaseAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: MaintainDefaultWorkflow,
+        workflow: ForersiMaintainWorkflow,
     ) -> None:
         """Bind worktree candidate creation and multi-step submission models."""
         self.workflow = workflow

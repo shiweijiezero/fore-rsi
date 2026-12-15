@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Durable `MaintainDefaultCheckpoint` persistence for `MaintainDefaultWorkflow` (`Coordinator`, `Maintainer`, `Checker`)."""
+"""Durable `ForersiMaintainCheckpoint` persistence for `ForersiMaintainWorkflow` (`Coordinator`, `Maintainer`, `Checker`)."""
 
 from __future__ import annotations
 
@@ -21,16 +21,16 @@ __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "MAINTAINERS_WORKGROUP_NAME",
-    "MaintainDefaultCheckpoint",
-    "load_maintain_default_checkpoint",
-    "maintain_default_checkpoint_path",
-    "save_maintain_default_checkpoint",
+    "ForersiMaintainCheckpoint",
+    "forersi_maintain_checkpoint_path",
+    "load_forersi_maintain_checkpoint",
+    "save_forersi_maintain_checkpoint",
 ]
 
 MAINTAINERS_WORKGROUP_NAME = "maintainers"
 
 
-class MaintainDefaultCheckpoint(LeadCheckerCheckpoint):
+class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     """Durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
     maintainer_name: str | None = None
@@ -42,19 +42,19 @@ class MaintainDefaultCheckpoint(LeadCheckerCheckpoint):
     current_stage: str = "history_and_impact"
 
 
-def maintain_default_checkpoint_path(session_directory: Path) -> Path:
+def forersi_maintain_checkpoint_path(session_directory: Path) -> Path:
     """Return `<session>/runtime/workflow/checkpoint.json`."""
     return pool_checkpoint_path(session_directory)
 
 
-def load_maintain_default_checkpoint(session_directory: Path) -> MaintainDefaultCheckpoint:
-    """Read `MaintainDefaultCheckpoint` from disk, returning an empty checkpoint if absent."""
-    return load_pool_checkpoint(session_directory, MaintainDefaultCheckpoint)
+def load_forersi_maintain_checkpoint(session_directory: Path) -> ForersiMaintainCheckpoint:
+    """Read `ForersiMaintainCheckpoint` from disk, returning an empty checkpoint if absent."""
+    return load_pool_checkpoint(session_directory, ForersiMaintainCheckpoint)
 
 
-def save_maintain_default_checkpoint(
+def save_forersi_maintain_checkpoint(
     session_directory: Path,
-    checkpoint: MaintainDefaultCheckpoint,
+    checkpoint: ForersiMaintainCheckpoint,
 ) -> None:
-    """Atomically write `MaintainDefaultCheckpoint` to `<session>/runtime/workflow/checkpoint.json`."""
+    """Atomically write `ForersiMaintainCheckpoint` to `<session>/runtime/workflow/checkpoint.json`."""
     save_pool_checkpoint(session_directory, checkpoint)

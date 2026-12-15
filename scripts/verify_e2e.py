@@ -1957,8 +1957,8 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Failed to resolve built-in `TaskInferenceWorkflow`.")
     if load_workflow_class("rsi-default") is not forersi.RsiDefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `RsiDefaultWorkflow`.")
-    if load_workflow_class("maintain-default") is not forersi.MaintainDefaultWorkflow:
-        raise AssertionError("Failed to resolve built-in `MaintainDefaultWorkflow`.")
+    if load_workflow_class("forersi-maintain") is not forersi.ForersiMaintainWorkflow:
+        raise AssertionError("Failed to resolve built-in `ForersiMaintainWorkflow`.")
     if load_workflow_class("sidecar-checker") is not forersi.SidecarCheckerWorkflow:
         raise AssertionError("Failed to resolve built-in `SidecarCheckerWorkflow`.")
     if load_workflow_class("sidecar-watchdog") is not forersi.SidecarWatchdogWorkflow:
@@ -5823,7 +5823,7 @@ def verify_builtin_workflows_and_prompts() -> None:
 
     discovered = available_workflow_names()
     expected_builtin = {
-        "maintain-default",
+        "forersi-maintain",
         "rsi-default",
         "sidecar-checker",
         "sidecar-knowledge",
@@ -6636,7 +6636,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
     registered_eps = {ep.name: ep for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
     expected_workflows = (
-        "maintain-default",
+        "forersi-maintain",
         "rsi-default",
         "sidecar-checker",
         "sidecar-knowledge",
@@ -8718,16 +8718,16 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify `agy` cli.log email detection, Watchdog `observe` with `requested_directions`,
         # `snapshot_target_knowledge` dirty-tree recovery, 4-step `Supervisor` anti-laziness gate,
-        # OSC-777 foldable transcript encoding, and `MaintainDefaultWorkflow` worktree + PR auth gate.
+        # OSC-777 foldable transcript encoding, and `ForersiMaintainWorkflow` worktree + PR auth gate.
         from mcp.server.mcpserver.exceptions import ToolError as McpToolError
 
+        from forersi.agent_runtimes.account_profiles import read_agy_account_email
         from forersi.agent_runtimes.saved_transcript import (
             coalesce_streaming_message_entries,
             encode_dormant_fold_marker,
             format_jsonl_sequence,
         )
         from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
-        from forersi.ui.tui.work_progress.budget_modal import read_agy_account_email
         from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
         from forersi.workflows.maintain.default.agents.checker.tools import (
             MaintenanceCheckDecision,
@@ -9018,7 +9018,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         from forersi.workflows.maintain.default.agents.maintainer.tools import (
             create_maintenance_candidate,
         )
-        from forersi.workflows.maintain.default.workflow import MaintainDefaultWorkflow
+        from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
         from forersi.workflows.task.default.agents.explorer.tools import (
             find_unmerged_component_leaders,
         )
@@ -9126,7 +9126,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
         (cq_wf.session_directory / "knowledge_base" / "index.md").unlink(missing_ok=True)
 
-        # Verify `MaintainDefaultWorkflow` isolated Git worktrees, multi-hop parent commit inheritance,
+        # Verify `ForersiMaintainWorkflow` isolated Git worktrees, multi-hop parent commit inheritance,
         # committed `workspace.patch` archiving + worktree pruning on `retire_candidate`, and PR auth block.
         mini_repo = ev_outputs / "mini-git-repo"
         mini_repo.mkdir(parents=True, exist_ok=True)
@@ -9150,9 +9150,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             check=True,
             capture_output=True,
         )
-        repo_wf = MaintainDefaultWorkflow(
-            WorkflowConfig(workflow_name="maintain-default"),
-            ev_outputs / "maintain-default-probe",
+        repo_wf = ForersiMaintainWorkflow(
+            WorkflowConfig(workflow_name="forersi-maintain"),
+            ev_outputs / "forersi-maintain-probe",
         )
         repo_rev = repo_wf.task.publish_task(
             ev_rev.task_submission.model_copy(
@@ -9289,7 +9289,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `persist_cycle_step` to skip stale pre-steering cycle writes after `steering_revision` advanced."
             )
 
-        # Verify 4-pass `maintain-default` Checker cross-pass zero-defect enforcement & all 11 prompt renders.
+        # Verify 4-pass `forersi-maintain` Checker cross-pass zero-defect enforcement & all 11 prompt renders.
         maintainer_pass1 = validate_pass1_functional_review(
             repo_wf,
             Pass1FunctionalReview(
@@ -9558,7 +9558,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 unauth_pr_blocked = True
             if not unauth_pr_blocked:
                 raise AssertionError(
-                    f"Expected `maintain-default` to block unauthorized remote action: {bad_report!r}"
+                    f"Expected `forersi-maintain` to block unauthorized remote action: {bad_report!r}"
                 )
 
         # Commit inside `#1`, mark `#1` mature, branch `#2` from `["1"]`, verify `#1`'s commit
@@ -17482,13 +17482,164 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 raise AssertionError(
                     f"Clipped `BudgetHarnessModal` Button {btn.id!r} (content_size={btn.content_size})"
                 )
-        for inp in modal_inputs:
+        visible_modal_inputs = [inp for inp in modal_inputs if inp.display]
+        if not visible_modal_inputs:
+            raise AssertionError("Expected visible inputs in `BudgetHarnessModal`.")
+        for inp in visible_modal_inputs:
             if inp.content_size.height < 1:
                 raise AssertionError(
                     f"Clipped `BudgetHarnessModal` Input {inp.id!r} (content_size={inp.content_size})"
                 )
+        if "$surface" in app.screen.DEFAULT_CSS:
+            raise AssertionError("Expected light-safe `BudgetHarnessModal` CSS without `$surface`.")
+        caps_btn = app.screen.query_one("#btn-toggle-backend-caps", TuiButton)
+        await pilot.click(caps_btn)
+        await pilot.pause()
+        for inp in app.screen.query(TuiInput):
+            if not inp.display or inp.content_size.height < 1:
+                raise AssertionError(
+                    f"Expected expanded per-backend cap input {inp.id!r} to have height >= 1."
+                )
+        app.screen.adjust_role_concurrency(0, 1)
+        app.screen.prune_zero_quota_slots()
         await pilot.press("escape")
         await pilot.pause()
+
+        from forersi.agent_runtimes.account_profiles import (
+            activate_account_profile,
+            list_account_profiles,
+            read_agy_account_email,
+            save_current_account_profile,
+        )
+        from forersi.agent_runtimes.antigravity.auth_gate import is_agy_models_table_output
+        from forersi.agent_runtimes.saved_transcript import (
+            format_prose_block,
+            parse_dormant_transcript_blocks,
+        )
+        from forersi.sessions.manager import unbind_session_storage
+        from forersi.ui.tui.work_progress.overview_tab import render_overview_view
+        from forersi.workflow_runtimes.session_portability import (
+            export_session_archive,
+            import_session_archive,
+        )
+        from forersi.workflow_runtimes.task_pool_workflow import (
+            coordinator_prompts_path,
+            enqueue_coordinator_prompt,
+        )
+
+        if (
+            not is_agy_models_table_output(
+                0,
+                "\r⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\n",
+                "",
+            )
+            or is_agy_models_table_output(0, "ID                  Display Name\n", "")
+            or is_agy_models_table_output(1, "Error: not signed in\n", "")
+        ):
+            raise AssertionError(
+                "Expected `is_agy_models_table_output` to parse model rows and reject header-only output."
+            )
+
+        md_rendered = format_prose_block("### 核心配置\n\n- **预算**: $800\n- `task-default`")
+        if "\n" not in md_rendered or "###" in md_rendered or "**" in md_rendered:
+            raise AssertionError(
+                f"Expected `format_prose_block` to preserve multi-line Markdown cleanly, got {md_rendered!r}"
+            )
+        parsed_folds = parse_dormant_transcript_blocks(
+            "\x1b]777;fold;7;SGVsbG8=\x07  • run_command · ssh zxcpu6"
+        )
+        if parsed_folds != [(7, "  • run_command · ssh zxcpu6", ["Hello"])]:
+            raise AssertionError(f"Unexpected `parse_dormant_transcript_blocks`: {parsed_folds!r}")
+
+        with tempfile.TemporaryDirectory() as port_tmp:
+            port_root = Path(port_tmp)
+            big_home = port_root / "home"
+            big_log = big_home / ".gemini" / "antigravity-cli" / "cli.log"
+            big_log.parent.mkdir(parents=True, exist_ok=True)
+            big_log.write_text(
+                "I1215 22:00:00 server_oauth.go:221] applyAuthResult: email=head.account@gmail.com\n"
+                + ("I1215 22:05:00 rpc.go:10] filler log line\n" * 3500),
+                encoding="utf-8",
+            )
+            if read_agy_account_email(big_home) != "head.account@gmail.com":
+                raise AssertionError(
+                    "Expected `read_agy_account_email` to preserve startup header email on >120KB logs."
+                )
+
+            codex_auth = big_home / ".codex" / "auth.json"
+            codex_auth.parent.mkdir(parents=True, exist_ok=True)
+            prev_state_env = os.environ.get("XDG_STATE_HOME")
+            os.environ["XDG_STATE_HOME"] = str(port_root / "state")
+            try:
+                codex_auth.write_text('{"OPENAI_API_KEY": "sk-acct-one"}\n', encoding="utf-8")
+                p1 = save_current_account_profile("codex", custom_label="sub-one", home=big_home)
+                codex_auth.write_text('{"OPENAI_API_KEY": "sk-acct-two"}\n', encoding="utf-8")
+                p2 = save_current_account_profile("codex", custom_label="sub-two", home=big_home)
+                listed = list_account_profiles("codex", home=big_home)
+                if p1 is None or p2 is None or len(listed) != 2:
+                    raise AssertionError(
+                        f"Expected 2 saved Codex subscription profiles, got {listed}"
+                    )
+                if not activate_account_profile("codex", p1.profile_id, home=big_home):
+                    raise AssertionError("Expected `activate_account_profile` to succeed.")
+                if "sk-acct-one" not in codex_auth.read_text(encoding="utf-8"):
+                    raise AssertionError("Expected `activate_account_profile` to swap credentials.")
+            finally:
+                if prev_state_env is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = prev_state_env
+
+            enqueue_coordinator_prompt(port_root / "coord-sess", "Focus on high-sensitivity merges")
+            if not coordinator_prompts_path(port_root / "coord-sess").is_file():
+                raise AssertionError("Expected `enqueue_coordinator_prompt` to write prompt queue.")
+
+            # Cross-machine session export -> import relocation check (SQLite workspaces + dangling .git).
+            src_outputs = app.session_directory.parent
+            src_name = app.session_directory.name
+            archive_file = port_root / f"{src_name}.forersi.tar.gz"
+            exported = export_session_archive(src_name, src_outputs, archive_path=archive_file)
+            if not exported.is_file():
+                raise AssertionError(
+                    "Expected `export_session_archive` to create `.tar.gz` bundle."
+                )
+            machine_b_outputs = port_root / "machine-b" / "outputs"
+            machine_b_cache = port_root / "machine-b" / "cache"
+            imp_name, imp_dir = import_session_archive(
+                exported,
+                machine_b_outputs,
+                session_name="migrated-session",
+                cache_dir=machine_b_cache,
+            )
+            try:
+                imp_record = json.loads((imp_dir / "runtime" / "workflow.json").read_text("utf-8"))
+                if (
+                    imp_name != "migrated-session"
+                    or imp_record.get("session_name") != "migrated-session"
+                    or "pid" in imp_record
+                ):
+                    raise AssertionError(f"Unexpected imported session record: {imp_record}")
+                from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+
+                imp_pool = ExplorationPool(imp_dir, read_only=True)
+                for imp_item in imp_pool.list():
+                    if imp_item.code_workspace_path and not imp_item.code_workspace_path.startswith(
+                        str(imp_dir)
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated `code_workspace_path` under {imp_dir}, got {imp_item.code_workspace_path}"
+                        )
+            finally:
+                unbind_session_storage("migrated-session", machine_b_outputs)
+
+        ov_console = Console(file=io.StringIO(), width=120, record=True)
+        ov_console.print(render_overview_view(app.details))
+        ov_text = ov_console.export_text()
+        for ov_line in ov_text.splitlines():
+            if "✓ #" in ov_line and ("· Mature" in ov_line or "· 已成熟" in ov_line):
+                raise AssertionError(
+                    f"Expected single-channel `✓` mature row without trailing status repetition: {ov_line!r}"
+                )
 
         node_header_console = Console(file=io.StringIO(), width=120, record=True)
         node_1 = next(item for item in app.items if item.exploration_id == "1")

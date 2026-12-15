@@ -9,8 +9,12 @@ import json
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.saved_transcript import encode_dormant_fold_marker, read_tail_lines
-from forersi.ui.tui.work_progress.detail_widgets import clean_inline_latex
+from forersi.agent_runtimes.saved_transcript import (
+    encode_dormant_fold_marker,
+    format_prose_block,
+    read_tail_lines,
+)
+from forersi.utils.math_text import clean_inline_latex
 
 from .acp import extract_user_request, format_tool_label
 from .usage import find_agy_transcript
@@ -176,7 +180,7 @@ def format_native_transcript(
                         blocks.append("\n".join(tool_group))
                         tool_group.clear()
                     assert isinstance(raw_content, str)
-                    blocks.append(clean_inline_latex(raw_content.strip()))
+                    blocks.append(format_prose_block(raw_content))
         if tool_group:
             blocks.append("\n".join(tool_group))
             tool_group.clear()
@@ -230,17 +234,23 @@ def format_transcript_tool_call(call: dict[str, object], *, server_name: str = "
         summary = decode_transcript_arg(str(args.get("toolSummary") or ""))
         raw_cmd = decode_transcript_arg(str(args.get("CommandLine") or ""))
         cmd_lines = [ln.strip() for ln in raw_cmd.splitlines() if ln.strip()]
-        if not cmd_lines:
-            cmd = ""
-        elif len(cmd_lines) > 1:
-            cmd = f"{' '.join(cmd_lines[0].split())} …"
-        else:
-            cmd = " ".join(cmd_lines[0].split())
-        if len(cmd) > 76:
-            cmd = cmd[:75].rstrip() + "…"
-        title = summary or "run_command"
-        cmd_hint = f" \x1b[2m$ {cmd}\x1b[0m" if cmd else ""
-        return f"  \x1b[34m• {title}\x1b[0m{cmd_hint}"
+        first_cmd = " ".join(cmd_lines[0].split()) if cmd_lines else ""
+        if summary:
+            cmd_tokens = first_cmd.split()
+            if len(cmd_tokens) >= 2 and cmd_tokens[0] == "ssh":
+                short_cmd = f"ssh {cmd_tokens[1]}"
+            elif first_cmd:
+                short_cmd = first_cmd if len(first_cmd) <= 38 else first_cmd[:37].rstrip() + "…"
+            else:
+                short_cmd = ""
+            cmd_hint = f" \x1b[2m· {short_cmd}\x1b[0m" if short_cmd else ""
+            return f"  \x1b[34m• {summary}\x1b[0m{cmd_hint}"
+        if len(cmd_lines) > 1:
+            first_cmd = f"{first_cmd} …"
+        if len(first_cmd) > 68:
+            first_cmd = first_cmd[:67].rstrip() + "…"
+        cmd_hint = f" \x1b[2m$ {first_cmd}\x1b[0m" if first_cmd else ""
+        return f"  \x1b[34m• run_command\x1b[0m{cmd_hint}"
     if raw_name in ("grep_search", "find_by_name", "list_dir"):
         query = decode_transcript_arg(str(args.get("Query") or "")) or decode_transcript_arg(
             str(args.get("Pattern") or "")
@@ -328,6 +338,33 @@ def compact_transcript_path(raw_path: str) -> str:
     return cleaned if len(cleaned) <= 72 else "…" + cleaned[-71:]
 
 
+def summarize_nested_argument_value(raw_value: object) -> str:
+    """Format one MCP argument value compactly without raw Python dict/list `repr` syntax."""
+    if isinstance(raw_value, dict):
+        scalar_pairs: list[str] = []
+        for sub_key, sub_val in raw_value.items():
+            if sub_val in (None, "", [], {}):
+                continue
+            if isinstance(sub_val, str | int | float | bool):
+                clean_sub = " ".join(str(sub_val).split())
+                if len(clean_sub) > 20:
+                    clean_sub = clean_sub[:19] + "…"
+                scalar_pairs.append(f"{sub_key}={clean_sub}")
+            else:
+                scalar_pairs.append(str(sub_key))
+            if len(scalar_pairs) >= 3:
+                break
+        return ", ".join(scalar_pairs)
+    if isinstance(raw_value, list):
+        if not raw_value:
+            return ""
+        if all(isinstance(item, str | int | float) for item in raw_value[:3]):
+            preview = ", ".join(" ".join(str(item).split())[:18] for item in raw_value[:3])
+            return f"[{preview}{', …' if len(raw_value) > 3 else ''}]"
+        return f"{len(raw_value)} items"
+    return " ".join(str(raw_value).split())
+
+
 def summarize_mcp_arguments(raw_args: object) -> str:
     """Format up to four compact non-empty top-level argument pairs from an MCP call."""
     parsed: object = raw_args
@@ -338,11 +375,15 @@ def summarize_mcp_arguments(raw_args: object) -> str:
                 parsed = json.loads(unwrapped)
     if not isinstance(parsed, dict):
         return ""
+    if len(parsed) == 1:
+        sole_val = next(iter(parsed.values()))
+        if isinstance(sole_val, dict):
+            parsed = sole_val
     highlights: list[str] = []
     for key, raw_val in parsed.items():
         if raw_val in (None, "", [], {}):
             continue
-        val = " ".join(str(raw_val).split())
+        val = summarize_nested_argument_value(raw_val)
         if not val:
             continue
         if len(val) > 36:

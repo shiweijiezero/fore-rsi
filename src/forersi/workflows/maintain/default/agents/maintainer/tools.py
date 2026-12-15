@@ -27,7 +27,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
 )
 
 if TYPE_CHECKING:
-    from ...workflow import MaintainDefaultWorkflow
+    from ...workflow import ForersiMaintainWorkflow
     from .agent import MaintainerAgent
 
 __all__ = [
@@ -465,7 +465,7 @@ def resolve_git_repository_root(candidate_path: Path) -> Path:
 
 
 def require_maintenance_candidate_item(
-    workflow: MaintainDefaultWorkflow, candidate_id: str
+    workflow: ForersiMaintainWorkflow, candidate_id: str
 ) -> ExplorationItem:
     """Look up `candidate_id` in `workflow.exploration_pool` or raise a `ToolError`."""
     try:

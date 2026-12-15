@@ -36,6 +36,13 @@ from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_portability import (
+    is_directory_usable_for_cache,
+    rebase_relocated_session_directory,
+    rebase_task_file_path,
+    rebase_workflow_spec,
+    snapshot_portable_session_assets,
+)
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tool_mcp import ToolMcpHost
@@ -97,8 +104,16 @@ class WorkflowRunner:
         else:
             if not self.record_path.is_file():
                 raise FileNotFoundError(f"Session {self.session_name!r} does not exist.")
+            rebase_relocated_session_directory(
+                self.session_dir,
+                output_dir=output_dir,
+                cache_dir=cache_dir,
+            )
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
-            self.reference_sessions = parse_saved_reference_sessions(record.get("references"))
+            self.reference_sessions = parse_saved_reference_sessions(
+                record.get("references"),
+                output_dir=output_dir,
+            )
             if isinstance(saved_wd := record.get("working_directory"), str) and saved_wd:
                 candidate_wd = Path(saved_wd)
                 if candidate_wd.is_dir():
@@ -343,7 +358,14 @@ class WorkflowRunner:
         from forersi.workflow_runtimes.loader import validate_saved_workflow_session
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
-        spec = str(record.get("workflow_spec") or record.get("workflow_name") or "").strip()
+        wf_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
+        raw_spec = str(record.get("workflow_spec") or wf_name).strip()
+        spec = rebase_workflow_spec(
+            raw_spec,
+            fallback_workflow_name=wf_name,
+            session_root=session_directory.resolve(),
+            output_root=session_directory.resolve().parent,
+        )
         if spec:
             with suppress(ImportError, AttributeError):
                 validate_saved_workflow_session(spec, session_directory)
@@ -402,6 +424,7 @@ class WorkflowRunner:
         """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`) that conflict with `record_path`."""
         from forersi.agent_runtimes import canonical_harness_name
 
+        rebase_relocated_session_directory(record_path.parent.parent)
         record = json.loads(record_path.read_text(encoding="utf-8"))
         conflicts: list[str] = []
         if "--workflow" in supplied_options:
@@ -431,7 +454,11 @@ class WorkflowRunner:
                 conflicts.append("--task")
         if "--reference" in supplied_options:
             saved_refs = tuple(
-                ref.name for ref in parse_saved_reference_sessions(record.get("references"))
+                ref.name
+                for ref in parse_saved_reference_sessions(
+                    record.get("references"),
+                    output_dir=record_path.parent.parent.parent,
+                )
             )
             if requested.references != saved_refs:
                 conflicts.append("--reference")
@@ -490,6 +517,7 @@ class WorkflowRunner:
                 ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
             if not ref_record.is_file():
                 raise ValueError(f"Referenced session {name!r} does not exist.")
+            rebase_relocated_session_directory(ref_dir, output_dir=ref_dir.parent)
             try:
                 WorkflowRunner.validate_reference_session_directory(ref_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
@@ -512,39 +540,56 @@ class WorkflowRunner:
 
         Returns `(observed_state, workflow_spec, merged_workflow_config, resolved_cache_dir)`.
         """
+        session_root = record_path.parent.parent.resolve()
+        rebase_relocated_session_directory(record_path.parent.parent)
         record = json.loads(record_path.read_text(encoding="utf-8"))
         state = WorkflowRunner.observe_workflow_state(
             WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
             record.get("pid"),
             record.get("process_created_at"),
         )
+        workflow_name = str(record["workflow_name"])
+        raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
         workflow_spec = (
             overrides.workflow_name
             if "--workflow" in supplied_options
-            else str(record.get("workflow_spec") or record["workflow_name"])
+            else rebase_workflow_spec(
+                raw_saved_spec,
+                fallback_workflow_name=workflow_name,
+                session_root=session_root,
+                output_root=session_root.parent,
+            )
         )
         saved_task = record.get("task")
+        resolved_task: Path | None = None
+        if isinstance(saved_task, str) and saved_task:
+            candidate_task = Path(saved_task).expanduser()
+            resolved_task = (
+                candidate_task
+                if candidate_task.is_file()
+                else rebase_task_file_path(saved_task, session_root=session_root)
+            )
         fallback_cache = (
             default_cache_dir.resolve()
             if default_cache_dir is not None
             else resolve_project_path(Path("./cache"))
         )
         saved_cache = record.get("cache_dir")
-        resolved_cache = (
-            fallback_cache
-            if "--cache-dir" in supplied_options
-            else (
-                Path(saved_cache).expanduser().resolve()
-                if isinstance(saved_cache, str) and saved_cache
-                else fallback_cache
-            )
-        )
+        resolved_cache = fallback_cache
+        if "--cache-dir" not in supplied_options and isinstance(saved_cache, str) and saved_cache:
+            candidate_cache = Path(saved_cache).expanduser()
+            if candidate_cache.is_dir() and is_directory_usable_for_cache(candidate_cache):
+                resolved_cache = candidate_cache.resolve()
         saved_refs = tuple(
-            ref.name for ref in parse_saved_reference_sessions(record.get("references"))
+            ref.name
+            for ref in parse_saved_reference_sessions(
+                record.get("references"),
+                output_dir=session_root.parent,
+            )
         )
         merged = WorkflowConfig(
             workflow_name=workflow_spec,
-            task=Path(saved_task) if isinstance(saved_task, str) and saved_task else None,
+            task=resolved_task,
             references=saved_refs,
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
@@ -1088,9 +1133,18 @@ class WorkflowRunner:
             record["pid"] = process.pid
             record["process_created_at"] = process_create_time(process)
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
+        snapshot_portable_session_assets(
+            self.session_dir,
+            task_path=cfg.task,
+            workflow_spec=self.workflow_spec,
+        )
 
 
-def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
+def parse_saved_reference_sessions(
+    raw: object,
+    *,
+    output_dir: Path | None = None,
+) -> tuple[ReferenceSession, ...]:
     """Parse persisted `references` entries from `runtime/workflow.json` into live `ReferenceSession`s."""
     if not isinstance(raw, list):
         return ()
@@ -1104,4 +1158,6 @@ def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
             resolved_dir = Path(directory).expanduser().resolve()
             if resolved_dir.is_dir():
                 parsed.append(ReferenceSession(name=name, directory=resolved_dir))
+            elif output_dir is not None and (output_dir / name).is_dir():
+                parsed.append(ReferenceSession(name=name, directory=(output_dir / name).resolve()))
     return tuple(parsed)

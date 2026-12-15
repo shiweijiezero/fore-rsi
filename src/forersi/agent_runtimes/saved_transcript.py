@@ -13,6 +13,7 @@ import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
+from urllib.parse import unquote
 
 from forersi.agent_runtimes import (
     HARNESS_STORAGE_DIRS,
@@ -36,6 +37,7 @@ from forersi.config import (
     read_ui_language,
     ui_language_path,
 )
+from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import ensure_terminal_pane
 
 __all__ = [
@@ -44,11 +46,14 @@ __all__ = [
     "encode_dormant_fold_marker",
     "format_dormant_member_transcript",
     "format_jsonl_sequence",
+    "format_prose_block",
+    "format_transcript_markdown_ansi",
     "infer_member_role_name",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
     "normalize_model_and_effort",
     "normalize_transcript_model_label",
+    "parse_dormant_transcript_blocks",
     "read_tail_lines",
     "render_saved_member_transcript",
     "workgroup_order",
@@ -200,14 +205,99 @@ def normalize_transcript_model_label(
     return f"{model} · {effort}" if effort else model
 
 
-DORMANT_RENDER_CHAR_CAP = 4_194_304
-DORMANT_JSONL_TAIL_BYTES = 4_194_304
-TRANSCRIPT_FILE_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(file://[^()\s]+\)")
+DORMANT_RENDER_BYTE_CAP = 720_000
+DORMANT_JSONL_TAIL_BYTES = 2_097_152
+TRANSCRIPT_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")
+TRANSCRIPT_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
+TRANSCRIPT_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
+TRANSCRIPT_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+TRANSCRIPT_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
 
 
 def clean_transcript_links(text: str) -> str:
-    """Replace verbose `[label](file:///long/abs/path)` links with clean underlined ANSI labels."""
-    return TRANSCRIPT_FILE_LINK_RE.sub(lambda m: f"\x1b[4;36m{m.group(1).strip()}\x1b[0m", text)
+    """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
+
+    def replace_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        target = match.group(2).strip()
+        if label.startswith(("file://", "http://", "https://")) or "%E" in label.upper():
+            decoded = unquote(label)
+            tail = decoded.rstrip("/").rsplit("/", 1)[-1]
+            if tail:
+                label = tail
+        elif not label and target:
+            label = unquote(target.rstrip("/").rsplit("/", 1)[-1])
+        return f"\x1b[4;36m{label}\x1b[24;39m"
+
+    return TRANSCRIPT_MD_LINK_RE.sub(replace_link, text)
+
+
+def format_transcript_markdown_ansi(raw_prose: str) -> str:
+    """Render Markdown headings, lists, bold spans, inline code, math, and fenced code into clean ANSI."""
+    stripped = raw_prose.strip()
+    if not stripped:
+        return ""
+    output_lines: list[str] = []
+    in_code_fence = False
+    for raw_line in stripped.splitlines():
+        line = raw_line.rstrip()
+        fence_probe = line.lstrip()
+        if fence_probe.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            output_lines.append(f"  \x1b[2m│\x1b[0m \x1b[36m{line}\x1b[0m")
+            continue
+        if not line.strip():
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
+            continue
+        rendered = clean_transcript_links(line)
+        if "$" in rendered or "\\" in rendered:
+            rendered = render_markdown_math(rendered)
+        if heading_match := TRANSCRIPT_HEADING_RE.match(rendered):
+            title_text = TRANSCRIPT_BOLD_RE.sub(r"\1", heading_match.group(2).strip())
+            title_text = TRANSCRIPT_INLINE_CODE_RE.sub(r"\1", title_text)
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
+            output_lines.append(f"\x1b[1;36m{title_text}\x1b[0m")
+            continue
+        if bullet_match := TRANSCRIPT_BULLET_RE.match(rendered):
+            indent = "  " if len(bullet_match.group(1)) < 2 else "    "
+            rendered = f"{indent}\x1b[2m•\x1b[0m {bullet_match.group(2)}"
+        rendered = TRANSCRIPT_INLINE_CODE_RE.sub(
+            lambda m: f"\x1b[36m{m.group(1)}\x1b[39m", rendered
+        )
+        rendered = TRANSCRIPT_BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1)}\x1b[22m", rendered)
+        output_lines.append(rendered)
+    return "\n".join(output_lines).strip()
+
+
+def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
+    """Trim complete leading lines when `raw_body` exceeds `max_bytes`, never slicing mid-OSC-777."""
+    encoded = raw_body.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return raw_body
+    notice = (
+        "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
+        if is_zh
+        else "\x1b[2m… (earlier conversation turns omitted)\x1b[0m"
+    )
+    budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
+    kept_reversed: list[str] = []
+    used_bytes = 0
+    for line in reversed(raw_body.split("\n")):
+        line_bytes = len(line.encode("utf-8", errors="replace")) + 1
+        if used_bytes + line_bytes > budget:
+            break
+        kept_reversed.append(line)
+        used_bytes += line_bytes
+    while kept_reversed and not kept_reversed[-1].strip():
+        kept_reversed.pop()
+    kept_reversed.reverse()
+    if not kept_reversed:
+        return notice
+    return f"{notice}\n\n" + "\n".join(kept_reversed)
 
 
 def format_dormant_member_transcript(
@@ -219,24 +309,16 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, saved transcript body, and optional live footer."""
+    is_zh = read_ui_language(ui_language_path()) == "zh"
     clean_model = normalize_transcript_model_label(model_label)
     badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     raw_body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
-    if len(raw_body) > DORMANT_RENDER_CHAR_CAP:
-        tail = raw_body[-DORMANT_RENDER_CHAR_CAP:]
-        split_at = tail.find("\n\n")
-        if split_at != -1:
-            tail = tail[split_at + 2 :]
-        elif (nl := tail.find("\n")) != -1:
-            tail = tail[nl + 1 :]
-        bel_idx = tail.find("\x07")
-        esc_idx = tail.find("\x1b]")
-        if bel_idx != -1 and (esc_idx == -1 or bel_idx < esc_idx):
-            tail = tail[bel_idx + 1 :]
-        raw_body = "\x1b[2m… (earlier conversation turns omitted)\x1b[0m\n\n" + tail
-    body = raw_body
-    is_zh = read_ui_language(ui_language_path()) == "zh"
+    body = (
+        trim_dormant_body_lines_to_byte_cap(raw_body, DORMANT_RENDER_BYTE_CAP, is_zh=is_zh)
+        if raw_body
+        else ""
+    )
     if live_headless:
         live_notice = (
             "\x1b[36m● 后台执行中\x1b[0m" if is_zh else "\x1b[36m● Running in background\x1b[0m"
@@ -670,8 +752,38 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
 
 
 DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
-MAX_FOLD_DETAIL_LINES = 160
-MAX_FOLD_DETAIL_CHARS = 12_000
+MAX_FOLD_DETAIL_LINES = 80
+MAX_FOLD_DETAIL_CHARS = 4_800
+
+
+def parse_dormant_transcript_blocks(
+    rendered_body: str,
+) -> list[tuple[int | None, str, list[str]]]:
+    """Decode `rendered_body` into `(fold_id | None, summary_ansi, detail_ansi_lines)` blocks.
+
+    Strips OSC-777 Base64 fold payloads cleanly so Textual viewers (`InnerCoordinatorConsole`)
+    render interactive foldable rows without leaking OSC sequences into `Rich` `Text.from_ansi`.
+    """
+    entries: list[tuple[int | None, str, list[str]]] = []
+    for raw_line in rendered_body.splitlines():
+        clean_line = raw_line.rstrip("\r")
+        if clean_line.startswith(DORMANT_FOLD_OSC_PREFIX):
+            after_prefix = clean_line[len(DORMANT_FOLD_OSC_PREFIX) :]
+            osc_body, sep, summary_rest = after_prefix.partition("\x07")
+            if sep:
+                fold_id_raw, semi, encoded_payload = osc_body.partition(";")
+                if semi and fold_id_raw.isdigit():
+                    try:
+                        decoded_bytes = base64.standard_b64decode(encoded_payload)
+                        detail_lines = decoded_bytes.decode("utf-8", errors="replace").splitlines()
+                        entries.append((int(fold_id_raw), summary_rest, detail_lines))
+                        continue
+                    except ValueError:
+                        pass
+                entries.append((None, summary_rest, []))
+                continue
+        entries.append((None, clean_line, []))
+    return entries
 
 
 def encode_dormant_fold_marker(fold_id: int, detail_lines: Sequence[str]) -> str:
@@ -1079,10 +1191,8 @@ def merge_streaming_content_blocks(
 
 
 def format_prose_block(raw_prose: str) -> str:
-    """Format assistant prose with inline math and file-link cleanup without touching tool payloads."""
-    from forersi.ui.tui.work_progress.detail_widgets import render_markdown_math
-
-    return clean_transcript_links(render_markdown_math(raw_prose.strip()))
+    """Format assistant prose with Markdown structure, inline math, and clean file links."""
+    return format_transcript_markdown_ansi(raw_prose)
 
 
 def extract_content_text(

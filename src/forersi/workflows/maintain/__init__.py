@@ -3,6 +3,6 @@
 
 """Built-in Layer-3 repository maintenance and pull-request review workflows (`workflows/maintain/`)."""
 
-from .default import MaintainDefaultWorkflow
+from .default import ForersiMaintainWorkflow
 
-__all__ = ["MaintainDefaultWorkflow"]
+__all__ = ["ForersiMaintainWorkflow"]

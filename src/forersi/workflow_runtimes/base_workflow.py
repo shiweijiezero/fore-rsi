@@ -998,6 +998,10 @@ class BaseWorkflow(ABC):
             return "auth_required"
         if raw == "paused":
             return raw
+        if raw == "sleeping" and (
+            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
+        ):
+            return "ready"
         if (
             raw == "ready"
             and not agent.agent_runtime.is_entry_pane

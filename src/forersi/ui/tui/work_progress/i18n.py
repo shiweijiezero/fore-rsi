@@ -1099,9 +1099,9 @@ def summarize_pause_reason(
         title = "运行时间已达上限" if is_zh else "Time budget reached"
         short = "运行时间已达上限" if is_zh else "Time budget reached"
         detail = (
-            "已达到设定的运行时间上限。点击左侧「账号与预算」可延长时限（+2h / +6h）并恢复运行。"
+            "已达到设定的运行时间上限。"
             if is_zh
-            else f"{clean_raw} Open Accounts & budgets to extend the time limit and resume."
+            else (clean_raw or "Configured time limit reached.")
         )
         return PauseDiagnostic("deadline", "stopped_deadline", short, title, detail, detail)
 
@@ -1109,9 +1109,9 @@ def summarize_pause_reason(
         title = "预算已达上限" if is_zh else "Cost / token budget reached"
         short = "预算已达上限" if is_zh else "Budget limit reached"
         detail = (
-            "已达到设定的费用或 Token 上限。点击左侧「账号与预算」可上调预算后恢复运行。"
+            "已达到设定的费用或 Token 上限。"
             if is_zh
-            else f"{clean_raw} Open Accounts & budgets to raise the cap and resume."
+            else (clean_raw or "Configured cost or token budget reached.")
         )
         return PauseDiagnostic("budget", "stopped_budget", short, title, detail, detail)
 
@@ -1187,38 +1187,24 @@ def summarize_pause_reason(
                     f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
                 )
                 if auto_resume_enabled:
-                    detail = (
-                        f"{who} 此前触发额度上限，预计滚动重置时间已到。"
-                        "正在自动尝试恢复，也可直接点击「立即重试恢复」或左侧「▶ 恢复运行」继续。"
-                    )
+                    detail = f"{who} 预计额度重置时间已到，正在自动尝试恢复…"
                     toast = f"{model or '当前模型'} 预计额度重置时间已到，正在从断点恢复运行…"
                 else:
-                    detail = (
-                        f"{who} 此前触发额度上限，预计滚动重置时间已到。"
-                        "点击左侧「▶ 恢复运行」继续，或在「账号与预算」开启额度重置自动续跑。"
-                    )
-                    toast = (
-                        f"{model or '当前模型'} 预计额度重置时间已到，可点击「▶ 恢复运行」继续。"
-                    )
+                    detail = f"{who} 预计额度重置时间已到。"
+                    toast = f"{model or '当前模型'} 预计额度重置时间已到，可恢复运行。"
             else:
                 title = "Quota reset window reached"
                 short = f"Quota reset ready · {model}" if model else "Quota reset ready"
                 who = f"{model} on {member}" if (member and model) else (model or "Active model")
                 if auto_resume_enabled:
-                    detail = (
-                        f"{who} passed its scheduled quota reset window. "
-                        "Auto-resuming from checkpoint, or click Retry resume to continue."
-                    )
+                    detail = f"{who} passed its quota reset window; auto-resuming…"
                     toast = f"{model or 'Active model'} quota reset window reached; resuming…"
                 else:
-                    detail = (
-                        f"{who} passed its scheduled quota reset window. "
-                        "Click Resume to continue, or enable quota auto-resume in Accounts & budgets."
-                    )
-                    toast = f"{model or 'Active model'} quota reset window reached; click Resume to continue."
+                    detail = f"{who} passed its quota reset window."
+                    toast = f"{model or 'Active model'} quota reset window reached."
             return PauseDiagnostic(
                 "quota",
-                "paused_quota",
+                "paused_quota_ready",
                 short,
                 title,
                 detail,
@@ -1235,14 +1221,8 @@ def summarize_pause_reason(
             short = f"额度已用尽 · {model}{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
             actor_zh = format_member_actor_zh(member)
             who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
-            detail = (
-                f"{who} 触发了当前账号或模型额度上限{eta_part}。"
-                "点击左侧「账号与预算」可切换账号、更换模型或切至其他已登录后端继续。"
-            )
-            toast = (
-                f"未能直接恢复：{model or '当前模型'} 额度尚未重置{eta_part}。"
-                "请点左侧「账号与预算」换号或切换模型。"
-            )
+            detail = f"{who} 达到额度上限{eta_part}。"
+            toast = f"{model or '当前模型'} 额度尚未重置{eta_part}，可换号或切换模型。"
         else:
             title = "Model quota reached"
             eta_part = f" (resets in {eta})" if eta else ""
@@ -1250,14 +1230,8 @@ def summarize_pause_reason(
                 f"Quota reached · {model}{eta_part}" if model else f"Model quota reached{eta_part}"
             )
             who = f"{model} on {member}" if (member and model) else (model or "Active model")
-            detail = (
-                f"{who} hit its account or model quota limit{eta_part}. "
-                "Open Accounts & budgets to switch accounts or models."
-            )
-            toast = (
-                f"Still out of quota: {model or 'active model'}{eta_part}. "
-                "Open Accounts & budgets to switch accounts or models."
-            )
+            detail = f"{who} hit its quota limit{eta_part}."
+            toast = f"Out of quota: {model or 'active model'}{eta_part}."
         return PauseDiagnostic(
             "quota",
             "paused_quota",
@@ -1283,9 +1257,7 @@ def summarize_pause_reason(
     ):
         title = "需要完成账号登录" if is_zh else "Sign-in required"
         detail = (
-            "当前运行后端需要完成账号授权。点击左侧「账号与预算」，在对应后端右侧点「登录」或「换号」，或切至其他已登录后端。"
-            if is_zh
-            else "Open Accounts & budgets -> Sign in / Switch on the active backend, or switch to another signed-in backend."
+            "当前运行后端需要登录授权。" if is_zh else "The active backend requires authentication."
         )
         return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
 
@@ -1298,18 +1270,10 @@ def summarize_pause_reason(
         tok = "stopped" if is_term else "paused"
         if is_zh:
             title = "已手动终止" if is_term else "已暂停"
-            detail = (
-                "会话已手动终止。"
-                if is_term
-                else "会话处于暂停待命状态，点击「立即重试恢复」或左侧「▶ 恢复运行」即可继续。"
-            )
+            detail = "会话已手动终止。" if is_term else "会话处于暂停待命状态。"
         else:
             title = "Terminated" if is_term else "Paused"
-            detail = (
-                "Session terminated by operator."
-                if is_term
-                else "Session is paused. Click Retry resume or sidebar Resume to continue."
-            )
+            detail = "Session terminated by operator." if is_term else "Session is paused."
         return PauseDiagnostic("operator", tok, title, title, detail, detail)
 
     if any(
@@ -1325,16 +1289,10 @@ def summarize_pause_reason(
         sidebar_tok = "interrupted" if state_value == "interrupted" else "paused_fault"
         if is_zh:
             title = "终端连接曾中断"
-            detail = (
-                "工作区终端重连期间中断了正在执行的对话轮次，所有已完成节点与检查点均完好保留。"
-                "点击「立即重试恢复」即可重连继续；若原模型限流，也可点左侧「账号与预算」切换模型。"
-            )
+            detail = "终端重连期间中断了当前轮次，已完成节点与检查点均完好保留。"
         else:
             title = "Workspace connection interrupted"
-            detail = (
-                "An in-flight agent turn was interrupted when the terminal workspace disconnected. "
-                "All checkpoints are intact — click Retry resume to reconnect and continue."
-            )
+            detail = "An in-flight agent turn was interrupted on terminal disconnect; checkpoints are intact."
         return PauseDiagnostic("fault", sidebar_tok, title, title, detail, detail)
 
     sidebar_tok = (
@@ -1347,14 +1305,11 @@ def summarize_pause_reason(
     short = f"{title} · {short_raw}" if short_raw else title
     if is_zh:
         if clean_raw and contains_cjk(clean_raw):
-            prefix = f"{clean_raw}。检查点已保存，"
+            detail = f"{clean_raw}（检查点已保存）。"
         elif clean_raw:
-            prefix = f"异常原因：{clean_raw}（详见 runtime/workflow.log）。检查点已保存，"
+            detail = f"异常原因：{clean_raw}（检查点已保存）。"
         else:
-            prefix = "运行过程中遇到临时异常，检查点已保存。"
-        detail = (
-            f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开左侧「账号与预算」调整模型配置。"
-        )
+            detail = "运行过程中遇到临时异常，检查点已保存。"
     else:
-        detail = f"{clean_raw} Click Retry resume to continue from checkpoint, or open Accounts & budgets."
+        detail = f"{clean_raw} (checkpoint saved)." if clean_raw else "Paused on runtime error."
     return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)

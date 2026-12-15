@@ -69,10 +69,19 @@ const BUDGET_LABEL: &str = "⚙ Accounts & Budgets";
 const BUDGET_COMPACT_LABEL: &str = "⚙ Quota & Auth";
 const BUDGET_AUTH_LABEL: &str = "! Accounts & Budgets (sign in)";
 const BUDGET_AUTH_COMPACT_LABEL: &str = "! Accounts (sign in)";
+const BUDGET_ACTION_LABEL: &str = "! Accounts & Budgets (action)";
+const BUDGET_ACTION_COMPACT_LABEL: &str = "! Accounts (action)";
+const BUDGET_READY_LABEL: &str = "! Accounts & Budgets (ready)";
+const BUDGET_READY_COMPACT_LABEL: &str = "! Accounts (ready)";
 const BUDGET_LABEL_ZH: &str = "⚙ 账号与预算";
 const BUDGET_COMPACT_LABEL_ZH: &str = "⚙ 账号与预算";
 const BUDGET_AUTH_LABEL_ZH: &str = "! 账号与预算 (需登录)";
 const BUDGET_AUTH_COMPACT_LABEL_ZH: &str = "! 账号 (需登录)";
+const BUDGET_ACTION_LABEL_ZH: &str = "! 账号与预算 (需处理)";
+const BUDGET_ACTION_COMPACT_LABEL_ZH: &str = "! 账号 (需处理)";
+const BUDGET_READY_LABEL_ZH: &str = "! 账号与预算 (可恢复)";
+const BUDGET_READY_COMPACT_LABEL_ZH: &str = "! 账号 (可恢复)";
+const BUDGET_ATTENTION_TOKEN: &str = "forersi_budget_attention";
 const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -2235,7 +2244,10 @@ pub(crate) fn render_sidebar(
             hits,
         );
     }
+    let budget_attention =
+        progress_pane(snapshot).and_then(|p| token(&p.tokens, BUDGET_ATTENTION_TOKEN));
     let auth_needed = matches!(workflow_status, Some("paused_auth"))
+        || budget_attention == Some("auth")
         || snapshot
             .panes
             .iter()
@@ -2246,6 +2258,7 @@ pub(crate) fn render_sidebar(
             buffer,
             Rect::new(area.x, next_chrome_y, body.width, 1),
             workflow_status,
+            budget_attention,
             auth_needed,
             config,
             hits,
@@ -2541,7 +2554,11 @@ pub(crate) fn render_endpoint_sidebar(
             hits,
         );
     }
+    let budget_attention = active_snapshot
+        .and_then(progress_pane)
+        .and_then(|p| token(&p.tokens, BUDGET_ATTENTION_TOKEN));
     let auth_needed = matches!(workflow_status, Some("paused_auth"))
+        || budget_attention == Some("auth")
         || active_snapshot.is_some_and(|snap| {
             snap.panes
                 .iter()
@@ -2553,6 +2570,7 @@ pub(crate) fn render_endpoint_sidebar(
             buffer,
             Rect::new(area.x, next_chrome_y, body.width, 1),
             workflow_status,
+            budget_attention,
             auth_needed,
             config,
             hits,
@@ -2823,6 +2841,15 @@ fn render_fore_rsi_workflow_status(
             if is_zh { "额度用尽" } else { "Quota out" },
             config.palette.yellow,
         ),
+        "paused_quota_ready" => (
+            "●",
+            if is_zh {
+                "额度已恢复"
+            } else {
+                "Quota ready"
+            },
+            config.palette.green,
+        ),
         "paused_auth" => (
             "!",
             if is_zh { "需要登录" } else { "Sign in" },
@@ -2923,6 +2950,7 @@ fn render_fore_rsi_budget_bar(
     buffer: &mut Buffer,
     area: Rect,
     workflow_status: Option<&str>,
+    budget_attention: Option<&str>,
     auth_needed: bool,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
@@ -2931,6 +2959,15 @@ fn render_fore_rsi_budget_bar(
         return;
     }
     let is_zh = ui_language_is_chinese();
+    let quota_ready =
+        matches!(workflow_status, Some("paused_quota_ready")) || budget_attention == Some("ready");
+    let action_needed = !auth_needed
+        && !quota_ready
+        && (budget_attention == Some("action")
+            || matches!(
+                workflow_status,
+                Some("paused_quota" | "stopped_budget" | "stopped_deadline")
+            ));
     let label = if auth_needed {
         if is_zh {
             if area.width >= display_width(BUDGET_AUTH_LABEL_ZH).saturating_add(1) {
@@ -2943,6 +2980,30 @@ fn render_fore_rsi_budget_bar(
         } else {
             BUDGET_AUTH_COMPACT_LABEL
         }
+    } else if quota_ready {
+        if is_zh {
+            if area.width >= display_width(BUDGET_READY_LABEL_ZH).saturating_add(1) {
+                BUDGET_READY_LABEL_ZH
+            } else {
+                BUDGET_READY_COMPACT_LABEL_ZH
+            }
+        } else if area.width >= display_width(BUDGET_READY_LABEL).saturating_add(1) {
+            BUDGET_READY_LABEL
+        } else {
+            BUDGET_READY_COMPACT_LABEL
+        }
+    } else if action_needed {
+        if is_zh {
+            if area.width >= display_width(BUDGET_ACTION_LABEL_ZH).saturating_add(1) {
+                BUDGET_ACTION_LABEL_ZH
+            } else {
+                BUDGET_ACTION_COMPACT_LABEL_ZH
+            }
+        } else if area.width >= display_width(BUDGET_ACTION_LABEL).saturating_add(1) {
+            BUDGET_ACTION_LABEL
+        } else {
+            BUDGET_ACTION_COMPACT_LABEL
+        }
     } else if is_zh {
         if area.width >= display_width(BUDGET_LABEL_ZH).saturating_add(1) {
             BUDGET_LABEL_ZH
@@ -2954,18 +3015,13 @@ fn render_fore_rsi_budget_bar(
     } else {
         BUDGET_COMPACT_LABEL
     };
-    let urgent = auth_needed
-        || matches!(
-            workflow_status,
-            Some("paused_quota" | "paused_auth" | "stopped_budget" | "stopped_deadline")
-        );
-    let style = if auth_needed {
+    let style = if auth_needed || action_needed {
         Style::default()
             .fg(config.palette.yellow)
             .add_modifier(Modifier::BOLD)
-    } else if urgent {
+    } else if quota_ready {
         Style::default()
-            .fg(config.palette.accent)
+            .fg(config.palette.green)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(config.palette.accent)

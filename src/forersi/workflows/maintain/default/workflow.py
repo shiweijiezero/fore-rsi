@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `maintain-default` workflow for Layer-3 ForeRSI repository maintenance and multi-pass PR review.
+"""Built-in `forersi-maintain` workflow for Layer-3 ForeRSI repository maintenance and multi-pass PR review.
 
-`MaintainDefaultWorkflow` (`--workflow maintain-default`, paired 1-to-1 with the standalone cross-agent
-skill `.agents/skills/maintain-default/SKILL.md`) consolidates discoveries from `--reference` sessions
+`ForersiMaintainWorkflow` (`--workflow forersi-maintain`, paired 1-to-1 with the standalone cross-agent
+skill `.agents/skills/forersi-maintain/SKILL.md`) consolidates discoveries from `--reference` sessions
 or user requests into blank-slate upstream ForeRSI code inside isolated Git worktrees, runs a 7-step
 Maintainer pipeline (separating implementation, 5-dimension craft/symmetry self-audit, and full local
 verification gates), enforces strict explicit user authorization before any remote `git push` or GitHub
@@ -27,10 +27,10 @@ from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     MAINTAINERS_WORKGROUP_NAME,
-    MaintainDefaultCheckpoint,
-    load_maintain_default_checkpoint,
-    maintain_default_checkpoint_path,
-    save_maintain_default_checkpoint,
+    ForersiMaintainCheckpoint,
+    forersi_maintain_checkpoint_path,
+    load_forersi_maintain_checkpoint,
+    save_forersi_maintain_checkpoint,
 )
 from .subflows import run_maintenance_subflow
 
@@ -38,18 +38,18 @@ __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "MAINTAINERS_WORKGROUP_NAME",
-    "MaintainDefaultCheckpoint",
-    "MaintainDefaultWorkflow",
-    "load_maintain_default_checkpoint",
-    "maintain_default_checkpoint_path",
-    "save_maintain_default_checkpoint",
+    "ForersiMaintainCheckpoint",
+    "ForersiMaintainWorkflow",
+    "forersi_maintain_checkpoint_path",
+    "load_forersi_maintain_checkpoint",
+    "save_forersi_maintain_checkpoint",
 ]
 
 
-class MaintainDefaultWorkflow(LeadCheckerPoolWorkflow[MaintainDefaultCheckpoint]):
+class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]):
     """Orchestrate 7-step `Maintainer` repository maintenance/PR review and 4-pass blind `Checker` verification.
 
-    End-to-end Layer-3 `maintain-default` flow:
+    End-to-end Layer-3 `forersi-maintain` flow:
         Coordinator (`global`)     --> `submit_task` (`Maintainer` + `Checker`, `allow_remote_pr_actions=False`)
             --> [7-Step Maintainer State Machine (`Maintainer`)]
                   Step 1: `git log -S/-L`, `--reference` transcripts, & live symmetric Impact sweep
@@ -67,7 +67,7 @@ class MaintainDefaultWorkflow(LeadCheckerPoolWorkflow[MaintainDefaultCheckpoint]
                   Pass 4: local verification gates, PR auth boundary, & deterministic zero-defect verdict
     """
 
-    workflow_name = "maintain-default"
+    workflow_name = "forersi-maintain"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
@@ -75,7 +75,7 @@ class MaintainDefaultWorkflow(LeadCheckerPoolWorkflow[MaintainDefaultCheckpoint]
         MaintainerAgent.role_name: MaintainerAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
-    checkpoint_cls = MaintainDefaultCheckpoint
+    checkpoint_cls = ForersiMaintainCheckpoint
     coordinator_role_cls = CoordinatorAgent
     lead_role_cls = MaintainerAgent
     checker_role_cls = CheckerAgent
@@ -91,7 +91,7 @@ class MaintainDefaultWorkflow(LeadCheckerPoolWorkflow[MaintainDefaultCheckpoint]
         *,
         cache_directory: Path | None = None,
     ) -> None:
-        """Initialize shared stores for `maintain-default`."""
+        """Initialize shared stores for `forersi-maintain`."""
         super().__init__(config, session_directory, cache_directory=cache_directory)
 
     @classmethod

@@ -20,13 +20,13 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from ...workflow import MaintainDefaultWorkflow
+    from ...workflow import ForersiMaintainWorkflow
 
 __all__ = ["CoordinatorAgent"]
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
-    """User-facing entry agent publishing `maintain-default` declarations and remote PR authorization.
+    """User-facing entry agent publishing `forersi-maintain` declarations and remote PR authorization.
 
     Interaction flows:
         [with `--task FILE`]  --> `receive_task()` prompts `parse_task.j2` --> `submit_task`
@@ -41,7 +41,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: MaintainDefaultWorkflow,
+        workflow: ForersiMaintainWorkflow,
     ) -> None:
         """Bind Layer-3 Coordinator MCP tools and render its system prompt."""
         super().__init__(

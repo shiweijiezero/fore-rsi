@@ -23,11 +23,11 @@ uv tool install --python 3.13 -e .
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`LeadCheckerCheckpoint`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`TaskDefaultWorkflow`、`TaskInferenceWorkflow`、`RsiDefaultWorkflow`、`MaintainDefaultWorkflow`、`SidecarCheckerWorkflow`、`SidecarWatchdogWorkflow`、`SidecarKnowledgeWorkflow`、`SubworkflowBinding`、`SubworkflowResult`、`SessionMonitor`、`SessionSnapshot`、`KnowledgeTreeDiff`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`register_agent_tool` 及配置与状态类型）。 |
+| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`LeadCheckerCheckpoint`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`TaskDefaultWorkflow`、`TaskInferenceWorkflow`、`RsiDefaultWorkflow`、`ForersiMaintainWorkflow`、`SidecarCheckerWorkflow`、`SidecarWatchdogWorkflow`、`SidecarKnowledgeWorkflow`、`SubworkflowBinding`、`SubworkflowResult`、`SessionMonitor`、`SessionSnapshot`、`KnowledgeTreeDiff`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`register_agent_tool` 及配置与状态类型）。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、合法性校验与顶层命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话路径绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
 | `src/forersi/workflow_runtimes/` | 与具体工作流无关的核心运行时和工作流加载器（`loader.py`：支持 AST 自动发现自声明 `workflow_name` 的内置工作流、`forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`SessionMonitor`、`KnowledgeTreeDiff`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
-| `src/forersi/workflows/` | 按四类正交职责组织的内置工作流：`task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、`rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）、`maintain/`（`MaintainDefaultWorkflow`，`--workflow maintain-default`，配套 `.agents/skills/maintain-default/SKILL.md`）与 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/workflows/` | 按四类正交职责组织的内置工作流：`task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、`rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）、`maintain/`（`ForersiMaintainWorkflow`，`--workflow forersi-maintain`，配套 `.agents/skills/forersi-maintain/SKILL.md`）与 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、基线对比汇总表与趋势图绘制。 |
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |
@@ -103,7 +103,7 @@ refactor/workflow-tool-bindings
 Pull Request 标题与 Git 提交信息统一使用英文方括号标签格式，可叠加一个或多个方括号标签（`[Tag] [Module]... Summary`，不使用圆括号 `type(scope):` 前缀）：
 
 ```text
-[Feat] [Workflows] [TUI] Add step-by-step maintain-default pipeline and quota modal
+[Feat] [Workflows] [TUI] Add step-by-step forersi-maintain pipeline and quota modal
 [Feat] [Workflows] Preserve metric-leading frontier checkouts
 [Fix] [Terminal] Enable scrollback and scrollbar drag on dormant panes
 [Docs] Add pull request templates and contributor guidelines

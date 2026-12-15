@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Multi-step `Maintainer` + 4-pass blind `Checker` subflow for `MaintainDefaultWorkflow`."""
+"""Multi-step `Maintainer` + 4-pass blind `Checker` subflow for `ForersiMaintainWorkflow`."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from ..agents.maintainer import MaintainerAgent, MaintenanceTurnDecision
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
 
-    from ..workflow import MaintainDefaultWorkflow
+    from ..workflow import ForersiMaintainWorkflow
 
 __all__ = [
     "execute_maintenance_decision",
@@ -40,7 +40,7 @@ __all__ = [
 ]
 
 
-async def run_maintenance_subflow(workflow: MaintainDefaultWorkflow, workspace_id: str) -> None:
+async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_id: str) -> None:
     """Drive 7-step `Maintainer` cycles, 4-pass blind `Checker` reviews, and worktree cleanup.
 
     Maintenance loop:
@@ -146,11 +146,11 @@ async def run_maintenance_subflow(workflow: MaintainDefaultWorkflow, workspace_i
 
 
 async def execute_maintenance_decision(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     revision: TaskRevision,
     decision: MaintenanceTurnDecision,
     *,
-    workspace_id: str = "maintain-default-workspace",
+    workspace_id: str = "forersi-maintain-workspace",
     maintainer: MaintainerAgent | None = None,
     checker: CheckerAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
@@ -311,7 +311,7 @@ async def execute_maintenance_decision(
 
 
 async def run_blind_maintenance_checker(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     revision: TaskRevision,
     *,
     decision: MaintenanceTurnDecision,
@@ -333,7 +333,7 @@ async def run_blind_maintenance_checker(
 
 
 def resolve_finish_target_candidate(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     requested_candidate_id: str | None,
 ) -> ExplorationItem | None:
     """Resolve the `mature` derived candidate worktree audited by `Checker` on `action='finish'`."""
@@ -353,7 +353,7 @@ def resolve_finish_target_candidate(
 
 
 def resolve_candidate_base_checkout(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     parent_ids: list[str],
     fallback_repository: Path | None,
 ) -> Path | None:

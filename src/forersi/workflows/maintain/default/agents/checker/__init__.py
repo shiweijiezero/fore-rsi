@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Four-pass full-module blind `CheckerAgent` for `MaintainDefaultWorkflow`."""
+"""Four-pass full-module blind `CheckerAgent` for `ForersiMaintainWorkflow`."""
 
 from .agent import CheckerAgent
 from .tools import (

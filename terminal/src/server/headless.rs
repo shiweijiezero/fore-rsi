@@ -1578,19 +1578,24 @@ impl HeadlessServer {
                             )
                         {
                             match key_event.code {
-                                crossterm::event::KeyCode::PageUp => {
+                                crossterm::event::KeyCode::PageUp
+                                | crossterm::event::KeyCode::Char('u' | 'U') => {
                                     next = next.saturating_add(page_step).min(max_offset);
                                 }
-                                crossterm::event::KeyCode::PageDown => {
+                                crossterm::event::KeyCode::PageDown
+                                | crossterm::event::KeyCode::Char('d' | 'D') => {
                                     next = next.saturating_sub(page_step);
                                 }
-                                crossterm::event::KeyCode::Up => {
+                                crossterm::event::KeyCode::Up
+                                | crossterm::event::KeyCode::Char('k' | 'K') => {
                                     next = next.saturating_add(1).min(max_offset);
                                 }
-                                crossterm::event::KeyCode::Down => {
+                                crossterm::event::KeyCode::Down
+                                | crossterm::event::KeyCode::Char('j' | 'J') => {
                                     next = next.saturating_sub(1);
                                 }
-                                crossterm::event::KeyCode::Home => {
+                                crossterm::event::KeyCode::Home
+                                | crossterm::event::KeyCode::Char('g') => {
                                     if terminal.expand_all_dormant_history() {
                                         mutated = true;
                                     }
@@ -1607,8 +1612,43 @@ impl HeadlessServer {
                                         next = max_offset;
                                     }
                                 }
-                                crossterm::event::KeyCode::End => {
+                                crossterm::event::KeyCode::End
+                                | crossterm::event::KeyCode::Char('G') => {
                                     next = 0;
+                                }
+                                crossterm::event::KeyCode::Tab
+                                | crossterm::event::KeyCode::BackTab
+                                | crossterm::event::KeyCode::Char(']' | '[') => {
+                                    let forward = matches!(
+                                        key_event.code,
+                                        crossterm::event::KeyCode::Tab
+                                            | crossterm::event::KeyCode::Char(']')
+                                    ) && !key_event
+                                        .modifiers
+                                        .contains(crossterm::event::KeyModifiers::SHIFT);
+                                    let visible = crate::ui::dormant_visible_line_range(
+                                        &raw,
+                                        active_inner_rect,
+                                        next,
+                                    );
+                                    if let Some(target_line) =
+                                        terminal.step_dormant_active_fold(forward, visible.clone())
+                                    {
+                                        if !visible.contains(&target_line) {
+                                            if let Some(new_raw) = terminal.effective_dormant_text()
+                                            {
+                                                next = crate::ui::dormant_scroll_offset_for_line(
+                                                    new_raw,
+                                                    pane_area,
+                                                    pane_scrollbars,
+                                                    target_line,
+                                                );
+                                                terminal.dormant_scroll_offset = next;
+                                            }
+                                        }
+                                        mutated = true;
+                                    }
+                                    continue;
                                 }
                                 crossterm::event::KeyCode::Char('e' | 'E') => {
                                     let old_scroll_top = max_offset.saturating_sub(next);
@@ -1637,10 +1677,20 @@ impl HeadlessServer {
                                         active_inner_rect,
                                         next,
                                     );
-                                    if let Some(fold_id) = visible
-                                        .into_iter()
-                                        .find_map(|idx| terminal.dormant_fold_id_at_line(idx))
-                                    {
+                                    let target_fold = terminal
+                                        .dormant_active_fold
+                                        .filter(|active_id| {
+                                            visible.clone().any(|idx| {
+                                                terminal.dormant_fold_id_at_line(idx)
+                                                    == Some(*active_id)
+                                            })
+                                        })
+                                        .or_else(|| {
+                                            visible.into_iter().rev().find_map(|idx| {
+                                                terminal.dormant_fold_id_at_line(idx)
+                                            })
+                                        });
+                                    if let Some(fold_id) = target_fold {
                                         if terminal.toggle_dormant_fold(fold_id) {
                                             if let Some(new_raw) = terminal.effective_dormant_text()
                                             {

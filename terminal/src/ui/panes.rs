@@ -880,10 +880,11 @@ fn render_dormant_ansi_text(
     }
 
     let body_area = if pin_header {
+        let rule_width = usize::from(area.width.saturating_sub(3)).max(1);
         let header_lines = vec![
             lines[0].clone(),
             Line::from(Span::styled(
-                "─".repeat(usize::from(area.width).min(72)),
+                format!("  {}", "─".repeat(rule_width)),
                 Style::default().add_modifier(Modifier::DIM),
             )),
         ];
@@ -1020,6 +1021,34 @@ pub(crate) fn dormant_visible_line_range(
     first_line..last_line
 }
 
+pub(crate) fn dormant_scroll_offset_for_line(
+    raw: &str,
+    pane_area: Rect,
+    pane_scrollbars: bool,
+    target_line: usize,
+) -> usize {
+    let (active_inner, _, metrics) =
+        dormant_pane_layout_and_metrics(raw, pane_area, pane_scrollbars, 0);
+    if metrics.max_offset_from_bottom == 0 || active_inner.width == 0 || active_inner.height == 0 {
+        return 0;
+    }
+    let doc = cached_dormant_wrapped(raw, active_inner.width);
+    let (_, body_start, _) = dormant_doc_metrics(&doc, active_inner.width, active_inner.height, 0);
+    if target_line <= body_start {
+        return metrics.max_offset_from_bottom;
+    }
+    let clamped_idx = target_line.min(doc.parsed.lines.len().saturating_sub(1));
+    let line_row_from_body =
+        doc.prefix_rows[clamped_idx].saturating_sub(doc.prefix_rows[body_start]);
+    let center_margin = metrics.viewport_rows / 3;
+    let desired_scroll_top = line_row_from_body
+        .saturating_sub(center_margin)
+        .min(metrics.max_offset_from_bottom);
+    metrics
+        .max_offset_from_bottom
+        .saturating_sub(desired_scroll_top)
+}
+
 fn dormant_total_virtual_rows_for(
     doc: &DormantWrappedDoc,
     pin_header: bool,
@@ -1053,7 +1082,8 @@ fn render_dormant_virtual_row(
         return (buffer, false);
     }
     if pin_header && (virtual_row == scroll_top.saturating_add(1) || virtual_row == 1) {
-        let divider = Line::from(Span::raw("─".repeat(usize::from(w).min(72))));
+        let rule_width = usize::from(w.saturating_sub(3)).max(1);
+        let divider = Line::from(Span::raw(format!("  {}", "─".repeat(rule_width))));
         Paragraph::new(Text::from(vec![divider])).render(row_area, &mut buffer);
         return (buffer, false);
     }

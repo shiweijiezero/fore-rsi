@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Role exports for `MaintainDefaultWorkflow`."""
+"""Role exports for `ForersiMaintainWorkflow`."""
 
 from .checker import (
     CheckerAgent,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Four-pass full-module blind review schemas and deterministic cross-pass validators for `MaintainDefaultWorkflow`'s `CheckerAgent`."""
+"""Four-pass full-module blind review schemas and deterministic cross-pass validators for `ForersiMaintainWorkflow`'s `CheckerAgent`."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
-    from ...workflow import MaintainDefaultWorkflow
+    from ...workflow import ForersiMaintainWorkflow
 
 __all__ = [
     "MaintenanceCheckDecision",
@@ -184,7 +184,7 @@ def resolve_existing_audit_paths(
 
 
 def validate_pass1_functional_review(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     review: Pass1FunctionalReview,
     *,
     base_directory: Path | None = None,
@@ -216,7 +216,7 @@ def validate_pass1_functional_review(
 
 
 def validate_pass2_architecture_review(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     review: Pass2ArchitectureAndAgnosticismReview,
     *,
     base_directory: Path | None = None,
@@ -244,7 +244,7 @@ def validate_pass2_architecture_review(
 
 
 def validate_pass3_craft_and_docs_review(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     review: Pass3CraftUiAndDocsReview,
 ) -> Pass3CraftUiAndDocsReview:
     """Require Pass 3 to execute concrete searches/inspections across code craft, UI copy, and bilingual docs."""
@@ -267,7 +267,7 @@ def validate_pass3_craft_and_docs_review(
 
 
 def validate_maintenance_check(
-    workflow: MaintainDefaultWorkflow,
+    workflow: ForersiMaintainWorkflow,
     decision: MaintenanceCheckDecision,
     *,
     pass1: Pass1FunctionalReview | None = None,

@@ -414,7 +414,7 @@ async def create_workflow_candidate(
                     raise ToolError(
                         f"Baseline workflow directory does not exist: {candidate_source} "
                         "(pass an existing directory path, a built-in workflow name such as "
-                        "'task-default', 'task-inference', 'rsi-default', 'maintain-default', "
+                        "'task-default', 'task-inference', 'rsi-default', 'forersi-maintain', "
                         "or 'sidecar-*', or omit `source_workflow` for cold-start creation)."
                     )
                 source_directory = candidate_source
