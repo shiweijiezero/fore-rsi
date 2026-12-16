@@ -28,6 +28,7 @@ from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 from textual import events
+from textual.geometry import Region
 from textual.widgets import Static
 
 from forersi.config import WorkflowConfig
@@ -601,6 +602,17 @@ class ProgressChartsView(Static):
 
         app.call_later(lambda: asyncio.create_task(worker()))
 
+    def effective_viewport_region(self) -> Region:
+        """Return `self.region`, falling back to `#graphs.content_region` before first layout pass."""
+        current_region = self.region
+        if current_region.width > 0 and current_region.height > 0:
+            return current_region
+        with suppress(Exception):
+            graphs_content = self.progress_app.query_one("#graphs").content_region
+            if graphs_content.width > 0 and graphs_content.height > 0:
+                return graphs_content
+        return current_region
+
     def publish_overlay(
         self,
         placements: list[tuple[Path, int, int, int, int]],
@@ -612,17 +624,18 @@ class ProgressChartsView(Static):
             return
         root_dir = app.root_session_directory
         overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-        origin_x = self.region.x
-        origin_y = self.region.y
-        clip_rect = self.region
+        clip_rect = self.effective_viewport_region()
+        origin_x = clip_rect.x
+        origin_y = clip_rect.y
         clip_left, clip_top = clip_rect.x, clip_rect.y
         clip_right, clip_bottom = clip_rect.right, clip_rect.bottom
         with suppress(Exception):
             graphs_rect = app.query_one("#graphs").region
-            clip_left = max(clip_left, graphs_rect.x)
-            clip_top = max(clip_top, graphs_rect.y)
-            clip_right = min(clip_right, graphs_rect.right)
-            clip_bottom = min(clip_bottom, graphs_rect.bottom)
+            if graphs_rect.width > 0 and graphs_rect.height > 0:
+                clip_left = max(clip_left, graphs_rect.x)
+                clip_top = max(clip_top, graphs_rect.y)
+                clip_right = min(clip_right, graphs_rect.right)
+                clip_bottom = min(clip_bottom, graphs_rect.bottom)
 
         clamped_charts: list[dict[str, object]] = []
         for png_path, relative_x, relative_y, relative_width, relative_height in placements:
@@ -686,8 +699,16 @@ class ProgressChartsView(Static):
     def render(self) -> Text:
         """Render the metric/axis selector bar above the full-width Kitty PNG overlay frame."""
         app = self.progress_app
-        width = max(40, self.content_size.width or (app.size.width - 4))
-        raw_height = self.content_size.height if self.content_size.height > 0 else 14
+        effective_region = self.effective_viewport_region()
+        width = max(
+            40,
+            self.content_size.width or effective_region.width or (app.size.width - 4),
+        )
+        raw_height = (
+            self.content_size.height
+            if self.content_size.height > 0
+            else (effective_region.height if effective_region.height > 0 else 14)
+        )
         key = self.sync_selection()
         if key is None or not self.client_kitty_active():
             self.hide_overlay()
@@ -720,17 +741,20 @@ class ProgressChartsView(Static):
             self.schedule_background_png_render(key, active_axis)
 
         layout_settled = (
-            self.content_size.height <= 0 or self.region.height == self.content_size.height
+            self.content_size.height <= 0 or effective_region.height == self.content_size.height
+        )
+        widget_layout_pending = self.region.width <= 0 or (
+            self.content_size.height > 0 and self.region.height != self.content_size.height
         )
         kitty_ready = (
             not resizing_split
             and layout_settled
             and self.display
-            and self.region.width > 0
+            and effective_region.width > 0
             and active_png is not None
             and available_height >= 6
         )
-        if not resizing_split and not layout_settled and self.display:
+        if not resizing_split and widget_layout_pending and self.display:
             app.call_after_refresh(self.refresh)
 
         right_rail = self.build_right_rail(
