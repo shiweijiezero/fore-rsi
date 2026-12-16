@@ -1031,8 +1031,13 @@ def format_overview_item_summary(
             adopted_label = "已采纳" if app.language == "zh" else "Adopted"
         summary.append(adopted_label, style=f"bold {COLOR_GREEN}")
 
+    preferred_note = (
+        (item.experiment_summary or item.analysis_summary or "")
+        if status in ("experimenting", "queued_for_experiment")
+        else (item.analysis_summary or item.experiment_summary or "")
+    )
     localized_note = localize_system_summary(
-        item.experiment_summary or item.analysis_summary or "",
+        preferred_note,
         app.language,
     )
     raw_note = REDUNDANT_NODE_LEAD_RE.sub("", strip_markdown_inline(localized_note)).strip()

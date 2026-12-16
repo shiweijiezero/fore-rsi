@@ -3197,8 +3197,8 @@ mod tests {
             "sel-1".into(),
             PaneSelectionReadParams {
                 pane_id: public_pane_id.clone(),
-                anchor: crate::api::schema::PaneTextPoint { row: 2, col: 0 },
-                cursor: crate::api::schema::PaneTextPoint { row: 2, col: 17 },
+                anchor: crate::api::schema::PaneTextPoint { row: 2, col: 2 },
+                cursor: crate::api::schema::PaneTextPoint { row: 2, col: 19 },
                 content_revision: Some(14),
             },
         );
@@ -3225,7 +3225,7 @@ mod tests {
             motion_ok.result,
             ResponseResult::PaneCopyMotion {
                 pane_id: public_pane_id.clone(),
-                cursor: crate::api::schema::PaneTextPoint { row: 3, col: 22 },
+                cursor: crate::api::schema::PaneTextPoint { row: 3, col: 24 },
                 content_revision: 14,
             }
         );

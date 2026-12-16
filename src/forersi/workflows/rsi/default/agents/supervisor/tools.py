@@ -232,6 +232,13 @@ class WorkflowDesignPlan(BaseModel):
         default_factory=list,
         description="All initial findings and excavated earlier/sibling root causes resolved together by this design.",
     )
+    historical_designs_and_pitfalls_checked: RequiredText = Field(
+        description=(
+            "Historical rationale (`git log -S/-L`, child workflow template/hook inheritance, hot-switch "
+            "contracts) protected by existing code plus previously falsified pitfalls (`retired` workflow "
+            "candidates, `runtime/workflow_archive/`, `--reference` postmortems, `meta-knowledge/`) avoided."
+        ),
+    )
     three_way_ownership_plan: RequiredText = Field(
         description=(
             "Exact blank-slate partition across deterministic workflow Python hooks, concise "
@@ -241,12 +248,12 @@ class WorkflowDesignPlan(BaseModel):
     optimization_task_agnostic_check: RequiredText = Field(
         description=(
             "Verification that general workflow mechanics and prompts hold naturally across disparate "
-            "optimization tasks (such as inference, design, and Kaggle) without single-domain bias."
+            "optimization tasks (such as inference, design, and Kaggle) and scale cleanly over the next 6 months."
         ),
     )
     superseded_rules_or_shims_to_delete: list[str] = Field(
         default_factory=list,
-        description="Stacked prompt exceptions, redundant helpers, or legacy shims to subtract in the same cut.",
+        description="Stacked prompt exceptions, redundant helpers, or legacy shims verified safe to subtract in the same cut.",
     )
     forward_simulation_and_verification_plan: RequiredText = Field(
         description=(

@@ -542,9 +542,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         """Build the centered account, multi-subscription, role allocation, and budget dialog."""
         is_zh = self.is_zh
         title = (
-            f"账号、模型与预算 · {self.session_directory.name}"
+            f"账号、模型与预算 ({self.session_directory.name})"
             if is_zh
-            else f"Accounts, Models & Budgets · {self.session_directory.name}"
+            else f"Accounts, Models & Budgets ({self.session_directory.name})"
         )
         alternate_target = self.alternate_session_target()
         with Vertical(id="budget-dialog"):
@@ -781,9 +781,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     with Horizontal(classes="section-header-row"):
                         yield Static(
                             (
-                                f"3. 时长与总预算  ({elapsed_str} · {spent_str} · {token_str} Token)"
+                                f"3. 时长与总预算（已运行 {elapsed_str}，{spent_str} · {token_str} Token）"
                                 if is_zh
-                                else f"3. Session limits  ({elapsed_str} · {spent_str} · {token_str} tokens)"
+                                else f"3. Session limits ({elapsed_str}, {spent_str} · {token_str} tokens)"
                             ),
                             classes="section-title",
                         )

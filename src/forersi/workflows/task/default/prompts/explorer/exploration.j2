@@ -35,6 +35,6 @@ Re-anchor `#0` baseline specification on whole-task integrity and honest evaluat
 {% endif %}
 
 Submit in two steps (no JSON-escaped Markdown):
-1. Write clear, plain-language implementation and probe verification notes to `{{ record_draft_path }}`.
+1. Write clear, genuinely readable implementation and probe notes to `{{ record_draft_path }}`: keep the opening 3-sentence non-specialist summary crisp and free of file paths, variable symbols, host/slot IDs, or raw formula dumps, placing architecture details, clean rendered math, and probe outputs in separate subsections below.
 2. If measurement is needed, write `{{ spec_draft_path }}` specifying candidate entrypoints, architectural/deployment topology or launch overrides (when reshaping default execution topology within fixed task rules), target conditions/metrics, early-stop regression signs, and invariants (leaving device/port assignment to `{{ runbook_path }}`); otherwise leave `{{ spec_draft_path }}` unwritten.
 3. Call `{{ tool }}(exploration_id={{ exploration_item.exploration_id | tojson }}, has_experiment=..., required_units=..., evaluation_mode=..., target_metrics=..., parent_notes=..., supersede_queued_ids=...)` (`required_units`: minimum units for one instance; `evaluation_mode`: `"screen"` or `"full"`; `target_metrics` with pre-run `expected_value`; optional `supersede_queued_ids` to withdraw your own unstarted queued drafts).

@@ -8925,6 +8925,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 root_causes_addressed=[
                     "Explorer and Watchdog lacked shared two-step mature milestone incentives."
                 ],
+                historical_designs_and_pitfalls_checked=(
+                    "Checked git log for TaskInferenceWorkflow {% block %} contracts and retired overlay pitfalls."
+                ),
                 three_way_ownership_plan="Fix queue capacity in workflow hooks and align role prompts.",
                 optimization_task_agnostic_check="Holds across inference, design, and Kaggle tasks.",
                 superseded_rules_or_shims_to_delete=["Legacy single-step prompt cap"],
@@ -9288,6 +9291,22 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 "Expected `persist_cycle_step` to skip stale pre-steering cycle writes after `steering_revision` advanced."
             )
+
+        from forersi.workflows.maintain.default.agents.maintainer.tools import (
+            BlankSlateDesignPlan,
+        )
+
+        validated_maintain_design = BlankSlateDesignPlan(
+            motivation_and_premise_valid=True,
+            historical_designs_and_pitfalls_checked=(
+                "Checked git log -S across workflows/ui/terminal and prior postmortems."
+            ),
+            owning_modules_and_directory_plan="Keep workflow_runtimes neutral and UI state single-owner.",
+            superseded_paths_to_delete=["Legacy ruler-named article path"],
+            verification_plan=["pre-commit", "cargo test", "scripts/verify_e2e.py"],
+        )
+        if not validated_maintain_design.historical_designs_and_pitfalls_checked:
+            raise AssertionError("Expected `BlankSlateDesignPlan` to require historical checks.")
 
         # Verify 4-pass `forersi-maintain` Checker cross-pass zero-defect enforcement & all 11 prompt renders.
         maintainer_pass1 = validate_pass1_functional_review(
@@ -10325,10 +10344,11 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 quota_mid_diag is None
                 or quota_mid_diag.reset_eta != "47m"
                 or quota_mid_diag.quota_reset_due
+                or "·" in quota_mid_diag.short_masthead
                 or quota_ready_manual_diag is None
                 or not quota_ready_manual_diag.quota_reset_due
                 or quota_ready_manual_diag.auto_resume_ready
-                or "额度预计已重置" not in quota_ready_manual_diag.short_masthead
+                or quota_ready_manual_diag.short_masthead != "gemini-4-carbon 额度预计已重置"
                 or quota_ready_auto_diag is None
                 or not quota_ready_auto_diag.quota_reset_due
                 or not quota_ready_auto_diag.auto_resume_ready
@@ -10338,6 +10358,103 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"Expected live quota countdown & reset-ready diagnostics: mid={quota_mid_diag!r}, "
                     f"manual={quota_ready_manual_diag!r}, auto={quota_ready_auto_diag!r}"
                 )
+
+            from forersi.reporting.task_report import (
+                format_report_metric_value,
+                format_report_outcome,
+            )
+            from forersi.ui.tui.work_progress.overview_tab import format_overview_item_summary
+            from forersi.ui.tui.work_progress.subworkflow_sessions import InnerSessionSummary
+
+            if (
+                format_report_metric_value(313736314690.16736) != "313,736,314,690.17"
+                or format_report_metric_value(32.30740421997866) != "32.3074"
+                or format_report_metric_value(100.0) != "100"
+                or "额度已用尽"
+                not in format_report_outcome(
+                    "Model quota or billing limit reached on explorer-1 (gemini-4-neon): Individual quota reached.",
+                    is_zh=True,
+                )
+                or format_report_outcome("Stopped by user request", is_zh=False)
+                != "Stopped by user request"
+            ):
+                raise AssertionError(
+                    "Expected human-readable metric and Chinese outcome formatting."
+                )
+
+            summary_probe_item = ExplorationItem(
+                exploration_id="99",
+                name="缓存分块编译提速",
+                description="按 35 门分块复用中间矩阵。",
+                status="mature",
+                analysis_summary="按 35 门分块复用中间矩阵后，整体得分提升 2.4%。",
+                experiment_summary="在 zxcpu6 (server_eval_slot_1) 跑通双盐快筛。",
+            )
+            chosen_summary = format_overview_item_summary(
+                ev_app.details,
+                summary_probe_item,
+                "mature",
+                target_tab="proposal-tab",
+            ).plain
+            if "按 35 门分块" not in chosen_summary or "zxcpu6" in chosen_summary:
+                raise AssertionError(
+                    f"Expected `format_overview_item_summary` to prefer causal `analysis_summary`, got {chosen_summary!r}"
+                )
+
+            quota_child_dir = outer_wf.session_directory.parent / "child-quota-ready-probe"
+            (quota_child_dir / "runtime").mkdir(parents=True, exist_ok=True)
+            (quota_child_dir / "runtime" / "workflow.json").write_text(
+                json.dumps(
+                    {
+                        "session_name": quota_child_dir.name,
+                        "workflow_name": "task-default",
+                        "state": "stopped",
+                        "paused_at": 1000.0,
+                        "stop_reason": (
+                            "Model quota or billing limit reached on explorer-1 "
+                            "(gemini-4-neon): Individual quota reached. Resets in 10m."
+                        ),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            saved_root_state = ev_app.workflow_state
+            saved_root_inners = ev_app.root_inner_sessions
+            saved_lang = ev_app.language
+            try:
+                ev_app.workflow_state = WorkflowState.RUNNING
+                ev_app.language = "zh"
+                ev_app.root_inner_sessions = (
+                    InnerSessionSummary(
+                        name=quota_child_dir.name,
+                        directory=quota_child_dir,
+                        live=False,
+                        state="stopped",
+                        node_ids=("1",),
+                        primary_node_id="1",
+                        primary_node_name="probe",
+                        inner_node_count=3,
+                        inner_mature_count=1,
+                        workflow_name="task-default",
+                    ),
+                )
+                alert_kind, alert_text = ev_app.global_alert_metadata()
+                bar_shown = ev_app.update_pause_action_bar()
+                if (
+                    not bar_shown
+                    or ev_app.sidebar_budget_attention() != "ready"
+                    or alert_kind != "quota_ready"
+                    or alert_text != "child-quota-ready-probe：gemini-4-neon 额度预计已重置"
+                ):
+                    raise AssertionError(
+                        f"Expected child quota-ready alert propagation: bar={bar_shown}, "
+                        f"attn={ev_app.sidebar_budget_attention()!r}, alert={(alert_kind, alert_text)!r}"
+                    )
+            finally:
+                ev_app.workflow_state = saved_root_state
+                ev_app.root_inner_sessions = saved_root_inners
+                ev_app.language = saved_lang
+                ev_app.update_pause_action_bar()
 
             write_private_text(
                 outer_wf.session_directory / "runtime" / ".client-kitty",

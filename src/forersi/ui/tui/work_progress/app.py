@@ -89,7 +89,7 @@ from forersi.workflow_runtimes.quota_recovery import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
-from forersi.workflow_runtimes.task import HarnessBudget, Task
+from forersi.workflow_runtimes.task import HarnessBudget, Task, read_task_budgets
 from forersi.workflow_runtimes.task_state import (
     TASK_DIR_NAME,
     TaskBudgets,
@@ -271,6 +271,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         background: #fff1f2;
         color: #881337;
     }
+    #pause-bar.-ready {
+        background: #ecfdf5;
+        color: #065f46;
+    }
     #pause-bar-text {
         width: 1fr;
         min-width: 0;
@@ -282,6 +286,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     }
     #pause-bar.-fault > #pause-bar-text {
         color: #881337;
+    }
+    #pause-bar.-ready > #pause-bar-text {
+        color: #065f46;
     }
     #pause-bar > Button,
     #pause-bar > Button:hover,
@@ -412,7 +419,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.auto_pinned_pause_overview = False
         self.resuming_session = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
-        self.published_controls: tuple[bool, bool, bool, str, str, str, str] | None = None
+        self.published_controls: tuple[bool, bool, bool, str, str, str, str, str, str] | None = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.watchdog_reports = WatchdogReports(self.session_directory)
@@ -695,7 +702,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if isinstance(self.screen, BudgetHarnessModal):
                 self.screen.dismiss(None)
             else:
-                self.action_open_budget_settings()
+                target = self.active_view_pause_target() or self.global_alert_target()
+                self.action_open_budget_settings(target[0] if target is not None else None)
+            return
+        if payload == "resume_alert":
+            await self.execute_pause_primary_for_target(self.global_alert_target())
             return
         if isinstance(self.screen, ModalScreen):
             self.screen.dismiss(None)
@@ -1884,25 +1895,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif outcome.message:
             self.notify(outcome.message)
 
-    def exhausted_budget_axes(self) -> tuple[bool, bool]:
+    def exhausted_budget_axes(
+        self,
+        *,
+        budgets: TaskBudgets | None = None,
+        usage: SessionUsageSummary | None = None,
+    ) -> tuple[bool, bool]:
         """Return `(cost_exhausted, token_exhausted)` across global and per-backend caps."""
+        active_budgets = self.task_budgets if budgets is None else budgets
+        active_usage = self.usage_summary if usage is None else usage
         cost_hit = False
         token_hit = False
-        total_cost = self.usage_summary.total.cost_usd
-        total_tokens = self.usage_summary.total.total_tokens
-        if (
-            self.task_budgets.cost_budget is not None
-            and total_cost >= self.task_budgets.cost_budget
-        ):
+        total_cost = active_usage.total.cost_usd
+        total_tokens = active_usage.total.total_tokens
+        if active_budgets.cost_budget is not None and total_cost >= active_budgets.cost_budget:
             cost_hit = True
-        if (
-            self.task_budgets.token_budget is not None
-            and total_tokens >= self.task_budgets.token_budget
-        ):
+        if active_budgets.token_budget is not None and total_tokens >= active_budgets.token_budget:
             token_hit = True
-        for raw_key, harness_cap in self.task_budgets.harness_budgets.items():
+        for raw_key, harness_cap in active_budgets.harness_budgets.items():
             norm_key = normalize_budget_harness_key(raw_key)
-            used_harness = self.usage_summary.by_harness.get(norm_key)
+            used_harness = active_usage.by_harness.get(norm_key)
             used_h_cost = used_harness.cost_usd if used_harness is not None else 0.0
             used_h_tokens = used_harness.total_tokens if used_harness is not None else 0
             if harness_cap.cost_budget is not None and used_h_cost >= harness_cap.cost_budget:
@@ -1910,31 +1922,54 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if harness_cap.token_budget is not None and used_h_tokens >= harness_cap.token_budget:
                 token_hit = True
         if not cost_hit and not token_hit:
-            if self.task_budgets.token_budget is not None and self.task_budgets.cost_budget is None:
+            if active_budgets.token_budget is not None and active_budgets.cost_budget is None:
                 return (False, True)
             return (True, False)
         return (cost_hit, token_hit)
 
-    @on(Button.Pressed, "#pause-btn-primary")
-    async def handle_pause_bar_primary(self) -> None:
-        """Execute the 1-click primary recovery action from `#pause-bar`."""
-        diag = self.current_pause_diagnostic()
-        if diag is not None and diag.kind == "auth":
-            self.action_open_budget_settings()
+    async def execute_pause_primary_for_target(
+        self,
+        target: tuple[Path, PauseDiagnostic, bool] | None,
+    ) -> None:
+        """Execute 1-click primary recovery (`resume`, `+2h`, `+budget`, or `auth`) for `target`.
+
+        Flow:
+            target (session_dir, PauseDiagnostic)
+              +-- auth ------> open BudgetHarnessModal(session_dir)
+              +-- deadline --> extend Task.time_budget (+2h) -> resume
+              +-- budget ----> extend exhausted USD/Token caps -> resume
+              +--------------> root_session_directory ? action_resume_session() : spawn_detached_session_resume()
+        """
+        if target is None:
+            await self.action_resume_viewed_session()
             return
-        if diag is not None and diag.kind in ("deadline", "budget"):
-            task_store = Task(self.session_directory, auto_start_clock=False)
+        target_dir, diag, _ = target
+        target_dir = target_dir.resolve()
+        if diag.kind == "auth":
+            self.action_open_budget_settings(target_dir)
+            return
+        if diag.kind in ("deadline", "budget"):
+            task_store = Task(target_dir, auto_start_clock=False)
             cur = task_store.current_task
             if cur is not None:
                 c = cur.task_submission.constraints
+                target_usage = (
+                    self.usage_summary
+                    if target_dir == self.session_directory.resolve()
+                    else await asyncio.to_thread(collect_session_usage, target_dir)
+                )
+                target_budgets = read_task_budgets(target_dir)
                 if diag.kind == "deadline":
                     next_time = max(c.time_budget or 0.0, task_store.elapsed_seconds) + 7200.0
                     updated_c = c.model_copy(update={"time_budget": round(next_time, 1)})
                 else:
-                    total_cost = self.usage_summary.total.cost_usd
-                    total_tokens = self.usage_summary.total.total_tokens
+                    total_cost = target_usage.total.cost_usd
+                    total_tokens = target_usage.total.total_tokens
                     updates: dict[str, object] = {}
-                    cost_hit, token_hit = self.exhausted_budget_axes()
+                    cost_hit, token_hit = self.exhausted_budget_axes(
+                        budgets=target_budgets,
+                        usage=target_usage,
+                    )
                     if (c.cost_budget is not None and total_cost >= c.cost_budget) or (
                         cost_hit and c.cost_budget is not None
                     ):
@@ -1947,7 +1982,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     mutated_harness = False
                     for raw_hk, hb in c.harness_budgets.items():
                         norm_hk = normalize_budget_harness_key(raw_hk)
-                        used_h = self.usage_summary.by_harness.get(norm_hk)
+                        used_h = target_usage.by_harness.get(norm_hk)
                         h_cost = used_h.cost_usd if used_h is not None else 0.0
                         h_tok = used_h.total_tokens if used_h is not None else 0
                         hb_updates: dict[str, object] = {}
@@ -1975,9 +2010,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                             )
                     updated_c = c.model_copy(update=updates)
                 task_store.sync_usage(
-                    total_tokens=self.usage_summary.total.total_tokens,
-                    cost_usd=self.usage_summary.total.cost_usd,
-                    by_harness=self.usage_summary.by_harness,
+                    total_tokens=target_usage.total.total_tokens,
+                    cost_usd=target_usage.total.cost_usd,
+                    by_harness=target_usage.by_harness,
                 )
                 try:
                     task_store.publish_task(
@@ -1987,13 +2022,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 except ValueError as error:
                     self.notify(str(error), severity="error", timeout=6.0)
                     return
-        await self.action_resume_viewed_session()
+        await self.resume_target_session(target_dir)
+
+    @on(Button.Pressed, "#pause-btn-primary")
+    async def handle_pause_bar_primary(self) -> None:
+        """Execute the 1-click primary recovery action from `#pause-bar`."""
+        await self.execute_pause_primary_for_target(self.active_view_pause_target())
 
     @on(Button.Pressed, "#pause-btn-autoresume")
     async def handle_pause_bar_autoresume(self) -> None:
         """Toggle `auto_resume_on_quota_reset` in 1 click directly on `#pause-bar`."""
-        next_val = not is_quota_auto_resume_enabled(self.session_directory)
-        task_store = Task(self.session_directory, auto_start_clock=False)
+        target = self.active_view_pause_target()
+        target_dir = target[0].resolve() if target is not None else self.session_directory.resolve()
+        next_val = not is_quota_auto_resume_enabled(target_dir)
+        task_store = Task(target_dir, auto_start_clock=False)
         if (cur := task_store.current_task) is not None:
             updated_c = cur.task_submission.constraints.model_copy(
                 update={"auto_resume_on_quota_reset": next_val}
@@ -2003,10 +2045,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     cur.task_submission.model_copy(update={"constraints": updated_c}),
                     allow_clear_stop=True,
                 )
-        wf_path = (
-            WorkflowRunner.runtime_directory(self.session_directory)
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
+        wf_path = WorkflowRunner.runtime_directory(target_dir) / WorkflowConfig.SESSION_RECORD_NAME
         if wf_path.is_file():
             with suppress(OSError, ValueError):
                 orig_stat = wf_path.stat()
@@ -2018,49 +2057,36 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     )
                     os.utime(wf_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
         if next_val:
-            spawn_detached_quota_resume_watcher(self.session_directory.name, self.session_directory)
+            spawn_detached_quota_resume_watcher(target_dir.name, target_dir)
         self.show_session_status()
 
     @on(Button.Pressed, "#pause-btn-settings")
     def handle_pause_bar_settings(self) -> None:
-        """Open `BudgetHarnessModal` from `#pause-bar`."""
-        self.action_open_budget_settings()
+        """Open `BudgetHarnessModal` from `#pause-bar` focused on the alerting session."""
+        target = self.active_view_pause_target()
+        self.action_open_budget_settings(target[0] if target is not None else None)
 
-    async def action_resume_viewed_session(self) -> None:
-        """Resume either the root interactive session or the currently viewed detached inner session."""
-        if self.is_root_view:
+    async def resume_target_session(self, target_dir: Path) -> None:
+        """Resume `target_dir`, dispatching root interactively and child sessions detached."""
+        resolved_target = target_dir.resolve()
+        if resolved_target == self.root_session_directory.resolve():
             await self.action_resume_session()
             return
-        if self.workflow_state == WorkflowState.RUNNING:
+        child_record = WorkflowRunner.read_workflow_session(resolved_target)
+        if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
             return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
-        output_dir = self.root_session_directory.parent
-        session_name = self.session_directory.name
-
-        def spawn_detached_resume() -> None:
-            from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "forersi",
-                    "resume",
-                    "--detach",
-                    "--session",
-                    session_name,
-                    "--output-dir",
-                    str(output_dir),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-
-        await asyncio.to_thread(spawn_detached_resume)
+        await asyncio.to_thread(
+            spawn_detached_session_resume,
+            resolved_target.name,
+            resolved_target.parent,
+        )
         self.set_timer(0.8, self.refresh_items)
+
+    async def action_resume_viewed_session(self) -> None:
+        """Resume either the root interactive session or the currently viewed detached inner session."""
+        await self.resume_target_session(self.session_directory)
 
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the currently viewed session."""
@@ -2076,6 +2102,99 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             paused_at_epoch=paused_at,
             auto_resume_enabled=is_quota_auto_resume_enabled(self.session_directory),
         )
+
+    def child_pause_diagnostic(self) -> tuple[Path, PauseDiagnostic] | None:
+        """Return `(child_dir, PauseDiagnostic)` for any subordinate inner session blocked on quota/auth/budget/fault."""
+        subwf_root = (self.root_session_directory / "subworkflows").resolve()
+        root_auto_resume = is_quota_auto_resume_enabled(self.root_session_directory)
+        for child in self.root_inner_sessions:
+            if child.live or child.state not in ("stopped", "paused", "failed", "interrupted"):
+                continue
+            child_dir = child.directory.resolve()
+            if child_dir.parent == subwf_root:
+                continue
+            child_stop = read_task_stop(child_dir)
+            child_wf = WorkflowRunner.read_workflow_session(child_dir) or {}
+            raw_state = str(child_wf.get("state") or child.state or "")
+            paused_at = read_saved_paused_at_epoch(child_dir)
+            if paused_at is None:
+                wf_sig = file_stat_signature(
+                    WorkflowRunner.runtime_directory(child_dir) / WorkflowConfig.SESSION_RECORD_NAME
+                )
+                if wf_sig is not None:
+                    paused_at = wf_sig[0] / 1_000_000_000.0
+            child_auto = is_quota_auto_resume_enabled(child_dir) or root_auto_resume
+            diag = summarize_pause_reason(
+                state_value=raw_state or None,
+                stop_reason=cast("str | None", child_wf.get("stop_reason")),
+                task_stop_cause=child_stop.cause if child_stop is not None else None,
+                task_stop_reason=child_stop.reason if child_stop is not None else None,
+                language=self.language,
+                paused_at_epoch=paused_at,
+                auto_resume_enabled=child_auto,
+            )
+            if diag is not None and diag.kind in ("quota", "auth", "budget", "deadline", "fault"):
+                return (child_dir, diag)
+        return None
+
+    def global_alert_target(self) -> tuple[Path, PauseDiagnostic, bool] | None:
+        """Return `(target_dir, PauseDiagnostic, is_delegated)` for cross-pane global alert pills."""
+        root_live = (
+            self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
+            and self.effective_root_task_stop is None
+        )
+        if not root_live:
+            root_diag = self.root_pause_diagnostic()
+            if root_diag is not None and root_diag.kind in (
+                "quota",
+                "auth",
+                "budget",
+                "deadline",
+                "fault",
+            ):
+                return (self.root_session_directory, root_diag, False)
+        if (child_hit := self.child_pause_diagnostic()) is not None:
+            return (child_hit[0], child_hit[1], True)
+        return None
+
+    def active_view_pause_target(self) -> tuple[Path, PauseDiagnostic, bool] | None:
+        """Return `(target_dir, PauseDiagnostic, is_delegated)` for `#pause-bar` on the active progress view."""
+        if not self.show_live_progress:
+            diag = self.current_pause_diagnostic()
+            if diag is not None and diag.kind in ("quota", "auth", "budget", "deadline", "fault"):
+                return (self.session_directory, diag, False)
+        if self.is_root_view:
+            return self.global_alert_target()
+        root_live = (
+            self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
+            and self.effective_root_task_stop is None
+        )
+        if not root_live:
+            root_diag = self.root_pause_diagnostic()
+            if root_diag is not None and root_diag.kind in (
+                "quota",
+                "auth",
+                "budget",
+                "deadline",
+                "fault",
+            ):
+                return (self.root_session_directory, root_diag, True)
+        return None
+
+    def global_alert_metadata(self) -> tuple[str, str]:
+        """Format `(alert_kind, alert_text)` published as pane tokens for non-progress terminal views."""
+        target = self.global_alert_target()
+        if target is None:
+            return ("", "")
+        target_dir, diag, is_delegated = target
+        kind = "quota_ready" if (diag.kind == "quota" and diag.quota_reset_due) else diag.kind
+        headline = diag.short_masthead or diag.title
+        if is_delegated:
+            sep = "：" if self.language == "zh" else ": "
+            headline = f"{target_dir.name}{sep}{headline}"
+        if len(headline) > 72:
+            headline = f"{headline[:69]}..."
+        return (kind, headline)
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the root session controlling the left sidebar."""
@@ -2167,7 +2286,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def sidebar_budget_attention(self) -> str:
         """Return sidebar attention tag (`'auth'`, `'ready'`, `'action'`, or `''`) for `账号与预算`."""
-        for diag in (self.root_pause_diagnostic(), self.current_pause_diagnostic()):
+        child_hit = self.child_pause_diagnostic()
+        child_diag = child_hit[1] if child_hit is not None else None
+        for diag in (self.root_pause_diagnostic(), self.current_pause_diagnostic(), child_diag):
             if diag is None:
                 continue
             if diag.kind == "auth":
@@ -2178,24 +2299,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 return "action"
         if any(not qn.active_fallbacks for qn in self.team_snapshot.quota_notices):
             return "action"
-        for child in self.root_inner_sessions:
-            if not child.live and child.state in ("stopped", "paused", "failed"):
-                child_stop = read_task_stop(child.directory)
-                child_wf = WorkflowRunner.read_workflow_session(child.directory) or {}
-                child_reason = str(
-                    (child_stop.reason if child_stop is not None else "")
-                    or child_wf.get("stop_reason")
-                    or ""
-                ).lower()
-                if (child_stop is not None and child_stop.is_budget_limit) or any(
-                    kw in child_reason
-                    for kw in ("quota", "rate limit", "billing", "usage limit", "budget")
-                ):
-                    return "action"
         return ""
 
     async def sync_sidebar_resume_metadata(self) -> None:
-        """Publish root workflow status, nested session catalog, and `can_resume/pause/finish` tokens."""
+        """Publish root workflow status, cross-page global alerts, nested catalog, and control tokens."""
         can_resume = (
             self.can_resume_session and not self.resuming_session and self.stopping_mode is None
         )
@@ -2205,6 +2312,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         workflow_status = self.sidebar_workflow_status()
         budget_attention = self.sidebar_budget_attention()
+        alert_kind, alert_text = self.global_alert_metadata()
         viewed_inner = "" if self.is_root_view else self.session_directory.name
         catalog = format_inner_session_catalog_token(self.root_inner_sessions)
         controls = (
@@ -2213,6 +2321,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             can_finish,
             workflow_status,
             budget_attention,
+            alert_kind,
+            alert_text,
             viewed_inner,
             catalog,
         )
@@ -2235,6 +2345,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     "forersi_inner_catalog": catalog,
                     "forersi_workflow_status": workflow_status,
                     "forersi_budget_attention": budget_attention,
+                    "forersi_alert_kind": alert_kind,
+                    "forersi_alert_text": alert_text,
                     "forersi_can_resume": "1" if can_resume else "0",
                     "forersi_can_pause": "1" if can_pause else "0",
                     "forersi_can_finish": "1" if can_finish else "0",
@@ -2555,36 +2667,50 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.resuming_session = False
             await self.sync_sidebar_resume_metadata()
 
-    def update_pause_action_bar(self, pause_diag: PauseDiagnostic | None) -> bool:
-        """Show or hide `#pause-bar` with co-located 1-click recovery buttons."""
+    def update_pause_action_bar(
+        self,
+        pause_diag: PauseDiagnostic | None = None,
+    ) -> bool:
+        """Show or hide `#pause-bar` with co-located 1-click recovery buttons on root and inner views."""
         pause_bar = self.query_one("#pause-bar", Horizontal)
-        if (
-            self.show_live_progress
-            or pause_diag is None
-            or pause_diag.kind not in ("quota", "auth", "budget", "deadline", "fault")
-            or (
-                inside_forersi_pane() and pause_diag.kind in ("quota", "auth") and self.is_root_view
+        if pause_diag is not None:
+            target: tuple[Path, PauseDiagnostic, bool] | None = (
+                (self.session_directory, pause_diag, False)
+                if pause_diag.kind in ("quota", "auth", "budget", "deadline", "fault")
+                else None
             )
-        ):
+        else:
+            target = self.active_view_pause_target()
+        if target is None:
             pause_bar.display = False
             return False
 
+        target_dir, active_diag, is_delegated = target
         is_zh = self.language == "zh"
-        is_fault = pause_diag.kind == "fault"
+        is_fault = active_diag.kind == "fault"
+        is_ready = active_diag.kind == "quota" and active_diag.quota_reset_due
         pause_bar.set_class(is_fault, "-fault")
-        col = COLOR_ROSE if is_fault else COLOR_AMBER
-        glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
-        detail_color = "#881337" if is_fault else "#78350f"
-        headline = pause_diag.short_masthead or pause_diag.title
+        pause_bar.set_class(is_ready, "-ready")
+        col = COLOR_ROSE if is_fault else (COLOR_GREEN if is_ready else COLOR_AMBER)
+        glyph = "●" if is_ready else ("■" if active_diag.kind in ("budget", "deadline") else "!")
+        detail_color = "#881337" if is_fault else ("#065f46" if is_ready else "#78350f")
+        headline = active_diag.short_masthead or active_diag.title
+        if is_delegated:
+            sep = "：" if is_zh else ": "
+            headline = f"{target_dir.name}{sep}{headline}"
         msg = Text(no_wrap=True)
         msg.append(f"{glyph} {headline}", style=f"bold {col}")
-        if is_fault and pause_diag.detail and pause_diag.detail != headline:
-            msg.append(f"  {pause_diag.detail}", style=detail_color)
-        elif pause_diag.kind == "quota" and pause_diag.reset_eta:
+        if is_fault and active_diag.detail and active_diag.detail not in headline:
+            msg.append(f"  {active_diag.detail}", style=detail_color)
+        elif (
+            active_diag.kind == "quota"
+            and active_diag.reset_eta
+            and active_diag.reset_eta not in headline
+        ):
             eta_note = (
-                f"预计 {pause_diag.reset_eta} 后恢复"
+                f"预计 {active_diag.reset_eta} 后恢复"
                 if is_zh
-                else f"resets in {pause_diag.reset_eta}"
+                else f"resets in {active_diag.reset_eta}"
             )
             msg.append(f"  ({eta_note})", style=detail_color)
         self.query_one("#pause-bar-text", Static).update(msg)
@@ -2593,23 +2719,35 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         auto_btn = self.query_one("#pause-btn-autoresume", Button)
         cfg_btn = self.query_one("#pause-btn-settings", Button)
 
-        if pause_diag.kind == "deadline":
+        if active_diag.kind == "deadline":
             primary_btn.label = "+2h 并恢复" if is_zh else "+2h & Resume"
-        elif pause_diag.kind == "budget":
-            cost_hit, token_hit = self.exhausted_budget_axes()
+        elif active_diag.kind == "budget":
+            if target_dir.resolve() == self.session_directory.resolve():
+                cost_hit, token_hit = self.exhausted_budget_axes()
+            else:
+                child_task = Task(target_dir, auto_start_clock=False).current_task
+                child_c = child_task.task_submission.constraints if child_task is not None else None
+                cost_hit, token_hit = (
+                    (
+                        child_c.cost_budget is not None or child_c.token_budget is None,
+                        child_c.token_budget is not None and child_c.cost_budget is None,
+                    )
+                    if child_c is not None
+                    else (True, False)
+                )
             if cost_hit and token_hit:
                 primary_btn.label = "+$200/+500M 并恢复" if is_zh else "+$200/+500M & Resume"
             elif token_hit:
                 primary_btn.label = "+500M 并恢复" if is_zh else "+500M & Resume"
             else:
                 primary_btn.label = "+$200 并恢复" if is_zh else "+$200 & Resume"
-        elif pause_diag.kind == "auth":
+        elif active_diag.kind == "auth":
             primary_btn.label = "去登录 / 换号" if is_zh else "Sign in / Switch"
         else:
             primary_btn.label = "▶ 恢复运行" if is_zh else "▶ Resume"
 
-        if pause_diag.kind == "quota":
-            auto_on = is_quota_auto_resume_enabled(self.session_directory)
+        if active_diag.kind == "quota":
+            auto_on = is_quota_auto_resume_enabled(target_dir)
             auto_btn.label = (
                 ("✓ 自动续跑" if auto_on else "○ 自动续跑")
                 if is_zh
@@ -2619,7 +2757,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         else:
             auto_btn.display = False
 
-        cfg_btn.display = pause_diag.kind != "auth"
+        cfg_btn.display = active_diag.kind != "auth"
         cfg_btn.label = "账号与模型" if is_zh else "Accounts & models"
         pause_bar.display = True
         return True
@@ -2629,8 +2767,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
-        pause_diag = None if self.show_live_progress else self.current_pause_diagnostic()
-        self.update_pause_action_bar(pause_diag)
+        self.update_pause_action_bar()
 
         if self.show_live_progress and self.team_snapshot.quota_notices:
             qn = self.team_snapshot.quota_notices[0]

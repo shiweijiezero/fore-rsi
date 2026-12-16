@@ -904,8 +904,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Evaluation failed ({count})": "评测失败（{count}项）",
     "Revising for retry": "修复重试实现中",
     "Screen": "快筛",
-    "Running · est. {duration}": "评测中 · 预计 {duration}",
-    "Stage {stage} · implementing": "第 {stage} 阶段 · 实现中",
+    "Running · est. {duration}": "评测中（预计 {duration}）",
+    "Stage {stage} · implementing": "第 {stage} 阶段实现中",
     "Awaiting direction review": "等待方向审核",
     "Implementing & exploring": "方案探索与实现中",
     "Waiting in experiment queue": "排队等待评测资源",
@@ -1016,7 +1016,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Awaiting review": "已测待审",
     "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
-    "Inner experiments · {name}": "内层实验 · {name}",
+    "Inner experiments · {name}": "内层实验 ({name})",
 }
 
 QUOTA_MEMBER_MODEL_RE = re.compile(
@@ -1181,7 +1181,7 @@ def summarize_pause_reason(
         if reset_due:
             if is_zh:
                 title = "模型额度重置时间已到"
-                short = f"额度预计已重置 · {model}" if model else "额度预计已重置"
+                short = f"{model} 额度预计已重置" if model else "额度预计已重置"
                 actor_zh = format_member_actor_zh(member)
                 who = (
                     f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
@@ -1194,7 +1194,7 @@ def summarize_pause_reason(
                     toast = f"{model or '当前模型'} 预计额度重置时间已到，可恢复运行。"
             else:
                 title = "Quota reset window reached"
-                short = f"Quota reset ready · {model}" if model else "Quota reset ready"
+                short = f"{model} quota reset ready" if model else "Quota reset ready"
                 who = f"{model} on {member}" if (member and model) else (model or "Active model")
                 if auto_resume_enabled:
                     detail = f"{who} passed its quota reset window; auto-resuming…"
@@ -1218,7 +1218,7 @@ def summarize_pause_reason(
         if is_zh:
             title = "当前模型额度已用尽"
             eta_part = f"（约 {eta} 后重置）" if eta else ""
-            short = f"额度已用尽 · {model}{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
+            short = f"{model} 额度已用尽{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
             actor_zh = format_member_actor_zh(member)
             who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
             detail = f"{who} 达到额度上限{eta_part}。"
@@ -1227,7 +1227,7 @@ def summarize_pause_reason(
             title = "Model quota reached"
             eta_part = f" (resets in {eta})" if eta else ""
             short = (
-                f"Quota reached · {model}{eta_part}" if model else f"Model quota reached{eta_part}"
+                f"{model} quota reached{eta_part}" if model else f"Model quota reached{eta_part}"
             )
             who = f"{model} on {member}" if (member and model) else (model or "Active model")
             detail = f"{who} hit its quota limit{eta_part}."
@@ -1302,7 +1302,7 @@ def summarize_pause_reason(
     )
     title = "运行异常暂停" if is_zh else "Paused on runtime error"
     short_raw = clean_raw if len(clean_raw) <= 56 else f"{clean_raw[:53]}..."
-    short = f"{title} · {short_raw}" if short_raw else title
+    short = (f"{title}：{short_raw}" if is_zh else f"{title}: {short_raw}") if short_raw else title
     if is_zh:
         if clean_raw and contains_cjk(clean_raw):
             detail = f"{clean_raw}（检查点已保存）。"

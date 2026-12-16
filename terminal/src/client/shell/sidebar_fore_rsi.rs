@@ -82,6 +82,8 @@ const BUDGET_ACTION_COMPACT_LABEL_ZH: &str = "! 账号 (需处理)";
 const BUDGET_READY_LABEL_ZH: &str = "! 账号与预算 (可恢复)";
 const BUDGET_READY_COMPACT_LABEL_ZH: &str = "! 账号 (可恢复)";
 const BUDGET_ATTENTION_TOKEN: &str = "forersi_budget_attention";
+const ALERT_KIND_TOKEN: &str = "forersi_alert_kind";
+const ALERT_TEXT_TOKEN: &str = "forersi_alert_text";
 const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -673,6 +675,20 @@ pub(in crate::client::shell) fn request_fore_rsi_open_budget(
     root_session_dir: &str,
 ) -> std::io::Result<()> {
     write_runtime_request(root_session_dir, ".view-request", b"open_budget\n")
+}
+
+/// Write `<root_session_dir>/runtime/.view-request` (`resume_alert`) to trigger 1-click alert recovery.
+pub(in crate::client::shell) fn request_fore_rsi_resume_alert(
+    root_session_dir: &str,
+) -> std::io::Result<()> {
+    write_runtime_request(root_session_dir, ".view-request", b"resume_alert\n")?;
+    RESUMING_SESSION.with(|slot| {
+        *slot.borrow_mut() = Some((
+            root_session_dir.to_owned(),
+            std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
+        ));
+    });
+    Ok(())
 }
 
 /// Write `<root_session_dir>/runtime/.view-request` (`root` or `inner:<name>`) on sidebar click.
@@ -2260,6 +2276,7 @@ pub(crate) fn render_sidebar(
             workflow_status,
             budget_attention,
             auth_needed,
+            state.sidebar_is_light,
             config,
             hits,
         );
@@ -2270,6 +2287,7 @@ pub(crate) fn render_sidebar(
             buffer,
             Rect::new(area.x, next_chrome_y, body.width, 1),
             status,
+            state.sidebar_is_light,
             config,
         );
     }
@@ -2572,6 +2590,7 @@ pub(crate) fn render_endpoint_sidebar(
             workflow_status,
             budget_attention,
             auth_needed,
+            state.sidebar_is_light,
             config,
             hits,
         );
@@ -2582,6 +2601,7 @@ pub(crate) fn render_endpoint_sidebar(
             buffer,
             Rect::new(area.x, next_chrome_y, body.width, 1),
             status,
+            state.sidebar_is_light,
             config,
         );
     }
@@ -2819,27 +2839,41 @@ fn render_fore_rsi_workflow_status(
     buffer: &mut Buffer,
     area: Rect,
     status: &str,
+    light_theme: bool,
     config: &ClientShellConfig,
 ) {
+    use ratatui::style::Color;
+
     if area.width == 0 || area.height == 0 {
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let (glyph, label, color) = match status {
+    let (glyph, label, color, row_bg) = match status {
         "running" => (
             "●",
             if is_zh { "运行中" } else { "Running" },
             config.palette.green,
+            None,
         ),
         "paused" => (
             "||",
             if is_zh { "已暂停" } else { "Paused" },
             config.palette.yellow,
+            None,
         ),
         "paused_quota" => (
             "!",
             if is_zh { "额度用尽" } else { "Quota out" },
-            config.palette.yellow,
+            if light_theme {
+                Color::Rgb(146, 64, 14)
+            } else {
+                Color::Rgb(252, 211, 77)
+            },
+            Some(if light_theme {
+                Color::Rgb(255, 251, 235)
+            } else {
+                Color::Rgb(56, 38, 14)
+            }),
         ),
         "paused_quota_ready" => (
             "●",
@@ -2848,61 +2882,123 @@ fn render_fore_rsi_workflow_status(
             } else {
                 "Quota ready"
             },
-            config.palette.green,
+            if light_theme {
+                Color::Rgb(6, 95, 70)
+            } else {
+                Color::Rgb(110, 231, 183)
+            },
+            Some(if light_theme {
+                Color::Rgb(236, 253, 245)
+            } else {
+                Color::Rgb(16, 48, 38)
+            }),
         ),
         "paused_auth" => (
             "!",
             if is_zh { "需要登录" } else { "Sign in" },
-            config.palette.yellow,
+            if light_theme {
+                Color::Rgb(146, 64, 14)
+            } else {
+                Color::Rgb(252, 211, 77)
+            },
+            Some(if light_theme {
+                Color::Rgb(255, 251, 235)
+            } else {
+                Color::Rgb(56, 38, 14)
+            }),
         ),
         "paused_fault" => (
             "!",
             if is_zh { "异常暂停" } else { "Fault pause" },
-            config.palette.yellow,
+            if light_theme {
+                Color::Rgb(159, 18, 57)
+            } else {
+                Color::Rgb(253, 164, 175)
+            },
+            Some(if light_theme {
+                Color::Rgb(255, 241, 242)
+            } else {
+                Color::Rgb(62, 20, 32)
+            }),
         ),
         "stopped_deadline" => (
             "■",
             if is_zh { "时限已到" } else { "Time up" },
-            config.palette.yellow,
+            if light_theme {
+                Color::Rgb(146, 64, 14)
+            } else {
+                Color::Rgb(252, 211, 77)
+            },
+            Some(if light_theme {
+                Color::Rgb(255, 251, 235)
+            } else {
+                Color::Rgb(56, 38, 14)
+            }),
         ),
         "stopped_budget" => (
             "■",
             if is_zh { "预算用尽" } else { "Budget up" },
-            config.palette.yellow,
+            if light_theme {
+                Color::Rgb(146, 64, 14)
+            } else {
+                Color::Rgb(252, 211, 77)
+            },
+            Some(if light_theme {
+                Color::Rgb(255, 251, 235)
+            } else {
+                Color::Rgb(56, 38, 14)
+            }),
         ),
         "stopped_condition" => (
             "■",
             if is_zh { "达标停止" } else { "Goal met" },
             config.palette.green,
+            None,
         ),
         "stopped" => (
             "■",
             if is_zh { "已停止" } else { "Stopped" },
             config.palette.red,
+            None,
         ),
         "completed" => (
             "✓",
             if is_zh { "已完成" } else { "Completed" },
             config.palette.green,
+            None,
         ),
         "failed" => (
             "✕",
             if is_zh { "运行失败" } else { "Failed" },
             config.palette.red,
+            None,
         ),
         "interrupted" => (
             "!",
             if is_zh { "已中断" } else { "Interrupted" },
             config.palette.yellow,
+            None,
         ),
-        _ => ("·", status, config.palette.subtext0),
+        _ => ("·", status, config.palette.subtext0, None),
     };
+    if let Some(bg) = row_bg {
+        buffer.set_style(area, Style::default().bg(bg));
+    }
     let prefix = if is_zh { "当前状态：" } else { "Status: " };
     let full_width = display_width(glyph)
         .saturating_add(1)
         .saturating_add(display_width(prefix))
         .saturating_add(display_width(label));
-    let status_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let mut status_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let mut prefix_style = Style::default().fg(if row_bg.is_some() {
+        color
+    } else {
+        config.palette.subtext0
+    });
+    if let Some(bg) = row_bg {
+        status_style = status_style.bg(bg);
+        prefix_style = prefix_style.bg(bg);
+    }
     if area.width >= full_width {
         let pad = u16::from(area.width > full_width);
         let right = area.right();
@@ -2915,14 +3011,7 @@ fn render_fore_rsi_workflow_status(
             &glyph_prefix,
             status_style,
         );
-        let label_x = put_segment(
-            buffer,
-            prefix_x,
-            area.y,
-            right,
-            prefix,
-            Style::default().fg(config.palette.subtext0),
-        );
+        let label_x = put_segment(buffer, prefix_x, area.y, right, prefix, prefix_style);
         put_text(
             buffer,
             label_x,
@@ -2945,16 +3034,20 @@ fn render_fore_rsi_workflow_status(
     );
 }
 
-/// Render the pinned `⚙ 账号与预算` / `! 账号与预算（需登录）` button row in the left sidebar.
+/// Render the pinned `⚙ 账号与预算` / `! 账号与预算 (需登录)` button row in the left sidebar.
+#[allow(clippy::too_many_arguments)]
 fn render_fore_rsi_budget_bar(
     buffer: &mut Buffer,
     area: Rect,
     workflow_status: Option<&str>,
     budget_attention: Option<&str>,
     auth_needed: bool,
+    light_theme: bool,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
+    use ratatui::style::Color;
+
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -3016,13 +3109,21 @@ fn render_fore_rsi_budget_bar(
         BUDGET_COMPACT_LABEL
     };
     let style = if auth_needed || action_needed {
-        Style::default()
-            .fg(config.palette.yellow)
-            .add_modifier(Modifier::BOLD)
+        let (fg, bg) = if light_theme {
+            (Color::Rgb(146, 64, 14), Color::Rgb(255, 251, 235))
+        } else {
+            (Color::Rgb(252, 211, 77), Color::Rgb(56, 38, 14))
+        };
+        buffer.set_style(area, Style::default().bg(bg));
+        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
     } else if quota_ready {
-        Style::default()
-            .fg(config.palette.green)
-            .add_modifier(Modifier::BOLD)
+        let (fg, bg) = if light_theme {
+            (Color::Rgb(6, 95, 70), Color::Rgb(236, 253, 245))
+        } else {
+            (Color::Rgb(110, 231, 183), Color::Rgb(16, 48, 38))
+        };
+        buffer.set_style(area, Style::default().bg(bg));
+        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(config.palette.accent)
     };
@@ -3036,6 +3137,320 @@ fn render_fore_rsi_budget_bar(
         label,
         style,
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobalAlertKind {
+    QuotaReady,
+    Quota,
+    Auth,
+    Budget,
+    Deadline,
+    Fault,
+}
+
+fn resolve_global_alert(
+    snapshot: &ClientShellSnapshot,
+) -> Option<(GlobalAlertKind, Cow<'_, str>, bool)> {
+    let pane = progress_pane(snapshot)?;
+    let is_zh = ui_language_is_chinese();
+    let explicit_kind = token(&pane.tokens, ALERT_KIND_TOKEN).unwrap_or("");
+    let explicit_text = token(&pane.tokens, ALERT_TEXT_TOKEN).unwrap_or("").trim();
+    let (kind, from_explicit) = match explicit_kind {
+        "quota_ready" => (GlobalAlertKind::QuotaReady, true),
+        "quota" => (GlobalAlertKind::Quota, true),
+        "auth" => (GlobalAlertKind::Auth, true),
+        "budget" => (GlobalAlertKind::Budget, true),
+        "deadline" => (GlobalAlertKind::Deadline, true),
+        "fault" => (GlobalAlertKind::Fault, true),
+        _ => match workflow_status_token(snapshot) {
+            Some("paused_quota_ready") => (GlobalAlertKind::QuotaReady, false),
+            Some("paused_quota") => (GlobalAlertKind::Quota, false),
+            Some("paused_auth") => (GlobalAlertKind::Auth, false),
+            Some("stopped_budget") => (GlobalAlertKind::Budget, false),
+            Some("stopped_deadline") => (GlobalAlertKind::Deadline, false),
+            Some("paused_fault") => (GlobalAlertKind::Fault, false),
+            _ => return None,
+        },
+    };
+    let text = if !explicit_text.is_empty() {
+        Cow::Borrowed(explicit_text)
+    } else {
+        let fallback = match (kind, is_zh) {
+            (GlobalAlertKind::QuotaReady, true) => "额度预计已重置",
+            (GlobalAlertKind::QuotaReady, false) => "Quota reset ready",
+            (GlobalAlertKind::Quota, true) => "当前模型额度已用尽",
+            (GlobalAlertKind::Quota, false) => "Model quota reached",
+            (GlobalAlertKind::Auth, true) => "需要完成账号登录",
+            (GlobalAlertKind::Auth, false) => "Sign-in required",
+            (GlobalAlertKind::Budget, true) => "已达到预算上限",
+            (GlobalAlertKind::Budget, false) => "Budget limit reached",
+            (GlobalAlertKind::Deadline, true) => "已达到运行时间上限",
+            (GlobalAlertKind::Deadline, false) => "Time limit reached",
+            (GlobalAlertKind::Fault, true) => "运行异常暂停",
+            (GlobalAlertKind::Fault, false) => "Paused on runtime error",
+        };
+        Cow::Borrowed(fallback)
+    };
+    Some((kind, text, from_explicit))
+}
+
+/// Return `true` when an actionable session/child alert should float on a non-`progress` pane.
+pub(in crate::client::shell) fn has_non_progress_global_alert(
+    snapshot: &ClientShellSnapshot,
+) -> bool {
+    let Some(progress) = progress_pane(snapshot) else {
+        return false;
+    };
+    if progress.focused {
+        return false;
+    }
+    resolve_global_alert(snapshot).is_some()
+}
+
+/// Return `true` when the active global alert comes from `forersi_alert_kind` (`resume_alert` RPC).
+pub(in crate::client::shell) fn global_alert_uses_view_request(
+    snapshot: &ClientShellSnapshot,
+) -> bool {
+    resolve_global_alert(snapshot).is_some_and(|(_, _, from_explicit)| from_explicit)
+}
+
+/// Render a 1-row clickable global alert pill at the top-right of non-`progress` terminal panes.
+///
+/// Suppressed automatically whenever `Work progress` is focused so `#pause-bar` is never duplicated.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
+    buffer: &mut Buffer,
+    pane_surface: Rect,
+    snapshot: &ClientShellSnapshot,
+    light_theme: bool,
+    config: &ClientShellConfig,
+    top_offset: u16,
+    hits: &mut ShellHitMap,
+) -> Rect {
+    use ratatui::style::Color;
+    use ratatui::widgets::{Clear, Widget as _};
+
+    hits.fore_rsi_alert_resume = Rect::default();
+    hits.fore_rsi_alert_budget = Rect::default();
+    if pane_surface.width < 22
+        || pane_surface.height == 0
+        || !has_non_progress_global_alert(snapshot)
+    {
+        return Rect::default();
+    }
+    let Some((kind, headline, from_explicit)) = resolve_global_alert(snapshot) else {
+        return Rect::default();
+    };
+    let is_zh = ui_language_is_chinese();
+    let root_dir = root_session_dir_for(snapshot).unwrap_or(Cow::Borrowed(""));
+    let resuming = !root_dir.is_empty() && is_session_resuming(root_dir.as_ref());
+
+    let (glyph, pill_bg, pill_fg, primary_bg, secondary_bg, secondary_fg) =
+        match (kind, light_theme) {
+            (GlobalAlertKind::QuotaReady, true) => (
+                "●",
+                Color::Rgb(236, 253, 245),
+                Color::Rgb(6, 95, 70),
+                Color::Rgb(5, 150, 105),
+                Color::Rgb(209, 250, 229),
+                Color::Rgb(6, 95, 70),
+            ),
+            (GlobalAlertKind::QuotaReady, false) => (
+                "●",
+                Color::Rgb(16, 48, 38),
+                Color::Rgb(110, 231, 183),
+                Color::Rgb(5, 150, 105),
+                Color::Rgb(22, 68, 54),
+                Color::Rgb(167, 243, 208),
+            ),
+            (GlobalAlertKind::Fault, true) => (
+                "!",
+                Color::Rgb(255, 241, 242),
+                Color::Rgb(159, 18, 57),
+                Color::Rgb(225, 29, 72),
+                Color::Rgb(255, 228, 230),
+                Color::Rgb(136, 19, 55),
+            ),
+            (GlobalAlertKind::Fault, false) => (
+                "!",
+                Color::Rgb(62, 20, 32),
+                Color::Rgb(253, 164, 175),
+                Color::Rgb(225, 29, 72),
+                Color::Rgb(88, 28, 45),
+                Color::Rgb(254, 205, 211),
+            ),
+            (GlobalAlertKind::Budget | GlobalAlertKind::Deadline, true) => (
+                "■",
+                Color::Rgb(255, 251, 235),
+                Color::Rgb(146, 64, 14),
+                Color::Rgb(37, 99, 235),
+                Color::Rgb(254, 243, 199),
+                Color::Rgb(120, 53, 15),
+            ),
+            (GlobalAlertKind::Budget | GlobalAlertKind::Deadline, false) => (
+                "■",
+                Color::Rgb(56, 38, 14),
+                Color::Rgb(252, 211, 77),
+                Color::Rgb(37, 99, 235),
+                Color::Rgb(78, 53, 18),
+                Color::Rgb(253, 230, 138),
+            ),
+            (_, true) => (
+                "!",
+                Color::Rgb(255, 251, 235),
+                Color::Rgb(146, 64, 14),
+                Color::Rgb(37, 99, 235),
+                Color::Rgb(254, 243, 199),
+                Color::Rgb(120, 53, 15),
+            ),
+            (_, false) => (
+                "!",
+                Color::Rgb(56, 38, 14),
+                Color::Rgb(252, 211, 77),
+                Color::Rgb(37, 99, 235),
+                Color::Rgb(78, 53, 18),
+                Color::Rgb(253, 230, 138),
+            ),
+        };
+
+    let can_show_primary = config.mouse_capture
+        && kind != GlobalAlertKind::Auth
+        && (from_explicit || resumable_session_dir(snapshot).is_some());
+    let primary_label = if !can_show_primary {
+        None
+    } else if resuming {
+        Some(if is_zh {
+            " ↻ 恢复中… "
+        } else {
+            " ↻ Resuming… "
+        })
+    } else {
+        Some(match (kind, is_zh) {
+            (GlobalAlertKind::Deadline, true) => " +2h 并恢复 ",
+            (GlobalAlertKind::Deadline, false) => " +2h & Resume ",
+            (GlobalAlertKind::Budget, true) => " +预算并恢复 ",
+            (GlobalAlertKind::Budget, false) => " +Budget & Resume ",
+            (_, true) => " ▶ 恢复运行 ",
+            (_, false) => " ▶ Resume ",
+        })
+    };
+    let secondary_label = if config.mouse_capture && budget_button_target(snapshot).is_some() {
+        Some(match (kind, is_zh) {
+            (GlobalAlertKind::Auth, true) => " 去登录 ",
+            (GlobalAlertKind::Auth, false) => " Sign in ",
+            (_, true) => " 账号与预算 ",
+            (_, false) => " Accounts ",
+        })
+    } else {
+        None
+    };
+
+    let primary_w = primary_label.map_or(0, display_width);
+    let secondary_w = secondary_label.map_or(0, display_width);
+    let buttons_w = primary_w
+        .saturating_add(u16::from(primary_w > 0) * 2)
+        .saturating_add(secondary_w)
+        .saturating_add(u16::from(secondary_w > 0));
+    let max_pill_w = pane_surface.width.saturating_sub(1).min(88);
+    let prefix = format!(" {glyph} ");
+    let prefix_w = display_width(&prefix);
+    let avail_headline_w = max_pill_w
+        .saturating_sub(prefix_w)
+        .saturating_sub(buttons_w)
+        .saturating_sub(1);
+    if avail_headline_w < 6 {
+        return Rect::default();
+    }
+    let headline_w = display_width(headline.as_ref()).min(avail_headline_w);
+    let total_w = prefix_w
+        .saturating_add(headline_w)
+        .saturating_add(buttons_w)
+        .saturating_add(1)
+        .min(pane_surface.width);
+    let y = pane_surface
+        .y
+        .saturating_add(top_offset)
+        .min(pane_surface.bottom().saturating_sub(1));
+    let x = pane_surface
+        .right()
+        .saturating_sub(total_w)
+        .saturating_sub(u16::from(pane_surface.width > total_w));
+    let rect = Rect::new(x, y, total_w, 1);
+
+    Clear.render(rect, buffer);
+    let base_style = Style::default()
+        .fg(pill_fg)
+        .bg(pill_bg)
+        .add_modifier(Modifier::BOLD);
+    buffer.set_style(rect, Style::default().bg(pill_bg));
+
+    let right = rect.right();
+    let after_prefix = put_segment(buffer, rect.x, rect.y, right, &prefix, base_style);
+    let headline_limit = after_prefix.saturating_add(headline_w).min(right);
+    put_text(
+        buffer,
+        after_prefix,
+        rect.y,
+        headline_limit.saturating_sub(after_prefix),
+        headline.as_ref(),
+        base_style,
+    );
+
+    let mut cursor_x = headline_limit;
+    if let Some(p_lbl) = primary_label {
+        cursor_x = cursor_x.saturating_add(2).min(right);
+        let btn_w = primary_w.min(right.saturating_sub(cursor_x));
+        if btn_w > 0 {
+            let btn_rect = Rect::new(cursor_x, rect.y, btn_w, 1);
+            let p_style = Style::default()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(primary_bg)
+                .add_modifier(Modifier::BOLD);
+            buffer.set_style(btn_rect, p_style);
+            put_text(
+                buffer,
+                btn_rect.x,
+                btn_rect.y,
+                btn_rect.width,
+                p_lbl,
+                p_style,
+            );
+            if !resuming {
+                hits.fore_rsi_alert_resume = btn_rect;
+            }
+            cursor_x = btn_rect.right();
+        }
+    }
+    if let Some(s_lbl) = secondary_label {
+        cursor_x = cursor_x.saturating_add(1).min(right);
+        let btn_w = secondary_w.min(right.saturating_sub(cursor_x));
+        if btn_w > 0 {
+            let btn_rect = Rect::new(cursor_x, rect.y, btn_w, 1);
+            let s_style = if kind == GlobalAlertKind::Auth {
+                Style::default()
+                    .fg(Color::Rgb(255, 255, 255))
+                    .bg(primary_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(secondary_fg)
+                    .bg(secondary_bg)
+                    .add_modifier(Modifier::BOLD)
+            };
+            buffer.set_style(btn_rect, s_style);
+            put_text(
+                buffer,
+                btn_rect.x,
+                btn_rect.y,
+                btn_rect.width,
+                s_lbl,
+                s_style,
+            );
+            hits.fore_rsi_alert_budget = btn_rect;
+        }
+    }
+    rect
 }
 
 /// Render the pinned `▶ Resume` / `|| Pause` / `■ Terminate` row above the left-sidebar footer.

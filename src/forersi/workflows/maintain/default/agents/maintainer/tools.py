@@ -132,12 +132,20 @@ class BlankSlateDesignPlan(BaseModel):
     motivation_and_premise_valid: bool = Field(
         description="True when the problem is real, reachable, and solved at the single owning boundary."
     )
+    historical_designs_and_pitfalls_checked: RequiredText = Field(
+        description=(
+            "Concrete check of both (a) historical design invariants protected by every touched/deleted "
+            "path (`git log -S/-L`, PR rationale, subclass/hot-switch/3-OS/4-harness boundaries) and "
+            "(b) previously falsified pitfalls (`outputs/` postmortems, archived workflows, reverted PRs, "
+            "`meta-knowledge/`) plus 6-month scalability/multi-objective readiness."
+        )
+    )
     owning_modules_and_directory_plan: RequiredText = Field(
         description="Exact single-owner directory/module placement, top-down ordering, and public `__all__` boundaries."
     )
     superseded_paths_to_delete: list[str] = Field(
         default_factory=list,
-        description="Legacy shims, parallel branches, dead helpers, or redundant micro-tests to delete in the same cut.",
+        description="Legacy shims, parallel branches, dead helpers, or redundant micro-tests verified safe to delete in the same cut.",
     )
     verification_plan: list[str] = Field(
         default_factory=list,

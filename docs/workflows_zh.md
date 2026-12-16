@@ -150,7 +150,7 @@ forersi --session sglang-next \
 ```
 
 - 零空闲 Token 监听与一手轨迹诊断：首轮由 `Supervisor` 快照目标工作流（或从零创建目录）登记为 `#0`。间隔期内，`SessionMonitor` 在本地零 Token 监听内层任务状态，仅在关键节点或异常时唤醒 `Supervisor` 直接查阅原始对话、伴随子工作流日志、评测产物与工作流代码。
-- 多步架构演进、遇问题全面深挖、按原则设计与三遍独立盲审：`Supervisor` 按多步状态机运作（一手证据核查 `PrimaryEvidenceCheck` -> 四维诊断 `ResearchDynamicsDiagnosis` -> 只要发现任何单点问题、异常、停滞或纠偏即开启全面深挖步骤 `DeepIssueExcavation` 排查更早漏掉的协同角色与历史节点问题 -> 按原则从零设计步骤 `WorkflowDesignPlan` -> 修改与本地校验部署步骤 `WorkflowChangeExecution` -> 结项决策 `SupervisionTurnDecision`），在 `workspaces/<id>-<name>/` 中一次性修透并在本地预检；申请晋级 `mature` 或结束会话时唤醒独立 `Checker` 按三步顺序核验（工作流代码与规范 `WorkflowCodeAndCraftAudit` -> 内层一手实验记录与推进效率 `InnerEvidenceAndDynamicsAudit` -> 跨步零缺陷硬拦截终审 `WorkflowCheckDecision`）。
+- 多步架构演进、遇问题全面深挖、历史避坑与按原则设计及三遍独立盲审：`Supervisor` 按多步状态机运作（一手证据核查 `PrimaryEvidenceCheck` -> 四维诊断 `ResearchDynamicsDiagnosis` -> 只要发现任何单点问题、异常、停滞或纠偏即开启全面深挖步骤 `DeepIssueExcavation` 排查更早漏掉的协同角色与历史节点问题 -> 核对历史设计边界与过往踩坑并按原则从零设计 `WorkflowDesignPlan` -> 修改与本地校验部署步骤 `WorkflowChangeExecution` -> 结项决策 `SupervisionTurnDecision`），在 `workspaces/<id>-<name>/` 中一次性修透并在本地预检；申请晋级 `mature` 或结束会话时唤醒独立 `Checker` 按三步顺序核验（工作流代码与规范 `WorkflowCodeAndCraftAudit` -> 内层一手实验记录与推进效率 `InnerEvidenceAndDynamicsAudit` -> 跨步零缺陷硬拦截终审 `WorkflowCheckDecision`）。
 - 平滑热切换与独立目录复用：`Supervisor` 仅通过会话边界操控内层任务，支持向 `<inner>/runtime/.workflow-switch` 写入路径完成在线热切换（旧版自动备份，异常毫秒级回退），确保每个晋级 `mature` 的工作流目录都能通过 `forersi --workflow <dir>` 独立稳定运行。
 
 ## 仓库维护工作流：内置 `forersi-maintain`
@@ -165,7 +165,7 @@ forersi --session consolidate-runtime \
 
 - 七步独立 worktree 维护状态机：`Maintainer` 严格逐步推进，把实现、自审与测试门禁彻底分开（历史与对称影响面排查 `HistoryAndImpactAudit` -> 发现任一问题即全局深挖 `MaintenanceDeepIssueExcavation` -> 按原则从零设计 `BlankSlateDesignPlan` -> 独立 Git worktree 代码实现与旧路径清理 `WorktreeImplementationReport` -> 五维命令级规范与对称性自审 `CraftAndSymmetrySelfAudit` -> 全套本地门禁执行 `WorktreeVerificationReport` -> 结项提交 `MaintenanceTurnDecision`），所有操作均在 `workspaces/<id>-<slug>/` 隔离执行，绝不触碰主工作区未提交文件。
 - 四遍完整模块独立盲审与显式 PR 授权边界：`Checker` 在全新上下文中依次执行功能与对称路径完整模块核查（`Pass1FunctionalReview`）、历史不变量与目录职责及优化任务无关性核查（`Pass2ArchitectureAndAgnosticismReview`）、命令级代码风格与界面文案及双语无粗体文档核查（`Pass3CraftUiAndDocsReview`）、以及本地门禁与跨步零缺陷硬拦截终审（`MaintenanceCheckDecision`）。远端 `git push` 与 `gh pr` 变更默认严格拦截（`allow_remote_pr_actions=false`），仅在用户明确指示时执行。
-- 无需启动 `forersi` 的独立 Skill 等价用法：在 Antigravity、Codex、Claude Code 或 Pi 中直接对话时，可不启动 `forersi --workflow forersi-maintain`，直接触发仓库内置的 `.agents/skills/forersi-maintain/SKILL.md`（无论是否关联 `outputs/<session>` 历史会话），按完全一致的 7 步顺序执行清单、五维命令级自审与 4 遍独立盲审子代理循环完成仓库代码整理、重构或 PR 审查。
+- 无需启动 `forersi` 的独立 Skill 等价用法：在 Antigravity、Codex、Claude Code 或 Pi 中直接对话时，可不启动 `forersi --workflow forersi-maintain`，直接触发仓库内置的 `.agents/skills/forersi-maintain/SKILL.md`（无论是否关联 `outputs/<session>` 历史会话），按完全一致的 7 步顺序执行清单、历史设计与过往踩坑核查、五维命令级自审、本地门禁及 4 遍完整模块核查完成仓库代码整理、重构或 PR 审查。
 
 ## 编写自定义工作流
 

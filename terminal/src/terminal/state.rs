@@ -370,11 +370,11 @@ impl TerminalState {
                 DormantTranscriptEntry::Plain(s) => {
                     if idx == 0 && has_any_folds && !s.contains('▸') {
                         let hint = if is_cjk {
-                            "点击行展开 · Tab 切换 · e 展开全部"
+                            "点击展开  Tab 切换  e 展开全部"
                         } else {
-                            "Click row to expand · Tab/Enter · e expand all"
+                            "Click to expand  Tab/Enter  e expand all"
                         };
-                        out_lines.push(format!("  {s}  \x1b[2m· {hint}\x1b[0m"));
+                        out_lines.push(format!("  {s}   \x1b[2m{hint}\x1b[0m"));
                     } else if s.is_empty() {
                         out_lines.push(String::new());
                     } else {
