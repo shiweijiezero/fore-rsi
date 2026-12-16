@@ -24,7 +24,6 @@ from forersi.workflow_runtimes.session_monitor import (
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -152,37 +151,15 @@ class AuditorAgent(BaseAgent):
             started_steering_revision,
             target_signature,
         ]
-        saved_cycle: dict[str, object] = dict(self.workflow.checkpoint.pending_cycle_state)
-        if saved_cycle.get("context_signature") != cycle_signature:
-            saved_cycle = {
-                "revision_number": int(revision.revision_number),
-                "context_signature": cycle_signature,
-            }
-            self.workflow.checkpoint.pending_cycle_state = dict(saved_cycle)
-
-        saved_review_number = saved_cycle.get("review_number")
-        saved_draft_path = saved_cycle.get("draft_report_path")
-        if (
-            isinstance(saved_review_number, int)
-            and saved_review_number > 0
-            and isinstance(saved_draft_path, str)
-            and saved_draft_path
-        ):
-            self.review_number = saved_review_number
-            draft_report_path = Path(saved_draft_path)
-        else:
-            self.review_number = self.workflow.checkpoint.review_number + 1
-            draft_report_path = WatchdogReports(self.workflow.session_directory).start_review(
-                self.agent_name,
-                self.review_number,
-            )
-            saved_cycle["review_number"] = self.review_number
-            saved_cycle["draft_report_path"] = str(draft_report_path)
-            self.workflow.persist_cycle_step(
-                saved_cycle,
-                expected_steering_revision=started_steering_revision,
-            )
-
+        cycle = self.workflow.start_resumable_cycle(
+            self,
+            revision_number=int(revision.revision_number),
+            cycle_signature=cycle_signature,
+            next_review_number=self.workflow.checkpoint.review_number + 1,
+            path_key="draft_report_path",
+        )
+        self.review_number = cycle.review_number
+        draft_report_path = cycle.review_path
         self.current_draft_report_path = draft_report_path
         self.current_evidence = None
         self.current_diagnosis = None
@@ -245,84 +222,42 @@ class AuditorAgent(BaseAgent):
             "stage_tool": stage_knowledge_intervention.__name__,
             "tool": WatchdogAuditDecision.tool_name,
         }
-        user_header = self.workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": self.workgroup.workgroup_name,
-                "viewer_member": self.get_full_name(),
-            },
-        )
-        header_emitted = False
-
-        def prefix_user_header_once(rendered_step: str) -> str:
-            nonlocal header_emitted
-            if header_emitted:
-                return rendered_step
-            header_emitted = True
-            return merge_prompts([user_header, rendered_step])
-
         try:
             self.workflow.checkpoint.current_stage = "evidence_inspection"
-            raw_evidence = saved_cycle.get("evidence")
-            if isinstance(raw_evidence, dict):
-                evidence = WatchdogEvidenceAudit.model_validate(raw_evidence)
-            else:
-                step1_prompt = prefix_user_header_once(
-                    self.workflow.render_role_prompt(
-                        "auditor/inspect_evidence.j2",
-                        {**base_context, "step_tool": WatchdogEvidenceAudit.tool_name},
-                    )
-                )
-                evidence = await self.ask(
-                    step1_prompt,
-                    WatchdogEvidenceAudit,
-                    step=f"watchdog_evidence_{self.review_number}",
-                    validate=lambda item: validate_watchdog_evidence_audit(
-                        self,
-                        item,
-                        target_dir=target_session_dir,
-                        has_target_records=has_target_records,
-                    ),
-                    retry_prompt=(
-                        f"Read raw target transcripts, artifacts, and evaluation harnesses and submit `{WatchdogEvidenceAudit.tool_name}`."
-                    ),
-                )
-                saved_cycle["evidence"] = evidence.model_dump(mode="json")
-                self.workflow.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
+            evidence = await cycle.run_step(
+                "evidence",
+                WatchdogEvidenceAudit,
+                template="auditor/inspect_evidence.j2",
+                context={**base_context, "step_tool": WatchdogEvidenceAudit.tool_name},
+                step=f"watchdog_evidence_{self.review_number}",
+                validate=lambda item: validate_watchdog_evidence_audit(
+                    self,
+                    item,
+                    target_dir=target_session_dir,
+                    has_target_records=has_target_records,
+                ),
+                retry_prompt=(
+                    f"Read raw target transcripts, artifacts, and evaluation harnesses and submit `{WatchdogEvidenceAudit.tool_name}`."
+                ),
+            )
             self.current_evidence = evidence
 
             self.workflow.checkpoint.current_stage = "dynamics_diagnosis"
-            raw_diagnosis = saved_cycle.get("diagnosis")
-            if isinstance(raw_diagnosis, dict):
-                diagnosis = WatchdogDynamicsDiagnosis.model_validate(raw_diagnosis)
-            else:
-                step2_prompt = prefix_user_header_once(
-                    self.workflow.render_role_prompt(
-                        "auditor/diagnose_dynamics.j2",
-                        {
-                            **base_context,
-                            "evidence": evidence.model_dump(),
-                            "step_tool": WatchdogDynamicsDiagnosis.tool_name,
-                        },
-                    )
-                )
-                diagnosis = await self.ask(
-                    step2_prompt,
-                    WatchdogDynamicsDiagnosis,
-                    step=f"watchdog_dynamics_{self.review_number}",
-                    validate=lambda item: validate_watchdog_dynamics_diagnosis(self, item),
-                    retry_prompt=(
-                        f"Diagnose all 4 research dynamics dimensions and submit `{WatchdogDynamicsDiagnosis.tool_name}`."
-                    ),
-                )
-                saved_cycle["diagnosis"] = diagnosis.model_dump(mode="json")
-                self.workflow.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
+            diagnosis = await cycle.run_step(
+                "diagnosis",
+                WatchdogDynamicsDiagnosis,
+                template="auditor/diagnose_dynamics.j2",
+                context={
+                    **base_context,
+                    "evidence": evidence.model_dump(),
+                    "step_tool": WatchdogDynamicsDiagnosis.tool_name,
+                },
+                step=f"watchdog_dynamics_{self.review_number}",
+                validate=lambda item: validate_watchdog_dynamics_diagnosis(self, item),
+                retry_prompt=(
+                    f"Diagnose all 4 research dynamics dimensions and submit `{WatchdogDynamicsDiagnosis.tool_name}`."
+                ),
+            )
             self.current_diagnosis = diagnosis
 
             any_issue_discovered = bool(
@@ -338,81 +273,52 @@ class AuditorAgent(BaseAgent):
             )
             if any_issue_discovered:
                 self.workflow.checkpoint.current_stage = "deep_issue_excavation"
-                raw_excavation = saved_cycle.get("excavation")
-                if isinstance(raw_excavation, dict):
-                    excavation = WatchdogDeepIssueExcavation.model_validate(raw_excavation)
-                else:
-                    step3_prompt = prefix_user_header_once(
-                        self.workflow.render_role_prompt(
-                            "auditor/excavate_deeper_issues.j2",
-                            {
-                                **base_context,
-                                "evidence": evidence.model_dump(),
-                                "diagnosis": diagnosis.model_dump(),
-                                "step_tool": WatchdogDeepIssueExcavation.tool_name,
-                            },
-                        )
-                    )
-                    excavation = await self.ask(
-                        step3_prompt,
-                        WatchdogDeepIssueExcavation,
-                        step=f"watchdog_excavation_{self.review_number}",
-                        validate=lambda item: validate_watchdog_deep_issue_excavation(
-                            self,
-                            item,
-                            target_dir=target_session_dir,
-                            has_target_records=has_target_records,
-                        ),
-                        retry_prompt=(
-                            f"Inspect untouched sibling roles and earlier node records for deeper missed issues and submit `{WatchdogDeepIssueExcavation.tool_name}`."
-                        ),
-                    )
-                    saved_cycle["excavation"] = excavation.model_dump(mode="json")
-                    self.workflow.persist_cycle_step(
-                        saved_cycle,
-                        expected_steering_revision=started_steering_revision,
-                    )
-                self.current_excavation = excavation
-
-            self.workflow.checkpoint.current_stage = "action_settlement"
-            raw_decision = saved_cycle.get("decision")
-            if isinstance(raw_decision, dict):
-                decision = commit_watchdog_audit(
-                    self,
-                    WatchdogAuditDecision.model_validate(raw_decision),
-                )
-            else:
-                step4_prompt = prefix_user_header_once(
-                    self.workflow.render_role_prompt(
-                        "auditor/review.j2",
-                        {
-                            **base_context,
-                            "active_staged_candidate_id": self.workflow.checkpoint.active_candidate_id,
-                            "staged_items": self.workflow.exploration_pool.list(),
-                            "evidence": evidence.model_dump(),
-                            "diagnosis": diagnosis.model_dump(),
-                            "excavation": (
-                                self.current_excavation.model_dump()
-                                if self.current_excavation is not None
-                                else None
-                            ),
-                        },
-                    )
-                )
-                decision = await self.ask(
-                    step4_prompt,
-                    WatchdogAuditDecision,
-                    step=f"watchdog_review_{self.review_number}",
-                    validate=lambda item: commit_watchdog_audit(self, item),
+                self.current_excavation = await cycle.run_step(
+                    "excavation",
+                    WatchdogDeepIssueExcavation,
+                    template="auditor/excavate_deeper_issues.j2",
+                    context={
+                        **base_context,
+                        "evidence": evidence.model_dump(),
+                        "diagnosis": diagnosis.model_dump(),
+                        "step_tool": WatchdogDeepIssueExcavation.tool_name,
+                    },
+                    step=f"watchdog_excavation_{self.review_number}",
+                    validate=lambda item: validate_watchdog_deep_issue_excavation(
+                        self,
+                        item,
+                        target_dir=target_session_dir,
+                        has_target_records=has_target_records,
+                    ),
                     retry_prompt=(
-                        f"Write your review to `{draft_report_path}` and submit a consistent action via `{WatchdogAuditDecision.tool_name}`."
+                        f"Inspect untouched sibling roles and earlier node records for deeper missed issues and submit `{WatchdogDeepIssueExcavation.tool_name}`."
                     ),
                 )
-                saved_cycle["decision"] = decision.model_dump(mode="json")
-                self.workflow.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
+
+            self.workflow.checkpoint.current_stage = "action_settlement"
+            decision = await cycle.run_step(
+                "decision",
+                WatchdogAuditDecision,
+                template="auditor/review.j2",
+                context={
+                    **base_context,
+                    "active_staged_candidate_id": self.workflow.checkpoint.active_candidate_id,
+                    "staged_items": self.workflow.exploration_pool.list(),
+                    "evidence": evidence.model_dump(),
+                    "diagnosis": diagnosis.model_dump(),
+                    "excavation": (
+                        self.current_excavation.model_dump()
+                        if self.current_excavation is not None
+                        else None
+                    ),
+                },
+                step=f"watchdog_review_{self.review_number}",
+                validate=lambda item: commit_watchdog_audit(self, item),
+                on_restored=lambda item: commit_watchdog_audit(self, item),
+                retry_prompt=(
+                    f"Write your review to `{draft_report_path}` and submit a consistent action via `{WatchdogAuditDecision.tool_name}`."
+                ),
+            )
             return decision, draft_report_path, target_context
         finally:
             self.current_evidence = None

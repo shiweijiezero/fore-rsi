@@ -4,14 +4,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Supervision Repair & Verification Step (Workflow Evolution & Local Verification) for task revision {{ revision }} (`{{ task_file }}`).
-- Step-1 evidence: `{{ evidence | tojson }}`
-- Step-2 diagnosis (`target_bottleneck_summary`): `{{ diagnosis | tojson }}`
-{% if excavation %}- Deep-sweep excavation (`earlier_missed_issues`, `deeper_root_cause`, `unified_fix_surfaces`): `{{ excavation | tojson }}`
-{% endif %}{% if design_plan %}- Principle-guided blank-slate design plan: `{{ design_plan | tojson }}`
-{% endif %}- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (output root: `{{ output_directory }}`, outer `auto_resume_on_quota_reset={{ (auto_resume_on_quota_reset | default(false)) | tojson }}`)
+- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (output root: `{{ output_directory }}`, outer `auto_resume_on_quota_reset={{ (auto_resume_on_quota_reset | default(false)) | tojson }}`)
 - Baseline `#0` directory: `{{ baseline_path }}`
 - Candidate workspaces directory: `{{ workspaces_directory }}`
-Workflow pool:
+{% if excavation is defined and excavation and excavation.unified_fix_surfaces is defined and excavation.unified_fix_surfaces %}- Unified fix surfaces: `{{ excavation.unified_fix_surfaces | tojson }}`
+{% endif %}{% if design_plan is defined and design_plan and design_plan.superseded_rules_or_shims_to_delete is defined and design_plan.superseded_rules_or_shims_to_delete %}- Planned superseded deletions: `{{ design_plan.superseded_rules_or_shims_to_delete | tojson }}`
+{% endif %}Workflow pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`)
 {% endfor %}
 

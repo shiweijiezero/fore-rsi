@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -204,6 +207,11 @@ def validate_pass1_functional_review(
         raise ToolError(
             "None of the paths in `complete_modules_read` exist on disk; pass actual module paths read."
         )
+    if not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "`complete_modules_read` lists only derived summary reports (`record.md`, `report.md`, "
+            "or `watchdog/` reviews); read the actual worktree source modules, templates, or docs directly."
+        )
     cleaned_defects = [
         defect.strip() for defect in review.pass1_defects if defect and defect.strip()
     ]
@@ -232,9 +240,27 @@ def validate_pass2_architecture_review(
             "Pass 2 requires inspecting real worktree modules, prompts, or directories on disk; "
             "list existing paths in `inspected_files`."
         )
+    if not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "`inspected_files` lists only derived summary reports (`record.md`, `report.md`, or "
+            "`watchdog/` reviews); inspect underlying worktree modules, prompts, or `knowledge_base/` files directly."
+        )
     cleaned_defects = [
         defect.strip() for defect in review.pass2_defects if defect and defect.strip()
     ]
+    if (
+        workflow.checkpoint.active_mode == "evolve"
+        and review.blank_slate_and_directory_clean
+        and not cleaned_defects
+        and base_directory is not None
+    ):
+        report = audit_fore_rsi_craft(base_directory, target_paths=verified_paths)
+        if report.hard_violations:
+            raise ToolError(
+                "Deterministic `craft_audit` detected hard violations in the inspected worktree "
+                f"({list(report.hard_violations)}); set `blank_slate_and_directory_clean=False` "
+                "and list them in `pass2_defects`."
+            )
     return review.model_copy(
         update={
             "inspected_files": verified_paths,
@@ -246,18 +272,37 @@ def validate_pass2_architecture_review(
 def validate_pass3_craft_and_docs_review(
     workflow: ForersiMaintainWorkflow,
     review: Pass3CraftUiAndDocsReview,
+    *,
+    base_directory: Path | None = None,
+    inspected_paths: Sequence[str] = (),
 ) -> Pass3CraftUiAndDocsReview:
     """Require Pass 3 to execute concrete searches/inspections across code craft, UI copy, and bilingual docs."""
-    _ = workflow
     cleaned_checks = [check.strip() for check in review.checks_executed if check and check.strip()]
     if not cleaned_checks:
         raise ToolError(
-            "Pass 3 requires running concrete `rg` and file-inspection checks for `_foo`, SPDX headers, "
-            "ASCII docstrings, buzzwords, bold emphasis, and `*_zh.md` sync; list them in `checks_executed`."
+            "Pass 3 requires running concrete `rg`, `craft_audit`, and file-inspection checks for `_foo`, "
+            "SPDX headers, ASCII docstrings, buzzwords, bold emphasis, and `*_zh.md` sync; list them in `checks_executed`."
         )
     cleaned_defects = [
         defect.strip() for defect in review.pass3_defects if defect and defect.strip()
     ]
+    if (
+        workflow.checkpoint.active_mode == "evolve"
+        and review.code_style_and_docstrings_clean
+        and review.ui_copy_and_bilingual_docs_clean
+        and not cleaned_defects
+        and base_directory is not None
+    ):
+        report = audit_fore_rsi_craft(
+            base_directory,
+            target_paths=list(inspected_paths) if inspected_paths else None,
+        )
+        if report.hard_violations:
+            raise ToolError(
+                "Deterministic `craft_audit` detected hard craft/doc violations "
+                f"({list(report.hard_violations)}); mark the failing cleanliness flag `False` "
+                "and record them in `pass3_defects`."
+            )
     return review.model_copy(
         update={
             "checks_executed": cleaned_checks,

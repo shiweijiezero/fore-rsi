@@ -10,6 +10,7 @@ from .tools import (
     ResearchDynamicsDiagnosis,
     SupervisionAction,
     SupervisionTurnDecision,
+    WorkflowArchitectureAndCraftAudit,
     WorkflowChangeExecution,
     WorkflowDeploymentMode,
     WorkflowDesignPlan,
@@ -19,6 +20,7 @@ from .tools import (
     validate_deep_issue_excavation,
     validate_primary_evidence_check,
     validate_research_dynamics_diagnosis,
+    validate_workflow_architecture_and_craft_audit,
     validate_workflow_change_execution,
     validate_workflow_design_plan,
 )
@@ -30,6 +32,7 @@ __all__ = [
     "SupervisionAction",
     "SupervisionTurnDecision",
     "SupervisorAgent",
+    "WorkflowArchitectureAndCraftAudit",
     "WorkflowChangeExecution",
     "WorkflowDeploymentMode",
     "WorkflowDesignPlan",
@@ -39,6 +42,7 @@ __all__ = [
     "validate_deep_issue_excavation",
     "validate_primary_evidence_check",
     "validate_research_dynamics_diagnosis",
+    "validate_workflow_architecture_and_craft_audit",
     "validate_workflow_change_execution",
     "validate_workflow_design_plan",
 ]

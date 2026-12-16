@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, ClassVar
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 if TYPE_CHECKING:
     from ...workflow import RsiDefaultWorkflow
@@ -70,7 +72,11 @@ class InnerEvidenceAndDynamicsAudit(BaseModel):
 
     inspected_inner_records: list[str] = Field(
         default_factory=list,
-        description="Primary inner transcripts, `artifacts/`, `lineage.sqlite3`, `report.md`, or `record.md` paths inspected on disk.",
+        description=(
+            "Underlying primary inner records inspected firsthand on disk (`runtime/harnesses/` "
+            "transcripts, raw `artifacts/`, `lineage.sqlite3`, `shared/` scripts, or candidate "
+            "workspaces/patches—never `report.md`, `frontier_brief.md`, or `record.md` alone)."
+        ),
     )
     evaluation_workload_parity_verified: bool = Field(
         description=(
@@ -165,6 +171,11 @@ def validate_workflow_code_and_craft_audit(
                 "Pass 1 requires reading actual candidate `.py`, `.j2`, or `knowledge_base/` files on disk; "
                 "pass existing file paths in `inspected_candidate_files`."
             )
+        if not filter_non_report_primary_paths(verified_files):
+            raise ToolError(
+                "`inspected_candidate_files` lists only derived summary reports (`record.md` / `report.md`); "
+                "read the actual candidate `.py`, `.j2`, or `knowledge_base/` files directly."
+            )
     else:
         verified_files = [
             path.strip() for path in audit.inspected_candidate_files if path and path.strip()
@@ -182,6 +193,22 @@ def validate_workflow_code_and_craft_audit(
     cleaned_defects = [
         defect.strip() for defect in audit.code_and_prompt_defects if defect and defect.strip()
     ]
+    if (
+        candidate_directory is not None
+        and candidate_directory.is_dir()
+        and (
+            audit.blank_slate_and_three_way_split_clean
+            or audit.optimization_task_agnostic_and_craft_clean
+        )
+        and not cleaned_defects
+    ):
+        report = audit_fore_rsi_craft(candidate_directory)
+        if report.hard_violations:
+            raise ToolError(
+                f"Deterministic `craft_audit` detected hard violations in `{candidate_directory}` "
+                f"({list(report.hard_violations)}); mark the failing cleanliness flag `False` "
+                "and list them in `code_and_prompt_defects`."
+            )
     return audit.model_copy(
         update={
             "inspected_candidate_files": verified_files,
@@ -215,6 +242,13 @@ def validate_inner_evidence_and_dynamics_audit(
         raise ToolError(
             "Inner session records exist on disk, but `inspected_inner_records` has no existing paths; "
             "read raw inner transcripts, `artifacts/`, `lineage.sqlite3`, or deliverables firsthand."
+        )
+    if verified_records and not filter_non_report_primary_paths(verified_records):
+        raise ToolError(
+            "`inspected_inner_records` lists only derived summary reports (`report.md`, "
+            "`frontier_brief.md`, `record.md`, `experiment_report.md`, or `watchdog/` digests). "
+            "Inspect underlying `runtime/harnesses/` transcripts, `lineage.sqlite3`, raw `artifacts/`, "
+            "`shared/` harnesses, or candidate workspaces/patches directly."
         )
     cleaned_defects = [
         defect.strip()

@@ -211,7 +211,15 @@ async def execute_supervision_decision(
     supervisor: SupervisorAgent | None = None,
     checker: CheckerAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Execute `Supervisor` retirements and independent `Checker`-gated promotions / completion."""
+    """Execute `Supervisor` retirements and independent `Checker`-gated promotions / completion.
+
+    Settlement flow:
+        `decision.action`:
+          +-- `observe` -------------> return `(False, ())` (sleep on `SessionMonitor`)
+          +-- `retire_candidate` ----> archive diff & reclaim directory -> mark `retired`
+          +-- `promote_candidate` ---> `pending_confirmation` -> 3-pass `Checker` -> `mature` or rework
+          +-- `finish` --------------> 3-pass `Checker` on settled workflow -> record stop or rework
+    """
     if decision.action == "observe":
         return False, ()
 

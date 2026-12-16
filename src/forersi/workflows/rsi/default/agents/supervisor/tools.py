@@ -39,7 +39,9 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class,
     load_workflow_class_from_directory,
 )
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 if TYPE_CHECKING:
     from ...workflow import RsiDefaultWorkflow
@@ -51,6 +53,7 @@ __all__ = [
     "ResearchDynamicsDiagnosis",
     "SupervisionAction",
     "SupervisionTurnDecision",
+    "WorkflowArchitectureAndCraftAudit",
     "WorkflowChangeExecution",
     "WorkflowDeploymentMode",
     "WorkflowDesignPlan",
@@ -62,6 +65,7 @@ __all__ = [
     "validate_deep_issue_excavation",
     "validate_primary_evidence_check",
     "validate_research_dynamics_diagnosis",
+    "validate_workflow_architecture_and_craft_audit",
     "validate_workflow_change_execution",
     "validate_workflow_design_plan",
     "verify_workflow_directory",
@@ -241,8 +245,9 @@ class WorkflowDesignPlan(BaseModel):
     )
     three_way_ownership_plan: RequiredText = Field(
         description=(
-            "Exact blank-slate partition across deterministic workflow Python hooks, concise "
-            "principle-level `.j2` role prompts, and autonomous self-repair / `knowledge_base/`."
+            "Exact blank-slate partition across single-owner workflow Python sub-modules/hooks (splitting "
+            "multi-responsibility god-files and lifting shared parsers/state-machine helpers into one owner), "
+            "concise principle-level `.j2` role prompts, and autonomous self-repair / `knowledge_base/`."
         ),
     )
     optimization_task_agnostic_check: RequiredText = Field(
@@ -285,6 +290,44 @@ class WorkflowChangeExecution(BaseModel):
     )
     expected_behavior_shift: RequiredText = Field(
         description="Observable change in inner agent behavior and target outcome advance rate expected on the next wakeup."
+    )
+
+
+class WorkflowArchitectureAndCraftAudit(BaseModel):
+    """Post-edit AST-backed module-decomposition, top-down ordering, and code/prompt craft audit."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool_name: ClassVar[str] = "submit_workflow_architecture_and_craft_audit"
+
+    inspected_candidate_modules: list[str] = Field(
+        default_factory=list,
+        description="Complete candidate `.py`, `.j2`, or `knowledge_base/` files read end to end after editing.",
+    )
+    single_owner_decomposition_check: RequiredText = Field(
+        description=(
+            "Verification that workflow Python code is partitioned along single state/decision ownership "
+            "under `agents/<role>/` and `subflows/` without multi-responsibility god-files, mechanical "
+            "single-caller helper fragmentation, 1-line forwarding shells, parallel mutable `dict`s, "
+            "reverse host callbacks, or copy-pasted parsers/cycle-runners."
+        )
+    )
+    top_down_order_and_prompt_craft_check: RequiredText = Field(
+        description=(
+            "Verification that primary classes/entry points sit on screen 1 ahead of helpers, all names "
+            "are complete and unabbreviated (zero `_foo`), multi-stage flows carry code-aligned ASCII "
+            "diagrams, and `.j2` prompts stay concise, optimization-task-agnostic, and free of buzzwords."
+        )
+    )
+    advisory_resolutions: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Concrete in-place refactorings or single-owner justifications for each AST structural "
+            "advisory reported by `craft_audit` (`[]` only when zero advisories were flagged)."
+        ),
+    )
+    unresolved_defects: list[str] = Field(
+        default_factory=list,
+        description="Remaining architecture or craft defects (`[]` only after fixing every flaw in place).",
     )
 
 
@@ -601,6 +644,12 @@ def validate_primary_evidence_check(
             "Active inner session records exist on disk, but `inspected_files` is empty. "
             "Read primary inner transcripts and evaluation logs firsthand before submitting Step 1."
         )
+    if cleaned_paths and not filter_non_report_primary_paths(cleaned_paths):
+        raise ToolError(
+            "`inspected_files` lists only derived summary reports (`report.md`, `frontier_brief.md`, "
+            "`record.md`, `experiment_report.md`, or `watchdog/` digests). Read raw `runtime/harnesses/` "
+            "transcripts, `lineage.sqlite3`, raw `artifacts/` outputs, `shared/` scripts, or candidate checkouts directly."
+        )
     if not check.evaluation_complete_and_accurate and not check.inaccurate_node_ids:
         raise ToolError(
             "Specify which inner node `#ID`s had incomplete or inaccurate results in "
@@ -686,6 +735,11 @@ def validate_deep_issue_excavation(
             "`additional_inspected_files` is empty: inspect untouched collaborating role "
             "prompts/hooks or earlier inner node records on disk to uncover missed issues before proceeding."
         )
+    if cleaned_paths and not filter_non_report_primary_paths(cleaned_paths):
+        raise ToolError(
+            "`additional_inspected_files` lists only derived summary reports; inspect untouched "
+            "workflow `.py`/`.j2` files, raw inner transcripts, `shared/` harnesses, or `artifacts/` directly."
+        )
     if diagnosis.requires_workflow_change and not excavation.requires_workflow_change:
         raise ToolError(
             "Step 2 already established `requires_workflow_change=True`; `DeepIssueExcavation` "
@@ -766,6 +820,86 @@ def validate_workflow_change_execution(
             )
     supervisor.active_candidate_id = candidate_id
     return execution.model_copy(update={"candidate_id": candidate_id})
+
+
+def validate_workflow_architecture_and_craft_audit(
+    supervisor: SupervisorAgent,
+    craft_audit: WorkflowArchitectureAndCraftAudit,
+) -> WorkflowArchitectureAndCraftAudit:
+    """Enforce zero deterministic `craft_audit` violations and AST advisory resolution on candidate workflows."""
+    workflow = supervisor.workflow
+    candidate_id = (
+        supervisor.current_evolution.candidate_id
+        if supervisor.current_evolution is not None
+        else supervisor.active_candidate_id
+    )
+    if not candidate_id:
+        raise ToolError(
+            "No active candidate workflow ID is bound for post-edit architecture audit."
+        )
+    candidate_item = require_candidate_item(workflow, candidate_id)
+    if (
+        not candidate_item.code_workspace_path
+        or not Path(candidate_item.code_workspace_path).is_dir()
+    ):
+        raise ToolError(f"Candidate #{candidate_id} has no workflow directory on disk.")
+    candidate_dir = Path(candidate_item.code_workspace_path).resolve()
+
+    cleaned_modules: list[str] = []
+    for raw_path in craft_audit.inspected_candidate_modules:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        resolved = Path(cleaned).expanduser()
+        if not resolved.is_absolute():
+            resolved = (candidate_dir / resolved).resolve()
+        if not resolved.exists():
+            raise ToolError(
+                f"Inspected candidate path `{cleaned}` does not exist under `{candidate_dir}`."
+            )
+        cleaned_modules.append(str(resolved))
+    if not cleaned_modules:
+        raise ToolError(
+            "Read complete modified/added candidate `.py` / `.j2` files end to end and list them "
+            "in `inspected_candidate_modules`."
+        )
+    if not filter_non_report_primary_paths(cleaned_modules):
+        raise ToolError(
+            "`inspected_candidate_modules` lists only derived summary reports (`record.md` / `report.md`); "
+            "read the actual candidate `.py`, `.j2`, or `knowledge_base/` files end to end."
+        )
+
+    cleaned_resolutions = [
+        entry.strip() for entry in craft_audit.advisory_resolutions if entry and entry.strip()
+    ]
+    cleaned_defects = [
+        defect.strip() for defect in craft_audit.unresolved_defects if defect and defect.strip()
+    ]
+    deleted_targets = (
+        supervisor.current_design_plan.superseded_rules_or_shims_to_delete
+        if supervisor.current_design_plan is not None
+        else ()
+    )
+    report = audit_fore_rsi_craft(candidate_dir, expected_deleted_paths=deleted_targets)
+    if report.hard_violations and not cleaned_defects:
+        raise ToolError(
+            f"Candidate #{candidate_id} has deterministic `craft_audit` violations "
+            f"{list(report.hard_violations)}; fix them in place inside `{candidate_dir}` before "
+            "submitting clean architecture audit."
+        )
+    if report.advisory_count > 0 and not cleaned_resolutions:
+        raise ToolError(
+            f"`craft_audit` flagged {report.advisory_count} AST structural advisory item(s) in "
+            f"`{candidate_dir}`; refactor them in place or explain each module's single-owner "
+            "design in `advisory_resolutions`."
+        )
+    return craft_audit.model_copy(
+        update={
+            "inspected_candidate_modules": cleaned_modules,
+            "advisory_resolutions": cleaned_resolutions,
+            "unresolved_defects": cleaned_defects,
+        }
+    )
 
 
 def commit_supervision_turn(
@@ -925,6 +1059,15 @@ def commit_supervision_turn(
             raise ToolError(f"`{raw_decision.action}` requires a non-empty `analysis_summary`.")
         if raw_decision.action == "promote_candidate":
             if (
+                supervisor.current_craft_audit is not None
+                and supervisor.current_craft_audit.unresolved_defects
+            ):
+                raise ToolError(
+                    "Cannot promote candidate to `mature` while post-edit architecture/craft "
+                    f"`unresolved_defects` remain ({supervisor.current_craft_audit.unresolved_defects}); "
+                    "fix them in place first."
+                )
+            if (
                 not candidate_item.code_workspace_path
                 or not Path(candidate_item.code_workspace_path).is_dir()
             ):
@@ -1073,6 +1216,12 @@ def verify_workflow_directory(workflow_directory: Path) -> type[BaseWorkflow]:
     knowledge_directory = resolved / KNOWLEDGE_BASE_DIR_NAME
     if knowledge_directory.is_dir():
         validate_knowledge_tree(knowledge_directory, source="builtin")
+    craft_report = audit_fore_rsi_craft(resolved)
+    if craft_report.hard_violations:
+        raise ValueError(
+            f"Candidate workflow `{resolved}` violated craft invariants: "
+            + "; ".join(craft_report.hard_violations)
+        )
     return workflow_class
 
 

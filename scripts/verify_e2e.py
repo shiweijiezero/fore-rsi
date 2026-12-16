@@ -9292,9 +9292,99 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `persist_cycle_step` to skip stale pre-steering cycle writes after `steering_revision` advanced."
             )
 
+        from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
         from forersi.workflows.maintain.default.agents.maintainer.tools import (
             BlankSlateDesignPlan,
+            ModuleArchitectureSelfAudit,
+            validate_module_architecture_self_audit,
         )
+        from forersi.workflows.rsi.default.agents.supervisor.tools import (
+            WorkflowArchitectureAndCraftAudit,
+            validate_workflow_architecture_and_craft_audit,
+        )
+
+        # Verify `audit_fore_rsi_craft` AST & deterministic gates across Layer 2 and Layer 3:
+        # 1) catches `_foo` private defs, helper-above-primary-class ordering, parallel `dict` params,
+        #    cryptic short parameter names, and undeleted `expected_deleted_paths`;
+        # 2) blocks `validate_module_architecture_self_audit` and `validate_workflow_architecture_and_craft_audit`
+        #    until `_foo` violations are removed and AST advisories are explicitly addressed.
+        bad_mod = wt1_path / "bad_craft.py"
+        write_private_text(
+            bad_mod,
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            "def helper_above(sdir: str, a: dict[str, int], b: dict[str, int], c: dict[str, int]) -> int:\n"
+            "    return len(sdir) + len(a) + len(b) + len(c)\n\n"
+            "def _private_helper() -> int:\n"
+            "    return 1\n\n"
+            "class PrimaryService:\n"
+            "    def run(self) -> int:\n"
+            "        return _private_helper()\n",
+        )
+        craft_probe = audit_fore_rsi_craft(
+            wt1_path,
+            target_paths=[bad_mod],
+            expected_deleted_paths=["README.md"],
+        )
+        advisory_blob = "\n".join(
+            adv for obs in craft_probe.module_observations for adv in obs.advisories
+        )
+        if (
+            len(craft_probe.hard_violations) < 2
+            or not any("_private_helper" in v for v in craft_probe.hard_violations)
+            or not any("README.md" in v for v in craft_probe.hard_violations)
+            or "helper_above" not in advisory_blob
+            or "sdir" not in advisory_blob
+            or "accepts 3 `dict` parameters" not in advisory_blob
+        ):
+            raise AssertionError(
+                f"Expected `audit_fore_rsi_craft` to surface hard violations and AST advisories: {craft_probe!r}"
+            )
+        repo_maint.current_implementation = WorktreeImplementationReport(
+            candidate_id=worktree1_candidate_id,
+            touched_or_reviewed_files=[str(bad_mod)],
+            deleted_paths=[],
+            implementation_summary="Probe bad craft rejection.",
+        )
+        arch_blocked = False
+        try:
+            validate_module_architecture_self_audit(
+                repo_maint,
+                ModuleArchitectureSelfAudit(
+                    inspected_complete_modules=[str(bad_mod)],
+                    single_owner_decomposition_check="Claimed clean despite `_private_helper`.",
+                    top_down_order_and_contracts_check="Claimed top-down despite `helper_above`.",
+                ),
+            )
+        except McpToolError:
+            arch_blocked = True
+        if not arch_blocked:
+            raise AssertionError(
+                "Expected `validate_module_architecture_self_audit` to block `_private_helper` violation."
+            )
+        write_private_text(
+            bad_mod,
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            "class PrimaryService:\n"
+            '    """Own primary execution state cleanly at the top of the module."""\n\n'
+            "    def run(self, session_directory: str) -> int:\n"
+            "        return compute_length(session_directory)\n\n"
+            "def compute_length(session_directory: str) -> int:\n"
+            "    return len(session_directory)\n",
+        )
+        checked_arch_audit = validate_module_architecture_self_audit(
+            repo_maint,
+            ModuleArchitectureSelfAudit(
+                inspected_complete_modules=[str(bad_mod)],
+                single_owner_decomposition_check="Single-owner class with zero fragmentation or wrappers.",
+                top_down_order_and_contracts_check="PrimaryService placed above compute_length with full names.",
+            ),
+        )
+        bad_mod.unlink(missing_ok=True)
+        repo_maint.current_implementation = None
+        if not checked_arch_audit.inspected_complete_modules:
+            raise AssertionError("Expected clean `ModuleArchitectureSelfAudit` to pass.")
 
         validated_maintain_design = BlankSlateDesignPlan(
             motivation_and_premise_valid=True,
@@ -9387,6 +9477,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "maintainer/excavate_deeper_issues.j2",
             "maintainer/plan_design.j2",
             "maintainer/implement_worktree.j2",
+            "maintainer/audit_module_architecture.j2",
             "maintainer/audit_craft_and_symmetry.j2",
             "maintainer/execute_worktree.j2",
             "maintainer/decide_turn.j2",
@@ -9410,6 +9501,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "excavation": checked_repo_excavation.model_dump(),
                     "plan": {"verification_plan": ["uvx pre-commit run --all-files"]},
                     "implementation": checked_implementation.model_dump(),
+                    "architecture_audit": checked_arch_audit.model_dump(),
+                    "craft_telemetry": craft_probe.format_markdown_summary(),
                     "craft_audit": checked_craft_with_defect.model_dump(),
                     "verification": {
                         "candidate_id": worktree1_candidate_id,
@@ -9477,6 +9570,99 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected 3-pass `rsi-default` Checker to block `approved=True` when Pass 2 found defects."
             )
         _ = resolve_rsi_finish_candidate_id(supervisor.workflow, None)
+
+        # Verify deterministic rejection of derived-report-only inspections (`report.md`,
+        # `frontier_brief.md`, `record.md`, `experiment_report.md`, `watchdog/*.md`) across
+        # Layer 1 (`sidecar-watchdog`, `sidecar-checker`), Layer 2 (`rsi-default`), and
+        # Layer 3 (`forersi-maintain`), plus companion subworkflow transcript discovery.
+        from forersi.workflow_runtimes.session_monitor import (
+            is_derived_summary_report_path,
+            summarize_session_agent_conversations,
+        )
+        from forersi.workflows.sidecar.checker.agents.verifier.tools import (
+            VerificationProbeDecision,
+            validate_verification_probe,
+        )
+
+        report_only_file = wt1_path / "report.md"
+        write_private_text(report_only_file, "# Derived summary report\n")
+        if not is_derived_summary_report_path(report_only_file) or is_derived_summary_report_path(
+            wt1_path / "README.md"
+        ):
+            raise AssertionError(
+                "Expected `is_derived_summary_report_path` to distinguish derived reports from repository files."
+            )
+        for report_only_probe in (
+            lambda: validate_pass1_functional_review(
+                repo_wf,
+                Pass1FunctionalReview(
+                    premise_and_motivation_sound=True,
+                    complete_modules_read=[str(report_only_file)],
+                    symmetric_paths_verified=True,
+                    local_gates_verified=True,
+                    pass1_findings="Skimmed report.md only.",
+                    pass1_defects=[],
+                ),
+                base_directory=wt1_path,
+            ),
+            lambda: validate_inner_evidence_and_dynamics_audit(
+                supervisor.workflow,
+                InnerEvidenceAndDynamicsAudit(
+                    inspected_inner_records=[str(report_only_file)],
+                    evaluation_workload_parity_verified=True,
+                    substantive_velocity_and_synthesis_verified=True,
+                    inner_evidence_findings="Skimmed report.md only.",
+                    evidence_and_dynamics_defects=[],
+                ),
+                has_inner_records=True,
+                inner_session_directory=wt1_path,
+            ),
+            lambda: validate_watchdog_evidence_audit(
+                wd_auditor,
+                WatchdogEvidenceAudit(
+                    inspected_paths=[str(report_only_file)],
+                    evaluation_complete_and_accurate=True,
+                    evidence_summary="Skimmed report.md only.",
+                ),
+                target_dir=wt1_path,
+                has_target_records=True,
+            ),
+            lambda: validate_verification_probe(
+                VerificationProbeDecision(
+                    passed=True,
+                    inspected_primary_paths=[str(report_only_file)],
+                    probe_summary="Skimmed report.md only.",
+                )
+            ),
+        ):
+            report_only_blocked = False
+            try:
+                report_only_probe()
+            except McpToolError:
+                report_only_blocked = True
+            if not report_only_blocked:
+                raise AssertionError(
+                    "Expected validators to block report-only (`report.md`) inspections without primary files."
+                )
+        report_only_file.unlink(missing_ok=True)
+
+        from forersi.agent_runtimes import get_agent_runtime_class
+
+        subwf_dir = cq_wf.session_directory / "subworkflows" / "sidecar-checker"
+        subwf_transcript = (
+            get_agent_runtime_class("pi").member_file_path(subwf_dir, "verifiers", "verifier-1")
+            / "session.jsonl"
+        )
+        subwf_transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(subwf_transcript, '{"type":"session"}\n')
+        discovered_convs = summarize_session_agent_conversations(cq_wf.session_directory)
+        if not any(
+            row.get("member") == "subworkflows/sidecar-checker/verifiers/verifier-1"
+            for row in discovered_convs
+        ):
+            raise AssertionError(
+                f"Expected `summarize_session_agent_conversations` to include companion subworkflow transcripts: {discovered_convs!r}"
+            )
 
         watchdog_evidence = validate_watchdog_evidence_audit(
             wd_auditor,
@@ -9754,6 +9940,58 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "{% block extra_context_paths %}{{ super() }}FAST_BOUNDARY_PROBE_V1\n{% endblock %}\n",
             encoding="utf-8",
         )
+        # Verify Layer-2 `Supervisor` post-edit `WorkflowArchitectureAndCraftAudit` + `audit_workflow_craft.j2`
+        # reject `_foo` helper violations on candidate workflow directories and pass once clean.
+        bad_wf_helper = cand_ws / "bad_helper.py"
+        write_private_text(
+            bad_wf_helper,
+            "# SPDX-License-Identifier: Apache-2.0\ndef _leaky_helper() -> int:\n    return 7\n",
+        )
+        supervisor.active_candidate_id = cid
+        wf_craft_blocked = False
+        try:
+            validate_workflow_architecture_and_craft_audit(
+                supervisor,
+                WorkflowArchitectureAndCraftAudit(
+                    inspected_candidate_modules=["workflow.py", "bad_helper.py"],
+                    single_owner_decomposition_check="Claimed clean.",
+                    top_down_order_and_prompt_craft_check="Claimed clean.",
+                ),
+            )
+        except McpToolError:
+            wf_craft_blocked = True
+        bad_wf_helper.unlink(missing_ok=True)
+        if not wf_craft_blocked:
+            raise AssertionError(
+                "Expected Layer-2 `validate_workflow_architecture_and_craft_audit` to block `_leaky_helper`."
+            )
+        clean_wf_craft = validate_workflow_architecture_and_craft_audit(
+            supervisor,
+            WorkflowArchitectureAndCraftAudit(
+                inspected_candidate_modules=["workflow.py", "prompts/explorer/exploration.j2"],
+                single_owner_decomposition_check="Single-owner overlay hooks and prompt block.",
+                top_down_order_and_prompt_craft_check="Primary workflow class at top; concise task-agnostic prompt.",
+            ),
+        )
+        rendered_sup_craft = outer_wf.render_role_prompt(
+            "supervisor/audit_workflow_craft.j2",
+            {
+                "revision": ev_rev.revision_number,
+                "task_file": ev_rev.revision_file_path.resolve(),
+                "evolution": {"candidate_id": cid, "changed_files": ["workflow.py"]},
+                "design_plan": {"root_causes_addressed": ["boundary_probe"]},
+                "candidate_directory": str(cand_ws),
+                "craft_telemetry": audit_fore_rsi_craft(cand_ws).format_markdown_summary(),
+                "step_tool": WorkflowArchitectureAndCraftAudit.tool_name,
+            },
+        )
+        if (
+            not clean_wf_craft.inspected_candidate_modules
+            or "craft_audit" not in rendered_sup_craft
+        ):
+            raise AssertionError(
+                "Expected Layer-2 `audit_workflow_craft.j2` and validator to pass cleanly."
+            )
         if (
             cand_ws.name != "1-FastProbeContract"
             or outer_wf.exploration_pool.get(cid).status != "exploring"
@@ -10438,7 +10676,14 @@ async def verify_directory_workflow_and_live_switching() -> None:
                         workflow_name="task-default",
                     ),
                 )
-                alert_kind, alert_text = ev_app.global_alert_metadata()
+                from forersi.ui.tui.work_progress.pause_recovery import (
+                    format_global_alert_metadata,
+                )
+
+                alert_kind, alert_text = format_global_alert_metadata(
+                    ev_app.resolve_pause_alerts().global_alert_target,
+                    language=ev_app.language,
+                )
                 bar_shown = ev_app.update_pause_action_bar()
                 if (
                     not bar_shown

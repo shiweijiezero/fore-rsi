@@ -24,19 +24,23 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 from .tools import (
     DeepIssueExcavation,
     PrimaryEvidenceCheck,
     ResearchDynamicsDiagnosis,
     SupervisionTurnDecision,
+    WorkflowArchitectureAndCraftAudit,
     WorkflowChangeExecution,
     WorkflowDesignPlan,
     commit_supervision_turn,
     create_workflow_candidate,
+    require_candidate_item,
     validate_deep_issue_excavation,
     validate_primary_evidence_check,
     validate_research_dynamics_diagnosis,
+    validate_workflow_architecture_and_craft_audit,
     validate_workflow_change_execution,
     validate_workflow_design_plan,
 )
@@ -71,6 +75,8 @@ class SupervisorAgent(BaseAgent):
                 |         --> `ask(WorkflowDesignPlan)` (principle-guided blank-slate design & deletion plan)
                 |     --> Repair Step `supervisor/evolve_workflow.j2`
                 |         --> `ask(WorkflowChangeExecution)` (edit candidate, verify in Bash, deploy)
+                |     --> Architecture & Craft Audit `supervisor/audit_workflow_craft.j2`
+                |         --> `ask(WorkflowArchitectureAndCraftAudit)` (AST `craft_audit` + decomposition/order check)
                 |     --> Settlement Step `supervisor/decide_turn.j2` --> `ask(SupervisionTurnDecision)`
                 +-- `requires_workflow_change=False`:
                       --> Settlement Step `supervisor/decide_turn.j2` --> `ask(SupervisionTurnDecision)`
@@ -83,6 +89,7 @@ class SupervisorAgent(BaseAgent):
         DeepIssueExcavation,
         WorkflowDesignPlan,
         WorkflowChangeExecution,
+        WorkflowArchitectureAndCraftAudit,
         SupervisionTurnDecision,
     )
 
@@ -105,6 +112,7 @@ class SupervisorAgent(BaseAgent):
         self.current_excavation: DeepIssueExcavation | None = None
         self.current_design_plan: WorkflowDesignPlan | None = None
         self.current_evolution: WorkflowChangeExecution | None = None
+        self.current_craft_audit: WorkflowArchitectureAndCraftAudit | None = None
         tools = [
             register_agent_tool(create_workflow_candidate, supervisor=self),
         ]
@@ -156,34 +164,14 @@ class SupervisorAgent(BaseAgent):
             started_steering_revision,
             inner_signature,
         ]
-        saved_cycle: dict[str, object] = dict(self.workflow.checkpoint.pending_cycle_state)
-        if saved_cycle.get("context_signature") != cycle_signature:
-            saved_cycle = {
-                "revision_number": int(revision.revision_number),
-                "context_signature": cycle_signature,
-            }
-            self.workflow.checkpoint.pending_cycle_state = dict(saved_cycle)
-
-        saved_review_path = saved_cycle.get("review_path")
-        saved_review_number = saved_cycle.get("review_number")
-        if (
-            isinstance(saved_review_path, str)
-            and saved_review_path
-            and isinstance(saved_review_number, int)
-            and saved_review_number > 0
-        ):
-            self.review_number = saved_review_number
-            review_path = Path(saved_review_path)
-        else:
-            self.review_number = len(self.reports.published_names()) + 1
-            review_path = self.reports.start_review(self.agent_name, self.review_number)
-            saved_cycle["review_number"] = self.review_number
-            saved_cycle["review_path"] = str(review_path)
-            self.workflow.persist_cycle_step(
-                saved_cycle,
-                expected_steering_revision=started_steering_revision,
-            )
-
+        cycle = self.workflow.start_resumable_cycle(
+            self,
+            revision_number=int(revision.revision_number),
+            cycle_signature=cycle_signature,
+            next_review_number=len(self.reports.published_names()) + 1,
+        )
+        review_path = cycle.review_path
+        self.review_number = cycle.review_number
         self.review_path = review_path
         self.active_candidate_id = self.workflow.checkpoint.observing_candidate_id
         self.current_evidence = None
@@ -191,6 +179,7 @@ class SupervisorAgent(BaseAgent):
         self.current_excavation = None
         self.current_design_plan = None
         self.current_evolution = None
+        self.current_craft_audit = None
 
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
@@ -238,25 +227,14 @@ class SupervisorAgent(BaseAgent):
             "create_tool": create_workflow_candidate.__name__,
             "tool": SupervisionTurnDecision.tool_name,
         }
-        user_header = self.workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": self.workgroup.workgroup_name,
-                "viewer_member": self.get_full_name(),
-            },
-        )
 
         # Initial `#0` bootstrap runs in one clean setup step when `ExplorationPool` is empty.
         if not pool_items:
-            bootstrap_prompt = merge_prompts(
-                [
-                    user_header,
-                    self.workflow.render_role_prompt("supervisor/supervise.j2", base_context),
-                ]
-            )
-            decision = await self.ask(
-                bootstrap_prompt,
+            decision = await cycle.run_step(
+                None,
                 SupervisionTurnDecision,
+                template="supervisor/supervise.j2",
+                context=base_context,
                 step="bootstrap_workflow",
                 validate=lambda item: commit_supervision_turn(self, item),
                 retry_prompt=(
@@ -271,91 +249,51 @@ class SupervisorAgent(BaseAgent):
             and (inner_context.get("all_transcript_paths") or inner_context.get("nodes_summary"))
         )
         stagnating_on_current_workflow = bool(rsi_stage.get("stagnating_on_current_workflow"))
-        header_emitted = False
 
-        def prefix_user_header_once(rendered_step: str) -> str:
-            nonlocal header_emitted
-            if header_emitted:
-                return rendered_step
-            header_emitted = True
-            return merge_prompts([user_header, rendered_step])
+        def sync_restored_evolution(item: WorkflowChangeExecution) -> None:
+            self.active_candidate_id = item.candidate_id
 
         try:
-            # Step 1: Primary evidence inspection (raw transcripts, evaluation completeness, any spotted issues).
-            raw_evidence = saved_cycle.get("evidence")
-            if isinstance(raw_evidence, dict):
-                evidence = PrimaryEvidenceCheck.model_validate(raw_evidence)
-            else:
-                step1_prompt = prefix_user_header_once(
-                    self.workflow.render_role_prompt(
-                        "supervisor/inspect_evidence.j2",
-                        {
-                            **base_context,
-                            "step_tool": PrimaryEvidenceCheck.tool_name,
-                        },
-                    )
-                )
-                evidence = await self.ask(
-                    step1_prompt,
-                    PrimaryEvidenceCheck,
-                    step="inspect_primary_evidence",
-                    validate=lambda item: validate_primary_evidence_check(
-                        self,
-                        item,
-                        has_inner_records=has_inner_records,
-                    ),
-                    retry_prompt=(
-                        f"Read real inner transcripts/artifacts and submit `{PrimaryEvidenceCheck.tool_name}`."
-                    ),
-                )
-                saved_cycle["evidence"] = evidence.model_dump(mode="json")
-                self.workflow.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
+            evidence = await cycle.run_step(
+                "evidence",
+                PrimaryEvidenceCheck,
+                template="supervisor/inspect_evidence.j2",
+                context={**base_context, "step_tool": PrimaryEvidenceCheck.tool_name},
+                step="inspect_primary_evidence",
+                validate=lambda item: validate_primary_evidence_check(
+                    self,
+                    item,
+                    has_inner_records=has_inner_records,
+                ),
+                retry_prompt=(
+                    f"Read real inner transcripts/artifacts and submit `{PrimaryEvidenceCheck.tool_name}`."
+                ),
+            )
             self.current_evidence = evidence
 
-            # Step 2: 4-dimension research dynamics diagnosis (blocks passive observe on stagnation).
-            raw_diagnosis = saved_cycle.get("diagnosis")
-            if isinstance(raw_diagnosis, dict):
-                diagnosis = ResearchDynamicsDiagnosis.model_validate(raw_diagnosis)
-            else:
-                step2_prompt = prefix_user_header_once(
-                    self.workflow.render_role_prompt(
-                        "supervisor/diagnose_bottlenecks.j2",
-                        {
-                            **base_context,
-                            "evidence": evidence.model_dump(),
-                            "step_tool": ResearchDynamicsDiagnosis.tool_name,
-                        },
-                    )
-                )
-                diagnosis = await self.ask(
-                    step2_prompt,
-                    ResearchDynamicsDiagnosis,
-                    step="diagnose_research_dynamics",
-                    validate=lambda item: validate_research_dynamics_diagnosis(
-                        self,
-                        item,
-                        evidence=evidence,
-                        stagnating_on_current_workflow=stagnating_on_current_workflow,
-                        pre_deadline_woken=pre_deadline_woken,
-                    ),
-                    retry_prompt=(
-                        f"Complete all four diagnostic dimensions and submit `{ResearchDynamicsDiagnosis.tool_name}`."
-                    ),
-                )
-                saved_cycle["diagnosis"] = diagnosis.model_dump(mode="json")
-                self.workflow.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
+            diagnosis = await cycle.run_step(
+                "diagnosis",
+                ResearchDynamicsDiagnosis,
+                template="supervisor/diagnose_bottlenecks.j2",
+                context={
+                    **base_context,
+                    "evidence": evidence.model_dump(),
+                    "step_tool": ResearchDynamicsDiagnosis.tool_name,
+                },
+                step="diagnose_research_dynamics",
+                validate=lambda item: validate_research_dynamics_diagnosis(
+                    self,
+                    item,
+                    evidence=evidence,
+                    stagnating_on_current_workflow=stagnating_on_current_workflow,
+                    pre_deadline_woken=pre_deadline_woken,
+                ),
+                retry_prompt=(
+                    f"Complete all four diagnostic dimensions and submit `{ResearchDynamicsDiagnosis.tool_name}`."
+                ),
+            )
             self.current_diagnosis = diagnosis
 
-            # Deep-Issue Excavation Step: triggered whenever ANY problem at all is discovered
-            # (even a single spotted flaw in `discovered_issues`, evaluation issue, anomaly,
-            # stagnation, or Checker/operator correction), because finding one problem indicates
-            # earlier passes likely missed a wider cluster of sibling problems.
             any_issue_discovered = bool(
                 evidence.discovered_issues
                 or diagnosis.discovered_issues
@@ -369,42 +307,28 @@ class SupervisorAgent(BaseAgent):
             if any_issue_discovered and (
                 diagnosis.requires_workflow_change or not pre_deadline_woken
             ):
-                raw_excavation = saved_cycle.get("excavation")
-                if isinstance(raw_excavation, dict):
-                    excavation = DeepIssueExcavation.model_validate(raw_excavation)
-                else:
-                    excavate_prompt = prefix_user_header_once(
-                        self.workflow.render_role_prompt(
-                            "supervisor/excavate_deeper_issues.j2",
-                            {
-                                **base_context,
-                                "pool_items": self.workflow.exploration_pool.list(),
-                                "evidence": evidence.model_dump(),
-                                "diagnosis": diagnosis.model_dump(),
-                                "step_tool": DeepIssueExcavation.tool_name,
-                            },
-                        )
-                    )
-                    excavation = await self.ask(
-                        excavate_prompt,
-                        DeepIssueExcavation,
-                        step="excavate_earlier_and_deeper_issues",
-                        validate=lambda item: validate_deep_issue_excavation(
-                            self,
-                            item,
-                            diagnosis=diagnosis,
-                            has_inner_records=has_inner_records,
-                        ),
-                        retry_prompt=(
-                            f"Audit untouched collaborating roles and earlier records for missed issues and submit `{DeepIssueExcavation.tool_name}`."
-                        ),
-                    )
-                    saved_cycle["excavation"] = excavation.model_dump(mode="json")
-                    self.workflow.persist_cycle_step(
-                        saved_cycle,
-                        expected_steering_revision=started_steering_revision,
-                    )
-                self.current_excavation = excavation
+                self.current_excavation = await cycle.run_step(
+                    "excavation",
+                    DeepIssueExcavation,
+                    template="supervisor/excavate_deeper_issues.j2",
+                    context={
+                        **base_context,
+                        "pool_items": self.workflow.exploration_pool.list(),
+                        "evidence": evidence.model_dump(),
+                        "diagnosis": diagnosis.model_dump(),
+                        "step_tool": DeepIssueExcavation.tool_name,
+                    },
+                    step="excavate_earlier_and_deeper_issues",
+                    validate=lambda item: validate_deep_issue_excavation(
+                        self,
+                        item,
+                        diagnosis=diagnosis,
+                        has_inner_records=has_inner_records,
+                    ),
+                    retry_prompt=(
+                        f"Audit untouched collaborating roles and earlier records for missed issues and submit `{DeepIssueExcavation.tool_name}`."
+                    ),
+                )
 
             should_evolve = bool(
                 diagnosis.requires_workflow_change
@@ -414,89 +338,12 @@ class SupervisorAgent(BaseAgent):
                 )
             )
 
-            # Principle-Guided Blank-Slate Design Step + Repair & Verification Step (when action required).
             if should_evolve:
-                raw_design_plan = saved_cycle.get("design_plan")
-                if isinstance(raw_design_plan, dict):
-                    design_plan = WorkflowDesignPlan.model_validate(raw_design_plan)
-                else:
-                    design_prompt = prefix_user_header_once(
-                        self.workflow.render_role_prompt(
-                            "supervisor/plan_workflow_design.j2",
-                            {
-                                **base_context,
-                                "pool_items": self.workflow.exploration_pool.list(),
-                                "evidence": evidence.model_dump(),
-                                "diagnosis": diagnosis.model_dump(),
-                                "excavation": (
-                                    self.current_excavation.model_dump()
-                                    if self.current_excavation is not None
-                                    else None
-                                ),
-                                "step_tool": WorkflowDesignPlan.tool_name,
-                            },
-                        )
-                    )
-                    design_plan = await self.ask(
-                        design_prompt,
-                        WorkflowDesignPlan,
-                        step="plan_workflow_design",
-                        validate=lambda item: validate_workflow_design_plan(self, item),
-                        retry_prompt=(
-                            f"Design the complete principle-guided blank-slate upgrade and submit `{WorkflowDesignPlan.tool_name}`."
-                        ),
-                    )
-                    saved_cycle["design_plan"] = design_plan.model_dump(mode="json")
-                    self.workflow.persist_cycle_step(
-                        saved_cycle,
-                        expected_steering_revision=started_steering_revision,
-                    )
-                self.current_design_plan = design_plan
-
-                raw_evolution = saved_cycle.get("evolution")
-                if isinstance(raw_evolution, dict):
-                    evolution = WorkflowChangeExecution.model_validate(raw_evolution)
-                    self.active_candidate_id = evolution.candidate_id
-                else:
-                    evolve_prompt = prefix_user_header_once(
-                        self.workflow.render_role_prompt(
-                            "supervisor/evolve_workflow.j2",
-                            {
-                                **base_context,
-                                "pool_items": self.workflow.exploration_pool.list(),
-                                "evidence": evidence.model_dump(),
-                                "diagnosis": diagnosis.model_dump(),
-                                "excavation": (
-                                    self.current_excavation.model_dump()
-                                    if self.current_excavation is not None
-                                    else None
-                                ),
-                                "design_plan": design_plan.model_dump(),
-                                "step_tool": WorkflowChangeExecution.tool_name,
-                            },
-                        )
-                    )
-                    evolution = await self.ask(
-                        evolve_prompt,
-                        WorkflowChangeExecution,
-                        step="evolve_and_verify_workflow",
-                        validate=lambda item: validate_workflow_change_execution(self, item),
-                        retry_prompt=(
-                            f"Author/refine the candidate workflow per your design plan, verify it in Bash, and submit `{WorkflowChangeExecution.tool_name}`."
-                        ),
-                    )
-                    saved_cycle["evolution"] = evolution.model_dump(mode="json")
-                    self.workflow.persist_cycle_step(
-                        saved_cycle,
-                        expected_steering_revision=started_steering_revision,
-                    )
-                self.current_evolution = evolution
-
-            # Final turn settlement (`observe`, `promote_candidate`, `retire_candidate`, or `finish`).
-            decide_prompt = prefix_user_header_once(
-                self.workflow.render_role_prompt(
-                    "supervisor/decide_turn.j2",
-                    {
+                design_plan = await cycle.run_step(
+                    "design_plan",
+                    WorkflowDesignPlan,
+                    template="supervisor/plan_workflow_design.j2",
+                    context={
                         **base_context,
                         "pool_items": self.workflow.exploration_pool.list(),
                         "evidence": evidence.model_dump(),
@@ -506,23 +353,107 @@ class SupervisorAgent(BaseAgent):
                             if self.current_excavation is not None
                             else None
                         ),
-                        "design_plan": (
-                            self.current_design_plan.model_dump()
-                            if self.current_design_plan is not None
-                            else None
-                        ),
-                        "evolution": (
-                            self.current_evolution.model_dump()
-                            if self.current_evolution is not None
-                            else None
-                        ),
-                        "tool": SupervisionTurnDecision.tool_name,
+                        "step_tool": WorkflowDesignPlan.tool_name,
                     },
+                    step="plan_workflow_design",
+                    validate=lambda item: validate_workflow_design_plan(self, item),
+                    retry_prompt=(
+                        f"Design the complete principle-guided blank-slate upgrade and submit `{WorkflowDesignPlan.tool_name}`."
+                    ),
                 )
-            )
-            decision = await self.ask(
-                decide_prompt,
+                self.current_design_plan = design_plan
+
+                self.current_evolution = await cycle.run_step(
+                    "evolution",
+                    WorkflowChangeExecution,
+                    template="supervisor/evolve_workflow.j2",
+                    context={
+                        **base_context,
+                        "pool_items": self.workflow.exploration_pool.list(),
+                        "evidence": evidence.model_dump(),
+                        "diagnosis": diagnosis.model_dump(),
+                        "excavation": (
+                            self.current_excavation.model_dump()
+                            if self.current_excavation is not None
+                            else None
+                        ),
+                        "design_plan": design_plan.model_dump(),
+                        "step_tool": WorkflowChangeExecution.tool_name,
+                    },
+                    step="evolve_and_verify_workflow",
+                    validate=lambda item: validate_workflow_change_execution(self, item),
+                    on_restored=sync_restored_evolution,
+                    retry_prompt=(
+                        f"Author/refine the candidate workflow per your design plan, verify it in Bash, and submit `{WorkflowChangeExecution.tool_name}`."
+                    ),
+                )
+
+                if self.current_evolution.deployment_mode != "retire_falsified":
+                    evolved_item = require_candidate_item(
+                        self.workflow,
+                        self.current_evolution.candidate_id,
+                    )
+                    candidate_dir = Path(str(evolved_item.code_workspace_path)).resolve()
+                    craft_telemetry = audit_fore_rsi_craft(
+                        candidate_dir,
+                        expected_deleted_paths=design_plan.superseded_rules_or_shims_to_delete,
+                    ).format_markdown_summary()
+                    self.current_craft_audit = await cycle.run_step(
+                        "craft_audit",
+                        WorkflowArchitectureAndCraftAudit,
+                        template="supervisor/audit_workflow_craft.j2",
+                        context={
+                            **base_context,
+                            "pool_items": self.workflow.exploration_pool.list(),
+                            "design_plan": design_plan.model_dump(),
+                            "evolution": self.current_evolution.model_dump(),
+                            "candidate_directory": str(candidate_dir),
+                            "craft_telemetry": craft_telemetry,
+                            "step_tool": WorkflowArchitectureAndCraftAudit.tool_name,
+                        },
+                        step="audit_workflow_architecture_and_craft",
+                        validate=lambda item: validate_workflow_architecture_and_craft_audit(
+                            self,
+                            item,
+                        ),
+                        retry_prompt=(
+                            "Fix any `craft_audit` violation in place inside the candidate workflow "
+                            "directory, resolve all AST advisories, and submit "
+                            f"`{WorkflowArchitectureAndCraftAudit.tool_name}`."
+                        ),
+                    )
+
+            decision = await cycle.run_step(
+                None,
                 SupervisionTurnDecision,
+                template="supervisor/decide_turn.j2",
+                context={
+                    **base_context,
+                    "pool_items": self.workflow.exploration_pool.list(),
+                    "evidence": evidence.model_dump(),
+                    "diagnosis": diagnosis.model_dump(),
+                    "excavation": (
+                        self.current_excavation.model_dump()
+                        if self.current_excavation is not None
+                        else None
+                    ),
+                    "design_plan": (
+                        self.current_design_plan.model_dump()
+                        if self.current_design_plan is not None
+                        else None
+                    ),
+                    "evolution": (
+                        self.current_evolution.model_dump()
+                        if self.current_evolution is not None
+                        else None
+                    ),
+                    "craft_audit": (
+                        self.current_craft_audit.model_dump()
+                        if self.current_craft_audit is not None
+                        else None
+                    ),
+                    "tool": SupervisionTurnDecision.tool_name,
+                },
                 step="commit_supervision_decision",
                 validate=lambda item: commit_supervision_turn(self, item),
                 retry_prompt=(
@@ -538,3 +469,4 @@ class SupervisorAgent(BaseAgent):
             self.current_excavation = None
             self.current_design_plan = None
             self.current_evolution = None
+            self.current_craft_audit = None

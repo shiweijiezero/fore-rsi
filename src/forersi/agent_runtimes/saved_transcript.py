@@ -130,174 +130,8 @@ async def mount_saved_member_panes(
     await asyncio.gather(*(mount_member(wg, ag) for wg, ag in ordered))
 
 
-def infer_member_role_name(
-    workgroup_name: str,
-    agent_name: str,
-    role_lookup: Mapping[str, str] | None = None,
-) -> str:
-    """Map `(workgroup_name, agent_name)` to its canonical workflow role name."""
-    extra = role_lookup or {}
-    known = {**BUILTIN_ROLE_NAMES, **{k.lower(): v for k, v in extra.items()}}
-    stem = AGENT_NUMBER_SUFFIX_RE.sub("", agent_name.strip()).lower()
-    if stem in known:
-        return known[stem]
-    group_stem = "coordinator" if workgroup_name == "global" else workgroup_name.rstrip("s").lower()
-    if group_stem in known:
-        return known[group_stem]
-    return infer_role_name(agent_name, extra)
-
-
-EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
-EMBEDDED_EFFORT_PAREN_RE = re.compile(
-    r"\s*\((low|medium|high|xhigh|max)\)\s*$",
-    flags=re.IGNORECASE,
-)
-EMBEDDED_EFFORT_SUFFIX_RE = re.compile(
-    r"^(gemini-[0-9a-z.-]+?)-(low|medium|high|xhigh|max)$",
-    flags=re.IGNORECASE,
-)
-
-
-def normalize_model_and_effort(
-    raw_model: str | None,
-    raw_effort: str | None = None,
-) -> tuple[str, str]:
-    """Return `(canonical_model, effort)` without duplicate embedded effort suffixes."""
-    effort = (raw_effort or "").strip().lower()
-    text = (raw_model or "").strip()
-    if not text:
-        return ("", effort)
-    if not effort:
-        if " · " in text:
-            head, _, tail = text.rpartition(" · ")
-            if tail.strip().lower() in EFFORT_TOKEN_SET:
-                text, effort = head.strip(), tail.strip().lower()
-        else:
-            head, sep, tail = text.rpartition(" ")
-            if sep and tail.strip().lower() in EFFORT_TOKEN_SET:
-                text, effort = head.strip(), tail.strip().lower()
-    if match := EMBEDDED_EFFORT_PAREN_RE.search(text):
-        if not effort:
-            effort = match.group(1).lower()
-        text = EMBEDDED_EFFORT_PAREN_RE.sub("", text).strip()
-    lower = text.lower()
-    if lower in ("gemini 4 neon", "gemini-4-neon"):
-        text = "gemini-4-neon"
-    elif lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
-        text = "gemini-4-hydrogen"
-    elif lower in ("gemini 4 carbon", "gemini-4-carbon"):
-        text = "gemini-4-carbon"
-    elif suffix_match := EMBEDDED_EFFORT_SUFFIX_RE.match(text):
-        if not effort:
-            effort = suffix_match.group(2).lower()
-        text = suffix_match.group(1).lower()
-    return (text, effort)
-
-
-def normalize_transcript_model_label(
-    raw_model: str | None,
-    raw_effort: str | None = None,
-) -> str:
-    """Format a clean `model · effort` header tag without duplicated effort suffixes."""
-    model, effort = normalize_model_and_effort(raw_model, raw_effort)
-    if not model:
-        return effort
-    return f"{model} · {effort}" if effort else model
-
-
 DORMANT_RENDER_BYTE_CAP = 720_000
 DORMANT_JSONL_TAIL_BYTES = 2_097_152
-TRANSCRIPT_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")
-TRANSCRIPT_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
-TRANSCRIPT_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
-TRANSCRIPT_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-TRANSCRIPT_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
-
-
-def clean_transcript_links(text: str) -> str:
-    """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
-
-    def replace_link(match: re.Match[str]) -> str:
-        label = match.group(1).strip()
-        target = match.group(2).strip()
-        if label.startswith(("file://", "http://", "https://")) or "%E" in label.upper():
-            decoded = unquote(label)
-            tail = decoded.rstrip("/").rsplit("/", 1)[-1]
-            if tail:
-                label = tail
-        elif not label and target:
-            label = unquote(target.rstrip("/").rsplit("/", 1)[-1])
-        return f"\x1b[4;36m{label}\x1b[24;39m"
-
-    return TRANSCRIPT_MD_LINK_RE.sub(replace_link, text)
-
-
-def format_transcript_markdown_ansi(raw_prose: str) -> str:
-    """Render Markdown headings, lists, bold spans, inline code, math, and fenced code into clean ANSI."""
-    stripped = raw_prose.strip()
-    if not stripped:
-        return ""
-    output_lines: list[str] = []
-    in_code_fence = False
-    for raw_line in stripped.splitlines():
-        line = raw_line.rstrip()
-        fence_probe = line.lstrip()
-        if fence_probe.startswith("```"):
-            in_code_fence = not in_code_fence
-            continue
-        if in_code_fence:
-            output_lines.append(f"  \x1b[2m│\x1b[0m \x1b[36m{line}\x1b[0m")
-            continue
-        if not line.strip():
-            if output_lines and output_lines[-1] != "":
-                output_lines.append("")
-            continue
-        rendered = clean_transcript_links(line)
-        if "$" in rendered or "\\" in rendered:
-            rendered = render_markdown_math(rendered)
-        if heading_match := TRANSCRIPT_HEADING_RE.match(rendered):
-            title_text = TRANSCRIPT_BOLD_RE.sub(r"\1", heading_match.group(2).strip())
-            title_text = TRANSCRIPT_INLINE_CODE_RE.sub(r"\1", title_text)
-            if output_lines and output_lines[-1] != "":
-                output_lines.append("")
-            output_lines.append(f"\x1b[1;36m{title_text}\x1b[0m")
-            continue
-        if bullet_match := TRANSCRIPT_BULLET_RE.match(rendered):
-            indent = "  " if len(bullet_match.group(1)) < 2 else "    "
-            rendered = f"{indent}\x1b[2m•\x1b[0m {bullet_match.group(2)}"
-        rendered = TRANSCRIPT_INLINE_CODE_RE.sub(
-            lambda m: f"\x1b[36m{m.group(1)}\x1b[39m", rendered
-        )
-        rendered = TRANSCRIPT_BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1)}\x1b[22m", rendered)
-        output_lines.append(rendered)
-    return "\n".join(output_lines).strip()
-
-
-def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
-    """Trim complete leading lines when `raw_body` exceeds `max_bytes`, never slicing mid-OSC-777."""
-    encoded = raw_body.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return raw_body
-    notice = (
-        "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
-        if is_zh
-        else "\x1b[2m… (earlier conversation turns omitted)\x1b[0m"
-    )
-    budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
-    kept_reversed: list[str] = []
-    used_bytes = 0
-    for line in reversed(raw_body.split("\n")):
-        line_bytes = len(line.encode("utf-8", errors="replace")) + 1
-        if used_bytes + line_bytes > budget:
-            break
-        kept_reversed.append(line)
-        used_bytes += line_bytes
-    while kept_reversed and not kept_reversed[-1].strip():
-        kept_reversed.pop()
-    kept_reversed.reverse()
-    if not kept_reversed:
-        return notice
-    return f"{notice}\n\n" + "\n".join(kept_reversed)
 
 
 def format_dormant_member_transcript(
@@ -732,6 +566,172 @@ def list_saved_member_transcript_files(
 
     discovered.sort(key=lambda p: p.stat().st_mtime if p.is_file() else 0.0)
     return discovered
+
+
+EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
+EMBEDDED_EFFORT_PAREN_RE = re.compile(
+    r"\s*\((low|medium|high|xhigh|max)\)\s*$",
+    flags=re.IGNORECASE,
+)
+EMBEDDED_EFFORT_SUFFIX_RE = re.compile(
+    r"^(gemini-[0-9a-z.-]+?)-(low|medium|high|xhigh|max)$",
+    flags=re.IGNORECASE,
+)
+TRANSCRIPT_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")
+TRANSCRIPT_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
+TRANSCRIPT_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
+TRANSCRIPT_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+TRANSCRIPT_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
+
+
+def infer_member_role_name(
+    workgroup_name: str,
+    agent_name: str,
+    role_lookup: Mapping[str, str] | None = None,
+) -> str:
+    """Map `(workgroup_name, agent_name)` to its canonical workflow role name."""
+    extra = role_lookup or {}
+    known = {**BUILTIN_ROLE_NAMES, **{k.lower(): v for k, v in extra.items()}}
+    stem = AGENT_NUMBER_SUFFIX_RE.sub("", agent_name.strip()).lower()
+    if stem in known:
+        return known[stem]
+    group_stem = "coordinator" if workgroup_name == "global" else workgroup_name.rstrip("s").lower()
+    if group_stem in known:
+        return known[group_stem]
+    return infer_role_name(agent_name, extra)
+
+
+def normalize_model_and_effort(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+) -> tuple[str, str]:
+    """Return `(canonical_model, effort)` without duplicate embedded effort suffixes."""
+    effort = (raw_effort or "").strip().lower()
+    text = (raw_model or "").strip()
+    if not text:
+        return ("", effort)
+    if not effort:
+        if " · " in text:
+            head, _, tail = text.rpartition(" · ")
+            if tail.strip().lower() in EFFORT_TOKEN_SET:
+                text, effort = head.strip(), tail.strip().lower()
+        else:
+            head, sep, tail = text.rpartition(" ")
+            if sep and tail.strip().lower() in EFFORT_TOKEN_SET:
+                text, effort = head.strip(), tail.strip().lower()
+    if match := EMBEDDED_EFFORT_PAREN_RE.search(text):
+        if not effort:
+            effort = match.group(1).lower()
+        text = EMBEDDED_EFFORT_PAREN_RE.sub("", text).strip()
+    lower = text.lower()
+    if lower in ("gemini 4 neon", "gemini-4-neon"):
+        text = "gemini-4-neon"
+    elif lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
+        text = "gemini-4-hydrogen"
+    elif lower in ("gemini 4 carbon", "gemini-4-carbon"):
+        text = "gemini-4-carbon"
+    elif suffix_match := EMBEDDED_EFFORT_SUFFIX_RE.match(text):
+        if not effort:
+            effort = suffix_match.group(2).lower()
+        text = suffix_match.group(1).lower()
+    return (text, effort)
+
+
+def normalize_transcript_model_label(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+) -> str:
+    """Format a clean `model · effort` header tag without duplicated effort suffixes."""
+    model, effort = normalize_model_and_effort(raw_model, raw_effort)
+    if not model:
+        return effort
+    return f"{model} · {effort}" if effort else model
+
+
+def clean_transcript_links(text: str) -> str:
+    """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
+
+    def replace_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        target = match.group(2).strip()
+        if label.startswith(("file://", "http://", "https://")) or "%E" in label.upper():
+            decoded = unquote(label)
+            tail = decoded.rstrip("/").rsplit("/", 1)[-1]
+            if tail:
+                label = tail
+        elif not label and target:
+            label = unquote(target.rstrip("/").rsplit("/", 1)[-1])
+        return f"\x1b[4;36m{label}\x1b[24;39m"
+
+    return TRANSCRIPT_MD_LINK_RE.sub(replace_link, text)
+
+
+def format_transcript_markdown_ansi(raw_prose: str) -> str:
+    """Render Markdown headings, lists, bold spans, inline code, math, and fenced code into clean ANSI."""
+    stripped = raw_prose.strip()
+    if not stripped:
+        return ""
+    output_lines: list[str] = []
+    in_code_fence = False
+    for raw_line in stripped.splitlines():
+        line = raw_line.rstrip()
+        fence_probe = line.lstrip()
+        if fence_probe.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            output_lines.append(f"  \x1b[2m│\x1b[0m \x1b[36m{line}\x1b[0m")
+            continue
+        if not line.strip():
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
+            continue
+        rendered = clean_transcript_links(line)
+        if "$" in rendered or "\\" in rendered:
+            rendered = render_markdown_math(rendered)
+        if heading_match := TRANSCRIPT_HEADING_RE.match(rendered):
+            title_text = TRANSCRIPT_BOLD_RE.sub(r"\1", heading_match.group(2).strip())
+            title_text = TRANSCRIPT_INLINE_CODE_RE.sub(r"\1", title_text)
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
+            output_lines.append(f"\x1b[1;36m{title_text}\x1b[0m")
+            continue
+        if bullet_match := TRANSCRIPT_BULLET_RE.match(rendered):
+            indent = "  " if len(bullet_match.group(1)) < 2 else "    "
+            rendered = f"{indent}\x1b[2m•\x1b[0m {bullet_match.group(2)}"
+        rendered = TRANSCRIPT_INLINE_CODE_RE.sub(
+            lambda m: f"\x1b[36m{m.group(1)}\x1b[39m", rendered
+        )
+        rendered = TRANSCRIPT_BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1)}\x1b[22m", rendered)
+        output_lines.append(rendered)
+    return "\n".join(output_lines).strip()
+
+
+def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
+    """Trim complete leading lines when `raw_body` exceeds `max_bytes`, never slicing mid-OSC-777."""
+    encoded = raw_body.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return raw_body
+    notice = (
+        "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
+        if is_zh
+        else "\x1b[2m… (earlier conversation turns omitted)\x1b[0m"
+    )
+    budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
+    kept_reversed: list[str] = []
+    used_bytes = 0
+    for line in reversed(raw_body.split("\n")):
+        line_bytes = len(line.encode("utf-8", errors="replace")) + 1
+        if used_bytes + line_bytes > budget:
+            break
+        kept_reversed.append(line)
+        used_bytes += line_bytes
+    while kept_reversed and not kept_reversed[-1].strip():
+        kept_reversed.pop()
+    kept_reversed.reverse()
+    if not kept_reversed:
+        return notice
+    return f"{notice}\n\n" + "\n".join(kept_reversed)
 
 
 def agent_sort_key(agent_name: str) -> tuple[int, str, int]:

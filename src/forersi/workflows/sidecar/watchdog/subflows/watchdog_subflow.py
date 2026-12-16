@@ -461,7 +461,13 @@ async def execute_watchdog_decision(
     target_context: dict[str, object],
     workspace_id: str,
 ) -> tuple[str, ...]:
-    """Commit a direct `'observe'` pulse (without waking `Checker`) or run blind `Checker` verification on `'intervene'`."""
+    """Commit a direct `'observe'` pulse or run blind `Checker` verification on `'intervene'`.
+
+    Settlement flow:
+        `decision.action`:
+          +-- `observe` ----> publish report + deliver nudges/directions without waking `Checker`
+          +-- `intervene` --> blind `Checker` audit -> apply verified invalidations/quotas/directions or revert KB
+    """
     if decision.action == "observe":
         published_report, published_sequence = publish_target_watchdog_report(
             target_dir=target_dir,

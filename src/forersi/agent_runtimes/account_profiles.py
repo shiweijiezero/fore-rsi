@@ -210,29 +210,6 @@ def inspect_local_harness_account(
     )
 
 
-def has_local_pi_credentials(
-    environment: Mapping[str, str],
-    *,
-    home: Path | None = None,
-) -> bool:
-    """Return `True` when Pi's `auth.json` or standard provider env vars already hold credentials."""
-    merged_environment = os.environ | dict(environment)
-    if any(merged_environment.get(name, "").strip() for name in PI_AMBIENT_KEY_ENV_VARS):
-        return True
-    override = merged_environment.get("PI_CODING_AGENT_DIR")
-    resolved_home = home or Path.home()
-    profile_directory = (
-        Path(override).expanduser().absolute() if override else resolved_home / ".pi" / "agent"
-    )
-    auth_file = profile_directory / "auth.json"
-    parsed = read_json_dict(auth_file)
-    return any(
-        (isinstance(value, str) and bool(value.strip()))
-        or (isinstance(value, dict) and any(bool(item) for item in value.values()))
-        for value in parsed.values()
-    )
-
-
 def list_account_profiles(
     harness_key: str,
     *,
@@ -295,7 +272,14 @@ def save_current_account_profile(
     custom_label: str | None = None,
     home: Path | None = None,
 ) -> SavedAccountProfile | None:
-    """Snapshot the currently signed-in `auth.json` for `harness_key` under `0o600` permissions."""
+    """Snapshot the currently signed-in `auth.json` for `harness_key` under `0o600` permissions.
+
+    Snapshot flow:
+        read `active_credential_file(harness_key)`
+          --> reuse matching `is_active` profile when `custom_label` is omitted
+          --> infer human label + collision-free `<slug>[-N].profile.json`
+          --> `write_private_text` (`0o600`) under `<user_state_dir>/account_profiles/<harness>/`
+    """
     normalized_harness = normalize_budget_harness_key(harness_key)
     if normalized_harness not in FILE_PROFILE_HARNESSES:
         return None
@@ -370,7 +354,13 @@ def activate_account_profile(
     *,
     home: Path | None = None,
 ) -> bool:
-    """Atomically swap `profile_id`'s credentials into `auth.json` and invalidate auth probe caches."""
+    """Atomically swap `profile_id`'s credentials into `auth.json` and invalidate auth probe caches.
+
+    Activation flow:
+        `auto_snapshot_current_profile` (preserving current login for 1-click return)
+          --> validate `<profile_id>.profile.json`
+          --> `write_private_text` (`0o600`) into `active_credential_file` + clear `auth_probe_cache`
+    """
     normalized_harness = normalize_budget_harness_key(harness_key)
     if normalized_harness not in FILE_PROFILE_HARNESSES:
         return False
@@ -519,6 +509,29 @@ def read_pi_provider_summary(home: Path | None = None) -> str:
         if str(provider_name).strip() and bool(provider_value)
     ]
     return ", ".join(providers[:3])
+
+
+def has_local_pi_credentials(
+    environment: Mapping[str, str],
+    *,
+    home: Path | None = None,
+) -> bool:
+    """Return `True` when Pi's `auth.json` or standard provider env vars already hold credentials."""
+    merged_environment = os.environ | dict(environment)
+    if any(merged_environment.get(name, "").strip() for name in PI_AMBIENT_KEY_ENV_VARS):
+        return True
+    override = merged_environment.get("PI_CODING_AGENT_DIR")
+    resolved_home = home or Path.home()
+    profile_directory = (
+        Path(override).expanduser().absolute() if override else resolved_home / ".pi" / "agent"
+    )
+    auth_file = profile_directory / "auth.json"
+    parsed = read_json_dict(auth_file)
+    return any(
+        (isinstance(value, str) and bool(value.strip()))
+        or (isinstance(value, dict) and any(bool(item) for item in value.values()))
+        for value in parsed.values()
+    )
 
 
 def read_json_dict(path: Path) -> dict[str, object]:

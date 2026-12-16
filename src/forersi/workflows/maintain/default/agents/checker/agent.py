@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 from .tools import (
     MaintenanceCheckDecision,
@@ -112,6 +114,7 @@ class CheckerAgent(BaseAgent):
                     candidate_worktree = Path(candidate.code_workspace_path).resolve()
             resolved_repository_root = self.workflow.checkpoint.repository_root or str(Path.cwd())
             audit_base = candidate_worktree or Path(resolved_repository_root).resolve()
+            craft_telemetry = audit_fore_rsi_craft(audit_base).format_markdown_summary()
             intent_path = operator_intent_file_path(self.workflow.session_directory)
             base_context: dict[str, object] = {
                 "revision": revision.revision_number,
@@ -132,6 +135,7 @@ class CheckerAgent(BaseAgent):
                 "repository_root": resolved_repository_root,
                 "allow_remote_pr_actions": self.workflow.checkpoint.allow_remote_pr_actions,
                 "pool_items": self.workflow.exploration_pool.list(),
+                "craft_telemetry": craft_telemetry,
             }
             user_header = self.workflow.render_role_prompt(
                 "common/user.j2",
@@ -193,11 +197,20 @@ class CheckerAgent(BaseAgent):
                     "step_tool": Pass3CraftUiAndDocsReview.tool_name,
                 },
             )
+            combined_inspected: Sequence[str] = (
+                *pass1.complete_modules_read,
+                *pass2.inspected_files,
+            )
             pass3 = await self.ask(
                 pass3_prompt,
                 Pass3CraftUiAndDocsReview,
                 step="pass3_code_ui_and_docs_craft_review",
-                validate=lambda item: validate_pass3_craft_and_docs_review(self.workflow, item),
+                validate=lambda item: validate_pass3_craft_and_docs_review(
+                    self.workflow,
+                    item,
+                    base_directory=audit_base,
+                    inspected_paths=combined_inspected,
+                ),
                 retry_prompt=(
                     f"Run concrete checks for `_foo`, naming, SPDX headers, docstrings, UI/buzzwords, and bold-free EN/ZH docs, then submit `{Pass3CraftUiAndDocsReview.tool_name}`."
                 ),

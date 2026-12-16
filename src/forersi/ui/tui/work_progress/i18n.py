@@ -31,9 +31,13 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.quota_recovery import (
+    AUTH_STOP_KEYWORDS,
     DEFAULT_QUOTA_FALLBACK_RESET_SECONDS,
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     QUOTA_RESET_ETA_RE,
+    ROLLING_QUOTA_KEYWORDS,
+    compact_reset_eta,
+    parse_quota_stop_actor_and_model,
     parse_reset_eta_seconds,
 )
 
@@ -1019,11 +1023,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Inner experiments · {name}": "内层实验 ({name})",
 }
 
-QUOTA_MEMBER_MODEL_RE = re.compile(
-    r"(?:Model quota or billing limit reached on\s+([^\s(]+)\s*\(([^)]+)\)|Per-harness budget reached\s*\(([^)]+)\))",
-    flags=re.IGNORECASE,
-)
-
 
 def display_harness_badge(harness_name: str) -> str:
     """Format canonical harness names into concise operator labels (`antigravity` -> `agy`)."""
@@ -1045,15 +1044,6 @@ def format_remaining_eta(seconds: float) -> str:
     if secs >= 60:
         return f"{secs // 60}m"
     return f"{secs}s"
-
-
-def compact_reset_eta(raw_eta: str) -> str:
-    """Trim trailing seconds from long countdowns (`2h53m37s` -> `2h53m`) for clean display."""
-    compact = "".join(raw_eta.split())
-    if "h" in compact and "m" in compact and compact.endswith("s"):
-        m_pos = compact.find("m")
-        return compact[: m_pos + 1]
-    return compact
 
 
 def format_member_actor_zh(raw_member: str) -> str:
@@ -1130,20 +1120,8 @@ def summarize_pause_reason(
         )
         return PauseDiagnostic("completed", "completed", title, title, msg, msg)
 
-    if any(
-        kw in lower
-        for kw in (
-            "quota",
-            "billing limit",
-            "insufficient_quota",
-            "rate limit",
-            "per-harness budget reached",
-            "usage limit",
-        )
-    ):
-        m = QUOTA_MEMBER_MODEL_RE.search(raw)
-        member = m.group(1) if m and m.group(1) else ""
-        model = (m.group(2) or m.group(3) or "").strip() if m else ""
+    if "per-harness budget reached" in lower or any(kw in lower for kw in ROLLING_QUOTA_KEYWORDS):
+        member, model = parse_quota_stop_actor_and_model(raw)
         eta_m = QUOTA_RESET_ETA_RE.search(raw)
         raw_eta_str = eta_m.group(1) if eta_m else ""
         init_eta_secs = parse_reset_eta_seconds(raw_eta_str) if raw_eta_str else None
@@ -1243,18 +1221,7 @@ def summarize_pause_reason(
             reset_eta=eta,
         )
 
-    if any(
-        kw in lower
-        for kw in (
-            "not signed in",
-            "credentials",
-            "authenticate",
-            "authentication",
-            "sign in",
-            "login",
-            "unauthorized",
-        )
-    ):
+    if any(kw in lower for kw in AUTH_STOP_KEYWORDS):
         title = "需要完成账号登录" if is_zh else "Sign-in required"
         detail = (
             "当前运行后端需要登录授权。" if is_zh else "The active backend requires authentication."

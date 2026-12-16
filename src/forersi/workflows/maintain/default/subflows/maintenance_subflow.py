@@ -154,7 +154,15 @@ async def execute_maintenance_decision(
     maintainer: MaintainerAgent | None = None,
     checker: CheckerAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Apply `Maintainer` decision and run 4-pass blind `Checker` verification on promotions/finish."""
+    """Apply `Maintainer` decision and run 4-pass blind `Checker` verification on promotions/finish.
+
+    Settlement flow:
+        `decision.action`:
+          +-- `continue_iteration` --> return `(False, ("continue_iteration",))`
+          +-- `retire_candidate` ----> archive & reclaim worktree -> mark `retired`
+          +-- `promote_candidate` ---> `pending_confirmation` -> 4-pass `Checker` -> `mature` or rework
+          +-- `finish` --------------> 4-pass `Checker` on target `mature` candidate -> conclude or rework
+    """
     if decision.action == "continue_iteration":
         return False, ("continue_iteration",)
 

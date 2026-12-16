@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Mapping
@@ -28,17 +27,6 @@ from textual.dom import DOMNode
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static, Tab, Tabs
 
-from forersi.agent_runtimes.base_runtime import (
-    AGENT_STATE_METADATA_KEY,
-    member_pane_key,
-)
-from forersi.agent_runtimes.saved_transcript import (
-    agent_sort_key,
-    discover_saved_members,
-    format_dormant_member_transcript,
-    list_saved_member_transcript_files,
-    workgroup_order,
-)
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     collect_session_usage,
@@ -64,7 +52,6 @@ from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import (
     call_terminal_rpc,
-    ensure_terminal_pane,
     report_terminal_metadata,
     run_terminal,
 )
@@ -84,17 +71,16 @@ from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     read_saved_paused_at_epoch,
-    spawn_detached_quota_resume_watcher,
     spawn_detached_session_resume,
+    toggle_quota_auto_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
-from forersi.workflow_runtimes.task import HarnessBudget, Task, read_task_budgets
+from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_state import (
     TASK_DIR_NAME,
     TaskBudgets,
     TaskStop,
-    normalize_budget_harness_key,
     parse_task_budgets,
     read_task_stop,
 )
@@ -123,20 +109,30 @@ from .i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
-    COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
     PauseDiagnostic,
-    format_model_effort_badge,
     summarize_pause_reason,
     translate,
+)
+from .pause_recovery import (
+    ACTIONABLE_PAUSE_KINDS,
+    PauseAlertResolution,
+    PauseAlertTarget,
+    build_pause_bar_spec,
+    extend_paused_session_budget,
+    format_global_alert_metadata,
+    resolve_pause_alert_targets,
+    resolve_sidebar_budget_attention,
 )
 from .scrollbar import install_thin_scrollbar
 from .subworkflow_sessions import (
     ChildSessionStatsCache,
+    InnerSessionPaneRegistry,
     InnerSessionSummary,
     NodeInnerSession,
+    file_stat_signature,
     format_inner_session_catalog_token,
     resolve_node_inner_sessions,
     summarize_inner_sessions,
@@ -362,10 +358,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.view_stack: list[tuple[Path, str | None]] = []
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
         self.inner_stats_cache: ChildSessionStatsCache = {}
-        self.mounted_inner_pane_sigs: dict[str, object] = {}
-        self.mounted_inner_member_sigs: dict[tuple[str, str, str], object] = {}
-        self.mounted_inner_pane_terminals: dict[str, dict[str, str]] = {}
-        self.mounted_inner_live_coordinators: dict[str, str] = {}
+        self.inner_panes = InnerSessionPaneRegistry()
         self.task_report_path = self.session_directory / "report.md"
         self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
         self.checkpoint_path = (
@@ -702,11 +695,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if isinstance(self.screen, BudgetHarnessModal):
                 self.screen.dismiss(None)
             else:
-                target = self.active_view_pause_target() or self.global_alert_target()
-                self.action_open_budget_settings(target[0] if target is not None else None)
+                resolution = self.resolve_pause_alerts()
+                target = resolution.active_bar_target or resolution.global_alert_target
+                self.action_open_budget_settings(
+                    target.session_directory if target is not None else None
+                )
             return
         if payload == "resume_alert":
-            await self.execute_pause_primary_for_target(self.global_alert_target())
+            await self.execute_pause_recovery(self.resolve_pause_alerts().global_alert_target)
             return
         if isinstance(self.screen, ModalScreen):
             self.screen.dismiss(None)
@@ -1190,7 +1186,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.presence_poll_tick >= 3:
             self.presence_poll_tick = 0
             await self.sync_terminal_client_presence()
-        if self.root_inner_sessions or self.mounted_inner_pane_terminals:
+        if self.root_inner_sessions or self.inner_panes.has_mounted_panes:
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
             await self.details.refresh_file()
@@ -1636,7 +1632,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Focus `(workgroup, agent)`'s live or dormant terminal pane when clicked in `Agent team`."""
         from forersi.utils.terminal import (
             call_terminal_rpc,
-            run_terminal,
             terminal_session_snapshot,
         )
 
@@ -1895,176 +1890,49 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif outcome.message:
             self.notify(outcome.message)
 
-    def exhausted_budget_axes(
-        self,
-        *,
-        budgets: TaskBudgets | None = None,
-        usage: SessionUsageSummary | None = None,
-    ) -> tuple[bool, bool]:
-        """Return `(cost_exhausted, token_exhausted)` across global and per-backend caps."""
-        active_budgets = self.task_budgets if budgets is None else budgets
-        active_usage = self.usage_summary if usage is None else usage
-        cost_hit = False
-        token_hit = False
-        total_cost = active_usage.total.cost_usd
-        total_tokens = active_usage.total.total_tokens
-        if active_budgets.cost_budget is not None and total_cost >= active_budgets.cost_budget:
-            cost_hit = True
-        if active_budgets.token_budget is not None and total_tokens >= active_budgets.token_budget:
-            token_hit = True
-        for raw_key, harness_cap in active_budgets.harness_budgets.items():
-            norm_key = normalize_budget_harness_key(raw_key)
-            used_harness = active_usage.by_harness.get(norm_key)
-            used_h_cost = used_harness.cost_usd if used_harness is not None else 0.0
-            used_h_tokens = used_harness.total_tokens if used_harness is not None else 0
-            if harness_cap.cost_budget is not None and used_h_cost >= harness_cap.cost_budget:
-                cost_hit = True
-            if harness_cap.token_budget is not None and used_h_tokens >= harness_cap.token_budget:
-                token_hit = True
-        if not cost_hit and not token_hit:
-            if active_budgets.token_budget is not None and active_budgets.cost_budget is None:
-                return (False, True)
-            return (True, False)
-        return (cost_hit, token_hit)
-
-    async def execute_pause_primary_for_target(
-        self,
-        target: tuple[Path, PauseDiagnostic, bool] | None,
-    ) -> None:
-        """Execute 1-click primary recovery (`resume`, `+2h`, `+budget`, or `auth`) for `target`.
-
-        Flow:
-            target (session_dir, PauseDiagnostic)
-              +-- auth ------> open BudgetHarnessModal(session_dir)
-              +-- deadline --> extend Task.time_budget (+2h) -> resume
-              +-- budget ----> extend exhausted USD/Token caps -> resume
-              +--------------> root_session_directory ? action_resume_session() : spawn_detached_session_resume()
-        """
+    async def execute_pause_recovery(self, target: PauseAlertTarget | None) -> None:
+        """Execute 1-click primary recovery (`resume`, `+2h`, `+budget`, or `auth`) for `target`."""
         if target is None:
             await self.action_resume_viewed_session()
             return
-        target_dir, diag, _ = target
-        target_dir = target_dir.resolve()
-        if diag.kind == "auth":
-            self.action_open_budget_settings(target_dir)
+        target_directory = target.session_directory.resolve()
+        if target.diagnostic.kind == "auth":
+            self.action_open_budget_settings(target_directory)
             return
-        if diag.kind in ("deadline", "budget"):
-            task_store = Task(target_dir, auto_start_clock=False)
-            cur = task_store.current_task
-            if cur is not None:
-                c = cur.task_submission.constraints
-                target_usage = (
-                    self.usage_summary
-                    if target_dir == self.session_directory.resolve()
-                    else await asyncio.to_thread(collect_session_usage, target_dir)
-                )
-                target_budgets = read_task_budgets(target_dir)
-                if diag.kind == "deadline":
-                    next_time = max(c.time_budget or 0.0, task_store.elapsed_seconds) + 7200.0
-                    updated_c = c.model_copy(update={"time_budget": round(next_time, 1)})
-                else:
-                    total_cost = target_usage.total.cost_usd
-                    total_tokens = target_usage.total.total_tokens
-                    updates: dict[str, object] = {}
-                    cost_hit, token_hit = self.exhausted_budget_axes(
-                        budgets=target_budgets,
-                        usage=target_usage,
-                    )
-                    if (c.cost_budget is not None and total_cost >= c.cost_budget) or (
-                        cost_hit and c.cost_budget is not None
-                    ):
-                        updates["cost_budget"] = round(max(c.cost_budget, total_cost) + 200.0, 2)
-                    if (c.token_budget is not None and total_tokens >= c.token_budget) or (
-                        token_hit and c.token_budget is not None
-                    ):
-                        updates["token_budget"] = max(c.token_budget, total_tokens) + 500_000_000
-                    updated_h_budgets: dict[str, HarnessBudget] = {}
-                    mutated_harness = False
-                    for raw_hk, hb in c.harness_budgets.items():
-                        norm_hk = normalize_budget_harness_key(raw_hk)
-                        used_h = target_usage.by_harness.get(norm_hk)
-                        h_cost = used_h.cost_usd if used_h is not None else 0.0
-                        h_tok = used_h.total_tokens if used_h is not None else 0
-                        hb_updates: dict[str, object] = {}
-                        if hb.cost_budget is not None and h_cost >= hb.cost_budget:
-                            hb_updates["cost_budget"] = round(
-                                max(hb.cost_budget, h_cost) + 200.0, 2
-                            )
-                        if hb.token_budget is not None and h_tok >= hb.token_budget:
-                            hb_updates["token_budget"] = max(hb.token_budget, h_tok) + 500_000_000
-                        if hb_updates:
-                            mutated_harness = True
-                            updated_h_budgets[raw_hk] = hb.model_copy(update=hb_updates)
-                        else:
-                            updated_h_budgets[raw_hk] = hb
-                    if mutated_harness:
-                        updates["harness_budgets"] = updated_h_budgets
-                    if not updates:
-                        if c.token_budget is not None and c.cost_budget is None:
-                            updates["token_budget"] = (
-                                max(c.token_budget, total_tokens) + 500_000_000
-                            )
-                        else:
-                            updates["cost_budget"] = round(
-                                max(c.cost_budget or 0.0, total_cost) + 200.0, 2
-                            )
-                    updated_c = c.model_copy(update=updates)
-                task_store.sync_usage(
-                    total_tokens=target_usage.total.total_tokens,
-                    cost_usd=target_usage.total.cost_usd,
-                    by_harness=target_usage.by_harness,
-                )
-                try:
-                    task_store.publish_task(
-                        cur.task_submission.model_copy(update={"constraints": updated_c}),
-                        allow_clear_stop=True,
-                    )
-                except ValueError as error:
-                    self.notify(str(error), severity="error", timeout=6.0)
-                    return
-        await self.resume_target_session(target_dir)
+        if target.diagnostic.kind in ("deadline", "budget"):
+            error_message = await extend_paused_session_budget(
+                target_directory,
+                diagnostic_kind=target.diagnostic.kind,
+                viewed_directory=self.session_directory,
+                viewed_usage=self.usage_summary,
+            )
+            if error_message is not None:
+                self.notify(error_message, severity="error", timeout=6.0)
+                return
+        await self.resume_target_session(target_directory)
 
     @on(Button.Pressed, "#pause-btn-primary")
     async def handle_pause_bar_primary(self) -> None:
         """Execute the 1-click primary recovery action from `#pause-bar`."""
-        await self.execute_pause_primary_for_target(self.active_view_pause_target())
+        await self.execute_pause_recovery(self.resolve_pause_alerts().active_bar_target)
 
     @on(Button.Pressed, "#pause-btn-autoresume")
     async def handle_pause_bar_autoresume(self) -> None:
         """Toggle `auto_resume_on_quota_reset` in 1 click directly on `#pause-bar`."""
-        target = self.active_view_pause_target()
-        target_dir = target[0].resolve() if target is not None else self.session_directory.resolve()
-        next_val = not is_quota_auto_resume_enabled(target_dir)
-        task_store = Task(target_dir, auto_start_clock=False)
-        if (cur := task_store.current_task) is not None:
-            updated_c = cur.task_submission.constraints.model_copy(
-                update={"auto_resume_on_quota_reset": next_val}
-            )
-            with suppress(ValueError):
-                task_store.publish_task(
-                    cur.task_submission.model_copy(update={"constraints": updated_c}),
-                    allow_clear_stop=True,
-                )
-        wf_path = WorkflowRunner.runtime_directory(target_dir) / WorkflowConfig.SESSION_RECORD_NAME
-        if wf_path.is_file():
-            with suppress(OSError, ValueError):
-                orig_stat = wf_path.stat()
-                raw = json.loads(wf_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    raw["auto_resume_on_quota_reset"] = next_val
-                    write_private_text(
-                        wf_path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
-                    )
-                    os.utime(wf_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
-        if next_val:
-            spawn_detached_quota_resume_watcher(target_dir.name, target_dir)
+        target = self.resolve_pause_alerts().active_bar_target
+        target_directory = (
+            target.session_directory.resolve()
+            if target is not None
+            else self.session_directory.resolve()
+        )
+        toggle_quota_auto_resume(target_directory)
         self.show_session_status()
 
     @on(Button.Pressed, "#pause-btn-settings")
     def handle_pause_bar_settings(self) -> None:
         """Open `BudgetHarnessModal` from `#pause-bar` focused on the alerting session."""
-        target = self.active_view_pause_target()
-        self.action_open_budget_settings(target[0] if target is not None else None)
+        target = self.resolve_pause_alerts().active_bar_target
+        self.action_open_budget_settings(target.session_directory if target is not None else None)
 
     async def resume_target_session(self, target_dir: Path) -> None:
         """Resume `target_dir`, dispatching root interactively and child sessions detached."""
@@ -2103,116 +1971,41 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             auto_resume_enabled=is_quota_auto_resume_enabled(self.session_directory),
         )
 
-    def child_pause_diagnostic(self) -> tuple[Path, PauseDiagnostic] | None:
-        """Return `(child_dir, PauseDiagnostic)` for any subordinate inner session blocked on quota/auth/budget/fault."""
-        subwf_root = (self.root_session_directory / "subworkflows").resolve()
-        root_auto_resume = is_quota_auto_resume_enabled(self.root_session_directory)
-        for child in self.root_inner_sessions:
-            if child.live or child.state not in ("stopped", "paused", "failed", "interrupted"):
-                continue
-            child_dir = child.directory.resolve()
-            if child_dir.parent == subwf_root:
-                continue
-            child_stop = read_task_stop(child_dir)
-            child_wf = WorkflowRunner.read_workflow_session(child_dir) or {}
-            raw_state = str(child_wf.get("state") or child.state or "")
-            paused_at = read_saved_paused_at_epoch(child_dir)
-            if paused_at is None:
-                wf_sig = file_stat_signature(
-                    WorkflowRunner.runtime_directory(child_dir) / WorkflowConfig.SESSION_RECORD_NAME
-                )
-                if wf_sig is not None:
-                    paused_at = wf_sig[0] / 1_000_000_000.0
-            child_auto = is_quota_auto_resume_enabled(child_dir) or root_auto_resume
-            diag = summarize_pause_reason(
-                state_value=raw_state or None,
-                stop_reason=cast("str | None", child_wf.get("stop_reason")),
-                task_stop_cause=child_stop.cause if child_stop is not None else None,
-                task_stop_reason=child_stop.reason if child_stop is not None else None,
-                language=self.language,
-                paused_at_epoch=paused_at,
-                auto_resume_enabled=child_auto,
-            )
-            if diag is not None and diag.kind in ("quota", "auth", "budget", "deadline", "fault"):
-                return (child_dir, diag)
-        return None
-
-    def global_alert_target(self) -> tuple[Path, PauseDiagnostic, bool] | None:
-        """Return `(target_dir, PauseDiagnostic, is_delegated)` for cross-pane global alert pills."""
-        root_live = (
-            self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
-            and self.effective_root_task_stop is None
-        )
-        if not root_live:
-            root_diag = self.root_pause_diagnostic()
-            if root_diag is not None and root_diag.kind in (
-                "quota",
-                "auth",
-                "budget",
-                "deadline",
-                "fault",
-            ):
-                return (self.root_session_directory, root_diag, False)
-        if (child_hit := self.child_pause_diagnostic()) is not None:
-            return (child_hit[0], child_hit[1], True)
-        return None
-
-    def active_view_pause_target(self) -> tuple[Path, PauseDiagnostic, bool] | None:
-        """Return `(target_dir, PauseDiagnostic, is_delegated)` for `#pause-bar` on the active progress view."""
-        if not self.show_live_progress:
-            diag = self.current_pause_diagnostic()
-            if diag is not None and diag.kind in ("quota", "auth", "budget", "deadline", "fault"):
-                return (self.session_directory, diag, False)
-        if self.is_root_view:
-            return self.global_alert_target()
-        root_live = (
-            self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
-            and self.effective_root_task_stop is None
-        )
-        if not root_live:
-            root_diag = self.root_pause_diagnostic()
-            if root_diag is not None and root_diag.kind in (
-                "quota",
-                "auth",
-                "budget",
-                "deadline",
-                "fault",
-            ):
-                return (self.root_session_directory, root_diag, True)
-        return None
-
-    def global_alert_metadata(self) -> tuple[str, str]:
-        """Format `(alert_kind, alert_text)` published as pane tokens for non-progress terminal views."""
-        target = self.global_alert_target()
-        if target is None:
-            return ("", "")
-        target_dir, diag, is_delegated = target
-        kind = "quota_ready" if (diag.kind == "quota" and diag.quota_reset_due) else diag.kind
-        headline = diag.short_masthead or diag.title
-        if is_delegated:
-            sep = "：" if self.language == "zh" else ": "
-            headline = f"{target_dir.name}{sep}{headline}"
-        if len(headline) > 72:
-            headline = f"{headline[:69]}..."
-        return (kind, headline)
-
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the root session controlling the left sidebar."""
         stop = self.effective_root_task_stop
-        st = self.effective_root_workflow_state
+        root_state = self.effective_root_workflow_state
         reason = self.stop_reason if self.is_root_view else self.root_stop_reason
-        sig = self.last_workflow_sig if self.is_root_view else self.last_root_workflow_sig
+        signature = self.last_workflow_sig if self.is_root_view else self.last_root_workflow_sig
         paused_at = read_saved_paused_at_epoch(self.root_session_directory)
-        if paused_at is None and sig is not None:
-            paused_at = sig[0] / 1_000_000_000.0
+        if paused_at is None and signature is not None:
+            paused_at = signature[0] / 1_000_000_000.0
         return summarize_pause_reason(
-            state_value=st.value if st is not None else None,
+            state_value=root_state.value if root_state is not None else None,
             stop_reason=reason,
             task_stop_cause=stop.cause if stop is not None else None,
             task_stop_reason=stop.reason if stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
             auto_resume_enabled=is_quota_auto_resume_enabled(self.root_session_directory),
+        )
+
+    def resolve_pause_alerts(self) -> PauseAlertResolution:
+        """Resolve active-view `#pause-bar`, cross-page global alert, and child pause targets."""
+        root_live = (
+            self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
+            and self.effective_root_task_stop is None
+        )
+        return resolve_pause_alert_targets(
+            viewed_directory=self.session_directory,
+            root_directory=self.root_session_directory,
+            is_root_view=self.is_root_view,
+            viewed_live=self.show_live_progress,
+            root_live=root_live,
+            viewed_diagnostic=self.current_pause_diagnostic(),
+            root_diagnostic=self.root_pause_diagnostic(),
+            inner_sessions=self.root_inner_sessions,
+            language=self.language,
         )
 
     async def action_show_cost(self) -> None:
@@ -2284,22 +2077,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return "interrupted"
         return ""
 
-    def sidebar_budget_attention(self) -> str:
+    def sidebar_budget_attention(
+        self,
+        resolution: PauseAlertResolution | None = None,
+    ) -> str:
         """Return sidebar attention tag (`'auth'`, `'ready'`, `'action'`, or `''`) for `账号与预算`."""
-        child_hit = self.child_pause_diagnostic()
-        child_diag = child_hit[1] if child_hit is not None else None
-        for diag in (self.root_pause_diagnostic(), self.current_pause_diagnostic(), child_diag):
-            if diag is None:
-                continue
-            if diag.kind == "auth":
-                return "auth"
-            if diag.kind == "quota":
-                return "ready" if diag.quota_reset_due else "action"
-            if diag.kind in ("budget", "deadline"):
-                return "action"
-        if any(not qn.active_fallbacks for qn in self.team_snapshot.quota_notices):
-            return "action"
-        return ""
+        resolved = self.resolve_pause_alerts() if resolution is None else resolution
+        return resolve_sidebar_budget_attention(
+            root_diag=self.root_pause_diagnostic(),
+            current_diag=self.current_pause_diagnostic(),
+            child_diag=resolved.child_target.diagnostic
+            if resolved.child_target is not None
+            else None,
+            quota_notices=self.team_snapshot.quota_notices,
+        )
 
     async def sync_sidebar_resume_metadata(self) -> None:
         """Publish root workflow status, cross-page global alerts, nested catalog, and control tokens."""
@@ -2311,8 +2102,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.can_finish_session and not self.resuming_session and self.stopping_mode is None
         )
         workflow_status = self.sidebar_workflow_status()
-        budget_attention = self.sidebar_budget_attention()
-        alert_kind, alert_text = self.global_alert_metadata()
+        pause_resolution = self.resolve_pause_alerts()
+        budget_attention = self.sidebar_budget_attention(pause_resolution)
+        alert_kind, alert_text = format_global_alert_metadata(
+            pause_resolution.global_alert_target,
+            language=self.language,
+        )
         viewed_inner = "" if self.is_root_view else self.session_directory.name
         catalog = format_inner_session_catalog_token(self.root_inner_sessions)
         controls = (
@@ -2358,198 +2153,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def sync_inner_session_sidebar_panes(self) -> None:
         """Mount or refresh zero-PTY dormant member panes for subordinate sessions."""
-        if not inside_forersi_pane():
-            return
-        herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
-        workspace_id = os.environ.get("HERDR_WORKSPACE_ID")
-        if not workspace_id:
-            return
-        cwd = Path(tempfile.gettempdir())
-        active_inner_names = {
-            sess.name for sess in self.root_inner_sessions if sess.directory.is_dir()
-        }
-        for stale_name in tuple(self.mounted_inner_pane_terminals):
-            if stale_name not in active_inner_names:
-                stale_map = self.mounted_inner_pane_terminals.pop(stale_name, {})
-                self.mounted_inner_pane_sigs.pop(stale_name, None)
-                self.mounted_inner_live_coordinators.pop(stale_name, None)
-                for member_key in tuple(self.mounted_inner_member_sigs):
-                    if member_key[0] == stale_name:
-                        self.mounted_inner_member_sigs.pop(member_key, None)
-                for pkey, tid in stale_map.items():
-                    with suppress(OSError, subprocess.CalledProcessError):
-                        removed = await call_terminal_rpc(
-                            herdr_session,
-                            "pane.remove",
-                            {"key": pkey, "terminal_id": tid},
-                        )
-                        if removed is None:
-                            await run_terminal(
-                                ["pane", "remove", "--key", pkey, "--terminal-id", tid],
-                                herdr_session,
-                                capture_output=True,
-                            )
-        for sess in self.root_inner_sessions:
-            sdir = sess.directory
-            if not sdir.is_dir():
-                continue
-            states_file = sdir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-            harnesses_dir = (
-                sdir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
-            )
-            states_sig = file_stat_signature(states_file)
-            harness_sig = file_stat_signature(harnesses_dir)
-            raw_states = None
-            transcript_sigs: list[tuple[str, tuple[int, int] | None]] = []
-            if states_sig is not None:
-                try:
-                    raw_states = json.loads(states_file.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    raw_states = None
-                if isinstance(raw_states, Mapping):
-                    for entry in raw_states.get("members", ()) or ():
-                        if isinstance(entry, Mapping):
-                            tp = str(entry.get("transcript_path") or "").strip()
-                            if tp:
-                                transcript_sigs.append((tp, file_stat_signature(Path(tp))))
-            combined_sig = (
-                sess.live,
-                sess.state,
-                states_sig,
-                harness_sig,
-                tuple(transcript_sigs),
-            )
-            if self.mounted_inner_pane_sigs.get(sess.name) == combined_sig:
-                continue
-
-            member_meta: dict[tuple[str, str], tuple[str, str, str]] = {}
-            if isinstance(raw_states, Mapping):
-                for entry in raw_states.get("members", ()) or ():
-                    if not isinstance(entry, Mapping):
-                        continue
-                    wg = str(entry.get("workgroup") or "").strip()
-                    ag = str(entry.get("agent") or "").strip()
-                    if not wg or not ag:
-                        continue
-                    st = str(entry.get("state") or "").strip().lower()
-                    if not sess.live and st in ("running", "queued", "ready", "sleeping"):
-                        st = "paused" if sess.state in ("stopped", "paused") else "retired"
-                    elif (
-                        sess.live
-                        and wg == "global"
-                        and ag == "coordinator"
-                        and st in ("", "sleeping")
-                    ):
-                        st = "ready"
-                    mdl = str(entry.get("model") or "").strip()
-                    eff = str(entry.get("effort") or "").strip()
-                    mdl_lbl = format_model_effort_badge(mdl, eff)
-                    tp_str = str(entry.get("transcript_path") or "").strip()
-                    default_st = (
-                        ("ready" if (wg == "global" and ag == "coordinator") else "sleeping")
-                        if sess.live
-                        else "retired"
-                    )
-                    member_meta[wg, ag] = (st or default_st, mdl_lbl, tp_str)
-
-            saved_pairs = await asyncio.to_thread(discover_saved_members, sdir)
-            all_pairs = sorted(
-                set(saved_pairs) | set(member_meta),
-                key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
-            )
-            has_live_roster = sess.live and bool(member_meta)
-            console_env = (
-                {"PYTHONPATH": str(self.entry_archive_path)}
-                if self.entry_archive_path is not None
-                else None
-            )
-            for wg, ag in all_pairs:
-                if wg == "global" and ag == "coordinator":
-                    fallback_st = "ready" if sess.live else "retired"
-                elif has_live_roster or not sess.live:
-                    fallback_st = "retired"
-                else:
-                    fallback_st = "sleeping"
-                st, mdl_lbl, tp_str = member_meta.get((wg, ag), (fallback_st, "", ""))
-                is_live_coord = sess.live and wg == "global" and ag == "coordinator"
-                tp_sig = file_stat_signature(Path(tp_str)) if tp_str else None
-                if tp_sig is None and not is_live_coord:
-                    saved_files = await asyncio.to_thread(
-                        list_saved_member_transcript_files, sdir, wg, ag
-                    )
-                    tp_sig = tuple(file_stat_signature(p) for p in saved_files[-2:])
-                member_sig = (sess.live, is_live_coord, st, mdl_lbl, self.language, tp_sig)
-                if self.mounted_inner_member_sigs.get((sess.name, wg, ag)) == member_sig:
-                    continue
-                pkey = f"forersi.inner.{sess.name}.{member_pane_key(wg, ag)}"
-                tokens = {
-                    "forersi_inner_session": sess.name,
-                    "forersi_group": wg,
-                    "forersi_group_order": workgroup_order(wg),
-                    "forersi_member": ag,
-                    AGENT_STATE_METADATA_KEY: st,
-                }
-                try:
-                    if is_live_coord:
-                        existing_pid = self.mounted_inner_live_coordinators.get(sess.name)
-                        if existing_pid:
-                            await report_terminal_metadata(
-                                herdr_session, "pane", existing_pid, tokens
-                            )
-                        else:
-                            pane_loc = await ensure_terminal_pane(
-                                herdr_session,
-                                key=pkey,
-                                working_directory=cwd,
-                                workspace_id=workspace_id,
-                                label=f"{sess.name}:{wg}/{ag}",
-                                command=[
-                                    sys.executable,
-                                    "-P",
-                                    "-m",
-                                    "forersi.ui.tui.work_progress.inner_coordinator_console",
-                                    str(sdir),
-                                ],
-                                environment=console_env,
-                                tokens=tokens,
-                            )
-                            self.mounted_inner_live_coordinators[sess.name] = pane_loc["pane_id"]
-                            self.mounted_inner_pane_terminals.setdefault(sess.name, {})[pkey] = (
-                                pane_loc["terminal_id"]
-                            )
-                        self.mounted_inner_member_sigs[sess.name, wg, ag] = member_sig
-                        continue
-
-                    if wg == "global" and ag == "coordinator":
-                        self.mounted_inner_live_coordinators.pop(sess.name, None)
-                    live_headless = sess.live and st == "running" and wg != "global"
-                    rendered = await asyncio.to_thread(
-                        format_dormant_member_transcript,
-                        sdir,
-                        wg,
-                        ag,
-                        model_label=mdl_lbl,
-                        live_headless=live_headless,
-                    )
-                    pane_loc = await ensure_terminal_pane(
-                        herdr_session,
-                        key=pkey,
-                        working_directory=cwd,
-                        workspace_id=workspace_id,
-                        label=f"{sess.name}:{wg}/{ag}",
-                        tokens=tokens,
-                        dormant=True,
-                        dormant_text=rendered,
-                    )
-                    self.mounted_inner_pane_terminals.setdefault(sess.name, {})[pkey] = pane_loc[
-                        "terminal_id"
-                    ]
-                    self.mounted_inner_member_sigs[sess.name, wg, ag] = member_sig
-                except (OSError, subprocess.CalledProcessError) as error:
-                    logger.debug(
-                        "Skipping inner pane mount for {}/{}/{}: {}", sess.name, wg, ag, error
-                    )
-            self.mounted_inner_pane_sigs[sess.name] = combined_sig
+        await self.inner_panes.sync(
+            root_session_directory=self.root_session_directory,
+            inner_sessions=self.root_inner_sessions,
+            language=self.language,
+            entry_archive_path=self.entry_archive_path,
+        )
 
     async def watch_sidebar_resume_request(self) -> None:
         """Fulfill sidebar `resume.request` triggers when no standby workflow host is alive."""
@@ -2674,91 +2283,46 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Show or hide `#pause-bar` with co-located 1-click recovery buttons on root and inner views."""
         pause_bar = self.query_one("#pause-bar", Horizontal)
         if pause_diag is not None:
-            target: tuple[Path, PauseDiagnostic, bool] | None = (
-                (self.session_directory, pause_diag, False)
-                if pause_diag.kind in ("quota", "auth", "budget", "deadline", "fault")
+            target = (
+                PauseAlertTarget(self.session_directory, pause_diag, is_delegated=False)
+                if pause_diag.kind in ACTIONABLE_PAUSE_KINDS
                 else None
             )
         else:
-            target = self.active_view_pause_target()
+            target = self.resolve_pause_alerts().active_bar_target
         if target is None:
             pause_bar.display = False
             return False
 
-        target_dir, active_diag, is_delegated = target
-        is_zh = self.language == "zh"
-        is_fault = active_diag.kind == "fault"
-        is_ready = active_diag.kind == "quota" and active_diag.quota_reset_due
-        pause_bar.set_class(is_fault, "-fault")
-        pause_bar.set_class(is_ready, "-ready")
-        col = COLOR_ROSE if is_fault else (COLOR_GREEN if is_ready else COLOR_AMBER)
-        glyph = "●" if is_ready else ("■" if active_diag.kind in ("budget", "deadline") else "!")
-        detail_color = "#881337" if is_fault else ("#065f46" if is_ready else "#78350f")
-        headline = active_diag.short_masthead or active_diag.title
-        if is_delegated:
-            sep = "：" if is_zh else ": "
-            headline = f"{target_dir.name}{sep}{headline}"
-        msg = Text(no_wrap=True)
-        msg.append(f"{glyph} {headline}", style=f"bold {col}")
-        if is_fault and active_diag.detail and active_diag.detail not in headline:
-            msg.append(f"  {active_diag.detail}", style=detail_color)
-        elif (
-            active_diag.kind == "quota"
-            and active_diag.reset_eta
-            and active_diag.reset_eta not in headline
-        ):
-            eta_note = (
-                f"预计 {active_diag.reset_eta} 后恢复"
-                if is_zh
-                else f"resets in {active_diag.reset_eta}"
-            )
-            msg.append(f"  ({eta_note})", style=detail_color)
-        self.query_one("#pause-bar-text", Static).update(msg)
+        spec = build_pause_bar_spec(
+            target,
+            viewed_directory=self.session_directory,
+            viewed_budgets=self.task_budgets,
+            viewed_usage=self.usage_summary,
+            language=self.language,
+        )
+        pause_bar.set_class(spec.is_fault, "-fault")
+        pause_bar.set_class(spec.is_ready, "-ready")
+        message = Text(no_wrap=True)
+        message.append(f"{spec.glyph} {spec.headline}", style=f"bold {spec.accent_color}")
+        if spec.detail:
+            message.append(spec.detail, style=spec.detail_color)
+        self.query_one("#pause-bar-text", Static).update(message)
 
-        primary_btn = self.query_one("#pause-btn-primary", Button)
-        auto_btn = self.query_one("#pause-btn-autoresume", Button)
-        cfg_btn = self.query_one("#pause-btn-settings", Button)
-
-        if active_diag.kind == "deadline":
-            primary_btn.label = "+2h 并恢复" if is_zh else "+2h & Resume"
-        elif active_diag.kind == "budget":
-            if target_dir.resolve() == self.session_directory.resolve():
-                cost_hit, token_hit = self.exhausted_budget_axes()
-            else:
-                child_task = Task(target_dir, auto_start_clock=False).current_task
-                child_c = child_task.task_submission.constraints if child_task is not None else None
-                cost_hit, token_hit = (
-                    (
-                        child_c.cost_budget is not None or child_c.token_budget is None,
-                        child_c.token_budget is not None and child_c.cost_budget is None,
-                    )
-                    if child_c is not None
-                    else (True, False)
-                )
-            if cost_hit and token_hit:
-                primary_btn.label = "+$200/+500M 并恢复" if is_zh else "+$200/+500M & Resume"
-            elif token_hit:
-                primary_btn.label = "+500M 并恢复" if is_zh else "+500M & Resume"
-            else:
-                primary_btn.label = "+$200 并恢复" if is_zh else "+$200 & Resume"
-        elif active_diag.kind == "auth":
-            primary_btn.label = "去登录 / 换号" if is_zh else "Sign in / Switch"
+        primary_button = self.query_one("#pause-btn-primary", Button)
+        primary_button.label = spec.primary_label
+        autoresume_button = self.query_one("#pause-btn-autoresume", Button)
+        if spec.autoresume_label is not None:
+            autoresume_button.label = spec.autoresume_label
+            autoresume_button.display = True
         else:
-            primary_btn.label = "▶ 恢复运行" if is_zh else "▶ Resume"
-
-        if active_diag.kind == "quota":
-            auto_on = is_quota_auto_resume_enabled(target_dir)
-            auto_btn.label = (
-                ("✓ 自动续跑" if auto_on else "○ 自动续跑")
-                if is_zh
-                else ("✓ Auto-resume" if auto_on else "○ Auto-resume")
-            )
-            auto_btn.display = True
+            autoresume_button.display = False
+        settings_button = self.query_one("#pause-btn-settings", Button)
+        if spec.settings_label is not None:
+            settings_button.label = spec.settings_label
+            settings_button.display = True
         else:
-            auto_btn.display = False
-
-        cfg_btn.display = active_diag.kind != "auth"
-        cfg_btn.label = "账号与模型" if is_zh else "Accounts & models"
+            settings_button.display = False
         pause_bar.display = True
         return True
 
@@ -3220,17 +2784,6 @@ class ProgressDivider(Static):
             self.remove_class("-dragging")
             self.progress_app.end_split_drag()
             self.refresh()
-
-
-def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
-    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
-    if path is None:
-        return None
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return (stat.st_mtime_ns, stat.st_size)
 
 
 def extract_goal_from_report_markdown(markdown_text: str) -> str:

@@ -49,11 +49,6 @@ __all__ = [
 ]
 
 
-def member_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
-    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
-
-
 class AgentRuntime(ABC):
     """Manage one workflow member's native CLI conversation, MCP endpoint, and terminal pane.
 
@@ -1331,3 +1326,8 @@ def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> b
             )
         return False
     return False
+
+
+def member_pane_key(workgroup_name: str, agent_name: str) -> str:
+    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
+    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"

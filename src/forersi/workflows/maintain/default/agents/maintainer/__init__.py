@@ -12,6 +12,7 @@ from .tools import (
     MaintenanceDeepIssueExcavation,
     MaintenanceMode,
     MaintenanceTurnDecision,
+    ModuleArchitectureSelfAudit,
     WorktreeImplementationReport,
     WorktreeVerificationReport,
     commit_maintenance_turn,
@@ -22,6 +23,7 @@ from .tools import (
     validate_craft_and_symmetry_self_audit,
     validate_history_and_impact_audit,
     validate_maintenance_deep_issue_excavation,
+    validate_module_architecture_self_audit,
     validate_worktree_implementation_report,
     validate_worktree_verification_report,
 )
@@ -35,6 +37,7 @@ __all__ = [
     "MaintenanceDeepIssueExcavation",
     "MaintenanceMode",
     "MaintenanceTurnDecision",
+    "ModuleArchitectureSelfAudit",
     "WorktreeImplementationReport",
     "WorktreeVerificationReport",
     "commit_maintenance_turn",
@@ -45,6 +48,7 @@ __all__ = [
     "validate_craft_and_symmetry_self_audit",
     "validate_history_and_impact_audit",
     "validate_maintenance_deep_issue_excavation",
+    "validate_module_architecture_self_audit",
     "validate_worktree_implementation_report",
     "validate_worktree_verification_report",
 ]

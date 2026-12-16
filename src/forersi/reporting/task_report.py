@@ -39,6 +39,13 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from forersi.workflow_runtimes.quota_recovery import (
+    AUTH_STOP_KEYWORDS,
+    QUOTA_RESET_ETA_RE,
+    ROLLING_QUOTA_KEYWORDS,
+    compact_reset_eta,
+    parse_quota_stop_actor_and_model,
+)
 from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
 from forersi.workflow_runtimes.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -816,32 +823,18 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
     if not cleaned or not is_zh or contains_cjk(cleaned):
         return outcome.strip()
     lower = cleaned.lower()
-    if any(
-        keyword in lower
-        for keyword in ("quota", "billing limit", "rate limit", "usage limit", "insufficient_quota")
+    if "per-harness budget reached" in lower or any(
+        keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
     ):
-        model_match = re.search(r"\(([^()]+)\)", cleaned)
-        model_name = model_match.group(1).strip() if model_match else ""
-        eta_match = re.search(
-            r"(?:resets?|try again|retry)\s+in\s+([0-9a-zA-Z .,:+-]{1,32})",
-            cleaned,
-            re.IGNORECASE,
-        )
-        eta_note = f"（预计 {eta_match.group(1).strip().rstrip('.')} 后重置）" if eta_match else ""
+        _, model_name = parse_quota_stop_actor_and_model(cleaned)
+        eta_match = QUOTA_RESET_ETA_RE.search(cleaned)
+        eta_text = compact_reset_eta(eta_match.group(1)) if eta_match else ""
+        eta_note = f"（预计 {eta_text} 后重置）" if eta_text else ""
         prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
         return (
             f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
         )
-    if any(
-        keyword in lower
-        for keyword in (
-            "not signed in",
-            "authenticate",
-            "authentication",
-            "sign in",
-            "unauthorized",
-        )
-    ):
+    if any(keyword in lower for keyword in AUTH_STOP_KEYWORDS):
         return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
     if "time budget" in lower or "time limit" in lower or "deadline" in lower:
         return "已达到设定的运行时长上限，会话已保存并暂停。"

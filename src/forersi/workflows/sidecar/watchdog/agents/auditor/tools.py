@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.knowledge_trees import (
     diff_knowledge_trees,
     initialize_empty_knowledge_tree,
 )
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
@@ -403,6 +404,13 @@ def validate_watchdog_evidence_audit(
             "Target session records exist on disk, but `inspected_paths` contains no existing files; "
             "read primary transcripts, `artifacts/`, `shared/` harnesses, or `lineage.sqlite3` directly."
         )
+    if verified_paths and not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "`inspected_paths` lists only derived summary reports (`report.md`, `frontier_brief.md`, "
+            "`record.md`, `experiment_report.md`, or `watchdog/` digests). Inspect underlying "
+            "`runtime/harnesses/` transcripts, `lineage.sqlite3`, raw `artifacts/`, `shared/` "
+            "harnesses, or candidate workspaces directly."
+        )
     inaccurate_ids = normalize_watchdog_node_ids(evidence.inaccurate_node_ids)
     if inaccurate_ids and evidence.evaluation_complete_and_accurate:
         raise ToolError(
@@ -456,6 +464,12 @@ def validate_watchdog_deep_issue_excavation(
         raise ToolError(
             "Step 3 deep excavation requires inspecting untouched role transcripts, earlier node records, "
             "`shared/` scripts, or `knowledge_base/` files on disk; list existing paths in `additional_inspected_paths`."
+        )
+    if verified_paths and not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "`additional_inspected_paths` lists only derived summary reports; inspect untouched "
+            "`runtime/harnesses/` transcripts, `shared/` scripts, raw `artifacts/`, candidate checkouts, "
+            "or `knowledge_base/` entries directly."
         )
     cleaned_actions = [
         action.strip() for action in excavation.planned_actions if action and action.strip()
