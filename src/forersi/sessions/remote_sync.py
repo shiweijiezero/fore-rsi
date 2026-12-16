@@ -51,6 +51,7 @@ __all__ = [
     "extract_explicit_remote_output_dir",
     "list_remote_ssh_sessions",
     "local_mirror_identity",
+    "read_next_protocol_frame",
     "view_remote_ssh_session",
 ]
 
@@ -310,26 +311,40 @@ def main():
             if proc.returncode != 0:
                 emit({"type": "error", "message": (proc.stderr or proc.stdout or "Remote resume failed.").strip()})
                 return
-    import selectors
-    sel = selectors.DefaultSelector()
-    sel.register(sys.stdin, selectors.EVENT_READ)
+    import queue, threading
+    cmd_queue = queue.Queue()
+    def drain_stdin():
+        with suppress(Exception):
+            for raw_line in sys.stdin.buffer:
+                cmd_queue.put(raw_line)
+        cmd_queue.put(None)
+    threading.Thread(target=drain_stdin, daemon=True).start()
     known = {}
     updates, removed = collect_delta(session_dir, known)
     emit({"type": "delta", "initial": True, "remote_dir": str(session_dir), "updates": updates, "removed": removed})
     last_ping = time.monotonic()
     while True:
-        events = sel.select(timeout=0.5)
-        for _key, _mask in events:
-            line = sys.stdin.readline()
-            if not line:
+        try:
+            first_item = cmd_queue.get(timeout=0.5)
+            batch = [first_item]
+            while True:
+                try:
+                    batch.append(cmd_queue.get_nowait())
+                except queue.Empty:
+                    break
+        except queue.Empty:
+            batch = []
+        for raw_item in batch:
+            if raw_item is None:
                 return
-            line = line.strip()
+            line = raw_item.decode("utf-8", errors="replace").strip()
             if line:
                 with suppress(Exception):
                     msg = json.loads(line)
                     if msg.get("cmd") == "quit":
                         return
                     handle_command(msg, session_dir, session_name)
+                    emit({"type": "ack", "cmd": str(msg.get("cmd") or "")})
         updates, removed = collect_delta(session_dir, known)
         if updates or removed:
             emit({"type": "delta", "initial": False, "updates": updates, "removed": removed})

@@ -17991,85 +17991,100 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         raise AssertionError(
                             f"Expected relocated `code_workspace_path` under {imp_dir}, got {imp_item.code_workspace_path}"
                         )
+
+                # Verify `--ssh` validation, remote stdio delta mirroring, SQLite snapshot sync,
+                # and bidirectional control forwarding against isolated `machine_b_outputs` (so
+                # the active `app` 0.4s `watch_sidebar_stop_request()` timer does not race to
+                # unlink `.stop-request` on `app.session_directory`).
+                bad_ssh_proc = await asyncio.to_thread(run_cli, ["--ssh", "-oProxyCommand=bad"])
+                if bad_ssh_proc.returncode != 2:
+                    raise AssertionError(
+                        f"Expected `--ssh -oProxyCommand=...` option injection to exit 2, got {bad_ssh_proc.returncode}"
+                    )
+                import shlex
+
+                loopback_ssh = port_root / "fake_ssh.py"
+                loopback_ssh.write_text(
+                    "import subprocess, sys\n"
+                    "remote_cmd = sys.argv[2]\n"
+                    "if remote_cmd.startswith('python3 '):\n"
+                    "    remote_cmd = f'\"{sys.executable}\" ' + remote_cmd[len('python3 '):]\n"
+                    "sys.stdout.write('Welcome to fake GPU cluster MOTD\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "raise SystemExit(subprocess.call(remote_cmd, shell=True))\n",
+                    encoding="utf-8",
+                )
+                if os.name == "nt":
+                    ssh_launcher = f'"{sys.executable}" -P "{loopback_ssh}"'
+                else:
+                    ssh_launcher = (
+                        f"{shlex.quote(sys.executable)} -P {shlex.quote(str(loopback_ssh))}"
+                    )
+                prev_ssh_cmd = os.environ.get("FORERSI_SSH_COMMAND")
+                os.environ["FORERSI_SSH_COMMAND"] = ssh_launcher
+                try:
+                    ssh_list_proc = await asyncio.to_thread(
+                        run_cli,
+                        [
+                            "list",
+                            "--ssh",
+                            "tester@gpu-host",
+                            "--output-dir",
+                            str(machine_b_outputs),
+                        ],
+                    )
+                    if ssh_list_proc.returncode != 0 or imp_name not in ssh_list_proc.stdout:
+                        raise AssertionError(
+                            f"Expected `forersi list --ssh` to list {imp_name}: {ssh_list_proc.stdout!r} / {ssh_list_proc.stderr!r}"
+                        )
+                    from forersi.sessions.remote_sync import (
+                        RemoteSessionMirror,
+                        read_next_protocol_frame,
+                    )
+                    from forersi.workflow_runtimes import WorkflowRunner
+
+                    mirror = RemoteSessionMirror(
+                        "tester@gpu-host",
+                        imp_name,
+                        remote_output_dir=str(machine_b_outputs),
+                    )
+                    await mirror.start(resume_remote=False)
+                    try:
+                        mirrored_pool = ExplorationPool(mirror.mirror_directory, read_only=True)
+                        if len(mirrored_pool.list()) != len(app.items):
+                            raise AssertionError(
+                                "Expected `RemoteSessionMirror` initial SQLite snapshot to match source items."
+                            )
+                        write_private_text(
+                            WorkflowRunner.stop_request_path(mirror.mirror_directory),
+                            "pause\n",
+                        )
+                        await mirror.forward_local_controls()
+                        assert mirror.process is not None
+                        ack_frame = await asyncio.wait_for(
+                            read_next_protocol_frame(mirror.process, ssh_target="tester@gpu-host"),
+                            timeout=5.0,
+                        )
+                        remote_stop = WorkflowRunner.stop_request_path(imp_dir)
+                        if (
+                            ack_frame.get("type") != "ack"
+                            or not remote_stop.is_file()
+                            or remote_stop.read_text("utf-8").strip() != "pause"
+                        ):
+                            raise AssertionError(
+                                f"Expected local mirror `.stop-request` to forward over SSH to remote session (ack={ack_frame!r})."
+                            )
+                        remote_stop.unlink(missing_ok=True)
+                    finally:
+                        await mirror.close()
+                        shutil.rmtree(mirror.mirror_output_dir, ignore_errors=True)
+                finally:
+                    if prev_ssh_cmd is None:
+                        os.environ.pop("FORERSI_SSH_COMMAND", None)
+                    else:
+                        os.environ["FORERSI_SSH_COMMAND"] = prev_ssh_cmd
             finally:
                 unbind_session_storage("migrated-session", machine_b_outputs)
-
-            # Verify `--ssh` validation, remote stdio delta mirroring, SQLite snapshot sync,
-            # bidirectional control forwarding, static single-frame inline chart caching, and
-            # `.client-ssh` idle animation suppression.
-            bad_ssh_proc = await asyncio.to_thread(run_cli, ["--ssh", "-oProxyCommand=bad"])
-            if bad_ssh_proc.returncode != 2:
-                raise AssertionError(
-                    f"Expected `--ssh -oProxyCommand=...` option injection to exit 2, got {bad_ssh_proc.returncode}"
-                )
-            import shlex
-
-            loopback_ssh = port_root / "fake_ssh.py"
-            loopback_ssh.write_text(
-                "import subprocess, sys\n"
-                "remote_cmd = sys.argv[2]\n"
-                "if remote_cmd.startswith('python3 '):\n"
-                "    remote_cmd = f'\"{sys.executable}\" ' + remote_cmd[len('python3 '):]\n"
-                "sys.stdout.write('Welcome to fake GPU cluster MOTD\\n')\n"
-                "sys.stdout.flush()\n"
-                "raise SystemExit(subprocess.call(remote_cmd, shell=True))\n",
-                encoding="utf-8",
-            )
-            if os.name == "nt":
-                ssh_launcher = f'"{sys.executable}" -P "{loopback_ssh}"'
-            else:
-                ssh_launcher = f"{shlex.quote(sys.executable)} -P {shlex.quote(str(loopback_ssh))}"
-            prev_ssh_cmd = os.environ.get("FORERSI_SSH_COMMAND")
-            os.environ["FORERSI_SSH_COMMAND"] = ssh_launcher
-            try:
-                ssh_list_proc = await asyncio.to_thread(
-                    run_cli,
-                    ["list", "--ssh", "tester@gpu-host", "--output-dir", str(src_outputs)],
-                )
-                if ssh_list_proc.returncode != 0 or src_name not in ssh_list_proc.stdout:
-                    raise AssertionError(
-                        f"Expected `forersi list --ssh` to list {src_name}: {ssh_list_proc.stdout!r} / {ssh_list_proc.stderr!r}"
-                    )
-                from forersi.sessions.remote_sync import RemoteSessionMirror
-                from forersi.workflow_runtimes import WorkflowRunner
-
-                mirror = RemoteSessionMirror(
-                    "tester@gpu-host",
-                    src_name,
-                    remote_output_dir=str(src_outputs),
-                )
-                await mirror.start(resume_remote=False)
-                try:
-                    mirrored_pool = ExplorationPool(mirror.mirror_directory, read_only=True)
-                    if len(mirrored_pool.list()) != len(app.items):
-                        raise AssertionError(
-                            "Expected `RemoteSessionMirror` initial SQLite snapshot to match source items."
-                        )
-                    write_private_text(
-                        WorkflowRunner.stop_request_path(mirror.mirror_directory),
-                        "pause\n",
-                    )
-                    await mirror.forward_local_controls()
-                    remote_stop = WorkflowRunner.stop_request_path(app.session_directory)
-                    wait_deadline = time.monotonic() + 3.0
-                    while not remote_stop.is_file() and time.monotonic() < wait_deadline:
-                        await asyncio.sleep(0.05)
-                    if (
-                        not remote_stop.is_file()
-                        or remote_stop.read_text("utf-8").strip() != "pause"
-                    ):
-                        raise AssertionError(
-                            "Expected local mirror `.stop-request` to forward over SSH to remote session."
-                        )
-                    remote_stop.unlink(missing_ok=True)
-                finally:
-                    await mirror.close()
-                    shutil.rmtree(mirror.mirror_output_dir, ignore_errors=True)
-            finally:
-                if prev_ssh_cmd is None:
-                    os.environ.pop("FORERSI_SSH_COMMAND", None)
-                else:
-                    os.environ["FORERSI_SSH_COMMAND"] = prev_ssh_cmd
 
             from PIL import Image
 
