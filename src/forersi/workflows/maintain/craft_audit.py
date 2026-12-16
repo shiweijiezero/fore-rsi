@@ -177,7 +177,7 @@ def audit_fore_rsi_craft(
 
     for deleted_entry in expected_deleted_paths:
         raw_deleted = str(deleted_entry).strip()
-        if not raw_deleted or " " in raw_deleted and "/" not in raw_deleted:
+        if not raw_deleted or (" " in raw_deleted and "/" not in raw_deleted):
             continue
         deleted_candidate = Path(raw_deleted).expanduser()
         if not deleted_candidate.is_absolute():
@@ -462,9 +462,8 @@ def inspect_python_module(
             and is_type_checking_guard(node.test)
             and not (
                 "/agents/" in f"/{rel_path}"
-                or rel_path.startswith("agents/")
                 or "/subflows/" in f"/{rel_path}"
-                or rel_path.startswith("subflows/")
+                or rel_path.startswith(("agents/", "subflows/"))
                 or rel_path.endswith("__init__.py")
             )
         ):
@@ -782,16 +781,16 @@ def count_python_effective_lines(source_text: str) -> int:
     try:
         tree = ast.parse(source_text)
         for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                if (
-                    node.body
-                    and isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and isinstance(node.body[0].value.value, str)
-                ):
-                    expr = node.body[0]
-                    for line_num in range(expr.lineno, (expr.end_lineno or expr.lineno) + 1):
-                        docstring_lines.add(line_num)
+            if (
+                isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                expr = node.body[0]
+                for line_num in range(expr.lineno, (expr.end_lineno or expr.lineno) + 1):
+                    docstring_lines.add(line_num)
     except SyntaxError:
         pass
 
