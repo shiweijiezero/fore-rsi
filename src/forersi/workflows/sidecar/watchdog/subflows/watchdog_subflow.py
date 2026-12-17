@@ -681,7 +681,7 @@ def deliver_explorer_instructions(
         slot = exploration.slots.get(name)
         if slot is None:
             continue
-        if action == "resume" and slot.search_frozen:
+        if action == "resume" and slot.search_frozen and isinstance(slot.idle_search_state, tuple):
             slot.idle_search_state = None
         slot.search_frozen = action == "freeze"
     for direction in decision.requested_directions:

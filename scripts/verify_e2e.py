@@ -4626,8 +4626,6 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         pool.update(first, status="mature")
         exploration.wake_idle_search_slots()
         assert not slot.is_working_slot()
-        pool.update(second, status="retired")
-        assert exploration.wake_idle_search_slots() and slot.is_working_slot()
 
         watchdog = SidecarWatchdogWorkflow(
             WorkflowConfig(), root / "watchdog", cache_directory=root / "cache"
@@ -4639,6 +4637,16 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         freeze = WatchdogAuditDecision(
             action="intervene", summary="Converging", explorer_search={"explorer-1": "freeze"}
         )
+        resume = WatchdogAuditDecision(
+            action="intervene", summary="Converged", explorer_search={"explorer-1": "resume"}
+        )
+        # Resuming search must preserve a wait whose last parent is still active.
+        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, freeze))
+        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
+        assert not slot.search_frozen and isinstance(slot.idle_search_state, SettlementWait)
+        pool.update(second, status="retired")
+        assert exploration.wake_idle_search_slots() and slot.is_working_slot()
+
         for bad in (
             freeze.model_copy(update={"action": "observe"}),
             freeze.model_copy(update={"explorer_search": {"missing": "freeze"}}),
@@ -4671,9 +4679,10 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
                         current.driver_task.cancel()
             return names
 
-        # A frozen slot must not suppress its peers, even when one awaits a measurement.
-        assert len(await dispatched_names(1)) == 1
-        assert slot.driver_task is None
+        # Keep one searcher without waking a replacement for the frozen slot.
+        active = await dispatched_names(1)
+        assert len(active) == 1 and slot.explorer_name not in active
+        assert await dispatched_names(2) == active
         exploration.requested_directions.clear()
         for current in exploration.slots.values():
             if not current.search_frozen:
@@ -4691,6 +4700,10 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         assert team.cancel_queued_experiment(queued, "No longer needed")
         for current in exploration.slots.values():
             await exploration.park_slot_dormant(current)
+        # A dormant peer is still available for new searches.
+        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
+        assert not slot.search_frozen and slot.dormant
+        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, freeze))
         assert await dispatched_names(1) == {"explorer-2"}
         await exploration.park_slot_dormant(exploration.slot("explorer-2"))
 
@@ -4758,9 +4771,6 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         )
 
         assert await dispatched_names(1) == {slot.explorer_name}
-        resume = WatchdogAuditDecision(
-            action="intervene", summary="Converged", explorer_search={"explorer-1": "resume"}
-        )
         deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
         assert slot.is_working_slot() and not slot.search_frozen
 
@@ -17241,6 +17251,14 @@ async def verify_checker_pool_and_subagents() -> None:
                     raise AssertionError(
                         f"Expected default `elastic_slots=False` to spawn 0 extra slots, got {spawned_drivers}"
                     )
+                # A passive freeze frees a physical slot when all other authors await results.
+                w_slot4.driver_task.cancel()
+                await asyncio.gather(w_slot4.driver_task, return_exceptions=True)
+                w_slot4.search_frozen = True
+                w_slot4.idle_search_state = elastic_sub.current_search_state()
+                await elastic_sub.reconcile_explorer_pool(4, el_tg)
+                await asyncio.sleep(0)
+                assert spawned_drivers == ["explorer-5"]
                 if elastic_wf.agent_scheduler.max_role_slots(
                     ExperimenterAgent, 2
                 ) != 2 or elastic_wf.agent_scheduler.is_role_elastic(ExperimenterAgent):
@@ -17266,12 +17284,36 @@ async def verify_checker_pool_and_subagents() -> None:
                     )
                 await elastic_sub.reconcile_explorer_pool(4, el_tg)
                 await asyncio.sleep(0.02)
+                # Elastic capacity must not replace the frozen searcher.
+                assert not w_slot4.is_working_slot()
+                w_slot4.search_frozen = False
+                w_slot4.idle_search_state = None
                 if spawned_drivers != ["explorer-5", "explorer-6", "explorer-7"] or (
                     sum(1 for s in elastic_sub.slots.values() if s.is_working_slot()) != 4
                 ):
                     raise AssertionError(
                         f"Expected opt-in elastic spawn of explorer-5..7 while explorer-1..3 await queued experiments, got {spawned_drivers}"
                     )
+                # Existing proposals can still use the full quota, even at the search limit.
+                waiting = elastic_sub.slots["explorer-1"]
+                waiting.search_frozen = True
+                assert elastic_sub.should_park_surplus(w_slot4)
+                deferred = elastic_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Deferred",
+                        description="Pending implementation",
+                        parent_exploration_ids=["0"],
+                        status="exploring",
+                        explorer_name=w_slot4.explorer_name,
+                    ),
+                    task_revision_number=1,
+                )
+                elastic_sub.enqueue_pending_implementation(deferred)
+                assert not elastic_sub.should_park_surplus(w_slot4)
+                assert elastic_sub.pop_pending_implementation(
+                    preferred_explorer=w_slot4.explorer_name
+                ) == (deferred, None)
+                waiting.search_frozen = False
                 # Verify `2 * quota` (`8` total slots for `quota=4`) ceiling prevents unbounded
                 # `explorer-9+` spawning when all `8` slots enter `awaiting_experiment_id`.
                 for s_name in ("explorer-4", "explorer-5", "explorer-6", "explorer-7"):

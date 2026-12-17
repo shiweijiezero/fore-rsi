@@ -599,9 +599,8 @@ def commit_watchdog_audit(
         if not any(
             changes.get(name, "freeze" if slot.search_frozen else "resume") == "resume"
             for name, slot in slots.items()
-            if not slot.dormant
         ):
-            raise ToolError("Leave at least one active Explorer available for new directions.")
+            raise ToolError("Leave at least one Explorer available for new directions.")
     target_pool = (
         parent.exploration_pool
         if parent is not None

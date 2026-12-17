@@ -400,12 +400,21 @@ class ExplorerPoolBase:
         """Return total non-dormant Explorer slot ceiling from `AgentScheduler.max_role_slots`."""
         return self.workflow.agent_scheduler.max_role_slots(ExplorerAgent, quota)
 
+    def search_quota(self, quota: int) -> int:
+        """Reserve capacity for frozen slots once their current work ends, leaving one searcher."""
+        if quota <= 1:
+            return quota
+        frozen = sum(s.search_frozen and not s.is_working_slot() for s in self.slots.values())
+        return max(1, quota - frozen)
+
     def occupied_slot_count(self) -> int:
-        """Keep a passive freeze from displacing the last searcher after a quota reduction."""
+        """Count active work and experiment waiters even when new searches are frozen."""
         return sum(
             1
             for slot in self.slots.values()
-            if not slot.dormant and (not slot.search_frozen or slot.is_working_slot())
+            if slot.awaiting_experiment_id is not None
+            or slot.is_working_slot()
+            or (not slot.dormant and not slot.search_frozen)
         )
 
     async def reconcile_explorer_pool(
@@ -450,14 +459,15 @@ class ExplorerPoolBase:
         working_slots = [s for s in self.slots.values() if s.is_working_slot()]
         max_total_slots = self.max_elastic_explorer_slots(quota)
         occupied_slots = self.occupied_slot_count()
-        if (quota != "unlimited" and len(working_slots) > quota) or (
+        search_quota = quota if quota == "unlimited" else self.search_quota(quota)
+        if (search_quota != "unlimited" and len(working_slots) > search_quota) or (
             max_total_slots is not None and occupied_slots > max_total_slots
         ):
             park_order = sorted(
                 reversed(working_slots), key=lambda s: (not s.search_frozen, self.can_reuse_slot(s))
             )
             for slot in park_order:
-                if (quota == "unlimited" or len(working_slots) <= quota) and (
+                if (search_quota == "unlimited" or len(working_slots) <= search_quota) and (
                     max_total_slots is None or occupied_slots <= max_total_slots
                 ):
                     break
@@ -622,10 +632,7 @@ class ExplorerPoolBase:
             if (
                 not for_conclude
                 and max_total_slots is not None
-                and (
-                    occupied_slots >= max_total_slots
-                    or (dormant_match_idx is None and len(self.slots) >= max_total_slots)
-                )
+                and occupied_slots >= max_total_slots
             ):
                 break
             claim_impl = (
@@ -638,7 +645,11 @@ class ExplorerPoolBase:
                 )
             )
             new_search = claim_conclude is None and claim_impl is None
-            if new_search and (not can_open or not self.needs_search_slot()):
+            if new_search and (
+                not can_open
+                or (search_quota != "unlimited" and len(working_slots) >= search_quota)
+                or not self.needs_search_slot()
+            ):
                 break
             if dormant_match_idx is not None:
                 slot = dormant_candidates.pop(dormant_match_idx)
@@ -876,8 +887,16 @@ class ExplorerPoolBase:
         quota = self.explorer_pool_quota()
         if quota == "unlimited" or slot.item_id == BASELINE_ID:
             return False
-        working_slots = [s for s in self.slots.values() if s.is_working_slot()]
-        if len(working_slots) > quota:
+        working = sum(s.is_working_slot() for s in self.slots.values())
+        if working > quota:
+            return True
+        if (
+            working > self.search_quota(quota)
+            and self.next_claimable_implementation_id(
+                slot.explorer_name, excluded_ids=set(), fast_fix_only=False
+            )
+            is None
+        ):
             return True
         max_total = self.max_elastic_explorer_slots(quota)
         return max_total is not None and self.occupied_slot_count() > max_total
