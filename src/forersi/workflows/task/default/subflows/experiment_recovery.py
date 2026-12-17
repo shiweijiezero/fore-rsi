@@ -101,7 +101,7 @@ def restore_from_checkpoint(
 
 
 def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> None:
-    """Recover abandoned team measurements even if their dispatch entry disappeared.
+    """Restore missing completion watchers and recover abandoned team measurements.
 
     SQLite experimenting --> missing owner or missed check without a live PID
         +-- validated report and no live PID --> normal settlement
@@ -115,13 +115,15 @@ def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> No
     if not roles.get(ExperimenterAgent.role_name):
         return
 
-    for item in subflow.exploration_pool.list(status="experimenting"):
+    for item in subflow.exploration_pool.list(statuses=("queued_for_experiment", "experimenting")):
         item_id = item.exploration_id
         if item_id is None:
             continue
         entry = subflow.entries.get(item_id)
         if entry is None:
-            if item.cleanup_pending and item.experiment_result is not None:
+            if item.status == "queued_for_experiment" or (
+                item.cleanup_pending and item.experiment_result is not None
+            ):
                 completion = requeue_saved_experiment(subflow, item_id)
                 workflow.exploration.register_in_flight_experiment(item_id, completion)
                 continue
@@ -192,14 +194,13 @@ def check_experiment_progress(
     ):
         return "Experiment assignment lost its owner."
 
+    # A status check can span a PID exit, the next launch and report submission.
+    if owner in subflow.busy_members:
+        return None
+
     run = entry.running
     if run is None:
-        # Foreground launches can legitimately take an entire agent turn.
-        if (
-            owner in subflow.busy_members
-            or entry.started_at is None
-            or now < entry.started_at + PROCESS_TREE_STALL_SECONDS
-        ):
+        if entry.started_at is None or now < entry.started_at + PROCESS_TREE_STALL_SECONDS:
             return None
     elif run.is_pid_alive() or now < run.next_check_at + PROCESS_TREE_STALL_SECONDS:
         if run.stall_wake_count >= 2:
@@ -228,7 +229,7 @@ def review_stalled_run(
             f"Experiment #{entry.exploration_id} on {owner.agent_name} stalled twice. "
             f"Inspect PID {run.pid}, artifacts and units {entry.leased_units}."
         )
-    if owner.agent_name != run.stalled_owner or owner in subflow.busy_members:
+    if owner.agent_name != run.stalled_owner:
         return
     leases = set(entry.leased_units)
     if any(
@@ -245,12 +246,19 @@ def review_stalled_run(
             or peer.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
             continue
+        subflow.exploration_pool.update(
+            entry.exploration_id,
+            experimenter_name=peer.agent_name,
+            experimenter_model=peer.agent_runtime.agent_config.model,
+        )
         entry.owner = peer
         run.next_check_at = now
         run.wake_reason = "stall_takeover"
         for unit in entry.leased_units:
             if warm := subflow.unit_warm_states.get(unit):
                 warm.owner = peer
+        subflow.tracking_changed.set()
+        subflow.dispatch_requested.set()
         subflow.workflow.save_checkpoint()
         break
 

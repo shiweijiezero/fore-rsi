@@ -81,7 +81,6 @@ from .experiment_tracking import (
     MIN_CHECK_INTERVAL_SECONDS,
     MIN_OVERRUN_CHECK_SECONDS,
     PID_STALL_CHECK_INTERVAL_SECONDS,
-    PROCESS_TREE_STALL_SECONDS,
     ExperimentEntry,
     MemberCapacityMode,
     RunningExperiment,
@@ -1015,15 +1014,10 @@ class ExperimentSubflow(ExperimenterPoolBase):
         cleanup_ids: tuple[str, ...],
     ) -> None:
         """Dispatch an idle Experimenter to verify and release `cleanup_pending` resource holds."""
-        deadline = asyncio.timeout(PROCESS_TREE_STALL_SECONDS)
         try:
             if not self.workflow.task.should_stop:
-                async with deadline:
-                    await member.reclaim_cleanup_holds(cleanup_ids)
+                await member.reclaim_cleanup_holds(cleanup_ids)
                 self.consecutive_team_failures = 0
-        except TimeoutError:
-            if not deadline.expired():
-                raise
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:

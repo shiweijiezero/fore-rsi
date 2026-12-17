@@ -505,11 +505,7 @@ class ExplorerPoolBase:
         conclude_authors = self.conclude_author_names()
         waiting_authors = self.waiting_author_names()
         dormant_candidates = sorted(
-            (
-                s
-                for s in self.slots.values()
-                if s.dormant and s.awaiting_experiment_id is None and not s.search_frozen
-            ),
+            (s for s in self.slots.values() if s.dormant and s.awaiting_experiment_id is None),
             key=lambda s: (
                 0
                 if s.explorer_name in conclude_authors
@@ -540,7 +536,7 @@ class ExplorerPoolBase:
         search_open = (
             has_dormant_claimable
             or has_new_slot_claimable
-            or (can_open and self.needs_search_slot(dormant_candidates))
+            or (can_open and self.needs_search_slot())
         )
         if not search_open or self.workflow.task.should_stop or quota == 0:
             if changed:
@@ -641,14 +637,13 @@ class ExplorerPoolBase:
                     fast_fix_only=not can_open,
                 )
             )
-            if (
-                claim_conclude is None
-                and claim_impl is None
-                and (not can_open or not self.needs_search_slot(dormant_candidates))
-            ):
+            new_search = claim_conclude is None and claim_impl is None
+            if new_search and (not can_open or not self.needs_search_slot()):
                 break
             if dormant_match_idx is not None:
                 slot = dormant_candidates.pop(dormant_match_idx)
+                if new_search and slot.search_frozen:
+                    continue
                 slot.dormant = False
                 if slot.explorer is not None and not self.can_reuse_slot(
                     slot, allow_over_quota=for_conclude
@@ -1592,14 +1587,10 @@ class ExplorerPoolBase:
         """Return the number of `Explorer`s actively inside `conclude_exploration` right now."""
         return sum(1 for slot in self.slots.values() if slot.concluding_item)
 
-    def needs_search_slot(self, dormant_candidates: list[ExplorerSlot]) -> bool:
-        """Resume one searcher if a quota reduction left only frozen slots active."""
-        if self.has_claimable_round_assignment() or not any(
-            s.idle_search_state is not None for s in self.slots.values()
-        ):
-            return True
-        return bool(dormant_candidates) and all(
-            s.dormant or s.search_frozen for s in self.slots.values()
+    def needs_search_slot(self) -> bool:
+        """A frozen Explorer cannot stand in for an idle searcher."""
+        return self.has_claimable_round_assignment() or not any(
+            s.idle_search_state is not None and not s.search_frozen for s in self.slots.values()
         )
 
     def paused_errors(self) -> list[AgentTransientTurnError]:

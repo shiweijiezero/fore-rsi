@@ -887,6 +887,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         )
         if completion is None:
             return "task_stopped"
+        self.register_in_flight_experiment(exploration_item_id, completion)
 
         # Park candidate authors in `awaiting_experiment_id` (`SLEEPING` in `dormant_agents`,
         # releasing their active working quota slot while preserving their dedicated per-branch
@@ -902,7 +903,6 @@ class ExplorationSubflow(ExplorerPoolBase):
             next_round = self.next_unconstrained_round()
             slot.begin_round(next_round)
         workflow.save_checkpoint()
-        self.register_in_flight_experiment(exploration_item_id, completion)
         return next_round
 
     async def conclude_item(

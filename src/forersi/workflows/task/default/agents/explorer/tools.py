@@ -351,7 +351,7 @@ async def wait_for_settlement(
         slot is not None and slot.suggested_direction is not None
     ):
         raise ToolError("Resolve the assigned direction before requesting a strategic wait.")
-    targets = tuple(dict.fromkeys(exploration_ids))
+    targets = tuple(dict.fromkeys(cid.strip().lstrip("#").strip() for cid in exploration_ids))
     active = {
         item.exploration_id
         for item in explorer.workflow.exploration_pool.list()

@@ -4607,7 +4607,7 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
                 continue
             raise AssertionError(f"Accepted wait for {targets} with required parent {parent}")
         await wait_for_settlement(
-            [first, second, first], "Wait for both parents", explorer=explorer
+            [f"#{first}", f" # {second} ", first], "Wait for both parents", explorer=explorer
         )
         explorer.step_tool_calls = None
         assert not explorer.reported_no_viable_direction and explorer.waiting_for_ids == (
@@ -4660,28 +4660,39 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         exploration.wake_idle_search_slots()
         exploration.clear_idle_search_states()
         assert slot.search_frozen and not slot.is_working_slot()
-        # A downscale can park the last searcher before the freeze takes effect.
-        # With or without queued work, keep one eligible driver and no replacement for the freeze.
-        for quota in (1, 2):
-            if quota == 2:
-                for other_slot in exploration.slots.values():
-                    if not other_slot.search_frozen:
-                        await exploration.park_slot_dormant(other_slot)
-                exploration.requested_directions.clear()
+
+        async def dispatched_names(quota: int) -> set[str]:
+            names = set()
             async with asyncio.TaskGroup() as tasks:
                 await exploration.reconcile_explorer_pool(quota, tasks)
-                (driver,) = (
-                    s
-                    for s in exploration.slots.values()
-                    if s.driver_task is not None and not s.driver_task.done()
-                )
-                assert driver.driver_task is not None and not driver.search_frozen
-                driver.driver_task.cancel()
-        resume = WatchdogAuditDecision(
-            action="intervene", summary="Converged", explorer_search={"explorer-1": "resume"}
+                for current in exploration.slots.values():
+                    if current.driver_task is not None and not current.driver_task.done():
+                        names.add(current.explorer_name)
+                        current.driver_task.cancel()
+            return names
+
+        # A frozen slot must not suppress its peers, even when one awaits a measurement.
+        assert len(await dispatched_names(1)) == 1
+        assert slot.driver_task is None
+        exploration.requested_directions.clear()
+        for current in exploration.slots.values():
+            if not current.search_frozen:
+                await exploration.park_slot_dormant(current)
+        queued = candidate("Queued")
+        completion = team.queue_exploration_item_for_experiment(queued)
+        assert completion is not None
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert (
+            queued in exploration.in_flight_experiments
+            and team.entries[queued].completion is completion
         )
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
-        assert slot.is_working_slot() and not slot.search_frozen
+        exploration.slot("explorer-2").awaiting_experiment_id = queued
+        assert await dispatched_names(3) == {"explorer-3", "explorer-4"}
+        assert team.cancel_queued_experiment(queued, "No longer needed")
+        for current in exploration.slots.values():
+            await exploration.park_slot_dormant(current)
+        assert await dispatched_names(1) == {"explorer-2"}
+        await exploration.park_slot_dormant(exploration.slot("explorer-2"))
 
         member = ExperimenterAgent(
             "experimenter-1", team.ensure_experimenter_workgroup(), config, workflow=workflow
@@ -4701,6 +4712,7 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
             return item_id
 
         failed = launch("Startup", "unit1")
+        pool.update(failed, explorer_name=slot.explorer_name)
         entry = team.entries[failed]
         try:
             await return_queued_experiment(
@@ -4714,9 +4726,16 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         assert not entry.completion.done() and "unit1" not in free_units(team)
         await return_queued_experiment(failed, "Startup failed", retire=False, experimenter=member)
         assert pool.get(failed).status == "exploring" and entry.completion.cancelled()
-        assert exploration.pop_fast_fix_implementation() is not None
+        # Freezing new searches still allows the dormant author to repair and conclude.
+        assert await dispatched_names(1) == {slot.explorer_name}
+        assert (
+            exploration.pop_fast_fix_implementation(preferred_explorer=slot.explorer_name)
+            is not None
+        )
+        await exploration.park_slot_dormant(slot)
 
         missing = launch("Dropped", "unit1")
+        pool.update(missing, explorer_name=slot.explorer_name)
         team.entries.pop(missing).completion.cancel()
         directory = pool.item_directory(missing, pool.get(missing).name)
         write_private_text(
@@ -4738,6 +4757,13 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
             and missing in exploration.ready_to_conclude
         )
 
+        assert await dispatched_names(1) == {slot.explorer_name}
+        resume = WatchdogAuditDecision(
+            action="intervene", summary="Converged", explorer_search={"explorer-1": "resume"}
+        )
+        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
+        assert slot.is_working_slot() and not slot.search_frozen
+
         silent = launch("Silent", "unit1")
         live = launch("Live", "unit2", os.getpid())
         await asyncio.sleep(0)
@@ -4747,8 +4773,9 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         assert team.entries[live].completion.cancelled()
         run = team.entries[silent].running
         assert run is not None
-        reconcile_experiment_ownership(team, run.next_check_at)
-        assert team.entries[silent].phase == "running"
+        reconcile_experiment_ownership(team, run.next_check_at + PROCESS_TREE_STALL_SECONDS)
+        assert team.entries[silent].phase == "running" and team.entries[silent].owner is member
+        team.busy_members.remove(member)
         assert (
             live in exploration.in_flight_experiments and not team.entries[live].completion.done()
         )
@@ -4779,6 +4806,7 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         team.members.append(peer)
         tracked = team.entries[live].running
         assert tracked is not None
+        team.busy_members.add(member)
         tracked.stall_wake_count = 2
         tracked.last_activity_at -= PROCESS_TREE_STALL_SECONDS
         team.track_member_experiment(member, live, "running", "Still checking")
@@ -4786,14 +4814,18 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         assert run is not None and run.last_activity_at == tracked.last_activity_at
         workflow.consume_watchdog_wake_reasons()
         reconcile_experiment_ownership(team, time.monotonic())
-        assert team.entries[live].owner is member and workflow.consume_watchdog_wake_reasons()
+        assert team.entries[live].owner is member and not workflow.consume_watchdog_wake_reasons()
         team.busy_members.remove(member)
         team.busy_members.add(peer)
         reconcile_experiment_ownership(team, time.monotonic())
-        assert team.entries[live].owner is member
+        assert team.entries[live].owner is member and workflow.consume_watchdog_wake_reasons()
         team.busy_members.clear()
+        team.dispatch_requested.clear()
+        team.tracking_changed.clear()
         reconcile_experiment_ownership(team, time.monotonic())
         assert team.entries[live].owner is peer and run.wake_reason == "stall_takeover"
+        assert pool.get(live).experimenter_name == peer.agent_name
+        assert team.dispatch_requested.is_set() and team.tracking_changed.is_set()
         assert run.pid == os.getpid() and team.entries[live].leased_units == ("unit2",)
         reconcile_experiment_ownership(team, time.monotonic())
         assert team.entries[live].owner is peer and not workflow.consume_watchdog_wake_reasons()

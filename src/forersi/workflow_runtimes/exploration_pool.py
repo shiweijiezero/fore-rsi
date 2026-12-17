@@ -792,7 +792,7 @@ class ExplorationPool:
         self,
         task_revision_number: int | None = None,
         *,
-        status: ExplorationItemStatus | None = None,
+        statuses: Collection[ExplorationItemStatus] | None = None,
     ) -> list[ExplorationItem]:
         """Return matching exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet.
 
@@ -811,7 +811,7 @@ class ExplorationPool:
                     task_revision_number is None
                     or item.task_revision_number == task_revision_number
                 )
-                and (status is None or item.status == status)
+                and (statuses is None or item.status in statuses)
             ]
 
     def is_empty(self) -> bool:

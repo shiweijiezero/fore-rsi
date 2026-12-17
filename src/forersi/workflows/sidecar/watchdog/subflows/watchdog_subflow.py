@@ -640,6 +640,7 @@ async def apply_verified_intervention(
                     cancel.reason,
                 )
 
+        deliver_explorer_instructions(workflow, decision)
         if (
             decision.role_quotas
             or decision.role_allocations
@@ -655,7 +656,6 @@ async def apply_verified_intervention(
                         experiment_resource_units=decision.experiment_resource_units,
                     )
 
-        deliver_explorer_instructions(workflow, decision)
         parent.request_report_refresh()
 
     await deliver_nudges_to_target(
