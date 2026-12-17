@@ -144,29 +144,6 @@ def agy_member_conversations_dir(member_id_file: Path) -> Path:
     return member_id_file.parent / "conversations" / member_id_file.stem
 
 
-def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
-    """Non-destructively mirror `transcript*.jsonl` from an unlinked `native_brain` into `owned_brain`."""
-    native_logs = native_brain / ".system_generated" / "logs"
-    if not native_logs.is_dir():
-        return
-    owned_logs = owned_brain / ".system_generated" / "logs"
-    with suppress(OSError):
-        owned_logs.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for log_file in sorted(native_logs.glob("transcript*.jsonl")):
-            if log_file.is_symlink() or not log_file.is_file():
-                continue
-            target_log = owned_logs / log_file.name
-            source_stat = log_file.stat()
-            if target_log.is_file():
-                target_stat = target_log.stat()
-                if (
-                    target_stat.st_size >= source_stat.st_size
-                    and target_stat.st_mtime_ns >= source_stat.st_mtime_ns
-                ):
-                    continue
-            shutil.copy2(log_file, target_log)
-
-
 def snapshot_agy_member_conversations(
     member_id_file: Path,
     *conversation_ids: str | None,
@@ -299,3 +276,26 @@ def remove_agy_brain_entry(brain_entry: Path) -> None:
         return
     if brain_entry.exists():
         remove_directory_tree(brain_entry, ignore_errors=True)
+
+
+def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
+    """Non-destructively mirror `transcript*.jsonl` from an unlinked `native_brain` into `owned_brain`."""
+    native_logs = native_brain / ".system_generated" / "logs"
+    if not native_logs.is_dir():
+        return
+    owned_logs = owned_brain / ".system_generated" / "logs"
+    with suppress(OSError):
+        owned_logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for log_file in sorted(native_logs.glob("transcript*.jsonl")):
+            if log_file.is_symlink() or not log_file.is_file():
+                continue
+            target_log = owned_logs / log_file.name
+            source_stat = log_file.stat()
+            if target_log.is_file():
+                target_stat = target_log.stat()
+                if (
+                    target_stat.st_size >= source_stat.st_size
+                    and target_stat.st_mtime_ns >= source_stat.st_mtime_ns
+                ):
+                    continue
+            shutil.copy2(log_file, target_log)

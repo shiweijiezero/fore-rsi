@@ -396,7 +396,10 @@ def detect_changed_target_mutable_files(
     concurrent_workers_active = baseline_snapshot.workers_active_at_snapshot or (
         baseline_snapshot.has_workflow_context
         and has_live_transcript
-        and (has_running_target_workers(workflow, resolved_target) or pool_advanced)
+        and (
+            has_running_target_workers(workflow, resolved_target, allow_snapshot_probe=True)
+            or pool_advanced
+        )
     )
     steering_unchanged = (
         not baseline_snapshot.has_workflow_context
@@ -604,6 +607,8 @@ def rollback_uncommitted_watchdog_mutations(
 def rollback_orphaned_watchdog_baseline(
     sidecar_session_dir: Path,
     target_dir: Path | None = None,
+    *,
+    workflow: SidecarWatchdogWorkflow | None = None,
 ) -> list[str]:
     """Roll back any crash-orphaned `pending_audit_baseline` left on disk by an interrupted Watchdog.
 
@@ -634,6 +639,7 @@ def rollback_orphaned_watchdog_baseline(
     changed_paths = detect_changed_target_mutable_files(
         baseline,
         resolved_target,
+        workflow=workflow,
         sidecar_session_dir=resolved_sidecar,
     )
     rolled_back = rollback_unapproved_watchdog_edits(baseline, changed_paths, resolved_target)
@@ -1894,6 +1900,8 @@ def prune_empty_ancestor_directories(
 def has_running_target_workers(
     workflow: SidecarWatchdogWorkflow | None,
     target_dir: Path,
+    *,
+    allow_snapshot_probe: bool = False,
 ) -> bool:
     """Return `True` when the monitored target session currently has active worker agents or leases."""
     parent = workflow.attached_parent if workflow is not None else None
@@ -1909,7 +1917,7 @@ def has_running_target_workers(
             experiment_subflow is not None
             and any(entry.leased_units for entry in experiment_subflow.entries.values())
         )
-    if workflow is None:
+    if workflow is None and not allow_snapshot_probe:
         return False
     snapshot = capture_session_snapshot(target_dir.parent, target_dir.name)
     return bool(

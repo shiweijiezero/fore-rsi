@@ -275,6 +275,32 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
         return False
 
 
+def stop_detached_recovery_helpers(session_directory: Path) -> None:
+    """Terminate any active detached host guardian or quota-reset watcher for `session_directory`."""
+    runtime_directory = session_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME
+    for lock_name in (HOST_GUARDIAN_LOCK_NAME, QUOTA_AUTO_RESUME_LOCK_NAME):
+        lock_path = runtime_directory / lock_name
+        if not lock_path.is_file():
+            continue
+        payload: dict[str, object] | None = None
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                payload = parsed
+        if payload is not None and is_background_helper_alive(payload):
+            raw_pid = payload.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid != os.getpid():
+                with suppress(psutil.Error, OSError):
+                    helper_process = psutil.Process(raw_pid)
+                    helper_process.terminate()
+                    with suppress(psutil.TimeoutExpired):
+                        helper_process.wait(timeout=2.0)
+                    if helper_process.is_running():
+                        helper_process.kill()
+        with suppress(OSError):
+            lock_path.unlink(missing_ok=True)
+
+
 def toggle_quota_auto_resume(session_directory: Path) -> bool:
     """Flip `auto_resume_on_quota_reset` for `session_directory` and return the updated boolean."""
     resolved_directory = session_directory.resolve()
@@ -496,6 +522,8 @@ def set_quota_auto_resume_enabled(
         resolved_name = session_name or resolved_directory.name
         spawn_detached_quota_resume_watcher(resolved_name, resolved_directory)
         spawn_detached_host_guardian(resolved_name, resolved_directory)
+    else:
+        stop_detached_recovery_helpers(resolved_directory)
     return enabled
 
 
@@ -812,32 +840,6 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
                     and data.get("pid") in (None, os.getpid())
                 ):
                     lock_path.unlink(missing_ok=True)
-
-
-def stop_detached_recovery_helpers(session_directory: Path) -> None:
-    """Terminate any active detached host guardian or quota-reset watcher for `session_directory`."""
-    runtime_directory = session_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME
-    for lock_name in (HOST_GUARDIAN_LOCK_NAME, QUOTA_AUTO_RESUME_LOCK_NAME):
-        lock_path = runtime_directory / lock_name
-        if not lock_path.is_file():
-            continue
-        payload: dict[str, object] | None = None
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(lock_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                payload = parsed
-        if payload is not None and is_background_helper_alive(payload):
-            raw_pid = payload.get("pid")
-            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid != os.getpid():
-                with suppress(psutil.Error, OSError):
-                    helper_process = psutil.Process(raw_pid)
-                    helper_process.terminate()
-                    with suppress(psutil.TimeoutExpired):
-                        helper_process.wait(timeout=2.0)
-                    if helper_process.is_running():
-                        helper_process.kill()
-        with suppress(OSError):
-            lock_path.unlink(missing_ok=True)
 
 
 def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, object]:

@@ -654,6 +654,7 @@ def prepare_watchdog_subflow_startup(
         orphan_rolled_back = rollback_orphaned_watchdog_baseline(
             workflow.session_directory,
             startup_target,
+            workflow=workflow,
         )
         audit_live, marker_sidecar_dir = reconcile_watchdog_audit_marker(startup_target)
         if not audit_live or marker_sidecar_dir == workflow.session_directory.resolve():

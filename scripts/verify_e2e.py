@@ -12844,6 +12844,57 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected fail-closed orphan rollback when no auditor transcript is readable: {r2_rolled!r}"
             )
 
+        # Standalone orphan crash where the review started while target was idle
+        # (`workers_active_at_snapshot=False`, `has_workflow_context=True`), then the target
+        # resumed live workers before Watchdog crashed: `rollback_orphaned_watchdog_baseline`
+        # (`workflow=None`) must still probe live target state and protect teammates' files.
+        from forersi.utils.process import process_create_time as wd_process_create_time
+
+        ensure_pending_watchdog_baseline(
+            r1_crash_target,
+            review_number=20,
+            workflow=r1_wd_wf,
+        )
+        r3_manifest_data = json.loads(r1_baseline_manifest.read_text(encoding="utf-8"))
+        r3_manifest_data["workers_active_at_snapshot"] = False
+        r3_manifest_data["has_workflow_context"] = True
+        r3_manifest_data["auditor_transcript_offsets"] = {}
+        write_private_text(r1_baseline_manifest, json.dumps(r3_manifest_data) + "\n")
+        r3_live_record_path = r1_crash_target / "runtime" / "workflow.json"
+        write_private_text(
+            r3_live_record_path,
+            json.dumps(
+                {
+                    "session_name": r1_crash_target.name,
+                    "workflow_name": "task-default",
+                    "state": "running",
+                    "pid": os.getpid(),
+                    "process_created_at": wd_process_create_time(psutil.Process(os.getpid())),
+                }
+            )
+            + "\n",
+        )
+        r3_teammate_live_file = r1_crash_target / "shared" / "teammate_resumed_live.py"
+        write_private_text(r1_shared, "AUDITOR_UNAPPROVED_R3 = True\n")
+        write_private_text(r3_teammate_live_file, "TEAMMATE_LIVE = True\n")
+        write_private_text(
+            r1_auditor_transcript_dir / "session-r3.jsonl",
+            '{"type":"tool_use","name":"write_file","input":{"path":"shared/probe.py"}}\n',
+        )
+        r3_rolled = rollback_orphaned_watchdog_baseline(r1_sidecar_dir, r1_crash_target)
+        r3_live_record_path.unlink(missing_ok=True)
+        shutil.rmtree(r1_auditor_transcript_dir, ignore_errors=True)
+        if (
+            not r3_rolled
+            or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n"
+            or not r3_teammate_live_file.is_file()
+            or r3_teammate_live_file.read_text(encoding="utf-8") != "TEAMMATE_LIVE = True\n"
+        ):
+            raise AssertionError(
+                f"Expected orphan rollback (`workers_active_at_snapshot=False`) against a live running target to roll back Auditor edits while preserving teammate files: {r3_rolled!r}"
+            )
+        r3_teammate_live_file.unlink(missing_ok=True)
+
         # Symlink rollback must unlink newly created symlinks without dereferencing or deleting targets.
         if os.name != "nt":
             sym_target_existing = r1_crash_target / "shared" / "important_target.py"
