@@ -147,7 +147,7 @@ def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> No
         if entry.phase == "cleanup_pending":
             if (
                 not entry.cleanup_escalated
-                and now - entry.cleanup_since >= PROCESS_TREE_STALL_SECONDS
+                and now >= entry.cleanup_since + PROCESS_TREE_STALL_SECONDS
             ):
                 entry.cleanup_escalated = True
                 workflow.request_watchdog_review(
@@ -210,7 +210,7 @@ def check_experiment_progress(
         # A remote job can still produce artifacts during an overdue check.
         artifacts, estimate = subflow.item_artifacts_and_estimate(entry.exploration_id)
         run.refresh_pid(now, artifacts_dir=artifacts, estimated_seconds=estimate)
-        if not run.stall_wake_count and now - run.last_activity_at < PROCESS_TREE_STALL_SECONDS:
+        if not run.stall_wake_count and now < run.last_activity_at + PROCESS_TREE_STALL_SECONDS:
             return None
     return "Experimenter missed the scheduled check and no live local PID was found."
 
@@ -252,6 +252,8 @@ def review_stalled_run(
             experimenter_model=peer.agent_runtime.agent_config.model,
         )
         entry.owner = peer
+        if not subflow.member_running_ids(owner):
+            subflow.member_capacity.pop(owner, None)
         run.next_check_at = now
         run.wake_reason = "stall_takeover"
         for unit in entry.leased_units:

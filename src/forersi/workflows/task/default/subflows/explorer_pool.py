@@ -1272,7 +1272,7 @@ class ExplorerPoolBase:
         return woke_any
 
     def clear_idle_search_states(self) -> None:
-        """Wake all parked idle search slots explicitly (e.g. `resume_workflow`)."""
+        """Resume exhausted or backpressured searches without interrupting settlement waits."""
         woke = False
         unclaimed_implementations = (
             len(self.pending_implementation_items) if self.has_pending_implementations() else 0
@@ -1280,7 +1280,7 @@ class ExplorerPoolBase:
         for slot in self.slots.values():
             if slot.search_frozen:
                 continue
-            if slot.idle_search_state is not None or slot.waiting_on_backpressure:
+            if isinstance(slot.idle_search_state, tuple) or slot.waiting_on_backpressure:
                 self.stash_round_assignment(slot)
                 slot.idle_search_state = None
                 slot.waiting_on_backpressure = False
@@ -1607,9 +1607,10 @@ class ExplorerPoolBase:
         return sum(1 for slot in self.slots.values() if slot.concluding_item)
 
     def needs_search_slot(self) -> bool:
-        """A frozen Explorer cannot stand in for an idle searcher."""
+        """Only an unfrozen Explorer reporting direction exhaustion suppresses new searches."""
         return self.has_claimable_round_assignment() or not any(
-            s.idle_search_state is not None and not s.search_frozen for s in self.slots.values()
+            isinstance(s.idle_search_state, tuple) and not s.search_frozen
+            for s in self.slots.values()
         )
 
     def paused_errors(self) -> list[AgentTransientTurnError]:

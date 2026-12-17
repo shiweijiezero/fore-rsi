@@ -4625,12 +4625,13 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         pool.update(other, status="mature")
         pool.update(first, status="mature")
         exploration.wake_idle_search_slots()
-        assert not slot.is_working_slot()
+        exploration.clear_idle_search_states()
+        assert not slot.is_working_slot() and exploration.needs_search_slot()
 
         watchdog = SidecarWatchdogWorkflow(
             WorkflowConfig(), root / "watchdog", cache_directory=root / "cache"
         )
-        watchdog.attached_parent = workflow
+        watchdog.checkpoint.target_session = str(workflow.session_directory)
         auditor = AuditorAgent(
             "auditor-1", watchdog.workgroups.ensure("auditors"), config, workflow=watchdog
         )
@@ -4640,7 +4641,15 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         resume = WatchdogAuditDecision(
             action="intervene", summary="Converged", explorer_search={"explorer-1": "resume"}
         )
+        try:
+            commit_watchdog_audit(auditor, freeze)
+        except ToolError as error:
+            assert "companion mode" in str(error) and "explorer_search" in str(error)
+        else:
+            raise AssertionError("Standalone Watchdog accepted a live search control")
+
         # Resuming search must preserve a wait whose last parent is still active.
+        watchdog.attached_parent = workflow
         deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, freeze))
         deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
         assert not slot.search_frozen and isinstance(slot.idle_search_state, SettlementWait)
@@ -4799,6 +4808,8 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         assert pool.get(silent).cleanup_pending and not free_units(team)
         assert team.entries[live].phase == "running"
         workflow.consume_watchdog_wake_reasons()
+        # Crossing 2**18 seconds rounds the elapsed difference just below the deadline.
+        team.entries[silent].cleanup_since = 262_000.1
         overdue = team.entries[silent].cleanup_since + PROCESS_TREE_STALL_SECONDS
         reconcile_experiment_ownership(team, overdue)
         assert any(
@@ -4829,11 +4840,14 @@ async def verify_explorer_wait_and_experiment_recovery() -> None:
         team.busy_members.add(peer)
         reconcile_experiment_ownership(team, time.monotonic())
         assert team.entries[live].owner is member and workflow.consume_watchdog_wake_reasons()
+        team.set_member_capacity(member, False, "Waiting on the live run", pause_member=True)
+        assert team.member_capacity[member] == "paused"
         team.busy_members.clear()
         team.dispatch_requested.clear()
         team.tracking_changed.clear()
         reconcile_experiment_ownership(team, time.monotonic())
         assert team.entries[live].owner is peer and run.wake_reason == "stall_takeover"
+        assert member not in team.member_capacity
         assert pool.get(live).experimenter_name == peer.agent_name
         assert team.dispatch_requested.is_set() and team.tracking_changed.is_set()
         assert run.pid == os.getpid() and team.entries[live].leased_units == ("unit2",)
@@ -6728,7 +6742,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 if cur_cpu == prev_cpu:
                     break
                 prev_cpu = cur_cpu
-            base_t = 1000.0
+            # At +750s the stall and overrun deadlines coincide across a float precision boundary.
+            base_t = 261_850.1
             stalled_run = RunningExperiment(
                 started_at=base_t,
                 next_check_at=base_t + 900.0,
@@ -6794,9 +6809,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             if stalled_run.wake_reason is not None:
                 raise AssertionError("Artifact write should keep process-tree activity fresh.")
 
-            stall_fire_t = (
-                base_t + 150.0 + PROCESS_TREE_STALL_SECONDS + ACTIVITY_SAMPLE_INTERVAL_SECONDS
-            )
+            stall_fire_t = base_t + 150.0 + PROCESS_TREE_STALL_SECONDS
             stalled_run.refresh_pid(
                 stall_fire_t,
                 artifacts_dir=stall_art_dir,
@@ -6804,6 +6817,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             )
             if (
                 stalled_run.wake_reason != "stalled_process_tree"
+                or not stalled_run.overrun_woken
                 or stalled_run.stall_wake_count != 1
                 or stalled_run.next_check_at > stall_fire_t
             ):

@@ -131,22 +131,18 @@ class RunningExperiment:
             if self.wake_reason is None:
                 self.wake_reason = "periodic_progress_check"
 
-        if (
-            estimated_seconds is not None
-            and not self.overrun_woken
-            and (now - self.started_at)
-            >= max(
-                float(estimated_seconds) * 1.25,
-                float(estimated_seconds) + MIN_OVERRUN_CHECK_SECONDS,
+        if estimated_seconds is not None and not self.overrun_woken:
+            overrun_threshold = max(
+                estimated_seconds * 1.25, estimated_seconds + MIN_OVERRUN_CHECK_SECONDS
             )
-        ):
-            self.overrun_woken = True
-            self.wake_reason = "overran_estimate"
-            self.next_check_at = min(self.next_check_at, now)
+            if now >= self.started_at + overrun_threshold:
+                self.overrun_woken = True
+                self.wake_reason = "overran_estimate"
+                self.next_check_at = min(self.next_check_at, now)
 
         if self.pid_exited:
             return
-        if (now - self.last_sampled_at) < ACTIVITY_SAMPLE_INTERVAL_SECONDS:
+        if now < self.last_sampled_at + ACTIVITY_SAMPLE_INTERVAL_SECONDS:
             return
         self.last_sampled_at = now
         process = (
@@ -171,7 +167,7 @@ class RunningExperiment:
             MAX_CHECK_INTERVAL_SECONDS,
             PROCESS_TREE_STALL_SECONDS * (2 ** min(3, self.stall_wake_count)),
         )
-        if (now - self.last_activity_at) >= stall_threshold:
+        if now >= self.last_activity_at + stall_threshold:
             self.stall_wake_count += 1
             self.last_activity_at = now
             self.wake_reason = "stalled_process_tree"

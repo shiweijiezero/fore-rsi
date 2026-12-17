@@ -592,7 +592,7 @@ def commit_watchdog_audit(
         auditor.last_validated_diff = diff
 
     parent = workflow.attached_parent
-    if changes := decision.explorer_search:
+    if parent is not None and (changes := decision.explorer_search):
         slots = getattr(getattr(parent, "exploration", None), "slots", {})
         if unknown := changes.keys() - slots.keys():
             raise ToolError(f"Use live companion Explorer slot names. Unknown: {sorted(unknown)}")
@@ -687,11 +687,16 @@ def commit_watchdog_audit(
                 "supply targeted `nudges` / `requested_directions` or submit `action='intervene'`."
             )
 
-    if parent is None and (decision.cancel_queued_experiments or has_rebalance or clean_directions):
+    if parent is None and (
+        decision.cancel_queued_experiments
+        or decision.explorer_search
+        or has_rebalance
+        or clean_directions
+    ):
         raise ToolError(
             "Standalone `sidecar-watchdog` operates over saved/external session files and supports "
             "`staged_knowledge_candidate_id` and `invalidate_measurements`; live queue cancellation, "
-            "quota rebalancing, and `requested_directions` require companion mode."
+            "quota rebalancing, `explorer_search`, and `requested_directions` require companion mode."
         )
 
     normalized_cancels: list[QueuedExperimentCancellationSpec] = []

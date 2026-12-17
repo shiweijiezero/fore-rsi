@@ -46,6 +46,7 @@ __all__ = [
     "MIN_WATCHDOG_COOLDOWN_SECONDS",
     "WAVE_ONE_WATCHDOG_SECONDS",
     "apply_verified_intervention",
+    "deliver_explorer_instructions",
     "publish_target_watchdog_report",
     "run_watchdog_sidecar_subflow",
     "target_pool_audit_signature",
