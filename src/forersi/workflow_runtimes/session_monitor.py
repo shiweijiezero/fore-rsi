@@ -54,6 +54,7 @@ __all__ = [
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
     "has_live_watchdog_audit_marker",
+    "inspect_watchdog_audit_marker",
     "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
@@ -704,11 +705,9 @@ def write_watchdog_audit_active_marker(
     sidecar_session_dir: Path,
 ) -> None:
     """Write `<target_dir>/runtime/.watchdog-audit-active` so live `.workflow-switch` awaits blind `Checker`."""
-    marker_path = (
-        target_dir.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WATCHDOG_AUDIT_ACTIVE_FILENAME
-    )
+    resolved_target = target_dir.expanduser().resolve()
+    runtime_dir = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+    marker_path = runtime_dir / WATCHDOG_AUDIT_ACTIVE_FILENAME
     current_pid = os.getpid()
     created_at: float | None = None
     with suppress(OSError, psutil.Error):
@@ -716,6 +715,7 @@ def write_watchdog_audit_active_marker(
     payload: dict[str, object] = {
         "pid": current_pid,
         "sidecar_session": str(sidecar_session_dir.expanduser().resolve()),
+        "had_workflow_switch": (runtime_dir / ".workflow-switch").is_file(),
     }
     if created_at is not None:
         payload["process_created_at"] = created_at
@@ -737,21 +737,25 @@ def clear_watchdog_audit_active_marker(target_dir: Path) -> None:
         marker_path.unlink(missing_ok=True)
 
 
-def has_live_watchdog_audit_marker(target_dir: Path) -> bool:
-    """Return `True` when a live `sidecar-watchdog` process holds `<target_dir>/runtime/.watchdog-audit-active`."""
-    marker_path = (
-        target_dir.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WATCHDOG_AUDIT_ACTIVE_FILENAME
-    )
+def inspect_watchdog_audit_marker(target_dir: Path) -> tuple[bool, Path | None]:
+    """Return `(is_live, sidecar_session_dir)`, cleaning unapproved `.workflow-switch` when the marker PID died."""
+    resolved_target = target_dir.expanduser().resolve()
+    runtime_dir = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+    marker_path = runtime_dir / WATCHDOG_AUDIT_ACTIVE_FILENAME
     if not marker_path.is_file():
-        return False
+        return False, None
     try:
         payload = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         with suppress(OSError):
             marker_path.unlink(missing_ok=True)
-        return False
+        return False, None
+    raw_sidecar = payload.get("sidecar_session") if isinstance(payload, dict) else None
+    sidecar_dir = (
+        Path(raw_sidecar).expanduser().resolve()
+        if isinstance(raw_sidecar, str) and raw_sidecar.strip()
+        else None
+    )
     raw_pid = payload.get("pid") if isinstance(payload, dict) else None
     expected_created = payload.get("process_created_at") if isinstance(payload, dict) else None
     if isinstance(raw_pid, int) and raw_pid > 0 and psutil.pid_exists(raw_pid):
@@ -761,12 +765,21 @@ def has_live_watchdog_audit_marker(target_dir: Path) -> bool:
                 not isinstance(expected_created, (int, float))
                 or abs(process_create_time(live_process) - float(expected_created)) <= 2.0
             ):
-                return True
+                return True, sidecar_dir
         except psutil.AccessDenied:
             if not isinstance(expected_created, (int, float)):
-                return True
+                return True, sidecar_dir
         except psutil.Error:
             pass
+    if isinstance(payload, dict) and payload.get("had_workflow_switch") is False:
+        with suppress(OSError):
+            (runtime_dir / ".workflow-switch").unlink(missing_ok=True)
     with suppress(OSError):
         marker_path.unlink(missing_ok=True)
-    return False
+    return False, sidecar_dir
+
+
+def has_live_watchdog_audit_marker(target_dir: Path) -> bool:
+    """Return `True` when a live `sidecar-watchdog` process holds `<target_dir>/runtime/.watchdog-audit-active`."""
+    is_live, _ = inspect_watchdog_audit_marker(target_dir)
+    return is_live

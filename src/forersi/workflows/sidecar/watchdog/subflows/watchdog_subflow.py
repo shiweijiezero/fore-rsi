@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_f
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
 from ..agents.auditor.baseline_snapshot import (
+    rollback_orphaned_watchdog_baseline,
     rollback_unapproved_watchdog_edits,
     rollback_uncommitted_watchdog_mutations,
 )
@@ -79,6 +80,26 @@ async def run_watchdog_sidecar_subflow(
     immediate_reasons: tuple[str, ...] = ()
     last_review_monotonic: float | None = None
     initial_parent = workflow.attached_parent
+    startup_target = workflow.resolve_target_session_dir()
+    if startup_target is not None:
+        orphan_rolled_back = rollback_orphaned_watchdog_baseline(
+            workflow.session_directory,
+            startup_target,
+        )
+        clear_watchdog_audit_active_marker(startup_target)
+        if orphan_rolled_back:
+            orphan_notice = (
+                "A prior Watchdog audit crashed before blind Checker settlement and its "
+                f"uncommitted disk edits were rolled back on startup ({orphan_rolled_back}); "
+                "re-apply verified repairs in Step 5 if still needed."
+            )
+            workflow.checkpoint.pending_feedback = (
+                "\n\n".join(
+                    part for part in (orphan_notice, workflow.checkpoint.pending_feedback) if part
+                )
+                or None
+            )
+            workflow.save_checkpoint()
     last_audited_signature: tuple[tuple[object, ...], ...] | None = None
     if initial_parent is not None:
         if getattr(initial_parent, "watchdog_audit_in_progress", False):

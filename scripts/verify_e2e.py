@@ -12010,6 +12010,160 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 f"Expected nested `outputs/` workflow and `cache/repos/` baseline snapshots to stay non-empty, sig={nested_sig!r}"
             )
+
+        # Verify Git staged-only index rollback + executable-bit preservation, direct-subdirectory
+        # pruning, Windows JSON-escaped backslash attribution, dead `.watchdog-audit-active`
+        # `.workflow-switch` cleanup, and relocated crash-orphaned `pending_audit_baseline` recovery.
+        saved_concurrent_snap = wd_auditor.pre_turn_mutable_snapshot
+        from forersi.workflow_runtimes.session_monitor import inspect_watchdog_audit_marker
+        from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            path_referenced_in_write_payloads,
+            rollback_orphaned_watchdog_baseline,
+        )
+
+        exec_script = ws_git_probe / "bench.sh"
+        write_private_text(exec_script, "#!/bin/sh\necho baseline\n")
+        if os.name != "nt":
+            exec_script.chmod(0o755)
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "bench.sh"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "add executable bench.sh",
+            ],
+            check=True,
+        )
+        staged_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=103,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        # Stage modifications, renames, and untracked files without committing (`HEAD` unchanged),
+        # plus direct newly created subdirectories under `shared/`, `knowledge_base/`, and workspace.
+        write_private_text(exec_script, "#!/bin/sh\necho corrupted\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "bench.sh"], check=True)
+        write_private_text(ws_git_probe / "new_pkg" / "staged_new.py", "X = 1\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "new_pkg/staged_new.py"], check=True)
+        new_shared_direct_dir = cq_wf.session_directory / "shared" / "new_direct_dir"
+        write_private_text(new_shared_direct_dir / "probe.py", "P = 1\n")
+        new_kb_direct_dir = direct_kb_root / "new_kb_direct_dir"
+        write_private_text(new_kb_direct_dir / "note.md", "# Draft\n")
+
+        staged_detected = detect_wd_changes(staged_snap, cq_wf.session_directory)
+        rollback_unapproved_watchdog_edits(staged_snap, staged_detected, cq_wf.session_directory)
+        wd_auditor.clear_turn_mutable_snapshot()
+        git_status_after = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if (
+            git_status_after
+            or exec_script.read_text(encoding="utf-8") != "#!/bin/sh\necho baseline\n"
+            or (os.name != "nt" and not os.access(exec_script, os.X_OK))
+            or (ws_git_probe / "new_pkg").exists()
+            or new_shared_direct_dir.exists()
+            or new_kb_direct_dir.exists()
+        ):
+            raise AssertionError(
+                f"Expected staged index, executable bit, and direct subdirs to roll back cleanly: "
+                f"git_status={git_status_after!r}"
+            )
+
+        # Windows JSON-escaped backslash matching (`\\` and double-encoded `\\\\`).
+        win_target = Path("C:/work/sess")
+        win_file = r"C:\work\sess\shared\win_probe.py"
+        win_payload_single = json.dumps({"name": "write_file", "path": win_file})
+        win_payload_double = json.dumps(
+            {"name": "run_command", "CommandLine": json.dumps(f'echo x > "{win_file}"')}
+        )
+        if not path_referenced_in_write_payloads(
+            win_file, win_target, (win_payload_single,)
+        ) or not path_referenced_in_write_payloads(win_file, win_target, (win_payload_double,)):
+            raise AssertionError(
+                "Expected Windows JSON-escaped backslash payloads to match in `path_referenced_in_write_payloads`."
+            )
+
+        # Dead standalone `.watchdog-audit-active` marker must unlink unapproved `.workflow-switch`,
+        # and relocated crash-interrupted companion `pending_audit_baseline` must rebase and roll back cleanly.
+        dead_marker_path = cq_wf.session_directory / "runtime" / ".watchdog-audit-active"
+        write_private_text(switch_probe_file, "/tmp/crashed-watchdog-overlay\n")
+        write_private_text(
+            dead_marker_path,
+            json.dumps(
+                {
+                    "pid": 99999999,
+                    "sidecar_session": str(wd_wf.session_directory.resolve()),
+                    "had_workflow_switch": False,
+                }
+            )
+            + "\n",
+        )
+        marker_live, dead_sidecar_ref = inspect_watchdog_audit_marker(cq_wf.session_directory)
+        if (
+            marker_live
+            or dead_sidecar_ref != wd_wf.session_directory.resolve()
+            or switch_probe_file.exists()
+            or dead_marker_path.exists()
+        ):
+            raise AssertionError(
+                f"Expected dead `.watchdog-audit-active` marker to unlink unapproved `.workflow-switch`: "
+                f"live={marker_live!r}, ref={dead_sidecar_ref!r}"
+            )
+
+        crash_src_session = ev_outputs / "crash-src-session"
+        crash_shared = crash_src_session / "shared" / "harness.py"
+        write_private_text(crash_shared, "ORIGINAL = True\n")
+        write_private_text(
+            crash_src_session / "runtime" / "workflow.json",
+            json.dumps({"session_name": "crash-src-session", "state": "stopped"}) + "\n",
+        )
+        crash_sidecar_dir = crash_src_session / "subworkflows" / "sidecar-watchdog"
+        write_private_text(
+            crash_sidecar_dir / "runtime" / "workflow.json",
+            json.dumps({"session_name": "sidecar-watchdog", "state": "stopped"}) + "\n",
+        )
+        crash_wd_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            crash_sidecar_dir,
+        )
+        ensure_pending_watchdog_baseline(
+            crash_src_session,
+            review_number=1,
+            workflow=crash_wd_wf,
+        )
+        write_private_text(crash_shared, "UNAPPROVED_CRASH_EDIT = True\n")
+        relocated_crash_dir = ev_outputs / "relocated-crash-session"
+        shutil.copytree(crash_src_session, relocated_crash_dir)
+        rebase_relocated_session_directory(
+            relocated_crash_dir,
+            output_dir=ev_outputs,
+            force=True,
+        )
+        relocated_rolled_back = rollback_orphaned_watchdog_baseline(
+            relocated_crash_dir / "subworkflows" / "sidecar-watchdog",
+            relocated_crash_dir,
+        )
+        if (
+            not relocated_rolled_back
+            or (relocated_crash_dir / "shared" / "harness.py").read_text(encoding="utf-8")
+            != "ORIGINAL = True\n"
+        ):
+            raise AssertionError(
+                f"Expected relocated crash-orphaned Watchdog baseline to roll back cleanly: {relocated_rolled_back!r}"
+            )
+        wd_auditor.pre_turn_mutable_snapshot = saved_concurrent_snap
         sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
         write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")
         write_private_text(

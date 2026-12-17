@@ -52,7 +52,10 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_monitor import has_live_watchdog_audit_marker
+from forersi.workflow_runtimes.session_monitor import (
+    clear_watchdog_audit_active_marker,
+    inspect_watchdog_audit_marker,
+)
 from forersi.workflow_runtimes.session_portability import (
     rebase_session_internal_path,
     resolve_archived_workflow_source,
@@ -74,7 +77,13 @@ from forersi.workflows.sidecar.checker import (
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 from forersi.workflows.sidecar.watchdog import (
+    ATTACHED_WATCHDOG_SIDECAR_NAME,
+)
+from forersi.workflows.sidecar.watchdog import (
     PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR,
+)
+from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+    rollback_orphaned_watchdog_baseline,
 )
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -298,6 +307,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.subflows_restored = not self.resume
 
         if self.resume:
+            self.reclaim_orphaned_watchdog_edits()
             self.prepare_resumed_identities()
             if (existing_revision := self.task.current_task) is not None:
                 await self.apply_saved_task_quotas(existing_revision)
@@ -582,6 +592,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     status=target_status,
                     branch_stop_reason=stop.reason,
                 )
+        companion_watchdog_dir = (
+            session_directory
+            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            / ATTACHED_WATCHDOG_SIDECAR_NAME
+        )
+        rollback_orphaned_watchdog_baseline(companion_watchdog_dir, session_directory)
+        _, dead_sidecar_dir = inspect_watchdog_audit_marker(session_directory)
+        if dead_sidecar_dir is not None and dead_sidecar_dir != companion_watchdog_dir.resolve():
+            rollback_orphaned_watchdog_baseline(dead_sidecar_dir, session_directory)
+        clear_watchdog_audit_active_marker(session_directory)
         updated_ckpt = checkpoint.model_copy(
             update={
                 "reference_profile_needs_refresh": False,
@@ -1409,33 +1429,53 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.sync_live_overlay_team()
         return overlay
 
+    def reclaim_orphaned_watchdog_edits(self) -> None:
+        """Roll back any crash-orphaned companion or dead standalone Watchdog baseline before resume."""
+        companion_watchdog_dir = (
+            self.session_directory
+            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            / ATTACHED_WATCHDOG_SIDECAR_NAME
+        )
+        rollback_orphaned_watchdog_baseline(companion_watchdog_dir, self.session_directory)
+        audit_live, dead_sidecar_dir = inspect_watchdog_audit_marker(self.session_directory)
+        if (
+            not audit_live
+            and dead_sidecar_dir is not None
+            and dead_sidecar_dir != companion_watchdog_dir.resolve()
+        ):
+            rollback_orphaned_watchdog_baseline(dead_sidecar_dir, self.session_directory)
+
     async def watch_workflow_switches(self) -> None:
         """Watch `<session>/runtime/.workflow-switch` for live workflow directory switches."""
         request_file = self.workflow_switch_request_path(self.session_directory)
         while not self.shutting_down:
-            if (
-                request_file.is_file()
-                and not self.watchdog_audit_in_progress
-                and not has_live_watchdog_audit_marker(self.session_directory)
-            ):
-                raw_target = ""
-                try:
-                    raw_target = request_file.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
+            if request_file.is_file() and not self.watchdog_audit_in_progress:
+                audit_live, dead_sidecar_dir = inspect_watchdog_audit_marker(self.session_directory)
+                if not audit_live and dead_sidecar_dir is not None:
+                    rollback_orphaned_watchdog_baseline(dead_sidecar_dir, self.session_directory)
+                if not audit_live and request_file.is_file():
                     raw_target = ""
-                finally:
-                    request_file.unlink(missing_ok=True)
-                if raw_target:
                     try:
-                        await self.activate_workflow_directory(Path(raw_target))
-                    except Exception as error:
-                        tb = traceback.format_exc()
-                        logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
-                        self.write_workflow_switch_state(
-                            "rejected",
-                            workflow_dir=Path(raw_target).expanduser(),
-                            error=tb,
-                        )
+                        raw_target = request_file.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip()
+                    except OSError:
+                        raw_target = ""
+                    finally:
+                        request_file.unlink(missing_ok=True)
+                    if raw_target:
+                        try:
+                            await self.activate_workflow_directory(Path(raw_target))
+                        except Exception as error:
+                            tb = traceback.format_exc()
+                            logger.warning(
+                                "Rejected live workflow switch to {}: {}", raw_target, error
+                            )
+                            self.write_workflow_switch_state(
+                                "rejected",
+                                workflow_dir=Path(raw_target).expanduser(),
+                                error=tb,
+                            )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     def apply_active_overlay_assets(self) -> None:
