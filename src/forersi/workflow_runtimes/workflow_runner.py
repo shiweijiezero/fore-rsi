@@ -498,6 +498,8 @@ class WorkflowRunner:
         record = json.loads(record_path.read_text(encoding="utf-8"))
         session_root = record_path.parent.parent.resolve()
         output_root = session_root.parent
+        relocated_copy = is_relocated_session_directory(session_root, record)
+        prior_session_name = str(record.get("session_name") or "").strip() or None
         conflicts: list[str] = []
         if "--workflow" in supplied_options:
             workflow_name = str(record.get("workflow_name") or "")
@@ -510,6 +512,8 @@ class WorkflowRunner:
                         fallback_workflow_name=workflow_name,
                         session_root=session_root,
                         output_root=output_root,
+                        prefer_portable=relocated_copy,
+                        prior_session_name=prior_session_name,
                     )
                 )
             if requested.workflow_name not in saved_specs:
@@ -546,6 +550,8 @@ class WorkflowRunner:
                 for reference in parse_saved_reference_sessions(
                     record.get("references"),
                     output_dir=output_root,
+                    prefer_sibling=relocated_copy,
+                    session_root=session_root,
                 )
             )
             requested_dirs: list[Path] = []
@@ -1356,6 +1362,8 @@ def parse_saved_reference_sessions(
     raw: object,
     *,
     output_dir: Path | None = None,
+    prefer_sibling: bool = False,
+    session_root: Path | None = None,
 ) -> tuple[ReferenceSession, ...]:
     """Parse persisted `references` entries from `runtime/workflow.json` into live `ReferenceSession`s."""
     if not isinstance(raw, list):
@@ -1367,11 +1375,19 @@ def parse_saved_reference_sessions(
         name = entry.get("name")
         directory = entry.get("directory")
         if isinstance(name, str) and name and isinstance(directory, str) and directory:
+            sibling_dir = (output_dir / name).resolve() if output_dir is not None else None
             resolved_dir = Path(directory).expanduser().resolve()
-            if resolved_dir.is_dir():
+            if (
+                prefer_sibling
+                and sibling_dir is not None
+                and sibling_dir.is_dir()
+                and sibling_dir != session_root
+            ):
+                parsed.append(ReferenceSession(name=name, directory=sibling_dir))
+            elif resolved_dir.is_dir():
                 parsed.append(ReferenceSession(name=name, directory=resolved_dir))
-            elif output_dir is not None and (output_dir / name).is_dir():
-                parsed.append(ReferenceSession(name=name, directory=(output_dir / name).resolve()))
+            elif sibling_dir is not None and sibling_dir.is_dir() and sibling_dir != session_root:
+                parsed.append(ReferenceSession(name=name, directory=sibling_dir))
             else:
                 # Break import cycle with sessions.manager -> workflow_runner.
                 from forersi.sessions.manager import resolve_session_storage

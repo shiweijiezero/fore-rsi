@@ -25469,6 +25469,34 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
                             + "\n",
                         )
+                        sibling_ref_a = machine_a_outputs / "sibling-ref-co-copy"
+                        sibling_ref_c = machine_c_outputs / "sibling-ref-co-copy"
+                        write_private_text(
+                            sibling_ref_a / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "sibling-ref-co-copy",
+                                    "workflow_name": "task-default",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        shutil.copytree(sibling_ref_a, sibling_ref_c)
+                        in_sess_a_record_path = in_sess_a / "runtime" / "workflow.json"
+                        in_sess_a_record_payload = json.loads(
+                            in_sess_a_record_path.read_text(encoding="utf-8")
+                        )
+                        in_sess_a_record_payload["references"] = [
+                            {
+                                "name": "sibling-ref-co-copy",
+                                "directory": str(sibling_ref_a.resolve()),
+                            }
+                        ]
+                        write_private_text(
+                            in_sess_a_record_path,
+                            json.dumps(in_sess_a_record_payload) + "\n",
+                        )
                         write_private_text(
                             in_sess_a / "runtime" / ".watchdog-audit-active",
                             json.dumps(
@@ -25482,10 +25510,37 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                         in_sess_b = machine_c_outputs / "in-sess-wf-b"
                         shutil.copytree(in_sess_a, in_sess_b)
+                        expected_b_dir = (in_sess_b / "workspaces" / "2-evolved").resolve()
+                        pre_rebase_conflicts = WorkflowRunner.conflicting_new_session_options(
+                            in_sess_b / "runtime" / "workflow.json",
+                            WorkflowConfig(
+                                workflow_name=str((expected_b_dir / "workflow.py").resolve()),
+                                references=(str(sibling_ref_c.resolve()),),
+                            ),
+                            {"--workflow", "--reference"},
+                            reference_output_dir=machine_c_outputs,
+                        )
+                        if pre_rebase_conflicts:
+                            raise AssertionError(
+                                f"Expected pre-materialization `conflicting_new_session_options` to accept rebased `--workflow` and co-copied sibling `--reference` on renamed copy: conflicts={pre_rebase_conflicts!r}"
+                            )
                         rebase_relocated_session_directory(
                             in_sess_b,
                             output_dir=machine_c_outputs,
                             cache_dir=port_root / "machine-c-cache",
+                        )
+                        # Copied foreign `.watchdog-audit-active` (`had_workflow_switch: False`)
+                        # must be cleaned by its single owner (`reconcile_watchdog_audit_marker`)
+                        # without unlinking a fresh `.workflow-switch` placed in the relocated copy.
+                        from forersi.workflows.sidecar.watchdog import SidecarWatchdogWorkflow
+                        from forersi.workflows.sidecar.watchdog.agents.auditor import (
+                            baseline_snapshot as port_watchdog_baseline,
+                        )
+
+                        fresh_switch_b = in_sess_b / "runtime" / ".workflow-switch"
+                        write_private_text(fresh_switch_b, f"{expected_b_dir}\n")
+                        audit_live_b, audit_sidecar_b = (
+                            port_watchdog_baseline.reconcile_watchdog_audit_marker(in_sess_b)
                         )
                         in_sess_b_record = json.loads(
                             (in_sess_b / "runtime" / "workflow.json").read_text(encoding="utf-8")
@@ -25495,15 +25550,67 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 encoding="utf-8"
                             )
                         )
-                        expected_b_dir = (in_sess_b / "workspaces" / "2-evolved").resolve()
                         if (
                             in_sess_b_record.get("workflow_spec")
                             != str((expected_b_dir / "workflow.py").resolve())
                             or in_sess_b_active.get("workflow_dir") != str(expected_b_dir)
+                            or audit_live_b
+                            or audit_sidecar_b is not None
                             or (in_sess_b / "runtime" / ".watchdog-audit-active").exists()
+                            or not fresh_switch_b.is_file()
                         ):
                             raise AssertionError(
-                                f"Expected same-host copy+rename to rebase in-session workspace workflow/overlay and strip foreign `.watchdog-audit-active`: record={in_sess_b_record!r}, active={in_sess_b_active!r}"
+                                f"Expected same-host copy+rename to rebase in-session workspace workflow/overlay and clean foreign `.watchdog-audit-active` without deleting fresh `.workflow-switch`: record={in_sess_b_record!r}, active={in_sess_b_active!r}, switch_exists={fresh_switch_b.is_file()}"
+                            )
+                        fresh_switch_b.unlink(missing_ok=True)
+
+                        # Relocated orphan Watchdog rollback on a same-host copy must roll back
+                        # in-session edits cleanly while NEVER clobbering external `#0` repos
+                        # outside the copied session directory.
+                        ext_host_repo = port_root / "ext-host-baseline-repo"
+                        ext_host_app = ext_host_repo / "app.py"
+                        write_private_text(ext_host_app, "HOST_V1 = 1\n")
+                        ext_orig_sess = machine_a_outputs / "ext-orphan-orig"
+                        ext_copy_sess = machine_c_outputs / "ext-orphan-copy"
+                        write_private_text(ext_orig_sess / "shared" / "note.txt", "NOTE_V1\n")
+                        ExplorationPool(ext_orig_sess).add(
+                            ExplorationItem(
+                                exploration_id="0",
+                                name="External Baseline",
+                                description="External host repo",
+                                code_workspace_path=str(ext_host_repo.resolve()),
+                                status="mature",
+                            ),
+                            task_revision_number=1,
+                        )
+                        ext_orig_wd_dir = ext_orig_sess / "subworkflows" / "sidecar-watchdog"
+                        ext_orig_wd_wf = SidecarWatchdogWorkflow(
+                            WorkflowConfig(workflow_name="sidecar-watchdog"),
+                            ext_orig_wd_dir,
+                        )
+                        port_watchdog_baseline.ensure_pending_watchdog_baseline(
+                            ext_orig_sess,
+                            review_number=1,
+                            workflow=ext_orig_wd_wf,
+                        )
+                        write_private_text(ext_orig_sess / "shared" / "note.txt", "AUDITOR_DIRTY\n")
+                        write_private_text(ext_host_app, "HOST_LIVE_USER_COMMIT = 2\n")
+                        shutil.copytree(ext_orig_sess, ext_copy_sess)
+                        ext_copy_rolled = (
+                            port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
+                                ext_copy_sess / "subworkflows" / "sidecar-watchdog",
+                                ext_copy_sess,
+                            )
+                        )
+                        if (
+                            not ext_copy_rolled
+                            or (ext_copy_sess / "shared" / "note.txt").read_text(encoding="utf-8")
+                            != "NOTE_V1\n"
+                            or ext_host_app.read_text(encoding="utf-8")
+                            != "HOST_LIVE_USER_COMMIT = 2\n"
+                        ):
+                            raise AssertionError(
+                                f"Expected relocated orphan Watchdog rollback to restore in-session files without clobbering external host repo: rolled={ext_copy_rolled!r}, ext_app={ext_host_app.read_text(encoding='utf-8')!r}"
                             )
                         in_sess_c = machine_c_outputs / "in-sess-wf-c"
                         shutil.copytree(in_sess_a, in_sess_c)

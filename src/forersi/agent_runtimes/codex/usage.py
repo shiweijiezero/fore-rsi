@@ -100,9 +100,15 @@ def collect_single_codex_member(
     from forersi.agent_runtimes.saved_transcript import collect_mirrored_codex_thread_ids
 
     entry = codex_dir / f"{member_stem}.id"
-    native_parents = [p for p in member_record_files(session_dir, entry) if p.suffix == ".jsonl"]
+    native_parents = [
+        rollout_path
+        for rollout_path in member_record_files(session_dir, entry)
+        if rollout_path.suffix == ".jsonl"
+    ]
     native_subagents = [
-        p for p in member_subagent_files(session_dir, entry) if p.suffix == ".jsonl"
+        rollout_path
+        for rollout_path in member_subagent_files(session_dir, entry)
+        if rollout_path.suffix == ".jsonl"
     ]
     mirrored_parents: list[Path] = []
     mirrored_subagents: list[Path] = []
@@ -130,11 +136,14 @@ def collect_single_codex_member(
                             )
     parent_list = merge_codex_rollout_files(native_parents, mirrored_parents)
     parent_rollouts = set(parent_list)
-    parent_logical_names = {p.name.removesuffix(".zst") for p in parent_list}
+    parent_logical_names = {
+        rollout_path.name.removesuffix(".zst") for rollout_path in parent_list
+    }
     subagent_list = [
-        p
-        for p in merge_codex_rollout_files(native_subagents, mirrored_subagents)
-        if p not in parent_rollouts and p.name.removesuffix(".zst") not in parent_logical_names
+        rollout_path
+        for rollout_path in merge_codex_rollout_files(native_subagents, mirrored_subagents)
+        if rollout_path not in parent_rollouts
+        and rollout_path.name.removesuffix(".zst") not in parent_logical_names
     ]
     rollouts = [*parent_list, *subagent_list]
     if not rollouts:
@@ -145,7 +154,7 @@ def collect_single_codex_member(
         "codex",
         entry,
         stat_sig(entry),
-        tuple((p, stat_sig(p)) for p in rollouts),
+        tuple((rollout_path, stat_sig(rollout_path)) for rollout_path in rollouts),
         role,
         pricing_sig,
     )

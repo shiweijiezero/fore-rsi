@@ -731,11 +731,16 @@ def run_host_guardian_loop(
         while record_path.is_file():
             if not is_quota_auto_resume_enabled(session_directory):
                 return 0
-            if (
-                WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at)
-                is not None
-            ):
-                time.sleep(HOST_GUARDIAN_POLL_SECONDS)
+            live_process = WorkflowRunner.matching_workflow_process(
+                expected_pid, expected_created_at
+            )
+            if live_process is not None:
+                try:
+                    live_process.wait(timeout=HOST_GUARDIAN_POLL_SECONDS)
+                except (psutil.TimeoutExpired, psutil.NoSuchProcess, psutil.ZombieProcess):
+                    pass
+                except (psutil.AccessDenied, psutil.Error, OSError):
+                    time.sleep(HOST_GUARDIAN_POLL_SECONDS)
                 continue
             time.sleep(2.0)
             if should_recover_unexpected_host_death(
@@ -752,7 +757,11 @@ def run_host_guardian_loop(
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             if lock_path.is_file():
                 data = json.loads(lock_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("host_identity") == expected_identity:
+                if (
+                    isinstance(data, dict)
+                    and data.get("host_identity") == expected_identity
+                    and data.get("pid") in (None, os.getpid())
+                ):
                     lock_path.unlink(missing_ok=True)
 
 

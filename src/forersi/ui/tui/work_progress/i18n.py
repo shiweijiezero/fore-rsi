@@ -1174,36 +1174,40 @@ def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
     session_dir: Path | None = getattr(app, "session_directory", None)
     if session_dir is not None:
         output_root = session_dir.parent
-        current_ref = reused_from
+        current_reference = reused_from
         visited: set[str] = set()
         for _ in range(4):
-            if current_ref in visited:
+            if current_reference in visited:
                 break
-            visited.add(current_ref)
-            ref_session, sep, ref_id = current_ref.rpartition(" #")
-            if not sep or not ref_session.strip() or not ref_id.strip():
+            visited.add(current_reference)
+            reference_session, separator, reference_id = current_reference.rpartition(" #")
+            if not separator or not reference_session.strip() or not reference_id.strip():
                 break
-            ref_name = ref_session.strip()
-            ref_dir = output_root / ref_name
-            if not ref_dir.is_dir():
+            reference_name = reference_session.strip()
+            reference_dir = output_root / reference_name
+            if not reference_dir.is_dir():
                 with suppress(OSError):
-                    ref_dir = resolve_session_storage(ref_name, output_root) / ref_name
-            if not ref_dir.is_dir():
+                    reference_dir = (
+                        resolve_session_storage(reference_name, output_root) / reference_name
+                    )
+            if not reference_dir.is_dir():
                 break
-            src_item: ExplorationItem | None = None
+            source_item: ExplorationItem | None = None
             with suppress(OSError, ValueError, FileNotFoundError):
-                src_item = ExplorationPool(ref_dir, read_only=True).get(ref_id.strip())
-            if src_item is None:
+                source_item = ExplorationPool(reference_dir, read_only=True).get(
+                    reference_id.strip()
+                )
+            if source_item is None:
                 break
-            if src_item.explorer_model:
-                result = clean_model_label(src_item.explorer_model)
+            if source_item.explorer_model:
+                result = clean_model_label(source_item.explorer_model)
                 break
-            if src_item.reused_from:
-                current_ref = src_item.reused_from
+            if source_item.reused_from:
+                current_reference = source_item.reused_from
                 continue
-            if src_item.explorer_name:
+            if source_item.explorer_name:
                 result = read_saved_agent_model(
-                    ref_dir, src_item.workgroup_name, src_item.explorer_name
+                    reference_dir, source_item.workgroup_name, source_item.explorer_name
                 )
             break
     cache[reused_from] = result

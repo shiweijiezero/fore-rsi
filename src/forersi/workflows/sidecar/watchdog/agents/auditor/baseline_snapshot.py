@@ -238,8 +238,9 @@ def advance_baseline_before_settlement(
         workflow=workflow,
         non_git_workspaces=baseline_snapshot.non_git_workspaces,
     )
+    _, live_active_item_ids = collect_active_item_ids(resolved_target, workflow=workflow)
     settled_workspace_roots = tuple(
-        Path(raw_root).resolve()
+        workspace_root
         for raw_root in (
             *baseline_snapshot.git_workspaces,
             *(
@@ -248,6 +249,8 @@ def advance_baseline_before_settlement(
                 if Path(raw_non_git).resolve() not in reclaimed_non_git_roots
             ),
         )
+        if (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+        and workspace_root.name.split("-", 1)[0] not in live_active_item_ids
     )
 
     merged_digests = dict(baseline_snapshot.digests)
@@ -400,9 +403,13 @@ def detect_changed_target_mutable_files(
     )
     current_intent_revision = read_operator_intent_revision(resolved_target)
     steering_changed = current_intent_revision != baseline_snapshot.parent_steering_revision
+    _, live_active_item_ids = collect_active_item_ids(resolved_target, workflow=workflow)
+    has_external_workspace_candidates = any(
+        not Path(path).is_relative_to(resolved_target) for path in raw_candidates
+    )
     write_payloads: tuple[str, ...] = ()
     has_readable_transcript = False
-    if concurrent_workers_active or steering_changed:
+    if concurrent_workers_active or steering_changed or has_external_workspace_candidates:
         write_payloads, has_readable_transcript = collect_auditor_write_tool_payloads(
             auditor,
             baseline_snapshot.auditor_transcript_offsets,
@@ -418,16 +425,26 @@ def detect_changed_target_mutable_files(
     )
     intent_path = str(normalize_rollback_path(resolved_target / "shared" / "operator_intent.md"))
     settled_workspace_roots = tuple(
-        Path(raw_root).resolve()
+        workspace_root
         for raw_root in (
             *baseline_snapshot.git_workspaces,
             *baseline_snapshot.non_git_workspaces,
         )
+        if (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+        and workspace_root.name.split("-", 1)[0] not in live_active_item_ids
     )
 
     attributed: list[str] = []
     for path in sorted(raw_candidates):
         if path == intent_path and steering_changed:
+            if path_referenced_in_write_payloads(path, resolved_target, write_payloads):
+                attributed.append(path)
+            continue
+        if (
+            not Path(path).is_relative_to(resolved_target)
+            and baseline_snapshot.has_workflow_context
+            and has_readable_transcript
+        ):
             if path_referenced_in_write_payloads(path, resolved_target, write_payloads):
                 attributed.append(path)
             continue
@@ -743,7 +760,7 @@ def reconcile_watchdog_audit_marker(target_dir: Path) -> tuple[bool, Path | None
                     return True, sidecar_dir
             except psutil.Error:
                 pass
-    if payload.get("had_workflow_switch") is False:
+    if not copied_from_other_target and payload.get("had_workflow_switch") is False:
         with suppress(OSError):
             (runtime_dir / ".workflow-switch").unlink(missing_ok=True)
     with suppress(OSError):
@@ -895,32 +912,64 @@ def load_persisted_baseline(
         elif raw_target:
             resolved_target = Path(raw_target).expanduser().resolve()
 
+        relocated_target = bool(
+            raw_target
+            and resolved_target is not None
+            and Path(raw_target).expanduser().resolve() != resolved_target
+        )
+
+        def keep_decoded_path(decoded_path: str) -> bool:
+            if not relocated_target or resolved_target is None:
+                return True
+            try:
+                return Path(decoded_path).is_relative_to(resolved_target)
+            except OSError:
+                return False
+
         raw_pool = raw.get("pool_signature") or ()
         pool_signature = tuple(tuple(row) for row in raw_pool if isinstance(row, (list, tuple)))
+        decoded_digests = {
+            decoded_key: str(value)
+            for key, value in (raw.get("digests") or {}).items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and keep_decoded_path(
+                decoded_key := decode_portable_baseline_path(str(key), resolved_target)
+            )
+        }
+        decoded_git_workspaces = {
+            decoded_key: str(value)
+            for key, value in (raw.get("git_workspaces") or {}).items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and keep_decoded_path(
+                decoded_key := decode_portable_baseline_path(str(key), resolved_target)
+            )
+        }
+        decoded_non_git_workspaces = tuple(
+            decoded_item
+            for item in (raw.get("non_git_workspaces") or ())
+            if item
+            and keep_decoded_path(
+                decoded_item := decode_portable_baseline_path(str(item), resolved_target)
+            )
+        )
+        decoded_deleted_git_paths = tuple(
+            decoded_item
+            for item in (raw.get("deleted_git_paths") or ())
+            if item
+            and keep_decoded_path(
+                decoded_item := decode_portable_baseline_path(str(item), resolved_target)
+            )
+        )
         return TargetMutableSnapshot(
             target_directory=str(resolved_target) if resolved_target is not None else raw_target,
             review_number=int(raw.get("review_number") or 0),
             backup_directory=str((baseline_root / BASELINE_BACKUPS_DIR_NAME).resolve()),
-            digests={
-                decode_portable_baseline_path(str(key), resolved_target): str(value)
-                for key, value in (raw.get("digests") or {}).items()
-                if isinstance(key, str) and isinstance(value, str)
-            },
-            git_workspaces={
-                decode_portable_baseline_path(str(key), resolved_target): str(value)
-                for key, value in (raw.get("git_workspaces") or {}).items()
-                if isinstance(key, str) and isinstance(value, str)
-            },
-            non_git_workspaces=tuple(
-                decode_portable_baseline_path(str(item), resolved_target)
-                for item in (raw.get("non_git_workspaces") or ())
-                if item
-            ),
-            deleted_git_paths=tuple(
-                decode_portable_baseline_path(str(item), resolved_target)
-                for item in (raw.get("deleted_git_paths") or ())
-                if item
-            ),
+            digests=decoded_digests,
+            git_workspaces=decoded_git_workspaces,
+            non_git_workspaces=decoded_non_git_workspaces,
+            deleted_git_paths=decoded_deleted_git_paths,
             has_workflow_context=bool(raw.get("has_workflow_context", False)),
             settlement_entered=bool(raw.get("settlement_entered", False)),
             parent_steering_revision=int(raw.get("parent_steering_revision") or 0),

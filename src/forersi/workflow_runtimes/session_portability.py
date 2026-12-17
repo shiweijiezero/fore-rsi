@@ -63,7 +63,6 @@ TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
     {
         ".resume-request",
         ".stop-request",
-        ".watchdog-audit-active",
         ".workflow-switch",
         ".coordinator-prompts.jsonl",
         ".quota-auto-resume.json",

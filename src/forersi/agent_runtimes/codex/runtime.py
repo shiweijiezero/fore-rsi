@@ -1134,18 +1134,18 @@ def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -
                 raw_packages.append(Path(os.path.normpath(candidate)))
 
     package_dirs: list[Path] = []
-    for pkg in raw_packages:
-        if pkg not in package_dirs:
-            package_dirs.append(pkg)
+    for package_path in raw_packages:
+        if package_path not in package_dirs:
+            package_dirs.append(package_path)
         with suppress(OSError):
-            resolved = pkg.resolve()
+            resolved = package_path.resolve()
             if resolved not in package_dirs:
                 package_dirs.append(resolved)
 
-    for pkg_dir in package_dirs:
-        module_roots = [pkg_dir / "node_modules"]
-        if pkg_dir.parent.name.lower() == "@openai":
-            module_roots.append(pkg_dir.parent.parent)
+    for package_dir in package_dirs:
+        module_roots = [package_dir / "node_modules"]
+        if package_dir.parent.name.lower() == "@openai":
+            module_roots.append(package_dir.parent.parent)
         for root in module_roots:
             native = (
                 root
@@ -1160,7 +1160,7 @@ def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -
                 return native.absolute()
         for vendor_subdir in ("bin", "codex"):
             vendor_exe = (
-                pkg_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
+                package_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
             )
             if vendor_exe.is_file():
                 return vendor_exe.absolute()
