@@ -53,6 +53,7 @@ IGNORED_OVERLAY_PARTS = frozenset(
     }
 )
 MAX_FINGERPRINT_FILE_BYTES = 16 * 1024 * 1024
+LARGE_FILE_SAMPLE_BYTES = 64 * 1024
 MAX_FINGERPRINT_FILES = 10_000
 FINGERPRINT_IGNORED_SUFFIXES = (
     ".pyc",
@@ -441,8 +442,25 @@ def same_directory(left: Path, right: Path) -> bool:
         return False
 
 
+def compute_workspace_fingerprint(checkout: Path) -> str | None:
+    """Return a deterministic content fingerprint for `checkout` (`git:<head>[+<sha>]` or `tree:<sha>`).
+
+    Called via `asyncio.to_thread` from Explorer, Experimenter, Verifier, and Checker boundaries to
+    verify that a delivered checkout matches its submitted or measured code state while ignoring
+    compiled/cache artifacts and `.gitignore`d outputs.
+    """
+    if checkout.is_symlink() or not checkout.is_dir():
+        return None
+    resolved = checkout.resolve()
+    if (resolved / ".git").exists():
+        head_rev = resolve_git_head(resolved)
+        if head_rev is not None:
+            return compute_git_workspace_fingerprint(resolved, head_rev)
+    return compute_tree_workspace_fingerprint(resolved)
+
+
 # ------------------------------------------------------------------
-# Git worktree overlay, CoW cloning, and path-containment helpers
+# Git worktree overlay, CoW cloning, fingerprinting, and path helpers
 # ------------------------------------------------------------------
 
 
@@ -729,23 +747,6 @@ def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
     return candidate
 
 
-def compute_workspace_fingerprint(checkout: Path) -> str | None:
-    """Return a deterministic content fingerprint for `checkout` (`git:<head>[+<sha>]` or `tree:<sha>`).
-
-    Called via `asyncio.to_thread` from Explorer, Experimenter, Verifier, and Checker boundaries to
-    verify that a delivered checkout matches its submitted or measured code state while ignoring
-    compiled/cache artifacts and `.gitignore`d outputs.
-    """
-    if checkout.is_symlink() or not checkout.is_dir():
-        return None
-    resolved = checkout.resolve()
-    if (resolved / ".git").exists():
-        head_rev = resolve_git_head(resolved)
-        if head_rev is not None:
-            return compute_git_workspace_fingerprint(resolved, head_rev)
-    return compute_tree_workspace_fingerprint(resolved)
-
-
 def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:
     """Hash Git `head_rev` plus non-ignored dirty, deleted, and untracked entries under `resolved`."""
     try:
@@ -843,7 +844,13 @@ def hash_workspace_entry(hasher: BytesHasher, root: Path, rel_posix: str) -> Non
         if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
             hasher.update(b"B")
             hasher.update(executable)
-            hasher.update(f":{st.st_size}:{st.st_mtime_ns}\x00".encode("ascii"))
+            hasher.update(f":{st.st_size}\x00".encode("ascii"))
+            with entry.open("rb") as stream:
+                hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+                hasher.update(b"\x00")
+                stream.seek(-LARGE_FILE_SAMPLE_BYTES, os.SEEK_END)
+                hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+            hasher.update(b"\x00")
             return
         hasher.update(b"F")
         hasher.update(executable)

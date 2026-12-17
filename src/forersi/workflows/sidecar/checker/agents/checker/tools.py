@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -154,6 +154,7 @@ def validate_publication_check(
     submission: PublicationCheck,
     validate_conclusion_fn: ConclusionValidator | None = None,
     enforce_workspace_fingerprint: bool = True,
+    current_fingerprints: Mapping[str, str | None] | None = None,
 ) -> PublicationCheck:
     """Deterministically validate `PublicationCheck` coverage, condition parity, and stop contracts."""
     spec_by_id = {spec.item_id: spec for spec in active_specs}
@@ -213,7 +214,7 @@ def validate_publication_check(
             if (
                 item.verified_workspace_fingerprint is None
                 and item.submitted_workspace_fingerprint is not None
-                and any(m.status == "valid" for m in item.measurements)
+                and any(m.status in ("valid", "reference") for m in item.measurements)
             ):
                 raise ToolError(
                     f"Cannot approve exploration #{cid}: deliverable checkout "
@@ -234,7 +235,11 @@ def validate_publication_check(
                             f"(`{item.verified_workspace_fingerprint}`). Reject so the author restores or re-measures."
                         )
                 else:
-                    current_fp = compute_workspace_fingerprint(checkout_path)
+                    current_fp = (
+                        current_fingerprints[cid]
+                        if current_fingerprints is not None and cid in current_fingerprints
+                        else compute_workspace_fingerprint(checkout_path)
+                    )
                     if current_fp is not None and current_fp != expected_fp:
                         fp_kind = (
                             "verified measurement"

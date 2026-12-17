@@ -5069,6 +5069,218 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                     f"Expected Checker missing verified fingerprint error, got: {err}"
                 ) from err
 
+        # 7. Verify review-hardened edge cases: empty retired checkout rejection, required continuation
+        # parent retention + `validate_direction_submission` on update, reference-only mid-run drift +
+        # revert blocking, mtime-invariant large-file fingerprinting, and off-thread fingerprint helpers.
+        empty_retired_ws = session_dir / "workspaces" / "empty-retired"
+        empty_retired_ws.mkdir(parents=True, exist_ok=True)
+        empty_retired_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Empty Retired Proposal",
+                description="Retired before writing any code",
+                parent_exploration_ids=["0"],
+                status="retired",
+                code_workspace_path=str(empty_retired_ws),
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        explorer.current_exploration_item_id = None
+        explorer.required_parent_exploration_id = retired_r_id
+        write_private_text(draft_rec, "## Plan\nContinue from retired #3 on #1.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="select_direction", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        cont_reg = await submit_exploration_item(
+            name="Continuation Merge",
+            description="Build on #1 and required retired parent #3.",
+            parent_exploration_ids=[parent_a_id, retired_r_id],
+            code_workspace_path=None,
+            explorer=explorer,
+        )
+        cont_id = cont_reg["exploration_id"]
+        cont_ws = Path(cont_reg["code_workspace_path"])
+        write_private_text(cont_ws / "engine.py", "VERSION = 1\n")
+        write_private_text(draft_rec, "Update continuation parents.\n")
+        write_private_text(draft_spec, "Run reference screen.\n")
+        for bad_parents, expected_msg in (
+            ([parent_a_id], f"completed item {retired_r_id}"),
+            ([parent_a_id, retired_r_id, empty_retired_id], "not mature"),
+        ):
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="exploration", tools=frozenset({"submit_exploration_update"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_exploration_update(
+                    exploration_id=cont_id,
+                    has_experiment=True,
+                    parent_exploration_ids=bad_parents,
+                    explorer=explorer,
+                )
+                raise AssertionError(f"Expected continuation update to reject {bad_parents!r}.")
+            except ToolError as err:
+                if expected_msg not in str(err):
+                    raise AssertionError(f"Expected {expected_msg!r} in error, got: {err}") from err
+
+        direction_hook_calls: list[list[str]] = []
+        orig_validate_direction = wf.validate_direction_submission
+
+        def check_direction_hook(submission: Any, record_markdown: str) -> None:
+            del record_markdown
+            direction_hook_calls.append(list(submission.parent_exploration_ids))
+            if parent_b_id in submission.parent_exploration_ids:
+                raise ValueError("Custom workflow rejected parent_b on update.")
+
+        wf.validate_direction_submission = check_direction_hook  # type: ignore[method-assign]
+        try:
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="exploration", tools=frozenset({"submit_exploration_update"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_exploration_update(
+                    exploration_id=cont_id,
+                    has_experiment=True,
+                    parent_exploration_ids=[parent_a_id, retired_r_id, parent_b_id],
+                    explorer=explorer,
+                )
+                raise AssertionError(
+                    "Expected `validate_direction_submission` hook to reject update."
+                )
+            except ToolError as err:
+                if "Custom workflow rejected parent_b" not in str(err):
+                    raise AssertionError(f"Expected custom hook error, got: {err}") from err
+            if direction_hook_calls != [[parent_a_id, retired_r_id, parent_b_id]]:
+                raise AssertionError(
+                    f"Expected direction validation hook on parents_changed, got {direction_hook_calls}"
+                )
+        finally:
+            wf.validate_direction_submission = orig_validate_direction  # type: ignore[method-assign]
+            explorer.required_parent_exploration_id = None
+
+        # Reference-only mid-run drift + revert to VERSION = 1 must also stay blocked in Explorer and Checker.
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=cont_id, has_experiment=True, explorer=explorer
+        )
+        wf.experiments.queue_exploration_item_for_experiment(cont_id)
+        write_private_text(cont_ws / "engine.py", "VERSION = 2\n")
+        cont_report_md = wf.exploration_pool.item_file(
+            cont_id, "experiment_report.md", name="Continuation Merge"
+        )
+        write_private_text(cont_report_md, "Reference screen 125 tok/s.\n")
+        cont_report_obj = ExperimentReportSubmission(
+            exploration_id=cont_id,
+            experiment_commands=[f"python {cont_ws / 'engine.py'}"],
+            estimated_seconds=5,
+            experiment_summary="125 tok/s reference",
+            resources_released=True,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="reference",
+                    value=125.0,
+                    evidence=str(cont_ws / "engine.py"),
+                )
+            ],
+        ).report_for(cont_id, report_markdown_path=cont_report_md)
+        off_thread_fp = await wf.experiments.compute_item_workspace_fingerprint(cont_id)
+        wf.experiments.finish_measurement(
+            cont_id,
+            cont_report_obj,
+            measured_workspace_fingerprint=off_thread_fp,
+            fingerprint_checked=True,
+        )
+        write_private_text(cont_ws / "engine.py", "VERSION = 1\n")
+        write_private_text(draft_rec, "Try publishing reverted reference-only drifted checkout.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=cont_id,
+                action="start_new_round",
+                analysis_summary="Reverted reference screen after drift.",
+                adopted_conditions=[],
+                publish=True,
+                explorer=explorer,
+            )
+            raise AssertionError("Expected reverted reference-only mid-run drift to stay blocked.")
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected missing verified fingerprint error, got: {err}"
+                ) from err
+        try:
+            validate_publication_check(
+                target_pool=wf.exploration_pool,
+                target_revision=revision,
+                active_specs=(
+                    PublicationCandidateSpec(
+                        item_id=cont_id,
+                        publish=True,
+                        is_finish=False,
+                        conclusion="reverted reference",
+                    ),
+                ),
+                submission=PublicationCheck(
+                    verdicts=[
+                        PublicationVerdict(
+                            exploration_item_id=cont_id,
+                            approved=True,
+                            made_progress=True,
+                            adopted_conditions=[],
+                            reason="looks good",
+                        )
+                    ]
+                ),
+                current_fingerprints={cont_id: compute_workspace_fingerprint(cont_ws)},
+            )
+            raise AssertionError(
+                "Expected Checker to block reverted reference-only mid-run drifted checkout."
+            )
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected Checker missing verified fingerprint error, got: {err}"
+                ) from err
+
+        # Large-file (>16 MiB) fingerprint must be content-based (mtime-invariant, sensitive to tail edits).
+        big_ws = scratch / "large-file-ws"
+        big_ws.mkdir(parents=True, exist_ok=True)
+        big_file = big_ws / "weights.bin"
+        with big_file.open("wb") as stream:
+            stream.write(b"HEAD")
+            stream.seek(16 * 1024 * 1024 + 1024)
+            stream.write(b"TAIL1")
+        big_fp_1 = compute_workspace_fingerprint(big_ws)
+        st_before = big_file.stat()
+        os.utime(big_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 5_000_000_000))
+        big_fp_touched = compute_workspace_fingerprint(big_ws)
+        with big_file.open("r+b") as stream:
+            stream.seek(-5, os.SEEK_END)
+            stream.write(b"TAIL2")
+        big_fp_edited = compute_workspace_fingerprint(big_ws)
+        if big_fp_1 is None or big_fp_touched != big_fp_1 or big_fp_edited == big_fp_1:
+            raise AssertionError(
+                f"Expected mtime-invariant content-based large-file fingerprint: "
+                f"fp1={big_fp_1!r}, touched={big_fp_touched!r}, edited={big_fp_edited!r}"
+            )
+
         inf_wf = forersi.TaskInferenceWorkflow(
             WorkflowConfig(workflow_name="task-inference"),
             scratch / "inf-session",

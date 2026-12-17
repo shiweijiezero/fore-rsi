@@ -475,15 +475,44 @@ async def submit_exploration_update(
                 for existing_item in exploration_pool.list()
                 if existing_item.exploration_id is not None
             }
+            required_parent_id = (
+                explorer.required_parent_exploration_id
+                if explorer.required_parent_exploration_id
+                in exploration_item.parent_exploration_ids
+                else None
+            )
             effective_parents, _ = validate_candidate_parent_ids(
                 exploration_pool,
                 parent_exploration_ids,
                 items_by_id=items_by_id,
+                required_parent_id=required_parent_id,
                 self_item_id=exploration_item_id,
                 allowed_existing_parent_ids=exploration_item.parent_exploration_ids,
                 preserve_primary_parent=True,
             )
             parents_changed = effective_parents != exploration_item.parent_exploration_ids
+        if parents_changed:
+            record_path = exploration_pool.exploration_record_path(
+                exploration_item_id, name=exploration_item.name
+            )
+            prior_record = record_path.read_text(encoding="utf-8") if record_path.is_file() else ""
+            updated_submission = ExplorationSubmission(
+                name=exploration_item.name,
+                description=exploration_item.description,
+                parent_exploration_ids=effective_parents,
+                code_workspace_path=exploration_item.code_workspace_path,
+                experiment_spec=experiment_spec,
+                required_units=effective_units,
+                target_metrics=(
+                    target_metrics
+                    if target_metrics is not None
+                    else list(exploration_item.target_metrics)
+                ),
+            )
+            explorer.workflow.validate_direction_submission(
+                updated_submission,
+                f"{prior_record}\n{record_text}".strip() if prior_record else record_text,
+            )
         submitted_fingerprint = await asyncio.to_thread(compute_workspace_fingerprint, checkout)
 
         effective_item = (
@@ -924,7 +953,7 @@ def verify_deliverable_workspace_fingerprint(
                 "before publishing."
             )
     elif item.submitted_workspace_fingerprint is not None:
-        if any(m.status == "valid" for m in item.measurements):
+        if any(m.status in ("valid", "reference") for m in item.measurements):
             raise ValueError(
                 f"Deliverable checkout `{checkout}` lacks a verified measurement fingerprint "
                 "because the workspace drifted during evaluation. Re-run evaluation via "

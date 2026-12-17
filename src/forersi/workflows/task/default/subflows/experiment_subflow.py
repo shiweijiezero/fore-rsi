@@ -1399,12 +1399,27 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "queued_items": queued_experiment_summaries(self, member),
         }
 
+    async def compute_item_workspace_fingerprint(self, exploration_item_id: str) -> str | None:
+        """Compute `exploration_item_id`'s workspace fingerprint off the event loop via `asyncio.to_thread`."""
+        try:
+            item = self.exploration_pool.get(exploration_item_id)
+        except (FileNotFoundError, KeyError):
+            return None
+        if not item.code_workspace_path:
+            return None
+        return await asyncio.to_thread(
+            compute_workspace_fingerprint,
+            Path(item.code_workspace_path),
+        )
+
     def finish_measurement(
         self,
         exploration_item_id: str,
         report: ExperimentReport,
         *,
         cleanup_evidence: str | None = None,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
     ) -> None:
         """Persist `report` into `ExplorationPool`, return released leases to the shared pool, and resolve Futures.
 
@@ -1474,7 +1489,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "estimated_seconds": final_estimate,
         }
         if report.resources_released and item.code_workspace_path:
-            measured_fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
+            measured_fp = (
+                measured_workspace_fingerprint
+                if fingerprint_checked
+                else compute_workspace_fingerprint(Path(item.code_workspace_path))
+            )
             if measured_fp is not None:
                 drifted = (
                     item.submitted_workspace_fingerprint is not None
@@ -1608,15 +1627,29 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self,
         member: ExperimenterAgent,
         exploration_id: str | None = None,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
     ) -> str:
         """Validate `<item>/experiment_report.json` and commit measurement completion (`submit_experiment_report`)."""
         target_id = self.resolve_owned_experiment_id(member, exploration_id)
         report = self.read_experiment_report(target_id)
-        self.finish_measurement(target_id, report)
+        self.finish_measurement(
+            target_id,
+            report,
+            measured_workspace_fingerprint=measured_workspace_fingerprint,
+            fingerprint_checked=fingerprint_checked,
+        )
         member.turn_settled_ids.add(target_id)
         return target_id
 
-    def record_external_report(self, exploration_item_id: str) -> None:
+    def record_external_report(
+        self,
+        exploration_item_id: str,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
+    ) -> None:
         """Accept an operator-written `experiment_report.json` (`relay_experiment_result` MCP tool)."""
         entry = self.entries.get(exploration_item_id)
         if entry is None or entry.mode != "external":
@@ -1628,9 +1661,21 @@ class ExperimentSubflow(ExperimenterPoolBase):
             raise ValueError(
                 "Confirm that the operator released the resources before relaying the report."
             )
-        self.finish_measurement(exploration_item_id, report)
+        self.finish_measurement(
+            exploration_item_id,
+            report,
+            measured_workspace_fingerprint=measured_workspace_fingerprint,
+            fingerprint_checked=fingerprint_checked,
+        )
 
-    def confirm_cleanup(self, exploration_item_id: str, evidence: str) -> None:
+    def confirm_cleanup(
+        self,
+        exploration_item_id: str,
+        evidence: str,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
+    ) -> None:
         """Release a `cleanup_pending` experiment hold (`confirm_experiment_cleanup` MCP tool)."""
         entry = self.entries.get(exploration_item_id)
         if entry is not None:
@@ -1642,7 +1687,13 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     resources_released=True,
                     measurements=item.measurements,
                 )
-                self.finish_measurement(exploration_item_id, report, cleanup_evidence=evidence)
+                self.finish_measurement(
+                    exploration_item_id,
+                    report,
+                    cleanup_evidence=evidence,
+                    measured_workspace_fingerprint=measured_workspace_fingerprint,
+                    fingerprint_checked=fingerprint_checked,
+                )
                 self.workflow.save_checkpoint()
                 return
         raise ValueError(

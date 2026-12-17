@@ -94,7 +94,7 @@ def validate_candidate_parent_ids(
         has_completed_retired_artifacts = parent_item.status == "retired" and bool(
             parent_item.analysis_summary
             or parent_item.experiment_result
-            or (parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir())
+            or is_populated_checkout_directory(parent_item.code_workspace_path)
             or (pool.item_directory(parent_id, parent_item.name) / "workspace.patch").is_file()
         )
         if parent_id == required_parent_id and has_completed_retired_artifacts:
