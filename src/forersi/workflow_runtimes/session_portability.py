@@ -47,6 +47,7 @@ from forersi.workflow_runtimes.session_location import (
     rebase_workspace_path_string,
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
+    split_workflow_spec_class_suffix,
 )
 
 __all__ = [
@@ -810,7 +811,8 @@ def register_workflow_source_alias(
     if not cleaned or not target_source:
         return
     workflow_source_map[cleaned] = target_source
-    stripped = cleaned.replace("\\", "/").rstrip("/")
+    stripped_path, _ = split_workflow_spec_class_suffix(cleaned)
+    stripped = stripped_path.replace("\\", "/").rstrip("/")
     workflow_source_map[stripped] = target_source
     if stripped.endswith("/workflow.py"):
         workflow_source_map[stripped[: -len("/workflow.py")]] = target_source
@@ -1192,26 +1194,31 @@ def rebase_node_workflow_source(
     cleaned = raw_source.strip()
     if not cleaned:
         return raw_source
-    rebased_internal = rebase_session_internal_path(cleaned, session_root)
-    if rebased_internal != cleaned:
+    source_path_text, _ = split_workflow_spec_class_suffix(cleaned)
+    rebased_internal = rebase_session_internal_path(source_path_text, session_root)
+    if rebased_internal != source_path_text:
         return rebased_internal
     looks_like_path = (
-        "/" in cleaned
-        or "\\" in cleaned
-        or cleaned.endswith(".py")
-        or (len(cleaned) >= 2 and cleaned[1] == ":")
+        "/" in source_path_text
+        or "\\" in source_path_text
+        or source_path_text.endswith(".py")
+        or (
+            len(source_path_text) >= 2
+            and source_path_text[0].isalpha()
+            and source_path_text[1] == ":"
+        )
     )
     if not looks_like_path:
         return raw_source
-    local_dir = resolve_local_workflow_spec_dir(cleaned)
+    local_dir = resolve_local_workflow_spec_dir(source_path_text)
     if local_dir is not None and not prefer_portable and is_inside(local_dir, session_root):
         return str(local_dir)
-    normalized_key = cleaned.replace("\\", "/").rstrip("/")
+    normalized_key = source_path_text.replace("\\", "/").rstrip("/")
     if prefer_portable or local_dir is None:
         mapped = workflow_source_map.get(cleaned) or workflow_source_map.get(normalized_key)
         if mapped:
             return mapped
-        archived = resolve_archived_workflow_source(session_root, cleaned)
+        archived = resolve_archived_workflow_source(session_root, source_path_text)
         if archived is not None:
             return str(archived)
     if local_dir is None:

@@ -1092,7 +1092,12 @@ def detect_remote_unmarked_relocation(
                         return True
                 elif link_path.is_file():
                     conversation_id = str(parsed_session.get("id") or "").strip()
-                    member_stem = session_file.name.split(".scope-", 1)[0].removesuffix(".session")
+                    raw_member_stem = session_file.name.split(".scope-", 1)[0]
+                    member_stem = (
+                        raw_member_stem[: -len(".session")]
+                        if raw_member_stem.endswith(".session")
+                        else raw_member_stem
+                    )
                     expected_owned = (
                         claude_dir
                         / "projects"
@@ -1164,15 +1169,19 @@ def detect_remote_unmarked_relocation(
     saved_spec = str(record.get("workflow_spec") or "").strip()
     if saved_spec:
         spec_path_text = strip_remote_workflow_spec_class_suffix(saved_spec)
-        if remote_path_has_session_internal_marker(saved_spec) and not remote_path_is_inside(
+        if remote_path_has_session_internal_marker(spec_path_text) and not remote_path_is_inside(
             Path(spec_path_text).expanduser(), session_root
         ):
             return True
         looks_like_local_spec = (
-            "/" in saved_spec
-            or "\\" in saved_spec
+            "/" in spec_path_text
+            or "\\" in spec_path_text
             or spec_path_text.endswith(".py")
-            or (len(saved_spec) >= 2 and saved_spec[1] == ":")
+            or (
+                len(spec_path_text) >= 2
+                and spec_path_text[0].isalpha()
+                and spec_path_text[1] == ":"
+            )
         )
         if looks_like_local_spec and not Path(spec_path_text).expanduser().exists():
             return True
@@ -1182,8 +1191,9 @@ def detect_remote_unmarked_relocation(
 def remote_path_is_inside(candidate: Path, root: Path) -> bool:
     """Return whether `candidate` resolves within `root` without crashing on invalid foreign paths."""
     try:
-        return candidate.resolve().is_relative_to(root.resolve())
-    except OSError:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
         return False
 
 

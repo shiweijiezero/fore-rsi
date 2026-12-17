@@ -264,6 +264,14 @@ def advance_baseline_before_settlement(
         else:
             merged_digests.pop(path, None)
 
+    existing_git_roots = tuple(
+        Path(raw_root).resolve() for raw_root in baseline_snapshot.git_workspaces
+    )
+    new_workspace_deleted_git_paths = tuple(
+        path
+        for path in fresh.deleted_git_paths
+        if not any(Path(path).is_relative_to(git_root) for git_root in existing_git_roots)
+    )
     advanced = TargetMutableSnapshot(
         target_directory=str(resolved_target),
         review_number=baseline_snapshot.review_number,
@@ -274,7 +282,7 @@ def advance_baseline_before_settlement(
             dict.fromkeys((*baseline_snapshot.non_git_workspaces, *fresh.non_git_workspaces))
         ),
         deleted_git_paths=tuple(
-            dict.fromkeys((*baseline_snapshot.deleted_git_paths, *fresh.deleted_git_paths))
+            dict.fromkeys((*baseline_snapshot.deleted_git_paths, *new_workspace_deleted_git_paths))
         ),
         has_workflow_context=True,
         settlement_entered=True,
@@ -1373,6 +1381,12 @@ def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> se
                 current_digest = compute_entry_digest(Path(prior_key))
                 if current_digest != baseline_snapshot.digests[prior_key]:
                     changed.add(prior_key)
+        for deleted_key in pre_deleted:
+            deleted_path = Path(deleted_key)
+            if deleted_path.is_relative_to(workspace_dir) and (
+                deleted_path.exists() or deleted_path.is_symlink()
+            ):
+                changed.add(deleted_key)
     return changed
 
 
@@ -1648,22 +1662,24 @@ def expand_rollback_targets(
             in_git_workspace = any(
                 resolved == git_root or resolved.is_relative_to(git_root) for git_root in git_roots
             )
-            matched_deleted_descendants = False
+            has_any_deleted_descendant = False
             if in_git_workspace:
                 if git_changed_paths is None:
                     git_changed_paths = detect_git_workspace_changes(baseline_snapshot)
                 for changed_key in sorted(git_changed_paths):
                     changed_path = Path(changed_key)
                     if changed_path != resolved and changed_path.is_relative_to(resolved):
-                        expanded_paths.append(changed_path)
-                        matched_deleted_descendants = True
+                        has_any_deleted_descendant = True
+                        if allowed_file_set is None or changed_key in allowed_file_set:
+                            expanded_paths.append(changed_path)
             else:
                 for existing_key in baseline_snapshot.digests:
                     existing_path = Path(existing_key)
                     if existing_path != resolved and existing_path.is_relative_to(resolved):
-                        expanded_paths.append(existing_path)
-                        matched_deleted_descendants = True
-            if not matched_deleted_descendants:
+                        has_any_deleted_descendant = True
+                        if allowed_file_set is None or existing_key in allowed_file_set:
+                            expanded_paths.append(existing_path)
+            if not has_any_deleted_descendant:
                 expanded_paths.append(resolved)
         else:
             expanded_paths.append(resolved)

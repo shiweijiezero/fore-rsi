@@ -12320,10 +12320,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Deleted directories passed in `modified_paths` (both `shared/` subtrees and Git workspace
         # subtrees containing a mix of clean tracked and pre-dirty files) must restore every
-        # deleted baseline file cleanly even when `allowed_concurrent_paths` is empty.
+        # deleted baseline file cleanly in non-concurrent mode, while respecting
+        # `allowed_concurrent_paths` under concurrent execution.
         probes_dir = cq_wf.session_directory / "shared" / "probes"
         probes_fast_file = probes_dir / "fast.py"
+        probes_teammate_file = probes_dir / "teammate.py"
         write_private_text(probes_fast_file, "FAST_PROBE = 1\n")
+        write_private_text(probes_teammate_file, "TEAMMATE_PROBE = 1\n")
         write_private_text(edited_tracked_file, "PRE_DIRTY_BASELINE = 42\n")
         deleted_dir_snap = ensure_pending_watchdog_baseline(
             cq_wf.session_directory,
@@ -12337,26 +12340,75 @@ async def verify_directory_workflow_and_live_switching() -> None:
             deleted_dir_snap,
             [str(probes_dir), str(tracked_src_dir)],
             cq_wf.session_directory,
-            allowed_concurrent_paths=[],
+            allowed_concurrent_paths=None,
         )
-        wd_auditor.clear_turn_mutable_snapshot()
         if (
             not deleted_dir_rolled
             or not probes_fast_file.is_file()
             or probes_fast_file.read_text(encoding="utf-8") != "FAST_PROBE = 1\n"
+            or not probes_teammate_file.is_file()
             or not clean_tracked_file.is_file()
             or clean_tracked_file.read_text(encoding="utf-8") != "CLEAN = True\n"
             or not edited_tracked_file.is_file()
             or edited_tracked_file.read_text(encoding="utf-8") != "PRE_DIRTY_BASELINE = 42\n"
         ):
             raise AssertionError(
-                f"Expected deleted-directory Watchdog rollback to restore `shared/probes/fast.py`, clean Git-tracked `src/clean.py`, and pre-dirty `src/edited.py`: rolled={deleted_dir_rolled!r}"
+                f"Expected deleted-directory Watchdog rollback to restore `shared/probes/*`, clean Git-tracked `src/clean.py`, and pre-dirty `src/edited.py`: rolled={deleted_dir_rolled!r}"
+            )
+        shutil.rmtree(probes_dir)
+        concurrent_deleted_rolled = rollback_unapproved_watchdog_edits(
+            deleted_dir_snap,
+            [str(probes_dir)],
+            cq_wf.session_directory,
+            allowed_concurrent_paths=[str(probes_fast_file)],
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            not concurrent_deleted_rolled
+            or not probes_fast_file.is_file()
+            or probes_teammate_file.exists()
+        ):
+            raise AssertionError(
+                f"Expected concurrent deleted-directory rollback to restore only attributed `fast.py` without resurrecting teammate `teammate.py`: rolled={concurrent_deleted_rolled!r}"
             )
         subprocess.run(
             ["git", "-C", str(ws_git_probe), "checkout", "--", "src/edited.py"],
             check=True,
         )
         shutil.rmtree(probes_dir, ignore_errors=True)
+
+        # Restoring a pre-deleted tracked Git file back to `HEAD` (leaving `git status` clean)
+        # must still be detected by Watchdog and re-deleted upon unapproved rollback.
+        clean_tracked_file.unlink()
+        pre_deleted_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=108,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "src/clean.py"],
+            check=True,
+        )
+        restored_pre_deleted = detect_wd_changes(pre_deleted_snap, cq_wf.session_directory)
+        restored_pre_deleted_rolled = rollback_unapproved_watchdog_edits(
+            pre_deleted_snap,
+            restored_pre_deleted,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            str(clean_tracked_file.resolve()) not in restored_pre_deleted
+            or str(clean_tracked_file.resolve()) not in restored_pre_deleted_rolled
+            or clean_tracked_file.exists()
+        ):
+            raise AssertionError(
+                f"Expected restored pre-deleted tracked file to be detected and re-deleted on rollback: detected={restored_pre_deleted!r}, rolled={restored_pre_deleted_rolled!r}"
+            )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "src/clean.py"],
+            check=True,
+        )
 
         # `HEAD`-only Git mutation (`git commit --allow-empty`) must be detected and reset back to
         # `baseline_head`, and write-attribution transcript offsets must survive cross-machine
@@ -24550,35 +24602,85 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         # Pre-marker same-host Claude copy (no `.host-location.json`, symlinked
                         # native link pointing into original session) must be detected as relocated,
                         # and Windows/POSIX `<file.py>:<Class>` specs must not truncate on `:`.
+                        from forersi.workflow_runtimes.loader import load_workflow_class
                         from forersi.workflow_runtimes.session_location import (
                             detect_unmarked_session_relocation,
                             is_relocated_session_directory,
                             rebase_workflow_spec,
                         )
 
+                        multi_class_workflow_source = (
+                            "from forersi import TaskDefaultWorkflow\n\n"
+                            "class AlphaWorkflow(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'alpha-e2e'\n\n"
+                            "class BetaWorkflow(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'beta-e2e'\n"
+                        )
                         local_custom_wf_py = port_root / "standalone_custom_wf.py"
-                        write_private_text(local_custom_wf_py, "# standalone workflow\n")
+                        write_private_text(local_custom_wf_py, multi_class_workflow_source)
                         spec_check_sess = machine_a_outputs / "spec-check-sess"
                         portable_custom_wf = (
                             spec_check_sess / "runtime" / "portable_workflow" / "workflow.py"
                         )
-                        write_private_text(portable_custom_wf, "# portable workflow\n")
+                        write_private_text(portable_custom_wf, multi_class_workflow_source)
+                        sibling_custom_wf = (
+                            machine_a_outputs
+                            / "owner-wf-sess"
+                            / "workspaces"
+                            / "2-cand"
+                            / "workflow.py"
+                        )
+                        write_private_text(sibling_custom_wf, multi_class_workflow_source)
                         rebased_class_spec = rebase_workflow_spec(
-                            r"C:\machine_a\outputs\spec-check-sess\runtime\portable_workflow\workflow.py:CustomWorkflow",
+                            r"C:\machine_a\outputs\spec-check-sess\runtime\portable_workflow\workflow.py:BetaWorkflow",
                             fallback_workflow_name="task-default",
                             session_root=spec_check_sess.resolve(),
                             output_root=machine_a_outputs.resolve(),
                         )
+                        rebased_prefer_portable_spec = rebase_workflow_spec(
+                            "/machine-a/custom_wf/workflow.py:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                            prefer_portable=True,
+                        )
+                        rebased_sibling_spec = rebase_workflow_spec(
+                            r"C:\machine_a\outputs\owner-wf-sess\workspaces\2-cand\workflow.py:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                            prefer_portable=False,
+                        )
+                        rebased_dir_class_spec = rebase_workflow_spec(
+                            "/old-sess/runtime/portable_workflow:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                        )
+                        loaded_portable_cls = load_workflow_class(rebased_prefer_portable_spec)
+                        loaded_sibling_cls = load_workflow_class(rebased_sibling_spec)
                         if (
                             detect_unmarked_session_relocation(
                                 spec_check_sess,
-                                {"workflow_spec": f"{local_custom_wf_py.resolve()}:CustomWorkflow"},
+                                {"workflow_spec": f"{local_custom_wf_py.resolve()}:BetaWorkflow"},
+                            )
+                            or not detect_unmarked_session_relocation(
+                                spec_check_sess,
+                                {"workflow_spec": "/old-sess/runtime/portable_workflow:BetaWorkflow"},
                             )
                             or rebased_class_spec
-                            != f"{portable_custom_wf.resolve()}:CustomWorkflow"
+                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_prefer_portable_spec
+                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_sibling_spec
+                            != f"{sibling_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_dir_class_spec
+                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or loaded_portable_cls.workflow_name != "beta-e2e"
+                            or loaded_sibling_cls.workflow_name != "beta-e2e"
                         ):
                             raise AssertionError(
-                                f"Expected Windows/POSIX `<file.py>:<Class>` workflow specs to preserve drive letters and class suffixes: rebased={rebased_class_spec!r}"
+                                f"Expected Windows/POSIX `<file.py>:<Class>` workflow specs to preserve drive letters, class suffixes, and multi-class loading: internal={rebased_class_spec!r}, portable={rebased_prefer_portable_spec!r}, sibling={rebased_sibling_spec!r}, dir_class={rebased_dir_class_spec!r}"
                             )
 
                         pre_marker_orig = machine_a_outputs / "claude-premarker-orig"
@@ -24991,6 +25093,35 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         ):
                             raise AssertionError(
                                 f"Expected pre-marker remote copy to be detected as relocated (`stopped`) and stay isolated from `$CODEX_HOME`: state={unmarked_state!r}, rollouts={unmarked_remote_rollouts!r}"
+                            )
+
+                        # Keep `remote_responder.py` strictly compatible with Python 3.8+ hosts.
+                        import ast as py_ast
+                        import inspect as py_inspect
+
+                        import forersi.sessions.remote_responder as remote_responder_mod
+
+                        responder_tree = py_ast.parse(
+                            py_inspect.getsource(remote_responder_mod),
+                            feature_version=(3, 8),
+                        )
+                        forbidden_py39_attrs = {
+                            "removeprefix",
+                            "removesuffix",
+                            "is_relative_to",
+                            "readlink",
+                            "hardlink_to",
+                            "with_stem",
+                        }
+                        py39_hits = [
+                            (node.lineno, node.attr)
+                            for node in py_ast.walk(responder_tree)
+                            if isinstance(node, py_ast.Attribute)
+                            and node.attr in forbidden_py39_attrs
+                        ]
+                        if py39_hits:
+                            raise AssertionError(
+                                f"remote_responder.py must stay Python 3.8+ compatible; found Python 3.9+ attributes: {py39_hits!r}"
                             )
                     finally:
                         with open_thread_index() as iso_idx:

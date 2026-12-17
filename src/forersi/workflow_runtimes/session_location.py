@@ -40,6 +40,7 @@ __all__ = [
     "rebase_workspace_path_string",
     "resolve_archived_workflow_source",
     "resolve_local_workflow_spec_dir",
+    "split_workflow_spec_class_suffix",
 ]
 
 HOST_LOCATION_MARKER_NAME = ".host-location.json"
@@ -271,7 +272,7 @@ def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:
     raw_value = workflow_spec.strip()
     if not raw_value:
         return None
-    path_portion = strip_workflow_spec_class_suffix(raw_value)
+    path_portion, _ = split_workflow_spec_class_suffix(raw_value)
     candidate_path = Path(path_portion).expanduser()
     if candidate_path.is_file() and candidate_path.name == "workflow.py":
         return candidate_path.parent.resolve()
@@ -285,11 +286,12 @@ def resolve_archived_workflow_source(session_directory: Path, raw_source: str) -
     cleaned = raw_source.strip()
     if not cleaned:
         return None
+    cleaned_path, _ = split_workflow_spec_class_suffix(cleaned)
     session_root = session_directory.resolve()
-    rebased_internal = rebase_session_internal_path(cleaned, session_root)
+    rebased_internal = rebase_session_internal_path(cleaned_path, session_root)
     if (resolved_internal := resolve_local_workflow_spec_dir(rebased_internal)) is not None:
         return resolved_internal
-    normalized_target = cleaned.replace("\\", "/").rstrip("/")
+    normalized_target = cleaned_path.replace("\\", "/").rstrip("/")
     target_leaf = normalized_target.rsplit("/", 1)[-1]
     if target_leaf.endswith(".py"):
         target_leaf = normalized_target.rsplit("/", 2)[-2] if "/" in normalized_target else ""
@@ -306,11 +308,10 @@ def resolve_archived_workflow_source(session_directory: Path, raw_source: str) -
                     entry = json.loads(raw_line)
                     if not isinstance(entry, dict):
                         continue
-                    previous_spec = (
+                    previous_spec_path, _ = split_workflow_spec_class_suffix(
                         str(entry.get("previous_workflow_spec") or "")
-                        .replace("\\", "/")
-                        .rstrip("/")
                     )
+                    previous_spec = previous_spec_path.replace("\\", "/").rstrip("/")
                     archived_raw = str(entry.get("archived_workflow_dir") or "").strip()
                     if not archived_raw:
                         continue
@@ -375,22 +376,26 @@ def rebase_workflow_spec(
     cleaned_spec = raw_spec.strip()
     if not cleaned_spec:
         return fallback_workflow_name
-    rebased_internal = rebase_session_internal_path(cleaned_spec, session_root)
-    if rebased_internal != cleaned_spec:
-        rebased_internal_path_text = strip_workflow_spec_class_suffix(rebased_internal)
-        rebased_internal_path = Path(rebased_internal_path_text)
-        if rebased_internal_path_text.endswith(".py") and rebased_internal_path.is_file():
-            suffix_tail = rebased_internal[len(rebased_internal_path_text) :]
-            return f"{rebased_internal_path.resolve()}{suffix_tail}"
+    spec_path_text, class_suffix = split_workflow_spec_class_suffix(cleaned_spec)
+    rebased_internal = rebase_session_internal_path(spec_path_text, session_root)
+    if rebased_internal != spec_path_text:
+        rebased_internal_path = Path(rebased_internal)
+        if rebased_internal.endswith(".py") and rebased_internal_path.is_file():
+            return f"{rebased_internal_path.resolve()}{class_suffix}"
         resolved_internal_dir = resolve_local_workflow_spec_dir(rebased_internal)
         if resolved_internal_dir is not None:
+            if class_suffix:
+                return f"{(resolved_internal_dir / 'workflow.py').resolve()}{class_suffix}"
             return str(resolved_internal_dir)
-    cleaned_spec_path_text = strip_workflow_spec_class_suffix(cleaned_spec)
     looks_like_path = (
-        "/" in cleaned_spec
-        or "\\" in cleaned_spec
-        or cleaned_spec_path_text.endswith(".py")
-        or (len(cleaned_spec) >= 2 and cleaned_spec[1] == ":")
+        "/" in spec_path_text
+        or "\\" in spec_path_text
+        or spec_path_text.endswith(".py")
+        or (
+            len(spec_path_text) >= 2
+            and spec_path_text[0].isalpha()
+            and spec_path_text[1] == ":"
+        )
     )
     if not looks_like_path:
         return cleaned_spec
@@ -399,14 +404,16 @@ def rebase_workflow_spec(
     if (
         prefer_portable
         and (portable_directory / "workflow.py").is_file()
-        and not is_inside(Path(cleaned_spec_path_text).expanduser(), session_root)
+        and not is_inside(Path(spec_path_text).expanduser(), session_root)
     ):
-        return str((portable_directory / "workflow.py").resolve())
+        return f"{(portable_directory / 'workflow.py').resolve()}{class_suffix}"
 
-    if resolve_local_workflow_spec_dir(cleaned_spec) is not None:
+    if resolve_local_workflow_spec_dir(spec_path_text) is not None:
+        return cleaned_spec
+    if spec_path_text.endswith(".py") and Path(spec_path_text).expanduser().is_file():
         return cleaned_spec
 
-    normalized_spec = cleaned_spec.replace("\\", "/")
+    normalized_spec = spec_path_text.replace("\\", "/")
     path_parts = [part for part in normalized_spec.split("/") if part]
     if "workspaces" in path_parts:
         workspaces_index = len(path_parts) - 1 - path_parts[::-1].index("workspaces")
@@ -419,10 +426,16 @@ def rebase_workflow_spec(
                 sibling_base.joinpath(*trailing_parts) if trailing_parts else sibling_base
             )
             if sibling_target.exists():
-                return str(sibling_target.resolve())
+                if (
+                    sibling_target.is_dir()
+                    and class_suffix
+                    and (sibling_target / "workflow.py").is_file()
+                ):
+                    return f"{(sibling_target / 'workflow.py').resolve()}{class_suffix}"
+                return f"{sibling_target.resolve()}{class_suffix}"
 
     if (portable_directory / "workflow.py").is_file():
-        return str((portable_directory / "workflow.py").resolve())
+        return f"{(portable_directory / 'workflow.py').resolve()}{class_suffix}"
 
     archive_root = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive"
     if archive_root.is_dir():
@@ -435,7 +448,7 @@ def rebase_workflow_spec(
             reverse=True,
         )
         if archived_snapshots:
-            return str((archived_snapshots[0] / "workflow.py").resolve())
+            return f"{(archived_snapshots[0] / 'workflow.py').resolve()}{class_suffix}"
 
     return fallback_workflow_name
 
@@ -600,31 +613,35 @@ def detect_unmarked_session_relocation(
         ):
             return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
-    spec_path_text = strip_workflow_spec_class_suffix(saved_spec)
+    spec_path_text, _ = split_workflow_spec_class_suffix(saved_spec)
     if (
         saved_spec
-        and rebase_session_internal_path(saved_spec, session_root) != saved_spec
+        and rebase_session_internal_path(spec_path_text, session_root) != spec_path_text
         and not is_inside(Path(spec_path_text).expanduser(), session_root)
     ):
         return True
     return bool(
         saved_spec
         and (
-            "/" in saved_spec
-            or "\\" in saved_spec
+            "/" in spec_path_text
+            or "\\" in spec_path_text
             or spec_path_text.endswith(".py")
-            or (len(saved_spec) >= 2 and saved_spec[1] == ":")
+            or (
+                len(spec_path_text) >= 2
+                and spec_path_text[0].isalpha()
+                and spec_path_text[1] == ":"
+            )
         )
-        and resolve_local_workflow_spec_dir(saved_spec) is None
+        and resolve_local_workflow_spec_dir(spec_path_text) is None
         and not Path(spec_path_text).expanduser().exists()
     )
 
 
-def strip_workflow_spec_class_suffix(workflow_spec: str) -> str:
-    """Strip a trailing `:ClassName` suffix while preserving Windows drive-letter colons."""
+def split_workflow_spec_class_suffix(workflow_spec: str) -> tuple[str, str]:
+    """Split `workflow_spec` into `(path_or_module, ':ClassName')`, preserving Windows drive letters."""
     cleaned = workflow_spec.strip()
     if not cleaned or ":" not in cleaned:
-        return cleaned
+        return cleaned, ""
     prefix, _, suffix = cleaned.rpartition(":")
     if (
         prefix
@@ -635,8 +652,8 @@ def strip_workflow_spec_class_suffix(workflow_spec: str) -> str:
             len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":" and len(prefix) == 1
         )
     ):
-        return prefix
-    return cleaned
+        return prefix, f":{suffix}"
+    return cleaned, ""
 
 
 def read_session_workflow_record(session_root: Path) -> dict[str, object] | None:
