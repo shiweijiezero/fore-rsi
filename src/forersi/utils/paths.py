@@ -70,8 +70,15 @@ def replace_path(source: Path, destination: Path) -> None:
                 os.name != "nt"
                 or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
                 or retry_delay is None
-                or (destination.exists() and source.is_dir() != destination.is_dir())
             ):
+                raise
+            try:
+                is_type_mismatch = stat.S_ISDIR(source.stat().st_mode) != stat.S_ISDIR(
+                    destination.stat().st_mode
+                )
+            except OSError:
+                is_type_mismatch = False
+            if is_type_mismatch:
                 raise
             time.sleep(retry_delay)
 

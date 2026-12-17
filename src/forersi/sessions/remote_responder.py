@@ -20,6 +20,7 @@ import queue
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1327,8 +1328,15 @@ def write_atomic_remote_bytes(destination: Path, data: bytes) -> None:
                     os.name != "nt"
                     or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
                     or retry_delay is None
-                    or (destination.exists() and staging_path.is_dir() != destination.is_dir())
                 ):
+                    raise
+                try:
+                    is_type_mismatch = stat.S_ISDIR(staging_path.stat().st_mode) != stat.S_ISDIR(
+                        destination.stat().st_mode
+                    )
+                except OSError:
+                    is_type_mismatch = False
+                if is_type_mismatch:
                     raise
                 time.sleep(retry_delay)
     finally:
