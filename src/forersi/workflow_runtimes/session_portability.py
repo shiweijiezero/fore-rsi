@@ -35,6 +35,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
+    is_ignored_fingerprint_rel_path,
 )
 
 __all__ = [
@@ -64,6 +65,9 @@ TRANSIENT_ARCHIVE_NAMES = frozenset(
 )
 WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
 REPOS_WORKTREE_RE = re.compile(r"[/\\]repos[/\\]([^/\\]+)[/\\]\.git[/\\]worktrees[/\\]([^/\\]+)$")
+SESSION_WORKTREE_RE = re.compile(
+    r"[/\\]workspaces[/\\]([^/\\]+)[/\\]\.git[/\\]worktrees[/\\]([^/\\]+)$"
+)
 
 
 def export_session_archive(
@@ -784,6 +788,113 @@ def rebase_lineage_workspaces(session_root: Path) -> None:
         logger.debug("Skipping SQLite workspace rebase for {}: {}", database_path, error)
 
 
+def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> None:
+    """Re-link or materialize `.git` metadata for relocated `workspaces/*` checkouts.
+
+    Preserves parent-child Git ancestry when converting dangling cross-machine worktrees: `#0` and
+    `mature` parents commit their baseline snapshot first, while active/child checkouts anchor their
+    `HEAD` onto their parent's commit so `git diff HEAD` and `workspace.patch` retain child edits.
+    """
+    workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
+    if not workspaces_root.is_dir():
+        return
+    topology = read_lineage_workspace_topology(session_root)
+    dangling_workspaces: list[Path] = []
+
+    for workspace_dir in sorted(workspaces_root.iterdir()):
+        if not workspace_dir.is_dir() or workspace_dir.is_symlink():
+            continue
+        dot_git = workspace_dir / ".git"
+        if not dot_git.is_file():
+            continue
+        try:
+            raw_pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not raw_pointer.startswith("gitdir:"):
+            continue
+        old_target = raw_pointer.removeprefix("gitdir:").strip()
+        target_path = (
+            (workspace_dir / old_target).resolve()
+            if not Path(old_target).is_absolute()
+            else Path(old_target)
+        )
+        if target_path.is_dir():
+            back_pointer = target_path / "gitdir"
+            if back_pointer.is_file():
+                with suppress(OSError):
+                    write_private_text(back_pointer, f"{dot_git.resolve()}\n")
+            continue
+
+        normalized_target = old_target.replace("\\", "/")
+        worktree_match = REPOS_WORKTREE_RE.search(normalized_target)
+        if worktree_match is not None:
+            repository_name, worktree_name = worktree_match.group(1), worktree_match.group(2)
+            local_worktree = (
+                cache_dir / "repos" / repository_name / ".git" / "worktrees" / worktree_name
+            ).resolve()
+            if local_worktree.is_dir():
+                with suppress(OSError):
+                    dot_git.write_text(f"gitdir: {local_worktree}\n", encoding="utf-8")
+                    write_private_text(local_worktree / "gitdir", f"{dot_git.resolve()}\n")
+                continue
+
+        session_worktree_match = SESSION_WORKTREE_RE.search(normalized_target)
+        if session_worktree_match is not None:
+            base_workspace_name, worktree_name = (
+                session_worktree_match.group(1),
+                session_worktree_match.group(2),
+            )
+            local_worktree = (
+                workspaces_root / base_workspace_name / ".git" / "worktrees" / worktree_name
+            ).resolve()
+            if local_worktree.is_dir():
+                with suppress(OSError):
+                    dot_git.write_text(f"gitdir: {local_worktree}\n", encoding="utf-8")
+                    write_private_text(local_worktree / "gitdir", f"{dot_git.resolve()}\n")
+                continue
+
+        dangling_workspaces.append(workspace_dir.resolve())
+
+    referenced_parents = {
+        parent_dir for _, parent_dir in topology.values() if parent_dir is not None
+    }
+
+    def workspace_ancestor_depth(candidate: Path) -> int:
+        depth = 0
+        seen: set[Path] = {candidate}
+        current = candidate
+        while True:
+            _, parent_dir = topology.get(current, ("", None))
+            if parent_dir is None or parent_dir in seen:
+                return depth
+            seen.add(parent_dir)
+            depth += 1
+            current = parent_dir
+
+    def workspace_priority(candidate: Path) -> tuple[int, int, str]:
+        status_value, parent_dir = topology.get(candidate, ("", None))
+        depth = workspace_ancestor_depth(candidate)
+        tier = 0 if (parent_dir is None or status_value == "mature") else 1
+        return (depth, tier, candidate.name)
+
+    materialized_workspaces: set[Path] = set()
+    for workspace_dir in sorted(dangling_workspaces, key=workspace_priority):
+        status_value, parent_dir = topology.get(workspace_dir, ("", None))
+        materialize_standalone_git_workspace(
+            workspace_dir,
+            parent_workspace=parent_dir,
+            commit_snapshot=(
+                status_value == "mature"
+                or parent_dir is None
+                or workspace_dir in referenced_parents
+            ),
+        )
+        materialized_workspaces.add(workspace_dir)
+    if materialized_workspaces:
+        rebase_materialized_workspace_fingerprints(session_root, materialized_workspaces)
+
+
 def read_lineage_workspace_topology(
     session_root: Path,
 ) -> dict[Path, tuple[str, Path | None]]:
@@ -840,102 +951,129 @@ def read_lineage_workspace_topology(
     return topology
 
 
-def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> None:
-    """Re-link or materialize `.git` metadata for relocated `workspaces/*` checkouts.
-
-    Preserves parent-child Git ancestry when converting dangling cross-machine worktrees: `#0` and
-    `mature` parents commit their baseline snapshot first, while active/child checkouts anchor their
-    `HEAD` onto their parent's commit so `git diff HEAD` and `workspace.patch` retain child edits.
-    """
-    workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
-    if not workspaces_root.is_dir():
-        return
-    topology = read_lineage_workspace_topology(session_root)
-    dangling_workspaces: list[Path] = []
-
-    for workspace_dir in sorted(workspaces_root.iterdir()):
-        if not workspace_dir.is_dir() or workspace_dir.is_symlink():
-            continue
-        dot_git = workspace_dir / ".git"
-        if not dot_git.is_file():
-            continue
-        try:
-            raw_pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            continue
-        if not raw_pointer.startswith("gitdir:"):
-            continue
-        old_target = raw_pointer.removeprefix("gitdir:").strip()
-        target_path = (
-            (workspace_dir / old_target).resolve()
-            if not Path(old_target).is_absolute()
-            else Path(old_target)
+def materialize_standalone_git_workspace(
+    workspace_dir: Path,
+    *,
+    parent_workspace: Path | None,
+    commit_snapshot: bool,
+) -> None:
+    """Initialize `workspace_dir` as a standalone Git repo anchored on `parent_workspace` if available."""
+    dot_git = workspace_dir / ".git"
+    with suppress(OSError, subprocess.SubprocessError):
+        dot_git.unlink(missing_ok=True)
+        subprocess.run(
+            ["git", "-C", str(workspace_dir), "init", "-q"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        if target_path.is_dir():
-            back_pointer = target_path / "gitdir"
-            if back_pointer.is_file():
-                with suppress(OSError):
-                    write_private_text(back_pointer, f"{dot_git.resolve()}\n")
-            continue
-
-        worktree_match = REPOS_WORKTREE_RE.search(old_target.replace("\\", "/"))
-        if worktree_match is not None:
-            repository_name, worktree_name = worktree_match.group(1), worktree_match.group(2)
-            local_worktree = (
-                cache_dir / "repos" / repository_name / ".git" / "worktrees" / worktree_name
-            ).resolve()
-            if local_worktree.is_dir():
-                with suppress(OSError):
-                    dot_git.write_text(f"gitdir: {local_worktree}\n", encoding="utf-8")
-                    write_private_text(local_worktree / "gitdir", f"{dot_git.resolve()}\n")
-                continue
-
-        dangling_workspaces.append(workspace_dir.resolve())
-
-    referenced_parents = {
-        parent_dir for _, parent_dir in topology.values() if parent_dir is not None
-    }
-
-    def workspace_ancestor_depth(candidate: Path) -> int:
-        depth = 0
-        seen: set[Path] = {candidate}
-        current = candidate
-        while True:
-            _, parent_dir = topology.get(current, ("", None))
-            if parent_dir is None or parent_dir in seen:
-                return depth
-            seen.add(parent_dir)
-            depth += 1
-            current = parent_dir
-
-    def workspace_priority(candidate: Path) -> tuple[int, int, str]:
-        status_value, parent_dir = topology.get(candidate, ("", None))
-        depth = workspace_ancestor_depth(candidate)
-        tier = 0 if (parent_dir is None or status_value == "mature") else 1
-        return (depth, tier, candidate.name)
-
-    materialized_workspaces: set[Path] = set()
-    for workspace_dir in sorted(dangling_workspaces, key=workspace_priority):
-        status_value, parent_dir = topology.get(workspace_dir, ("", None))
-        materialize_standalone_git_workspace(
-            workspace_dir,
-            parent_workspace=parent_dir,
-            commit_snapshot=(
-                status_value == "mature"
-                or parent_dir is None
-                or workspace_dir in referenced_parents
-            ),
-        )
-        materialized_workspaces.add(workspace_dir)
-    if materialized_workspaces:
-        rebase_materialized_workspace_fingerprints(session_root, materialized_workspaces)
+        anchored_on_parent = False
+        if (
+            parent_workspace is not None
+            and parent_workspace != workspace_dir
+            and (parent_workspace / ".git").is_dir()
+        ):
+            fetch_result = subprocess.run(
+                ["git", "-C", str(workspace_dir), "fetch", "-q", str(parent_workspace), "HEAD"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            if fetch_result.returncode == 0:
+                reset_result = subprocess.run(
+                    ["git", "-C", str(workspace_dir), "reset", "--mixed", "-q", "FETCH_HEAD"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                anchored_on_parent = reset_result.returncode == 0
+        if commit_snapshot or not anchored_on_parent:
+            if anchored_on_parent:
+                subprocess.run(
+                    ["git", "-C", str(workspace_dir), "add", "-u"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=30,
+                    check=True,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+            status_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(workspace_dir),
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=True,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            untracked_to_stage = [
+                raw_path
+                for token in status_proc.stdout.split(b"\x00")
+                if len(token) >= 4
+                and token[:2] == b"??"
+                and not is_ignored_fingerprint_rel_path(
+                    Path(
+                        (raw_path := token[3:]).decode("utf-8", errors="surrogateescape")
+                    ).as_posix(),
+                    untracked=True,
+                )
+            ]
+            if untracked_to_stage:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(workspace_dir),
+                        "add",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ],
+                    input=b"\x00".join(untracked_to_stage) + b"\x00",
+                    capture_output=True,
+                    timeout=30,
+                    check=True,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(workspace_dir),
+                    "-c",
+                    "user.name=ForeRSI",
+                    "-c",
+                    "user.email=forersi@localhost",
+                    "commit",
+                    "-qm",
+                    "Materialize portable workspace snapshot",
+                    "--allow-empty",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=True,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
 
 
 def rebase_materialized_workspace_fingerprints(
     session_root: Path,
     materialized_workspaces: set[Path],
 ) -> None:
-    """Refresh stored `git:` fingerprints after relinking/materializing relocated Git worktrees."""
+    """Refresh stored `git:` fingerprints after materializing dangling relocated Git worktrees."""
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
         return
@@ -991,79 +1129,6 @@ def rebase_materialized_workspace_fingerprints(
                 connection.commit()
     except sqlite3.Error as error:
         logger.debug("Skipping SQLite fingerprint rebase for {}: {}", database_path, error)
-
-
-def materialize_standalone_git_workspace(
-    workspace_dir: Path,
-    *,
-    parent_workspace: Path | None,
-    commit_snapshot: bool,
-) -> None:
-    """Initialize `workspace_dir` as a standalone Git repo anchored on `parent_workspace` if available."""
-    dot_git = workspace_dir / ".git"
-    with suppress(OSError, subprocess.SubprocessError):
-        dot_git.unlink(missing_ok=True)
-        subprocess.run(
-            ["git", "-C", str(workspace_dir), "init", "-q"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        anchored_on_parent = False
-        if (
-            parent_workspace is not None
-            and parent_workspace != workspace_dir
-            and (parent_workspace / ".git").is_dir()
-        ):
-            fetch_result = subprocess.run(
-                ["git", "-C", str(workspace_dir), "fetch", "-q", str(parent_workspace), "HEAD"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            if fetch_result.returncode == 0:
-                reset_result = subprocess.run(
-                    ["git", "-C", str(workspace_dir), "reset", "--mixed", "-q", "FETCH_HEAD"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=15,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
-                anchored_on_parent = reset_result.returncode == 0
-        if commit_snapshot or not anchored_on_parent:
-            subprocess.run(
-                ["git", "-C", str(workspace_dir), "add", "-A"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=30,
-                check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(workspace_dir),
-                    "-c",
-                    "user.name=ForeRSI",
-                    "-c",
-                    "user.email=forersi@localhost",
-                    "commit",
-                    "-qm",
-                    "Materialize portable workspace snapshot",
-                    "--allow-empty",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=30,
-                check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
 
 
 def snapshot_portable_harness_storage(session_root: Path) -> None:

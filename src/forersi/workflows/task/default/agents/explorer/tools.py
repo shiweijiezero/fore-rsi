@@ -751,6 +751,7 @@ async def switch_primary_parent(
         new_primary_id=new_primary_id,
         items_by_id=items_by_id,
         settled_trunk_ids=settled_trunk_ids,
+        required_parent_id=item.required_parent_exploration_id,
     )
     record_path = pool.exploration_record_path(item_id, name=item.name)
     record_text = record_path.read_text(encoding="utf-8") if record_path.is_file() else ""

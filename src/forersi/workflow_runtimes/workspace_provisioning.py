@@ -31,6 +31,7 @@ __all__ = [
     "inside_directory",
     "is_git_commit_ancestor",
     "is_git_working_tree_dirty",
+    "is_ignored_fingerprint_rel_path",
     "is_populated_checkout_directory",
     "move_git_worktree",
     "provision_workspace_checkout",
@@ -497,6 +498,22 @@ def validate_deliverable_workspace_fingerprint(
         )
 
 
+def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
+    """Return True if `rel_str` is unsafe, or (when `untracked`) an ignored build/runtime artifact."""
+    if not rel_str:
+        return True
+    parts = rel_str.split("/")
+    if any(part in ("", ".", "..", ".git") for part in parts):
+        return True
+    if not untracked:
+        return False
+    if rel_str.lower().endswith(FINGERPRINT_IGNORED_SUFFIXES):
+        return True
+    return any(
+        part in FINGERPRINT_SKIPPED_DIRS or part.lower().endswith(".egg-info") for part in parts
+    )
+
+
 # ------------------------------------------------------------------
 # Git worktree overlay, CoW cloning, fingerprinting, and path helpers
 # ------------------------------------------------------------------
@@ -900,19 +917,3 @@ def hash_workspace_entry(hasher: BytesHasher, root: Path, rel_posix: str) -> Non
         hasher.update(b"\x00")
     except OSError:
         hasher.update(b"E\x00")
-
-
-def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
-    """Return True if `rel_str` is unsafe, or (when `untracked`) an ignored build/runtime artifact."""
-    if not rel_str:
-        return True
-    parts = rel_str.split("/")
-    if any(part in ("", ".", "..", ".git") for part in parts):
-        return True
-    if not untracked:
-        return False
-    if rel_str.lower().endswith(FINGERPRINT_IGNORED_SUFFIXES):
-        return True
-    return any(
-        part in FINGERPRINT_SKIPPED_DIRS or part.lower().endswith(".egg-info") for part in parts
-    )

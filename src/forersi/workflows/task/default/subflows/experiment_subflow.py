@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
+    is_populated_checkout_directory,
 )
 
 from ..agents.experimenter import ExperimenterAgent
@@ -1407,10 +1408,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
             return None
         if not item.code_workspace_path:
             return None
-        return await asyncio.to_thread(
-            compute_workspace_fingerprint,
-            Path(item.code_workspace_path),
-        )
+        checkout = Path(item.code_workspace_path)
+        if item.submitted_workspace_fingerprint is None and not is_populated_checkout_directory(
+            checkout
+        ):
+            return None
+        return await asyncio.to_thread(compute_workspace_fingerprint, checkout)
 
     def finish_measurement(
         self,
@@ -1489,11 +1492,17 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "estimated_seconds": final_estimate,
         }
         if report.resources_released and item.code_workspace_path:
-            measured_fp = (
-                measured_workspace_fingerprint
-                if fingerprint_checked
-                else compute_workspace_fingerprint(Path(item.code_workspace_path))
-            )
+            checkout_path = Path(item.code_workspace_path)
+            if item.submitted_workspace_fingerprint is None and not is_populated_checkout_directory(
+                checkout_path
+            ):
+                measured_fp = None
+            else:
+                measured_fp = (
+                    measured_workspace_fingerprint
+                    if fingerprint_checked
+                    else compute_workspace_fingerprint(checkout_path)
+                )
             if measured_fp is not None:
                 drifted = (
                     item.submitted_workspace_fingerprint is not None

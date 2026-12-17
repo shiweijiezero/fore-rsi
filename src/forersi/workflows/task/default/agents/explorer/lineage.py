@@ -253,26 +253,32 @@ def compute_switched_parent_ids(
     new_primary_id: str,
     items_by_id: Mapping[str, ExplorationItem],
     settled_trunk_ids: Collection[str],
+    required_parent_id: str | None = None,
 ) -> list[str]:
     """Build the reordered parent list placing `new_primary_id` first while preserving continuation lineage.
 
-    For single-parent nodes whose sole parent is a retired continuation parent (not in
-    `settled_trunk_ids`), retains that parent as a secondary parent unless subsumed by
-    `new_primary_id`'s ancestors so continuation invariants cannot be bypassed. For other
-    single-parent nodes, replaces the sole parent cleanly; for multi-parent nodes, retains all
-    non-subsumed secondary parents.
+    For single-parent nodes whose sole parent is an assigned non-mature continuation parent (or a
+    legacy un-tagged retired non-trunk continuation parent), retains that parent as a secondary
+    parent unless subsumed by `new_primary_id`'s ancestors so continuation invariants cannot be
+    bypassed. For other single-parent nodes, replaces the sole parent cleanly; for multi-parent
+    nodes, retains all non-subsumed secondary parents.
     """
     dedup_existing = list(dict.fromkeys(existing_parents))
     if len(dedup_existing) <= 1:
         if len(dedup_existing) == 1 and dedup_existing[0] != new_primary_id:
             sole_parent_id = dedup_existing[0]
             sole_parent = items_by_id.get(sole_parent_id)
-            if (
-                sole_parent is not None
+            is_required_continuation = (
+                required_parent_id == sole_parent_id
+                and sole_parent is not None
+                and sole_parent.status != "mature"
+            ) or (
+                required_parent_id is None
+                and sole_parent is not None
                 and sole_parent.status == "retired"
                 and sole_parent_id not in settled_trunk_ids
-                and sole_parent_id not in pool.ancestor_ids(new_primary_id)
-            ):
+            )
+            if is_required_continuation and sole_parent_id not in pool.ancestor_ids(new_primary_id):
                 return [new_primary_id, sole_parent_id]
         return [new_primary_id]
 

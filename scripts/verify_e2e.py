@@ -5371,8 +5371,44 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             cache_directory=scratch / "cache",
         )
         reloc_rev = reloc_wf.task.publish_task(task_sub)
+        # In-session linked worktree (`workspaces/0-base/.git/worktrees/child1`) must relink
+        # cleanly preserving original HEAD SHA without materializing a new commit.
+        reloc_base = reloc_session / "workspaces" / "0-base"
+        write_private_text(reloc_base / "engine.py", "BASE = 1\n")
+        subprocess.run(["git", "init", "-q", str(reloc_base)], check=True)
+        subprocess.run(["git", "-C", str(reloc_base), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-C",
+                str(reloc_base),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+        reloc_wt = reloc_session / "workspaces" / "2-insession-wt"
+        subprocess.run(
+            ["git", "-C", str(reloc_base), "worktree", "add", "-q", "--detach", str(reloc_wt)],
+            check=True,
+        )
+        wt_orig_fp = compute_workspace_fingerprint(reloc_wt)
+        write_private_text(
+            reloc_wt / ".git",
+            f"gitdir: /old-host/outputs/reloc-session/workspaces/0-base/.git/worktrees/{reloc_wt.name}\n",
+        )
+        # External dangling worktree must exclude untracked build artifacts before snapshot commit.
         reloc_ws = reloc_session / "workspaces" / "1-relocated"
         write_private_text(reloc_ws / "engine.py", "RELOC = 1\n")
+        write_private_text(reloc_ws / "__pycache__" / "tmp.pyc", "bytecode")
+        write_private_text(reloc_ws / "target" / "cache.bin", "artifact")
         write_private_text(reloc_ws / ".git", "gitdir: /nonexistent/source/host/.git/worktrees/1\n")
         reloc_id = reloc_wf.exploration_pool.add(
             ExplorationItem(
@@ -5386,20 +5422,155 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             ),
             task_revision_number=reloc_rev.revision_number,
         )
+        reloc_wt_id = reloc_wf.exploration_pool.add(
+            ExplorationItem(
+                name="In-Session Worktree",
+                description="Imported in-session linked worktree",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(reloc_wt),
+                submitted_workspace_fingerprint=wt_orig_fp,
+                verified_workspace_fingerprint=wt_orig_fp,
+            ),
+            task_revision_number=reloc_rev.revision_number,
+        )
         repair_relocated_git_workspaces(reloc_session, cache_dir=scratch / "cache")
         reloc_item = reloc_wf.exploration_pool.get(reloc_id)
         reloc_live_fp = compute_workspace_fingerprint(reloc_ws)
+        tracked_reloc_files = subprocess.run(
+            ["git", "-C", str(reloc_ws), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.splitlines()
+        reloc_wt_item = reloc_wf.exploration_pool.get(reloc_wt_id)
         if (
             reloc_live_fp is None
             or not reloc_live_fp.startswith("git:")
             or reloc_item.verified_workspace_fingerprint != reloc_live_fp
             or reloc_item.submitted_workspace_fingerprint != reloc_live_fp
+            or tracked_reloc_files != ["engine.py"]
+            or compute_workspace_fingerprint(reloc_wt) != wt_orig_fp
+            or reloc_wt_item.verified_workspace_fingerprint != wt_orig_fp
         ):
             raise AssertionError(
-                f"Expected relocated worktree fingerprints to rebase to {reloc_live_fp!r}, "
-                f"got {reloc_item!r}"
+                f"Unexpected relocated worktree repair: fp={reloc_live_fp!r}, "
+                f"tracked={tracked_reloc_files!r}, wt_fp={compute_workspace_fingerprint(reloc_wt)!r}"
             )
         validate_deliverable_workspace_fingerprint(reloc_item, reloc_ws, reloc_live_fp)
+
+        # Empty non-code milestone measured in `ExperimentSubflow` must NOT stamp a verified
+        # empty-tree fingerprint, keeping `release_empty_checkout` clean on `publish=True`.
+        empty_ms_ws = session_dir / "workspaces" / "empty-noncode-ms"
+        empty_ms_ws.mkdir(parents=True, exist_ok=True)
+        empty_ms_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Shared Probe Harness",
+                description="Non-code shared harness milestone",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(empty_ms_ws),
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        explorer.current_exploration_item_id = empty_ms_id
+        write_private_text(draft_rec, "Prepared shared/probe.py without code checkout edits.\n")
+        write_private_text(draft_spec, "Run shared/probe.py.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=empty_ms_id, has_experiment=True, explorer=explorer
+        )
+        wf.experiments.queue_exploration_item_for_experiment(empty_ms_id)
+        empty_ms_rep = wf.exploration_pool.item_file(
+            empty_ms_id, "experiment_report.md", name="Shared Probe Harness"
+        )
+        write_private_text(empty_ms_rep, "Probe harness verified.\n")
+        empty_ms_report = ExperimentReportSubmission(
+            exploration_id=empty_ms_id,
+            experiment_commands=["python shared/probe.py"],
+            estimated_seconds=2,
+            experiment_summary="Shared probe ready",
+            resources_released=True,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="reference",
+                    value=100.0,
+                    evidence=str(empty_ms_rep),
+                )
+            ],
+        ).report_for(empty_ms_id, report_markdown_path=empty_ms_rep)
+        empty_ms_fp = await wf.experiments.compute_item_workspace_fingerprint(empty_ms_id)
+        wf.experiments.finish_measurement(
+            empty_ms_id,
+            empty_ms_report,
+            measured_workspace_fingerprint=empty_ms_fp,
+            fingerprint_checked=True,
+        )
+        if (
+            empty_ms_fp is not None
+            or wf.exploration_pool.get(empty_ms_id).verified_workspace_fingerprint is not None
+        ):
+            raise AssertionError(
+                "Empty non-code milestone must not stamp `verified_workspace_fingerprint`."
+            )
+        explorer.current_exploration_item_id = empty_ms_id
+        write_private_text(draft_rec, "Shared probe harness milestone.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=empty_ms_id,
+            action="start_new_round",
+            analysis_summary="Shipped shared probe harness.",
+            adopted_conditions=[],
+            publish=True,
+            explorer=explorer,
+        )
+        if wf.exploration_pool.get(empty_ms_id).code_workspace_path is not None:
+            raise AssertionError(
+                "Expected empty non-code milestone to release its empty workspace on publish."
+            )
+
+        # `compute_switched_parent_ids` must retain a retired frontier-leader continuation parent
+        # when `required_parent_id` matches, and cleanly replace a non-continuation retired leader.
+        from forersi.workflows.task.default.agents.explorer.lineage import (
+            compute_switched_parent_ids,
+        )
+
+        pool_lookup = {
+            it.exploration_id: it
+            for it in wf.exploration_pool.list()
+            if it.exploration_id is not None
+        }
+        kept_cont = compute_switched_parent_ids(
+            wf.exploration_pool,
+            existing_parents=[retired_r_id],
+            new_primary_id=parent_a_id,
+            items_by_id=pool_lookup,
+            settled_trunk_ids={"0", parent_a_id, retired_r_id},
+            required_parent_id=retired_r_id,
+        )
+        replaced_non_cont = compute_switched_parent_ids(
+            wf.exploration_pool,
+            existing_parents=[retired_r_id],
+            new_primary_id=parent_a_id,
+            items_by_id=pool_lookup,
+            settled_trunk_ids={"0", parent_a_id, retired_r_id},
+            required_parent_id=None,
+        )
+        if kept_cont != [parent_a_id, retired_r_id] or replaced_non_cont != [parent_a_id]:
+            raise AssertionError(
+                f"Unexpected switched parents: kept={kept_cont!r}, replaced={replaced_non_cont!r}"
+            )
 
         # Large-file (>16 MiB) fingerprint must be content-based (mtime-invariant, sensitive to tail edits).
         big_ws = scratch / "large-file-ws"
