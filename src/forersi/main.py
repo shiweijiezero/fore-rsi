@@ -38,7 +38,6 @@ async def main(args: Sequence[str] | None = None) -> None:
     """
     arguments = args if args is not None else sys.argv[1:]
     config = parse_args(arguments)
-    name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
 
     # Defer heavy runtime/TUI/SQLite imports until after `parse_args` so `--help` and `--version` exit immediately.
     if config.ssh is not None:
@@ -57,7 +56,6 @@ async def main(args: Sequence[str] | None = None) -> None:
     if config.session_action in ("list", "stop", "delete"):
         await dispatch_local_session_action(
             config,
-            name,
             explicit_output_dir=explicit_output_dir,
         )
         return
@@ -191,7 +189,6 @@ async def main(args: Sequence[str] | None = None) -> None:
 
 async def dispatch_local_session_action(
     config: Config,
-    name: str,
     *,
     explicit_output_dir: bool = False,
 ) -> None:

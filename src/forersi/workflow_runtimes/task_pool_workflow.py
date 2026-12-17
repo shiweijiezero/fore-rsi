@@ -88,6 +88,7 @@ from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspac
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 COORDINATOR_PROMPTS_FILENAME = ".coordinator-prompts.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
     {"Supervisor", "Maintainer", "Checker", "Verifier", "Watchdog", "Auditor", "Curator"}
@@ -102,6 +103,7 @@ __all__ = [
     "enqueue_coordinator_prompt",
     "operator_intent_digest",
     "operator_intent_file_path",
+    "read_operator_intent_revision",
     "record_operator_intent",
     "resume_pool_workflow",
     "stop_pool_workflow",
@@ -1202,6 +1204,22 @@ def operator_intent_file_path(session_directory: Path) -> Path:
     return (session_directory / "shared" / OPERATOR_INTENT_FILENAME).resolve()
 
 
+def read_operator_intent_revision(session_directory: Path) -> int:
+    """Return the persisted monotonic write counter for runtime `record_operator_intent` updates."""
+    state_path = (
+        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
+    )
+    if not state_path.is_file():
+        return 0
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            raw_revision = payload.get("revision")
+            if isinstance(raw_revision, int) and not isinstance(raw_revision, bool):
+                return max(0, raw_revision)
+    return 0
+
+
 def operator_intent_digest(*intent_paths: Path) -> str:
     """Return a content-addressed SHA-256 digest across `intent_paths` (immune to `cp -r` `mtime` shifts)."""
     hasher = hashlib.sha256()
@@ -1287,6 +1305,11 @@ def record_operator_intent(
     entry = f"\n\n## [{stamp}] {source}\n\n{joined_sections}\n"
     with suppress(OSError):
         write_private_text(target, body + entry)
+        next_revision = read_operator_intent_revision(session_directory) + 1
+        state_path = (
+            WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
+        )
+        write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
         return target
     return None
 
@@ -1331,9 +1354,12 @@ def coordinator_prompts_path(session_directory: Path) -> Path:
 
 
 def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
-    """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and arm guardian."""
+    """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and sync helpers."""
     # Break import cycle with quota_recovery -> workflow_runtimes.
-    from forersi.workflow_runtimes.quota_recovery import spawn_detached_host_guardian
+    from forersi.workflow_runtimes.quota_recovery import (
+        spawn_detached_host_guardian,
+        stop_detached_recovery_helpers,
+    )
 
     record_path = (
         WorkflowRunner.runtime_directory(workflow.session_directory)
@@ -1341,6 +1367,7 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
     )
     if record_path.is_file():
         with suppress(OSError, ValueError):
+            original_stat = record_path.stat()
             payload = json.loads(record_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 changed = False
@@ -1356,12 +1383,20 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
                     payload["elastic_slots"] = workflow.config.elastic_slots
                     changed = True
                 if changed:
+                    preserve_mtime = str(payload.get("state") or "") != WorkflowState.RUNNING.value
                     write_private_text(
                         record_path,
                         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                     )
+                    if preserve_mtime:
+                        os.utime(
+                            record_path,
+                            ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+                        )
     if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
         spawn_detached_host_guardian(workflow.session_directory.name, workflow.session_directory)
+    elif not workflow.config.auto_resume_on_quota_reset:
+        stop_detached_recovery_helpers(workflow.session_directory)
 
 
 def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:

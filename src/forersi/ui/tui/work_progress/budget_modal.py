@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
     spawn_detached_host_guardian,
     spawn_detached_quota_resume_watcher,
+    stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.task import HarnessBudget, Task
@@ -1517,6 +1518,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                         self.session_directory.name,
                         self.session_directory,
                     )
+            else:
+                stop_detached_recovery_helpers(self.session_directory)
         except Exception as exc:
             error_widget.update(str(exc))
             return

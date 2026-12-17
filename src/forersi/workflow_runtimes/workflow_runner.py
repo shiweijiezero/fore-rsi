@@ -1335,16 +1335,17 @@ class WorkflowRunner:
             task_path=workflow_config.task,
             workflow_spec=self.workflow_spec,
         )
-        if (
-            state == WorkflowState.RUNNING
-            and not standby
-            and process is not None
-            and workflow_config.auto_resume_on_quota_reset
-        ):
+        if state == WorkflowState.RUNNING and not standby and process is not None:
             # Break import cycle with quota_recovery -> workflow_runtimes.
-            from forersi.workflow_runtimes.quota_recovery import spawn_detached_host_guardian
+            from forersi.workflow_runtimes.quota_recovery import (
+                spawn_detached_host_guardian,
+                stop_detached_recovery_helpers,
+            )
 
-            spawn_detached_host_guardian(self.session_name, self.session_dir)
+            if workflow_config.auto_resume_on_quota_reset:
+                spawn_detached_host_guardian(self.session_name, self.session_dir)
+            else:
+                stop_detached_recovery_helpers(self.session_dir)
 
 
 def parse_saved_reference_sessions(

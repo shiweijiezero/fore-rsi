@@ -355,12 +355,24 @@ def copy_portable_directory_atomic(
                 staged_target / ".git",
                 "gitdir: ./portable-external-baseline\n",
             )
-        if replace_existing and target_directory.exists():
-            remove_directory_tree(target_directory, ignore_errors=True)
-        if not target_directory.exists():
+        previous_backup: Path | None = None
+        if target_directory.exists():
+            if not replace_existing:
+                return None
+            previous_backup = staging_parent / f".previous-{target_directory.name}"
+            replace_path(target_directory, previous_backup)
+        try:
             replace_path(staged_target, target_directory)
-            return target_directory
-        return None
+        except OSError:
+            if (
+                previous_backup is not None
+                and previous_backup.exists()
+                and not target_directory.exists()
+            ):
+                with suppress(OSError):
+                    replace_path(previous_backup, target_directory)
+            raise
+        return target_directory
     except OSError:
         return None
     finally:

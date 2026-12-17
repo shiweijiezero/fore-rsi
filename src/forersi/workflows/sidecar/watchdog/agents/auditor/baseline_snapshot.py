@@ -58,7 +58,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_BASE_DIR_NAME,
 )
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
-from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
+from forersi.workflow_runtimes.task_pool_workflow import (
+    BaseCoordinatorAgent,
+    read_operator_intent_revision,
+)
 from forersi.workflow_runtimes.workspace_provisioning import is_ignored_fingerprint_rel_path
 
 from ...checkpoint import load_watchdog_checkpoint, save_watchdog_checkpoint
@@ -181,11 +184,15 @@ def advance_baseline_before_settlement(
     updated_offsets = dict(baseline_snapshot.auditor_transcript_offsets)
     for transcript_path in capture_auditor_transcript_offsets(auditor):
         updated_offsets.setdefault(transcript_path, 0)
+    current_intent_revision = read_target_operator_intent_revision(
+        resolved_target, workflow=workflow
+    )
     concurrent_activity = (
         baseline_snapshot.workers_active_at_snapshot
         or has_running_target_workers(workflow, resolved_target)
         or current_target_pool_signature(workflow, resolved_target)
         != baseline_snapshot.pool_signature
+        or current_intent_revision != baseline_snapshot.parent_steering_revision
     )
     if not concurrent_activity:
         locked = TargetMutableSnapshot(
@@ -401,13 +408,13 @@ def detect_changed_target_mutable_files(
             or pool_advanced
         )
     )
-    steering_unchanged = (
-        not baseline_snapshot.has_workflow_context
-        or parent_current_steering_revision(workflow) == baseline_snapshot.parent_steering_revision
+    current_intent_revision = read_target_operator_intent_revision(
+        resolved_target, workflow=workflow
     )
+    steering_changed = current_intent_revision != baseline_snapshot.parent_steering_revision
     write_payloads: tuple[str, ...] = ()
     has_readable_transcript = False
-    if concurrent_workers_active:
+    if concurrent_workers_active or steering_changed:
         write_payloads, has_readable_transcript = collect_auditor_write_tool_payloads(
             auditor,
             baseline_snapshot.auditor_transcript_offsets,
@@ -432,12 +439,16 @@ def detect_changed_target_mutable_files(
 
     attributed: list[str] = []
     for path in sorted(raw_candidates):
+        if path == intent_path and steering_changed:
+            if path_referenced_in_write_payloads(path, resolved_target, write_payloads):
+                attributed.append(path)
+            continue
         in_settled_workspace = any(
             Path(path).is_relative_to(workspace_root) for workspace_root in settled_workspace_roots
         )
         if (
             path == switch_path
-            or (path == intent_path and steering_unchanged)
+            or (path == intent_path and not steering_changed)
             or in_settled_workspace
             or not concurrent_workers_active
             or fail_closed_orphan
@@ -851,7 +862,9 @@ def snapshot_target_mutable_files(
         deleted_git_paths=tuple(sorted(deleted_git_paths)),
         has_workflow_context=workflow is not None,
         settlement_entered=False,
-        parent_steering_revision=parent_current_steering_revision(workflow),
+        parent_steering_revision=read_target_operator_intent_revision(
+            resolved_target, workflow=workflow
+        ),
         workers_active_at_snapshot=has_running_target_workers(workflow, resolved_target),
         pool_signature=current_target_pool_signature(workflow, resolved_target),
         auditor_transcript_offsets=capture_auditor_transcript_offsets(auditor),
@@ -1927,13 +1940,19 @@ def has_running_target_workers(
     )
 
 
-def parent_current_steering_revision(workflow: SidecarWatchdogWorkflow | None) -> int:
-    """Return `attached_parent.checkpoint.steering_revision` when attached, else `0`."""
+def read_target_operator_intent_revision(
+    target_dir: Path,
+    *,
+    workflow: SidecarWatchdogWorkflow | None = None,
+) -> int:
+    """Return the persisted runtime `operator_intent.md` revision (and attached steering revision when higher)."""
+    persisted_revision = read_operator_intent_revision(target_dir)
     parent = workflow.attached_parent if workflow is not None else None
     if parent is None:
-        return 0
+        return persisted_revision
     checkpoint = getattr(parent, "checkpoint", None)
-    return int(getattr(checkpoint, "steering_revision", 0) or 0)
+    checkpoint_revision = int(getattr(checkpoint, "steering_revision", 0) or 0)
+    return max(persisted_revision, checkpoint_revision)
 
 
 def current_target_pool_signature(

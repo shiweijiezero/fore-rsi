@@ -953,7 +953,17 @@ def apply_remote_workflow_preferences(
     should_sync_quota_watcher = (
         isinstance(auto_resume, bool)
         and session_directory.parent.name != "subworkflows"
-        and (auto_resume_changed or (auto_resume and effective_state != "running"))
+        and (
+            auto_resume_changed
+            or (auto_resume and effective_state != "running")
+            or (
+                not auto_resume
+                and any(
+                    (session_directory / "runtime" / lock_name).is_file()
+                    for lock_name in (".host-guardian.json", ".quota-auto-resume.json")
+                )
+            )
+        )
     )
     if should_sync_quota_watcher:
         remote_python = discover_remote_forersi_python()

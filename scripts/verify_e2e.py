@@ -12895,6 +12895,95 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
         r3_teammate_live_file.unlink(missing_ok=True)
 
+        # Concurrent human operator steering via `record_operator_intent` on `TaskDefaultWorkflow`
+        # during an active Watchdog review must NOT be attributed to `Auditor` or wiped on
+        # `Checker` rejection rollback, while direct unapproved `Auditor` edits to
+        # `shared/operator_intent.md` (with no `record_operator_intent` write) must still roll back.
+        from forersi.workflow_runtimes.task_pool_workflow import (
+            operator_intent_file_path,
+            record_operator_intent,
+        )
+
+        intent_file_target = operator_intent_file_path(cq_wf.session_directory)
+        intent_pre_text = (
+            intent_file_target.read_text(encoding="utf-8") if intent_file_target.is_file() else None
+        )
+        record_operator_intent(
+            cq_wf.session_directory,
+            source="Initial operator note",
+            note="Baseline operator guidance",
+        )
+        intent_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=110,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        record_operator_intent(
+            cq_wf.session_directory,
+            source="Live mid-review steering",
+            note="Keep pure Python baseline clean during Wave 2",
+        )
+        auditor_bad_probe = cq_wf.session_directory / "shared" / "auditor_bad_probe.py"
+        write_private_text(auditor_bad_probe, "BAD_PROBE = 1\n")
+        intent_detected = detect_wd_changes(
+            intent_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        if (
+            str(intent_file_target.resolve()) in intent_detected
+            or str(auditor_bad_probe.resolve()) not in intent_detected
+        ):
+            raise AssertionError(
+                f"Expected live `record_operator_intent` update to be excluded from Auditor attribution while keeping Auditor probe edit: detected={intent_detected!r}"
+            )
+        rollback_unapproved_watchdog_edits(
+            intent_snap,
+            intent_detected,
+            cq_wf.session_directory,
+        )
+        if (
+            auditor_bad_probe.exists()
+            or "Keep pure Python baseline clean during Wave 2"
+            not in intent_file_target.read_text(encoding="utf-8")
+        ):
+            raise AssertionError(
+                "Expected Checker rejection rollback to revert Auditor's probe without wiping concurrent operator steering in `shared/operator_intent.md`."
+            )
+        intent_advanced = advance_baseline_before_settlement(
+            intent_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        write_private_text(intent_file_target, "# Auditor wiped operator intent directly\n")
+        direct_intent_detected = detect_wd_changes(
+            intent_advanced,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        rollback_unapproved_watchdog_edits(
+            intent_advanced,
+            direct_intent_detected,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            str(intent_file_target.resolve()) not in direct_intent_detected
+            or "Keep pure Python baseline clean during Wave 2"
+            not in intent_file_target.read_text(encoding="utf-8")
+        ):
+            raise AssertionError(
+                f"Expected direct unapproved Auditor edit to `shared/operator_intent.md` to be detected and restored to post-steering content: detected={direct_intent_detected!r}"
+            )
+        if intent_pre_text is None:
+            intent_file_target.unlink(missing_ok=True)
+        else:
+            write_private_text(intent_file_target, intent_pre_text)
+
         # Symlink rollback must unlink newly created symlinks without dereferencing or deleting targets.
         if os.name != "nt":
             sym_target_existing = r1_crash_target / "shared" / "important_target.py"
@@ -25580,6 +25669,105 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             if dummy_guardian.poll() is None:
                                 dummy_guardian.kill()
                                 dummy_guardian.wait(timeout=5)
+
+                        # Disabling `auto_resume_on_quota_reset` via `sync_live_session_record_flags`
+                        # must preserve paused `workflow.json` `mtime` and immediately terminate any
+                        # detached recovery helper, and `copy_portable_directory_atomic` must replace
+                        # existing directories atomically without leaving `.stage-*`/`.previous-*`.
+                        from forersi.workflow_runtimes.session_snapshots import (
+                            copy_portable_directory_atomic,
+                        )
+                        from forersi.workflow_runtimes.task_pool_workflow import (
+                            sync_live_session_record_flags,
+                        )
+
+                        sync_flags_sess = machine_c_outputs / "sync-flags-mtime-sess"
+                        sync_flags_record = sync_flags_sess / "runtime" / "workflow.json"
+                        write_private_text(
+                            sync_flags_record,
+                            json.dumps(
+                                {
+                                    "session_name": "sync-flags-mtime-sess",
+                                    "workflow_name": "task-default",
+                                    "auto_resume_on_quota_reset": True,
+                                    "elastic_slots": False,
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        pinned_epoch = 1_700_000_000.0
+                        os.utime(sync_flags_record, (pinned_epoch, pinned_epoch))
+                        prior_sync_mtime_ns = sync_flags_record.stat().st_mtime_ns
+                        dummy_sync_helper = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(60)"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            write_private_text(
+                                sync_flags_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME,
+                                json.dumps(build_helper_lock_payload(dummy_sync_helper.pid)) + "\n",
+                            )
+                            sync_flags_wf = forersi.TaskDefaultWorkflow(
+                                WorkflowConfig(
+                                    workflow_name="task-default",
+                                    auto_resume_on_quota_reset=False,
+                                ),
+                                sync_flags_sess,
+                                cache_directory=port_root / "machine-c-cache",
+                            )
+                            sync_live_session_record_flags(sync_flags_wf)
+                            dummy_sync_helper.wait(timeout=5)
+                            updated_sync_record = json.loads(
+                                sync_flags_record.read_text(encoding="utf-8")
+                            )
+                            if (
+                                updated_sync_record.get("auto_resume_on_quota_reset") is not False
+                                or sync_flags_record.stat().st_mtime_ns != prior_sync_mtime_ns
+                                or dummy_sync_helper.poll() is None
+                                or (sync_flags_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME).exists()
+                            ):
+                                raise AssertionError(
+                                    f"Expected `sync_live_session_record_flags` disable to preserve paused mtime and stop helper immediately: record={updated_sync_record!r}, mtime={sync_flags_record.stat().st_mtime_ns} vs {prior_sync_mtime_ns}, poll={dummy_sync_helper.poll()!r}"
+                                )
+                        finally:
+                            if dummy_sync_helper.poll() is None:
+                                dummy_sync_helper.kill()
+                                dummy_sync_helper.wait(timeout=5)
+
+                        atomic_src = port_root / "atomic-swap-src"
+                        atomic_dst = sync_flags_sess / "runtime" / "portable_workflow"
+                        write_private_text(atomic_src / "workflow.py", "VERSION = 1\n")
+                        copy_portable_directory_atomic(
+                            atomic_src,
+                            atomic_dst,
+                            session_root=sync_flags_sess,
+                            replace_existing=True,
+                            mark_git_pointer=False,
+                        )
+                        write_private_text(atomic_src / "workflow.py", "VERSION = 2\n")
+                        copy_portable_directory_atomic(
+                            atomic_src,
+                            atomic_dst,
+                            session_root=sync_flags_sess,
+                            replace_existing=True,
+                            mark_git_pointer=False,
+                        )
+                        leftover_staging = [
+                            entry.name
+                            for entry in atomic_dst.parent.iterdir()
+                            if entry.name.startswith((".stage-", ".previous-"))
+                        ]
+                        if (
+                            (atomic_dst / "workflow.py").read_text(encoding="utf-8")
+                            != "VERSION = 2\n"
+                            or leftover_staging
+                        ):
+                            raise AssertionError(
+                                f"Expected atomic directory swap to update content cleanly without staging leftovers: leftovers={leftover_staging!r}"
+                            )
                     finally:
                         with open_thread_index() as iso_idx:
                             iso_idx.execute(

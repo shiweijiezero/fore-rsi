@@ -1979,13 +1979,13 @@ def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) 
 def format_seconds(seconds: int) -> str:
     """Format integer seconds into a concise duration label (`45s`, `3m`, `2m 14s`, `1h 10m`)."""
     total = max(0, int(seconds))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
+    hours, remainder = divmod(total, 3600)
+    minutes, remaining_seconds = divmod(remainder, 60)
     if hours:
         return f"{hours}h {minutes}m" if minutes else f"{hours}h"
     if minutes:
-        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
-    return f"{secs}s"
+        return f"{minutes}m {remaining_seconds}s" if remaining_seconds else f"{minutes}m"
+    return f"{remaining_seconds}s"
 
 
 def format_compact_duration(seconds: int) -> str:
@@ -1994,13 +1994,13 @@ def format_compact_duration(seconds: int) -> str:
     if total < 60:
         return f"{total}s"
     if total < 600:
-        mins, secs = divmod(total, 60)
-        return f"{mins}m{secs:02d}s" if secs else f"{mins}m"
-    rounded_mins = round(total / 60)
-    if rounded_mins < 60:
-        return f"{rounded_mins}m"
-    hours, rem = divmod(rounded_mins, 60)
-    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
+        minutes, remaining_seconds = divmod(total, 60)
+        return f"{minutes}m{remaining_seconds:02d}s" if remaining_seconds else f"{minutes}m"
+    rounded_minutes = round(total / 60)
+    if rounded_minutes < 60:
+        return f"{rounded_minutes}m"
+    hours, remaining_minutes = divmod(rounded_minutes, 60)
+    return f"{hours}h{remaining_minutes:02d}m" if remaining_minutes else f"{hours}h"
 
 
 def ancestor_ids_for_parents(database: sqlite3.Connection, parents: Sequence[str]) -> set[str]:

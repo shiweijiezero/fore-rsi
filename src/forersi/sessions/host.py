@@ -680,8 +680,8 @@ def serialize_host_config(config: Config) -> str:
 def deserialize_host_config(payload: str) -> Config:
     """Reconstruct `Config` inside `run_interactive_host` without re-importing `tyro`."""
     raw = json.loads(payload)
-    wf = raw["workflow"]
-    lg = raw["logging"]
+    workflow_payload = raw["workflow"]
+    logging_payload = raw["logging"]
     return Config(
         session_action=raw.get("session_action"),
         session=raw.get("session"),
@@ -690,20 +690,30 @@ def deserialize_host_config(payload: str) -> Config:
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),
         workflow=WorkflowConfig(
-            workflow_name=wf["workflow_name"],
-            task=Path(wf["task"]) if wf.get("task") is not None else None,
-            references=tuple(wf.get("references") or ()),
-            harness=wf.get("harness"),
-            entry_model=wf.get("entry_model"),
-            entry_effort=wf.get("entry_effort"),
-            max_attempts=int(wf["max_attempts"]),
-            elastic_slots=bool(wf.get("elastic_slots", False)),
-            auto_resume_on_quota_reset=bool(wf.get("auto_resume_on_quota_reset", False)),
+            workflow_name=workflow_payload["workflow_name"],
+            task=(
+                Path(workflow_payload["task"])
+                if workflow_payload.get("task") is not None
+                else None
+            ),
+            references=tuple(workflow_payload.get("references") or ()),
+            harness=workflow_payload.get("harness"),
+            entry_model=workflow_payload.get("entry_model"),
+            entry_effort=workflow_payload.get("entry_effort"),
+            max_attempts=int(workflow_payload["max_attempts"]),
+            elastic_slots=bool(workflow_payload.get("elastic_slots", False)),
+            auto_resume_on_quota_reset=bool(
+                workflow_payload.get("auto_resume_on_quota_reset", False)
+            ),
         ),
         logging=LoggingConfig(
-            level=lg["level"],
-            file=Path(lg["file"]) if lg.get("file") is not None else None,
-            format=lg["format"],
+            level=logging_payload["level"],
+            file=(
+                Path(logging_payload["file"])
+                if logging_payload.get("file") is not None
+                else None
+            ),
+            format=logging_payload["format"],
         ),
     )
 
