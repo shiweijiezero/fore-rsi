@@ -59,6 +59,8 @@ TRANSCRIPT_TAIL_BYTE_CAP = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
+WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 REMOTE_SUBPROCESS_CREATIONFLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 )
@@ -1308,7 +1310,18 @@ def write_atomic_remote_bytes(destination: Path, data: bytes) -> None:
     staging_path = destination.parent / f".{destination.name}.tmp-{os.getpid()}"
     try:
         staging_path.write_bytes(data)
-        os.replace(staging_path, destination)
+        for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
+            try:
+                os.replace(staging_path, destination)
+                break
+            except OSError as error:
+                if (
+                    os.name != "nt"
+                    or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
+                    or retry_delay is None
+                ):
+                    raise
+                time.sleep(retry_delay)
     except BaseException:
         with suppress(OSError):
             staging_path.unlink(missing_ok=True)
