@@ -14,7 +14,7 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -178,11 +178,12 @@ def collect_auditor_write_tool_payloads(
     payloads: list[str] = []
     readable_count = 0
     for resolved in candidate_files:
-        start_offset = baseline_offsets.get(str(resolved), 0)
+        start_offset = resolve_transcript_baseline_offset(resolved, baseline_offsets)
         try:
+            file_size = resolved.stat().st_size
             with resolved.open("rb") as handle:
                 readable_count += 1
-                if start_offset > 0:
+                if 0 < start_offset <= file_size:
                     handle.seek(start_offset)
                 for raw_line in handle:
                     decoded_line = raw_line.decode("utf-8", errors="ignore").strip()
@@ -245,6 +246,38 @@ def path_referenced_in_write_payloads(
         if any(pattern.search(haystack) for pattern in ancestor_patterns):
             return True
     return False
+
+
+def resolve_transcript_baseline_offset(
+    resolved_transcript: Path,
+    baseline_offsets: Mapping[str, int],
+) -> int:
+    """Resolve the pre-review byte offset for `resolved_transcript`, falling back by conversation filename/UUID on relocation."""
+    exact = baseline_offsets.get(str(resolved_transcript))
+    if exact is not None:
+        return exact
+    transcript_name = resolved_transcript.name
+    if transcript_name == "transcript.jsonl":
+        parts = resolved_transcript.parts
+        if len(parts) >= 4 and parts[-3] == ".system_generated":
+            conversation_uuid = parts[-4]
+            for saved_key, offset in baseline_offsets.items():
+                saved_parts = tuple(
+                    segment for segment in saved_key.replace("\\", "/").split("/") if segment
+                )
+                if (
+                    len(saved_parts) >= 4
+                    and saved_parts[-1] == "transcript.jsonl"
+                    and saved_parts[-3] == ".system_generated"
+                    and saved_parts[-4] == conversation_uuid
+                ):
+                    return offset
+        return 0
+    for saved_key, offset in baseline_offsets.items():
+        saved_name = saved_key.replace("\\", "/").rsplit("/", 1)[-1]
+        if saved_name == transcript_name:
+            return offset
+    return 0
 
 
 def collect_boundary_ancestor_tokens(

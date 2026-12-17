@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.session_location import (
 )
 from forersi.workflow_runtimes.session_portability import (
     rebase_relocated_session_directory,
+    resolve_cli_session_target,
 )
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_portable_session_assets,
@@ -582,7 +583,6 @@ class WorkflowRunner:
         """Resolve `--reference` session names or directories to verified `ReferenceSession`s."""
         if not names:
             return ()
-        from forersi.workflow_runtimes.session_portability import resolve_cli_session_target
 
         resolved: list[ReferenceSession] = []
         seen_directories: set[Path] = set()
@@ -1299,6 +1299,7 @@ class WorkflowRunner:
             and process is not None
             and workflow_config.auto_resume_on_quota_reset
         ):
+            # Break import cycle with quota_recovery -> workflow_runtimes.
             from forersi.workflow_runtimes.quota_recovery import spawn_detached_host_guardian
 
             spawn_detached_host_guardian(self.session_name, self.session_dir)
@@ -1325,6 +1326,7 @@ def parse_saved_reference_sessions(
             elif output_dir is not None and (output_dir / name).is_dir():
                 parsed.append(ReferenceSession(name=name, directory=(output_dir / name).resolve()))
             else:
+                # Break import cycle with sessions.manager -> workflow_runner.
                 from forersi.sessions.manager import resolve_session_storage
 
                 fallback_root = output_dir if output_dir is not None else resolved_dir.parent

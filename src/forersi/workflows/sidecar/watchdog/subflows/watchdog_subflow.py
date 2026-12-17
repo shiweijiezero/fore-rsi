@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -24,6 +25,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME, KnowledgeBase
 from forersi.workflow_runtimes.knowledge_trees import mirror_knowledge_tree
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
+from forersi.workflow_runtimes.session_snapshots import snapshot_external_baseline_workspace
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
@@ -386,6 +388,13 @@ async def apply_verified_intervention(
         target_pool = ExplorationPool(target_dir)
     else:
         target_pool = None
+
+    if target_pool is not None and decision.modified_paths:
+        refresh_external_baseline_snapshot_if_modified(
+            target_dir,
+            target_pool,
+            decision.modified_paths,
+        )
 
     if target_pool is not None:
         demoted_broadcast_ids: set[str] = set()
@@ -993,6 +1002,38 @@ def target_pool_audit_signature(pool: ExplorationPool) -> tuple[tuple[object, ..
         )
         for item in pool.list()
     )
+
+
+def refresh_external_baseline_snapshot_if_modified(
+    target_dir: Path,
+    target_pool: ExplorationPool,
+    modified_paths: Sequence[str],
+) -> None:
+    """Refresh `workspaces/0-portable` when approved Watchdog edits modify an external `#0` checkout."""
+    resolved_target = target_dir.expanduser().resolve()
+    try:
+        baseline_item = target_pool.get("0")
+    except (FileNotFoundError, KeyError, ValueError):
+        return
+    if not baseline_item.code_workspace_path:
+        return
+    baseline_workspace = Path(baseline_item.code_workspace_path).expanduser().resolve()
+    if not baseline_workspace.is_dir() or baseline_workspace.is_relative_to(resolved_target):
+        return
+    for raw_path in modified_paths:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = resolved_target / candidate
+        resolved_candidate = normalize_rollback_path(candidate)
+        if resolved_candidate == baseline_workspace or resolved_candidate.is_relative_to(
+            baseline_workspace
+        ):
+            with suppress(OSError):
+                snapshot_external_baseline_workspace(resolved_target, force=True)
+            return
 
 
 def refresh_standalone_target_report(target_dir: Path, target_pool: ExplorationPool) -> None:

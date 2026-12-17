@@ -1314,11 +1314,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                             parts = Path(raw_path).parts
                             for marker, offset in (("brain", 1), ("conversations", 2)):
                                 if marker in parts:
-                                    idx = parts.index(marker)
-                                    if idx + offset < len(parts):
+                                    marker_index = parts.index(marker)
+                                    if marker_index + offset < len(parts):
                                         with suppress(ValueError):
                                             mark_if_foreign_live_brain(
-                                                str(UUID(parts[idx + offset]))
+                                                str(UUID(parts[marker_index + offset]))
                                             )
 
         seed_roots: list[str] = []

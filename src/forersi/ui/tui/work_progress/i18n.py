@@ -23,6 +23,7 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
+from forersi.sessions.manager import resolve_session_storage
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
@@ -1185,8 +1186,6 @@ def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
             ref_name = ref_session.strip()
             ref_dir = output_root / ref_name
             if not ref_dir.is_dir():
-                from forersi.sessions.manager import resolve_session_storage
-
                 with suppress(OSError):
                     ref_dir = resolve_session_storage(ref_name, output_root) / ref_name
             if not ref_dir.is_dir():

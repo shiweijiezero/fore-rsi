@@ -31,6 +31,8 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
+import psutil
+
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
@@ -567,6 +569,7 @@ def should_recover_unexpected_host_death(
 
 def session_crash_progress_signature(session_directory: Path) -> list[list[int | str]]:
     """Capture a causal persisted-progress fingerprint so crash counters reset only on real forward progress."""
+    # Break import cycle with exploration_pool -> workflow_runtimes.
     from forersi.workflow_runtimes.exploration_pool import (
         EXPLORATION_DB_FILENAME,
         EXPLORATIONS_DIR_NAME,
@@ -808,8 +811,6 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
 
 def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, object]:
     """Build a background helper lock payload recording `(pid, process_created_at)` plus `extra_fields`."""
-    import psutil
-
     payload: dict[str, object] = {"pid": pid}
     with suppress(psutil.Error, OSError):
         payload["process_created_at"] = process_create_time(psutil.Process(pid))
@@ -819,8 +820,6 @@ def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, obj
 
 def is_background_helper_alive(lock_payload: dict[str, object]) -> bool:
     """Return whether `lock_payload` references a live non-zombie process matching `process_created_at`."""
-    import psutil
-
     raw_pid = lock_payload.get("pid")
     if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
         return False
@@ -840,6 +839,7 @@ def is_background_helper_alive(lock_payload: dict[str, object]) -> bool:
 
 def detached_recovery_process_env() -> dict[str, str] | None:
     """Build sanitized background-process environment preserving active macOS `.pyz` `PYTHONPATH`."""
+    # Defer UI module import so headless CLI and quota watcher startup avoid loading Textual.
     from forersi.ui.tui.tui_runner import sanitized_terminal_env
 
     extra: dict[str, str] | None = None
@@ -862,6 +862,7 @@ def resolve_active_pyz_archive() -> Path | None:
         candidate = Path(sys.argv[0]).expanduser()
         if candidate.is_file():
             return candidate.resolve()
+    # Defer top-level package import to avoid circular import during `forersi` initialization.
     import forersi
 
     module_path = Path(getattr(forersi, "__file__", "") or "")

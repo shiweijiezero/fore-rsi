@@ -282,6 +282,7 @@ def resolve_monitored_session_target(
     local_candidate = WorkflowRunner.session_directory(out_root, leaf_name).resolve()
     if local_candidate.is_dir():
         return leaf_name, out_root, local_candidate
+    # Break import cycle with sessions.manager -> workflow_runner -> session_monitor.
     from forersi.sessions.manager import resolve_session_storage
 
     with suppress(OSError, sqlite3.Error):

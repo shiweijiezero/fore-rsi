@@ -560,21 +560,24 @@ class CodexAgentRuntime(AgentRuntime):
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete native Codex threads owned by `workflow_directory` in reverse creation order."""
+        resolved_workflow = workflow_directory.resolve()
+        workflow_keys = tuple(dict.fromkeys((str(workflow_directory), str(resolved_workflow))))
+        placeholders = ",".join("?" for _ in workflow_keys)
         with open_thread_index() as index:
             subagent_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_subagent_threads "
-                "WHERE workflow = ? ORDER BY rowid DESC",
-                (str(workflow_directory),),
+                f"WHERE workflow IN ({placeholders}) ORDER BY rowid DESC",
+                workflow_keys,
             ).fetchall()
             active_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_threads "
-                "WHERE workflow = ? ORDER BY rowid DESC",
-                (str(workflow_directory),),
+                f"WHERE workflow IN ({placeholders}) ORDER BY rowid DESC",
+                workflow_keys,
             ).fetchall()
             history_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_thread_history "
-                "WHERE workflow = ? ORDER BY rowid DESC",
-                (str(workflow_directory),),
+                f"WHERE workflow IN ({placeholders}) ORDER BY rowid DESC",
+                workflow_keys,
             ).fetchall()
         records = sorted(
             [*subagent_records, *active_records, *history_records],
@@ -582,7 +585,6 @@ class CodexAgentRuntime(AgentRuntime):
         )
         if not records:
             return
-        resolved_workflow = workflow_directory.resolve()
         in_session_thread_ids: list[str] = []
         external_records: list[tuple[str, str, str | None, str]] = []
         for row in records:
@@ -599,16 +601,16 @@ class CodexAgentRuntime(AgentRuntime):
             with open_thread_index() as index:
                 for thread_id in dict.fromkeys(in_session_thread_ids):
                     index.execute(
-                        "DELETE FROM codex_threads WHERE workflow = ? AND thread_id = ?",
-                        (str(workflow_directory), thread_id),
+                        f"DELETE FROM codex_threads WHERE workflow IN ({placeholders}) AND thread_id = ?",
+                        (*workflow_keys, thread_id),
                     )
                     index.execute(
-                        "DELETE FROM codex_thread_history WHERE workflow = ? AND thread_id = ?",
-                        (str(workflow_directory), thread_id),
+                        f"DELETE FROM codex_thread_history WHERE workflow IN ({placeholders}) AND thread_id = ?",
+                        (*workflow_keys, thread_id),
                     )
                     index.execute(
-                        "DELETE FROM codex_subagent_threads WHERE workflow = ? AND thread_id = ?",
-                        (str(workflow_directory), thread_id),
+                        f"DELETE FROM codex_subagent_threads WHERE workflow IN ({placeholders}) AND thread_id = ?",
+                        (*workflow_keys, thread_id),
                     )
         if not external_records:
             return
@@ -616,16 +618,16 @@ class CodexAgentRuntime(AgentRuntime):
         if executable is None:
             with open_thread_index() as index:
                 index.execute(
-                    "DELETE FROM codex_threads WHERE workflow = ?",
-                    (str(workflow_directory),),
+                    f"DELETE FROM codex_threads WHERE workflow IN ({placeholders})",
+                    workflow_keys,
                 )
                 index.execute(
-                    "DELETE FROM codex_thread_history WHERE workflow = ?",
-                    (str(workflow_directory),),
+                    f"DELETE FROM codex_thread_history WHERE workflow IN ({placeholders})",
+                    workflow_keys,
                 )
                 index.execute(
-                    "DELETE FROM codex_subagent_threads WHERE workflow = ?",
-                    (str(workflow_directory),),
+                    f"DELETE FROM codex_subagent_threads WHERE workflow IN ({placeholders})",
+                    workflow_keys,
                 )
             return
         for (home, sqlite_home, log_dir), threads in groupby(

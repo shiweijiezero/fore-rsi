@@ -28,7 +28,7 @@ from pathlib import Path
 from loguru import logger
 
 from forersi.agent_runtimes import HARNESS_STORAGE_DIRS, get_agent_runtime_class
-from forersi.config import WorkflowConfig
+from forersi.config import Config, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_git_repair import repair_relocated_git_workspaces
@@ -105,7 +105,7 @@ def inspect_cli_session_target(
                     --> `inspect_named_session_target` (binding -> `<output_dir>/<name>` -> `<cwd>/<name>`)
         --> return `ResolvedSessionTarget` (committed later by `materialize_cli_session_target`)
     """
-    from forersi.config import Config
+    # Break import cycle with sessions.manager -> workflow_runner -> session_portability.
     from forersi.sessions.manager import read_session_bindings
 
     resolved_output = output_dir.expanduser().resolve()
@@ -152,6 +152,7 @@ def materialize_cli_session_target(
     cache_dir: Path | None = None,
 ) -> tuple[str, Path]:
     """Commit relocated-session rebasing and optional `sessions.sqlite3` bindings."""
+    # Break import cycle with sessions.manager -> workflow_runner -> session_portability.
     from forersi.sessions.manager import bind_session_storage, unbind_session_storage
 
     if target.bind_storage and target.stale_bound_output is not None:
@@ -663,13 +664,14 @@ def rebase_workflow_record_references(
             )
             references_changed = True
         else:
+            # Break import cycle with sessions.manager -> workflow_runner -> session_portability.
             from forersi.sessions.manager import resolve_session_storage
 
             bound_reference_dir: Path | None = None
             with suppress(OSError, sqlite3.Error):
                 bound_root = resolve_session_storage(reference_name, output_root).resolve()
                 candidate_bound = (bound_root / reference_name).resolve()
-                if candidate_bound.is_dir():
+                if candidate_bound.is_dir() and candidate_bound != session_root:
                     bound_reference_dir = candidate_bound
             if bound_reference_dir is not None:
                 rebased_references.append(
@@ -915,6 +917,7 @@ def rebase_workflow_checkpoint_file(
             sibling = (output_root / leaf_name).resolve()
             if sibling != session_root and sibling.is_dir() and should_relocate:
                 return str(sibling) if looks_like_path else leaf_name
+            # Break import cycle with sessions.manager -> workflow_runner -> session_portability.
             from forersi.sessions.manager import resolve_session_storage
 
             with suppress(OSError, sqlite3.Error):

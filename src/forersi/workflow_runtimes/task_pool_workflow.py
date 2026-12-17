@@ -1332,6 +1332,7 @@ def coordinator_prompts_path(session_directory: Path) -> Path:
 
 def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
     """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and arm guardian."""
+    # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.quota_recovery import spawn_detached_host_guardian
 
     record_path = (

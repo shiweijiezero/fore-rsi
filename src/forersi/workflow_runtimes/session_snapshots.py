@@ -135,7 +135,11 @@ def snapshot_active_workflow_overlay(session_directory: Path) -> Path | None:
     )
 
 
-def snapshot_external_baseline_workspace(session_directory: Path) -> Path | None:
+def snapshot_external_baseline_workspace(
+    session_directory: Path,
+    *,
+    force: bool = False,
+) -> Path | None:
     """Stage or refresh an external `#0` `code_workspace_path` into `workspaces/0-portable`.
 
     Refreshes `0-portable` whenever `#0` is reworked in-node or transitions to `status == 'mature'`,
@@ -178,7 +182,8 @@ def snapshot_external_baseline_workspace(session_directory: Path) -> Path | None
                 saved_meta = parsed_meta
 
     if (
-        portable_target.is_dir()
+        not force
+        and portable_target.is_dir()
         and baseline_status == "mature"
         and saved_meta.get("settled_mature") is True
         and saved_meta.get("source") == str(resolved_source)
@@ -479,7 +484,9 @@ def compute_portable_source_signature(
             stat = candidate.stat()
             file_count += 1
             total_bytes += int(stat.st_size)
-            path_hash = sum((idx + 1) * ord(ch) for idx, ch in enumerate(relative_posix))
+            path_hash = sum(
+                (index + 1) * ord(character) for index, character in enumerate(relative_posix)
+            )
             digest ^= (
                 (int(stat.st_mtime_ns) * 1_000_003) ^ (int(stat.st_size) * 97_531) ^ path_hash
             ) & ((1 << 63) - 1)

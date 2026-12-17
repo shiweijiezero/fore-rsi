@@ -510,11 +510,46 @@ def detect_unmarked_session_relocation(
                     raw_link = str(parsed_session.get("transcript_link") or "").strip()
                     if not raw_link:
                         continue
-                    normalized_link = raw_link.replace("\\", "/")
-                    if claude_marker in normalized_link and not is_inside(
-                        Path(raw_link).expanduser(), session_root
-                    ):
+                    is_foreign_os_link = (
+                        os.name != "nt"
+                        and (
+                            "\\" in raw_link
+                            or (len(raw_link) >= 2 and raw_link[0].isalpha() and raw_link[1] == ":")
+                        )
+                    ) or (
+                        os.name == "nt"
+                        and raw_link.startswith("/")
+                        and not raw_link.startswith("//")
+                    )
+                    if is_foreign_os_link:
                         return True
+                    link_path = Path(raw_link).expanduser()
+                    if link_path.is_symlink():
+                        resolved_target = link_path.resolve()
+                        normalized_target = str(resolved_target).replace("\\", "/")
+                        if claude_marker in normalized_target and not is_inside(
+                            resolved_target, session_root
+                        ):
+                            return True
+                    elif link_path.is_file():
+                        conversation_id = str(parsed_session.get("id") or "").strip()
+                        member_stem = session_file.name.split(".scope-", 1)[0].removesuffix(
+                            ".session"
+                        )
+                        expected_owned = (
+                            claude_dir
+                            / "projects"
+                            / "agents"
+                            / member_stem
+                            / f"{conversation_id}.jsonl"
+                        )
+                        if (
+                            conversation_id
+                            and expected_owned.is_file()
+                            and link_path.stat().st_nlink > 1
+                            and not os.path.samefile(link_path, expected_owned)
+                        ):
+                            return True
 
     agy_dir = harnesses_dir / "agy"
     if agy_dir.is_dir():
