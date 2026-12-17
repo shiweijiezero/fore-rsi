@@ -41,6 +41,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     read_submission,
 )
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+)
 
 from ..agents.experimenter import ExperimenterAgent
 from ..checkpoint import (
@@ -1470,6 +1473,22 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "experiment_commands": final_commands,
             "estimated_seconds": final_estimate,
         }
+        if report.resources_released and item.code_workspace_path:
+            measured_fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
+            if measured_fp is not None:
+                drifted = (
+                    item.submitted_workspace_fingerprint is not None
+                    and measured_fp != item.submitted_workspace_fingerprint
+                )
+                if drifted:
+                    duration_fields["verified_workspace_fingerprint"] = None
+                    record += (
+                        f"\n**Workspace drift warning:** Checkout fingerprint changed between "
+                        f"submission (`{item.submitted_workspace_fingerprint}`) and measurement "
+                        f"completion (`{measured_fp}`); re-measure the clean checkout before publishing.\n"
+                    )
+                elif any(m.status != "failed" for m in report.measurements):
+                    duration_fields["verified_workspace_fingerprint"] = measured_fp
         if measured_seconds is not None:
             leased_count = max(item.required_units, len(held_units))
             duration_fields["experiment_duration_seconds"] = measured_seconds

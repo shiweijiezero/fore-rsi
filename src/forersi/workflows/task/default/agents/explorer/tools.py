@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.workspace_patches import (
     resolve_parent_checkout_source,
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
     is_populated_checkout_directory,
     same_directory,
 )
@@ -55,6 +56,7 @@ from ...workspaces import (
 from .lineage import (
     compute_switched_parent_ids,
     ensure_exclusive_managed_workspace,
+    resolve_ancestors_with_parents,
     validate_candidate_parent_ids,
     validate_primary_parent_checkout,
 )
@@ -188,24 +190,13 @@ async def submit_exploration_item(
         status = "exploring"  # Baseline `#0` enters static Checker review and optional measurement.
     else:
         required_parent_id = explorer.required_parent_exploration_id
-        if not item.parent_exploration_ids:
-            raise ToolError(
-                "Choose at least one parent for the proposed direction, such as the baseline."
-            )
         existing_items = exploration_pool.list()
         items_by_id = {
             existing_item.exploration_id: existing_item
             for existing_item in existing_items
             if existing_item.exploration_id is not None
         }
-        if required_parent_id is not None and required_parent_id not in item.parent_exploration_ids:
-            required_item = items_by_id.get(required_parent_id)
-            if required_item is None or required_item.status != "mature":
-                raise ToolError(
-                    f"Include the completed item {required_parent_id} as a direct parent, "
-                    "or call `report_no_viable_direction` to release that retired continuation."
-                )
-        validate_candidate_parent_ids(
+        item.parent_exploration_ids, _ = validate_candidate_parent_ids(
             exploration_pool,
             item.parent_exploration_ids,
             items_by_id=items_by_id,
@@ -402,6 +393,7 @@ async def submit_exploration_update(
     target_metrics: list[MetricTarget] | None = None,
     parent_notes: list[ParentNote] | None = None,
     supersede_queued_ids: list[SingleLineText] | None = None,
+    parent_exploration_ids: list[RequiredText] | None = None,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -411,8 +403,10 @@ async def submit_exploration_update(
     `has_experiment=True`, write the evaluation request directly to your assigned `spec` `.md` file
     (pass `has_experiment=False` when no measurement run is needed). Optionally set
     `evaluation_mode` to `"screen"` for a fast targeted single-unit `reference` probe or `"full"`
-    for full task evaluation, and pass `supersede_queued_ids` to withdraw any of your own
-    still-queued weaker branches when compute slots are scarce.
+    for full task evaluation, pass `parent_exploration_ids` to reconcile actual integrated
+    secondary sources (adding cherry-picked completed retired nodes or omitting dropped secondary
+    parents while keeping the provisioned primary parent first), and pass `supersede_queued_ids`
+    to withdraw any of your own still-queued weaker branches when compute slots are scarce.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     exploration_item_id = explorer.current_exploration_item_id
@@ -471,14 +465,44 @@ async def submit_exploration_update(
             if sid not in superseded_targets:
                 superseded_targets.append(sid)
 
+        effective_parents = list(exploration_item.parent_exploration_ids)
+        parents_changed = False
+        if parent_exploration_ids is not None:
+            if exploration_item_id == BASELINE_ID:
+                raise ValueError("Baseline #0 cannot declare `parent_exploration_ids`.")
+            items_by_id = {
+                existing_item.exploration_id: existing_item
+                for existing_item in exploration_pool.list()
+                if existing_item.exploration_id is not None
+            }
+            effective_parents, _ = validate_candidate_parent_ids(
+                exploration_pool,
+                parent_exploration_ids,
+                items_by_id=items_by_id,
+                self_item_id=exploration_item_id,
+                allowed_existing_parent_ids=exploration_item.parent_exploration_ids,
+                preserve_primary_parent=True,
+            )
+            parents_changed = effective_parents != exploration_item.parent_exploration_ids
+        submitted_fingerprint = await asyncio.to_thread(compute_workspace_fingerprint, checkout)
+
+        effective_item = (
+            exploration_item.model_copy(update={"parent_exploration_ids": effective_parents})
+            if parents_changed
+            else exploration_item
+        )
         explorer.workflow.validate_exploration_submission(
-            exploration_item,
+            effective_item,
             record_markdown=record_text,
             experiment_spec=experiment_spec,
             evaluation_mode=evaluation_mode,
         )
         notes_list = list(parent_notes or ())
-        ancestors = exploration_pool.ancestor_ids(exploration_item_id) if notes_list else set()
+        ancestors = (
+            resolve_ancestors_with_parents(exploration_pool, effective_parents)
+            if notes_list
+            else set()
+        )
         notes: dict[str, list[str]] = {}
         for note in notes_list:
             if note.exploration_id not in ancestors:
@@ -510,6 +534,10 @@ async def submit_exploration_update(
                 heading = "Exploration submission"
 
         record = f"\n## {heading}\n\n{record_text}\n"
+        if parents_changed:
+            old_p = ", ".join(f"#{pid}" for pid in exploration_item.parent_exploration_ids)
+            new_p = ", ".join(f"#{pid}" for pid in effective_parents)
+            record += f"\n**Reconciled parents:** {old_p} -> {new_p}\n"
         for parent_id, entry in parent_entries.items():
             record += f"\n**Finding about parent #{parent_id}:**\n\n{entry}\n"
         if exploration_item.experiment_result is not None:
@@ -523,17 +551,18 @@ async def submit_exploration_update(
                 record_entry=record,
                 required_units=effective_units,
                 target_metrics=target_metrics,
+                parent_exploration_ids=effective_parents if parents_changed else None,
+                submitted_workspace_fingerprint=submitted_fingerprint,
+                parent_entries=parent_entries or None,
             )
-            if parent_entries:
-                exploration_pool.update(
-                    exploration_item_id,
-                    parent_entries=parent_entries,
-                )
         else:
             extra: dict[str, object] = {
                 "experiment_spec": experiment_spec,
                 "required_units": effective_units,
+                "submitted_workspace_fingerprint": submitted_fingerprint,
             }
+            if parents_changed:
+                extra["parent_exploration_ids"] = effective_parents
             if not has_experiment:
                 extra["estimated_seconds"] = None
             if target_metrics is not None:
@@ -546,6 +575,8 @@ async def submit_exploration_update(
             )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
+    if parents_changed:
+        await explorer.workflow.refresh_frontier_brief()
     if exp_subflow is not None and superseded_targets:
         for sid in superseded_targets:
             exp_subflow.cancel_queued_experiment(
@@ -606,6 +637,7 @@ async def switch_primary_parent(
         item.cleanup_pending
         or item.experiment_result is not None
         or item.experiment_spec is not None
+        or item.submitted_workspace_fingerprint is not None
         or bool(item.experiment_commands)
         or item.analysis_summary is not None
         or item.measurements
@@ -636,16 +668,13 @@ async def switch_primary_parent(
         raise ToolError("Provide a non-empty `primary_parent_id`.")
     if new_primary_id == item_id:
         raise ToolError(f"Exploration #{item_id} cannot use itself as its primary parent.")
-    settled_trunk_ids = validate_candidate_parent_ids(
+    _, settled_trunk_ids = validate_candidate_parent_ids(
         pool,
         [new_primary_id],
         items_by_id=items_by_id,
+        self_item_id=item_id,
         allowed_existing_parent_ids=item.parent_exploration_ids,
     )
-    if item_id in pool.ancestor_ids(new_primary_id):
-        raise ToolError(
-            f"Switching primary parent to #{new_primary_id} would introduce a cycle with #{item_id}."
-        )
     if (
         item.parent_exploration_ids
         and item.parent_exploration_ids[0] == new_primary_id
@@ -825,6 +854,14 @@ async def submit_next_action(
                 f"Only conditions with valid measurements can be adopted. Check: {', '.join(sorted(unknown))}."
             )
         dedup_adopted = list(dict.fromkeys(adopted_conditions))
+        checkout_path = (
+            Path(item.code_workspace_path)
+            if item.code_workspace_path and not clear_empty_workspace
+            else None
+        )
+        if item_id != BASELINE_ID and (publish or action == "finish") and checkout_path is not None:
+            current_fp = await asyncio.to_thread(compute_workspace_fingerprint, checkout_path)
+            verify_deliverable_workspace_fingerprint(item, checkout_path, current_fp)
         explorer.workflow.validate_conclusion_submission(
             item,
             action=action,
@@ -858,8 +895,47 @@ async def submit_next_action(
 
 
 # ------------------------------------------------------------------
-# Markdown draft and resource-unit validation helpers
+# Deliverable workspace-fingerprint, Markdown draft, and resource-unit helpers
 # ------------------------------------------------------------------
+
+
+def verify_deliverable_workspace_fingerprint(
+    item: ExplorationItem,
+    checkout: Path,
+    current_fp: str | None,
+) -> None:
+    """Reject `publish`/`finish` when `checkout` vanished or drifted from its verified or submitted tree."""
+    if not checkout.is_dir():
+        if item.verified_workspace_fingerprint is not None:
+            raise ValueError(
+                f"Deliverable checkout `{checkout}` is missing after verified measurement "
+                f"(`{item.verified_workspace_fingerprint}`). Restore the verified tree or "
+                "re-run evaluation before publishing."
+            )
+        return
+    if current_fp is None:
+        return
+    if item.verified_workspace_fingerprint is not None:
+        if current_fp != item.verified_workspace_fingerprint:
+            raise ValueError(
+                f"Deliverable checkout `{checkout}` (`{current_fp}`) no longer matches the verified "
+                f"measurement fingerprint (`{item.verified_workspace_fingerprint}`). Restore the "
+                "verified tree or re-run evaluation via `retry_experiment` / `advance_experiment` "
+                "before publishing."
+            )
+    elif item.submitted_workspace_fingerprint is not None:
+        if any(m.status == "valid" for m in item.measurements):
+            raise ValueError(
+                f"Deliverable checkout `{checkout}` lacks a verified measurement fingerprint "
+                "because the workspace drifted during evaluation. Re-run evaluation via "
+                "`retry_experiment` / `advance_experiment` on the clean checkout before publishing."
+            )
+        if current_fp != item.submitted_workspace_fingerprint:
+            raise ValueError(
+                f"Deliverable checkout `{checkout}` (`{current_fp}`) drifted from its submitted "
+                f"fingerprint (`{item.submitted_workspace_fingerprint}`). Re-submit or restore the "
+                "submitted tree before publishing."
+            )
 
 
 def read_markdown_draft(path: Path | None, *, required: bool, label: str) -> str | None:

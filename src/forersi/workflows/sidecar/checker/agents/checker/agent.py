@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,7 +18,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
 
-from ..verifier.agent import resolve_parent_workspaces
+from ..verifier.agent import describe_workspace_verification, resolve_parent_workspaces
 from .tools import (
     ConclusionValidator,
     PublicationCandidateSpec,
@@ -167,6 +168,9 @@ class CheckerAgent(BaseAgent):
                         "record_path": record_path,
                         "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
                         "parent_workspaces": resolve_parent_workspaces(target_pool, item),
+                        "workspace_verification": await asyncio.to_thread(
+                            describe_workspace_verification, item
+                        ),
                         "comparison_catalog": target_pool.comparison_catalog(),
                     }
                 )
