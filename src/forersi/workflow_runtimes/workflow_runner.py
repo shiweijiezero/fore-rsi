@@ -206,6 +206,8 @@ class WorkflowRunner:
         """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
         self.workflow.standby = False
         self.workflow.stop_reason = None
+        with suppress(OSError):
+            self.workflow.cache_directory.mkdir(parents=True, exist_ok=True)
         if self.host_process is not None:
             self.write_session_record(WorkflowState.RUNNING, self.host_process)
 

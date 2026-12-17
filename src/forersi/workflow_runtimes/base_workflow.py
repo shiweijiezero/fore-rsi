@@ -264,17 +264,14 @@ class BaseWorkflow(ABC):
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
+        # Break import cycle with session_monitor -> base_workflow.
         from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
 
         pool = getattr(self, "exploration_pool", None)
         candidates: list[Path] = [
             *collect_target_accessible_directories(self.session_directory, pool=pool),
+            self.cache_directory.expanduser().resolve(),
         ]
-        resolved_cache = self.cache_directory.expanduser().resolve()
-        with suppress(OSError):
-            resolved_cache.mkdir(parents=True, exist_ok=True)
-        if resolved_cache.is_dir():
-            candidates.append(resolved_cache)
         for reference in self.reference_sessions:
             candidates.extend(collect_target_accessible_directories(reference.directory))
         return prune_covered_directories(candidates)
@@ -1415,6 +1412,9 @@ class BaseWorkflow(ABC):
         """
         outcome: WorkflowState | None = None
         failed = False
+        if not self.standby:
+            with suppress(OSError):
+                self.cache_directory.mkdir(parents=True, exist_ok=True)
         if self.resume:
             self.ensure_node_usage_loaded()
         try:

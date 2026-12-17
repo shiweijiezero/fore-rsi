@@ -1183,8 +1183,11 @@ def rollback_git_workspace_path(
         )
     if was_pre_deleted:
         with suppress(OSError):
-            resolved_path.unlink(missing_ok=True)
-            return True
+            if resolved_path.is_dir() and not resolved_path.is_symlink():
+                remove_directory_tree(resolved_path, ignore_errors=True)
+            else:
+                resolved_path.unlink(missing_ok=True)
+            return not resolved_path.exists() and not resolved_path.is_symlink()
         return False
 
     relative_posix = resolved_path.relative_to(workspace_root).as_posix()

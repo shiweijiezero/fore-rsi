@@ -33,6 +33,7 @@ __all__ = [
     "capture_auditor_transcript_offsets",
     "collect_auditor_write_tool_payloads",
     "discover_saved_auditor_transcript_files",
+    "is_potentially_mutating_shell_command",
     "path_referenced_in_write_payloads",
 ]
 
@@ -93,9 +94,19 @@ READ_ONLY_SHELL_PREFIX_RE = re.compile(
     r"^\s*(?:cat|head|tail|less|more|ls|ll|find|rg|grep|egrep|fgrep|stat|wc|file|du|df|pwd|"
     r"git\s+(?:status|diff|log|show|rev-parse|branch|ls-files|cat-file))\b"
 )
-SHELL_MUTATION_OPERATOR_RE = re.compile(
-    r"(?:>>?|\|\s*tee\b|\bsed\s+-i\b|\bperl\s+-i\b|\brm\b|\bmv\b|\bcp\b|\btouch\b|\bmkdir\b|"
-    r"\bchmod\b|\bpython3?\b|\bsh\b|\bbash\b|\bgit\s+(?:commit|add|checkout|reset|apply|clean|mv|rm)\b)"
+SHELL_CONTROL_OR_REDIRECT_RE = re.compile(r"(?:&&|\|\||[;|><`\r\n]|\$\()")
+FIND_MUTATION_FLAG_RE = re.compile(
+    r"(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b"
+)
+GIT_OUTPUT_FLAG_RE = re.compile(r"(?:^|\s)(?:-o|--output)(?:=|\s|$)")
+TOP_LEVEL_MUTABLE_BUCKETS: frozenset[str] = frozenset(
+    {
+        "shared",
+        "knowledge_base",
+        "knowledge_base/knowledge",
+        "knowledge_base/meta-knowledge",
+        "workspaces",
+    }
 )
 
 
@@ -193,7 +204,7 @@ def path_referenced_in_write_payloads(
     resolved_target: Path,
     write_payloads: Sequence[str],
 ) -> bool:
-    """Return `True` when `path_str` is targeted by an `Auditor` write/edit/mutating-shell payload."""
+    """Return `True` when `path_str` or a non-bucket ancestor dir is targeted by an `Auditor` write payload."""
     if not write_payloads:
         return False
     resolved_path = Path(path_str)
@@ -211,16 +222,74 @@ def path_referenced_in_write_payloads(
     elif resolved_path.name and resolved_path.name not in tokens:
         tokens.append(resolved_path.name)
 
+    ancestor_tokens = collect_boundary_ancestor_tokens(
+        relative_posix,
+        resolved_target=resolved_target,
+    )
+
     case_insensitive = os.name == "nt" or (
         len(normalized_full) >= 2 and normalized_full[0].isalpha() and normalized_full[1] == ":"
     )
     match_tokens = [token.lower() for token in tokens] if case_insensitive else tokens
+    ancestor_patterns = tuple(
+        re.compile(
+            rf"(?:^|(?<=[\s\"'`,;(=]))(?:\./)?{re.escape(ancestor.lower() if case_insensitive else ancestor)}"
+            rf"/?(?=$|[\s\"'`,;)|&>\]}}])"
+        )
+        for ancestor in ancestor_tokens
+    )
     for payload in write_payloads:
         normalized_payload = normalize_slashes_for_path_match(payload)
         haystack = normalized_payload.lower() if case_insensitive else normalized_payload
         if any(token in haystack for token in match_tokens):
             return True
+        if any(pattern.search(haystack) for pattern in ancestor_patterns):
+            return True
     return False
+
+
+def is_potentially_mutating_shell_command(command_text: str) -> bool:
+    """Return `False` only for single unchained read-only commands without mutating flags or redirections."""
+    stripped = command_text.strip()
+    if not stripped:
+        return False
+    if SHELL_CONTROL_OR_REDIRECT_RE.search(stripped):
+        return True
+    if not READ_ONLY_SHELL_PREFIX_RE.match(stripped):
+        return True
+    first_token = stripped.split(None, 1)[0]
+    if first_token == "find" and FIND_MUTATION_FLAG_RE.search(stripped):
+        return True
+    return bool(first_token == "git" and GIT_OUTPUT_FLAG_RE.search(stripped))
+
+
+def collect_boundary_ancestor_tokens(
+    relative_posix: str,
+    *,
+    resolved_target: Path,
+) -> tuple[str, ...]:
+    """Return non-bucket ancestor directory tokens for recursive shell ops like `rm -rf shared/sub`."""
+    if not relative_posix or "/" not in relative_posix:
+        return ()
+    parts = [part for part in relative_posix.split("/") if part]
+    if len(parts) < 3:
+        return ()
+    normalized_target = normalize_slashes_for_path_match(str(resolved_target)).rstrip("/")
+    ancestors: list[str] = []
+    for depth in range(2, len(parts)):
+        rel_ancestor = "/".join(parts[:depth])
+        if rel_ancestor in TOP_LEVEL_MUTABLE_BUCKETS:
+            continue
+        # Skip exact `workspaces/<workspace_name>` roots so `cd workspaces/<id> && ...`
+        # does not attribute concurrent sibling edits inside that workspace.
+        if parts[0] == "workspaces" and depth == 2:
+            continue
+        if rel_ancestor not in ancestors:
+            ancestors.append(rel_ancestor)
+        full_ancestor = f"{normalized_target}/{rel_ancestor}"
+        if full_ancestor not in ancestors:
+            ancestors.append(full_ancestor)
+    return tuple(ancestors)
 
 
 def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:
@@ -321,16 +390,6 @@ def extract_shell_command_text(node: dict[str, object]) -> str:
             if nested:
                 return nested
     return ""
-
-
-def is_potentially_mutating_shell_command(command_text: str) -> bool:
-    """Return `False` for unambiguous read-only shell commands (`cat`, `rg`, `git status/diff/log`)."""
-    stripped = command_text.strip()
-    if not stripped:
-        return False
-    if SHELL_MUTATION_OPERATOR_RE.search(stripped):
-        return True
-    return not bool(READ_ONLY_SHELL_PREFIX_RE.match(stripped))
 
 
 def normalize_slashes_for_path_match(text: str) -> str:

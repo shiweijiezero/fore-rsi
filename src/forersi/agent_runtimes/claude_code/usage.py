@@ -235,7 +235,13 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
     transcript = (
         owned
         if owned.is_file()
-        else (Path(link) if isinstance(link, str) and Path(link).is_file() else None)
+        else (
+            Path(link)
+            if isinstance(link, str)
+            and Path(link).is_file()
+            and can_use_claude_transcript_link(Path(link), claude_dir=claude_dir)
+            else None
+        )
     )
     if transcript is None:
         return 0

@@ -36,6 +36,7 @@ from forersi.agent_runtimes.claude_code.context_window import (
 )
 from forersi.agent_runtimes.claude_code.record_file import (
     bind_session_transcript,
+    is_bound_claude_transcript,
     prepare_claude_session,
     remove_project_link,
     session_directory,
@@ -613,9 +614,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 raw_link = binding.get("transcript_link") if isinstance(binding, dict) else None
                 if isinstance(raw_link, str) and raw_link:
                     link_candidate = Path(raw_link)
-                    already_linked = (
-                        link_candidate.is_symlink() and link_candidate.resolve() == owned.resolve()
-                    )
+                    already_linked = is_bound_claude_transcript(link_candidate, owned)
         if not already_linked:
             projects_root = profile / "projects"
             if projects_root.is_dir():
@@ -934,7 +933,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Unlink profile-level project and transcript symlinks pointing into `workflow_directory`.
+        """Unlink profile-level transcript links pointing into `workflow_directory`.
 
         Called by `WorkflowRunner.delete_workflow_session` during `forersi delete`.
         """
@@ -970,11 +969,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             if "transcript_link" in binding:
                 link_path = Path(str(binding["transcript_link"]))
                 expected_target = project_directory / f"{conversation}.jsonl"
-                owned_link = False
-                with suppress(OSError):
-                    owned_link = (
-                        link_path.is_symlink() and link_path.resolve() == expected_target.resolve()
-                    )
+                owned_link = is_bound_claude_transcript(link_path, expected_target)
                 remove_project_link(link_path, expected_target)
                 try:
                     valid_uuid = str(UUID(conversation))
@@ -1041,10 +1036,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if (
                         native_transcript.is_file()
                         and not native_transcript.is_symlink()
-                        and (
-                            not owned_transcript.is_file()
-                            or native_transcript.resolve() != owned_transcript.resolve()
-                        )
+                        and not is_bound_claude_transcript(native_transcript, owned_transcript)
                     ):
                         source_stat = native_transcript.stat()
                         should_copy_root = not owned_transcript.is_file() or (
@@ -1064,9 +1056,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         if not subagent_file.is_file() or subagent_file.is_symlink():
                             continue
                         target_subagent = owned_subagents / subagent_file.name
-                        if (
-                            target_subagent.is_file()
-                            and target_subagent.resolve() == subagent_file.resolve()
+                        if target_subagent.is_file() and (
+                            target_subagent.resolve() == subagent_file.resolve()
+                            or os.path.samefile(target_subagent, subagent_file)
                         ):
                             continue
                         subagent_stat = subagent_file.stat()
@@ -1092,6 +1084,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         resolved_workflow = workflow_directory.resolve()
         for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+            member_stem = history_file.name.removesuffix(".history-sessions")
             cleaned_lines: list[str] = []
             mutated_history = False
             try:
@@ -1109,15 +1102,29 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     continue
                 if isinstance(parsed_entry, dict) and "transcript_link" in parsed_entry:
                     raw_hist_link = str(parsed_entry.get("transcript_link") or "").strip()
+                    hist_id = str(parsed_entry.get("id") or "").strip()
                     keep_hist_link = False
                     if raw_hist_link:
                         hist_candidate = Path(raw_hist_link)
+                        expected_hist_owned = (
+                            claude_directory
+                            / "projects"
+                            / "agents"
+                            / member_stem
+                            / f"{hist_id}.jsonl"
+                            if hist_id
+                            else None
+                        )
                         with suppress(OSError):
-                            keep_hist_link = (
-                                hist_candidate.is_absolute()
-                                and hist_candidate.is_symlink()
-                                and hist_candidate.resolve().is_relative_to(resolved_workflow)
-                            )
+                            if hist_candidate.is_absolute():
+                                if hist_candidate.is_symlink():
+                                    keep_hist_link = hist_candidate.resolve().is_relative_to(
+                                        resolved_workflow
+                                    )
+                                elif expected_hist_owned is not None:
+                                    keep_hist_link = is_bound_claude_transcript(
+                                        hist_candidate, expected_hist_owned
+                                    )
                     if not keep_hist_link:
                         parsed_entry.pop("transcript_link", None)
                         parsed_entry.pop("native_profile", None)
@@ -1150,13 +1157,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             link_valid = False
             if raw_link and saved_profile == local_profile and expected_owned.is_file():
                 link_candidate = Path(raw_link)
-                with suppress(OSError):
-                    if (
-                        link_candidate.is_absolute()
-                        and link_candidate.is_file()
-                        and link_candidate.resolve() == expected_owned.resolve()
-                    ):
-                        link_valid = True
+                if link_candidate.is_absolute():
+                    link_valid = is_bound_claude_transcript(link_candidate, expected_owned)
             if link_valid:
                 continue
             member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")

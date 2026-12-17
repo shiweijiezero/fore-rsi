@@ -34,6 +34,7 @@ from forersi.agent_runtimes.saved_transcript import (
     workgroup_order,
 )
 from forersi.config import UiLanguage, WorkflowConfig
+from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.terminal import (
     call_terminal_rpc,
@@ -718,8 +719,6 @@ def resolve_session_ref_dir(
             ):
                 target_dir = mirror_sibling
             else:
-                from forersi.sessions.manager import resolve_session_storage
-
                 bound_candidate: Path | None = None
                 with suppress(OSError):
                     bound_root = resolve_session_storage(leaf_name, output_root).resolve()

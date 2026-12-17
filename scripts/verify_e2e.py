@@ -3785,19 +3785,20 @@ async def verify_submit_and_failure_reporting() -> None:
                     raise AssertionError(
                         "Expected internal `<session>/workspaces/*` subdir not to mutate `accessible_directories()` or flip `config_restart_pending`."
                     )
+                uncreated_cache_dir = wf.session_directory.parent / "uncreated-cache-dir"
                 fresh_cache_wf = forersi.TaskDefaultWorkflow(
                     WorkflowConfig(workflow_name="task-default"),
                     wf.session_directory,
-                    cache_directory=wf.session_directory.parent / "uncreated-cache-dir",
+                    cache_directory=uncreated_cache_dir,
                 )
                 cache_accessible = fresh_cache_wf.workflow_accessible_directories()
                 if (
                     wf.session_directory.parent.resolve() in cache_accessible
-                    or (wf.session_directory.parent / "uncreated-cache-dir").resolve()
-                    not in cache_accessible
+                    or uncreated_cache_dir.resolve() not in cache_accessible
+                    or uncreated_cache_dir.exists()
                 ):
                     raise AssertionError(
-                        f"Expected `workflow_accessible_directories()` to expose `cache_directory` itself rather than `cache_directory.parent`: {cache_accessible!r}"
+                        f"Expected read-only `workflow_accessible_directories()` to return `cache_directory` without creating it or exposing `cache_directory.parent`: dirs={cache_accessible!r}, exists={uncreated_cache_dir.exists()}"
                     )
                 if wf_before_dirs != wd_wf.workflow_accessible_directories():
                     raise AssertionError(
@@ -12049,6 +12050,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             rollback_orphaned_watchdog_baseline,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.write_attribution import (
+            is_potentially_mutating_shell_command,
             path_referenced_in_write_payloads,
         )
 
@@ -12111,7 +12113,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"git_status={git_status_after!r}"
             )
 
-        # Windows JSON-escaped backslash matching (`\\` and double-encoded `\\\\`).
+        # Windows JSON-escaped backslash matching (`\\` and double-encoded `\\\\`), fail-closed
+        # shell mutation classification, ancestor-dir attribution, and `was_pre_deleted` dir rollback.
         win_target = Path("C:/work/sess")
         win_file = r"C:\work\sess\shared\win_probe.py"
         win_payload_single = json.dumps({"name": "write_file", "path": win_file})
@@ -12124,6 +12127,99 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 "Expected Windows JSON-escaped backslash payloads to match in `path_referenced_in_write_payloads`."
             )
+        for mutating_cmd in (
+            "find shared -name '*.py' -delete",
+            "find shared -exec rm -f {} +",
+            "ls && ln -sf /tmp/x shared/y.py",
+            "cat fix.patch | patch -p1",
+            "git diff --output=shared/out.patch",
+        ):
+            if not is_potentially_mutating_shell_command(mutating_cmd):
+                raise AssertionError(
+                    f"Expected shell command to be classified as potentially mutating: {mutating_cmd!r}"
+                )
+        for readonly_cmd in (
+            "find shared -name '*.py'",
+            "cat shared/probe.py",
+            "git status --short",
+        ):
+            if is_potentially_mutating_shell_command(readonly_cmd):
+                raise AssertionError(
+                    f"Expected read-only shell command not to be classified as mutating: {readonly_cmd!r}"
+                )
+        nested_target = cq_wf.session_directory.resolve()
+        nested_shared_file = str(nested_target / "shared" / "sub" / "nested" / "a.py")
+        sibling_shared_file = str(nested_target / "shared" / "sub" / "teammate.py")
+        sibling_ws_file = str(nested_target / "workspaces" / "1-exp" / "teammate.py")
+        rm_dir_payload = json.dumps({"name": "run_command", "command": "rm -rf shared/sub"})
+        cp_dir_payload = json.dumps(
+            {"name": "run_command", "command": "cp -r /tmp/pkg ./shared/sub/"}
+        )
+        sibling_write_payload = json.dumps(
+            {"name": "write_file", "path": str(nested_target / "shared" / "sub" / "auditor.py")}
+        )
+        cd_ws_payload = json.dumps(
+            {
+                "name": "run_command",
+                "command": "cd workspaces/1-exp && echo x > workspaces/1-exp/auditor.py",
+            }
+        )
+        if (
+            not path_referenced_in_write_payloads(
+                nested_shared_file, nested_target, (rm_dir_payload,)
+            )
+            or not path_referenced_in_write_payloads(
+                nested_shared_file, nested_target, (cp_dir_payload,)
+            )
+            or path_referenced_in_write_payloads(
+                sibling_shared_file, nested_target, (sibling_write_payload,)
+            )
+            or path_referenced_in_write_payloads(sibling_ws_file, nested_target, (cd_ws_payload,))
+        ):
+            raise AssertionError(
+                "Expected ancestor-dir attribution to match `rm -rf`/`cp -r` targets while preserving concurrent siblings."
+            )
+
+        pre_deleted_tracked = ws_git_probe / "pre_deleted_tracked.py"
+        write_private_text(pre_deleted_tracked, "TRACKED = 1\n")
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "add", "pre_deleted_tracked.py"], check=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "add pre_deleted_tracked.py",
+            ],
+            check=True,
+        )
+        pre_deleted_tracked.unlink()
+        pre_del_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=104,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        pre_deleted_tracked.mkdir(parents=True, exist_ok=True)
+        write_private_text(pre_deleted_tracked / "inner.py", "DIR_REPLACEMENT = True\n")
+        pre_del_detected = detect_wd_changes(pre_del_snap, cq_wf.session_directory)
+        rollback_unapproved_watchdog_edits(pre_del_snap, pre_del_detected, cq_wf.session_directory)
+        wd_auditor.clear_turn_mutable_snapshot()
+        if pre_deleted_tracked.exists() or pre_deleted_tracked.is_symlink():
+            raise AssertionError(
+                "Expected rollback of directory created at a `was_pre_deleted` Git path to remove the directory cleanly."
+            )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "pre_deleted_tracked.py"],
+            check=True,
+        )
 
         # Dead standalone `.watchdog-audit-active` marker must unlink unapproved `.workflow-switch`,
         # and relocated crash-interrupted companion `pending_audit_baseline` must rebase and roll back cleanly.
@@ -23817,6 +23913,198 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     ):
                         raise AssertionError(
                             f"Expected pre-rebase copied Claude session to report 500 tokens (1x) and 0 resets without leaking live source turns, got tokens={pre_rebase_claude_b_tokens}, convs={pre_rebase_claude_b_convs}"
+                        )
+
+                    # Verify Windows-style Claude hardlink lifecycle (`os.link` fallback) across
+                    # `reconcile_relocated_storage`, `snapshot_portable_storage`, same-machine copy
+                    # isolation, and `remove_workflow_storage` (including sibling `subagent_root`),
+                    # plus Codex migrated in-session `remove_workflow_storage` without spawning `codex`.
+                    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+                    from forersi.agent_runtimes.codex.threads import open_thread_index
+
+                    hl_profile = port_root / "claude-hardlink-profile"
+                    hl_sess = machine_a_outputs / "claude-hardlink-sess"
+                    hl_active_uuid = "99999999-1111-4222-8333-444444444401"
+                    hl_hist_uuid = "99999999-1111-4222-8333-444444444402"
+                    hl_rec = ClaudeCodeAgentRuntime.member_file_path(
+                        hl_sess, "explorers", "explorer-1", ".session"
+                    )
+                    hl_hist = hl_rec.with_suffix(".history-sessions")
+                    hl_owned_active = (
+                        hl_rec.parent
+                        / "projects"
+                        / "agents"
+                        / hl_rec.stem
+                        / f"{hl_active_uuid}.jsonl"
+                    )
+                    hl_owned_hist = (
+                        hl_rec.parent
+                        / "projects"
+                        / "agents"
+                        / hl_rec.stem
+                        / f"{hl_hist_uuid}.jsonl"
+                    )
+                    write_private_text(hl_owned_active, turn1_claude)
+                    write_private_text(hl_owned_hist, turn1_claude)
+                    hl_native_active = (
+                        hl_profile / "projects" / "hl-slug" / f"{hl_active_uuid}.jsonl"
+                    )
+                    hl_native_hist = hl_profile / "projects" / "hl-slug" / f"{hl_hist_uuid}.jsonl"
+                    hl_native_active.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(hl_owned_active, hl_native_active)
+                    os.link(hl_owned_hist, hl_native_hist)
+                    hl_subagent_dir = hl_native_active.parent / hl_active_uuid / "subagents"
+                    write_private_text(hl_subagent_dir / "agent-1.jsonl", turn1_claude)
+                    write_private_text(
+                        hl_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "claude-hardlink-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "storage_root": str(machine_a_outputs.resolve()),
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        hl_rec,
+                        json.dumps(
+                            {
+                                "id": hl_active_uuid,
+                                "native_profile": str(hl_profile.resolve()),
+                                "transcript_link": str(hl_native_active),
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        hl_hist,
+                        json.dumps(
+                            {
+                                "id": hl_hist_uuid,
+                                "native_profile": str(hl_profile.resolve()),
+                                "transcript_link": str(hl_native_hist),
+                            }
+                        )
+                        + "\n",
+                    )
+                    prev_claude_cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+                    os.environ["CLAUDE_CONFIG_DIR"] = str(hl_profile)
+                    try:
+                        ClaudeCodeAgentRuntime.snapshot_portable_storage(hl_sess)
+                        ClaudeCodeAgentRuntime.reconcile_relocated_storage(hl_sess)
+                        hl_hist_after = json.loads(hl_hist.read_text(encoding="utf-8").strip())
+                        if not hl_rec.is_file() or hl_hist_after.get("transcript_link") != str(
+                            hl_native_hist
+                        ):
+                            raise AssertionError(
+                                f"Expected same-machine Claude hardlink session & history links to survive reconcile: active={hl_rec.is_file()}, hist={hl_hist_after!r}"
+                            )
+                        hl_copy_sess = machine_c_outputs / "claude-hardlink-copy"
+                        shutil.copytree(hl_sess, hl_copy_sess)
+                        ClaudeCodeAgentRuntime.reconcile_relocated_storage(hl_copy_sess)
+                        hl_copy_rec = ClaudeCodeAgentRuntime.member_file_path(
+                            hl_copy_sess, "explorers", "explorer-1", ".session"
+                        )
+                        hl_copy_hist_lines = [
+                            json.loads(line)
+                            for line in hl_copy_rec.with_suffix(".history-sessions")
+                            .read_text(encoding="utf-8")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        if (
+                            hl_copy_rec.exists()
+                            or any("transcript_link" in row for row in hl_copy_hist_lines)
+                            or not hl_native_active.is_file()
+                        ):
+                            raise AssertionError(
+                                f"Expected copied Claude hardlink session (new inode) to archive `.session` & strip `transcript_link` without touching live hardlink: copy_rec={hl_copy_rec.exists()}, hist={hl_copy_hist_lines!r}"
+                            )
+                        await ClaudeCodeAgentRuntime.remove_workflow_storage(hl_sess)
+                        if (
+                            hl_native_active.exists()
+                            or hl_native_hist.exists()
+                            or (hl_native_active.parent / hl_active_uuid).exists()
+                        ):
+                            raise AssertionError(
+                                f"Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink hardlinked transcripts and remove `subagent_root`: active={hl_native_active.exists()}, hist={hl_native_hist.exists()}, sub={hl_subagent_dir.exists()}"
+                            )
+                    finally:
+                        if prev_claude_cfg is None:
+                            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                        else:
+                            os.environ["CLAUDE_CONFIG_DIR"] = prev_claude_cfg
+
+                    codex_mig_sess = machine_c_outputs / "codex-migrated-delete-sess"
+                    codex_mig_home = codex_mig_sess / "runtime" / "harnesses" / "codex"
+                    codex_mig_home.mkdir(parents=True, exist_ok=True)
+                    codex_mig_tid = "01999999-2222-7333-8444-555555555501"
+                    codex_mig_sub_tid = "01999999-2222-7333-8444-555555555502"
+                    with open_thread_index() as mig_idx:
+                        mig_idx.execute(
+                            "INSERT OR REPLACE INTO codex_thread_history "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(codex_mig_sess),
+                                "member-explorers-explorer-1.id",
+                                codex_mig_tid,
+                                str(codex_mig_home),
+                                str(codex_mig_home),
+                                None,
+                            ),
+                        )
+                        mig_idx.execute(
+                            "INSERT OR REPLACE INTO codex_subagent_threads "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(codex_mig_sess),
+                                "member-explorers-explorer-1.id",
+                                codex_mig_sub_tid,
+                                str(codex_mig_home),
+                                str(codex_mig_home),
+                                None,
+                            ),
+                        )
+                    fake_bin_dir = port_root / "fake-codex-bin"
+                    fake_bin_dir.mkdir(parents=True, exist_ok=True)
+                    codex_spawn_sentinel = port_root / "codex-app-server-spawned.flag"
+                    fake_codex_exe = fake_bin_dir / ("codex.cmd" if os.name == "nt" else "codex")
+                    if os.name == "nt":
+                        write_private_text(
+                            fake_codex_exe,
+                            f'@echo spawned>"{codex_spawn_sentinel}"\r\n@exit /b 99\r\n',
+                        )
+                    else:
+                        write_private_text(
+                            fake_codex_exe,
+                            f'#!/bin/sh\necho spawned > "{codex_spawn_sentinel}"\nexit 99\n',
+                        )
+                        fake_codex_exe.chmod(0o755)
+                    prev_path_env = os.environ.get("PATH", "")
+                    os.environ["PATH"] = f"{fake_bin_dir}{os.pathsep}{prev_path_env}"
+                    try:
+                        await CodexAgentRuntime.remove_workflow_storage(codex_mig_sess)
+                    finally:
+                        os.environ["PATH"] = prev_path_env
+                    with open_thread_index() as mig_idx:
+                        remaining_mig = (
+                            mig_idx.execute(
+                                "SELECT COUNT(*) FROM codex_thread_history WHERE workflow = ?",
+                                (str(codex_mig_sess),),
+                            ).fetchone()[0]
+                            + mig_idx.execute(
+                                "SELECT COUNT(*) FROM codex_subagent_threads WHERE workflow = ?",
+                                (str(codex_mig_sess),),
+                            ).fetchone()[0]
+                        )
+                    if remaining_mig != 0 or codex_spawn_sentinel.exists():
+                        raise AssertionError(
+                            f"Expected migrated Codex `remove_workflow_storage` to clean SQLite rows without spawning `CodexAppServer`: remaining={remaining_mig}, spawned={codex_spawn_sentinel.exists()}"
                         )
 
                     reloc_tgt_a = machine_a_outputs / "reloc-target-sess"

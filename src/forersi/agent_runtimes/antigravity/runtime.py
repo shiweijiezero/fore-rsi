@@ -1256,8 +1256,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                 continue
             mark_if_foreign_live_brain(conversation_id)
             has_local_database = any(
-                (store_path / f"{conversation_id}.db").is_file()
+                (store_path / f"{conversation_id}{suffix}").is_file()
                 for store_path in conversation_stores
+                for suffix in (".db", ".pb")
             )
             owned_by_other = cls.is_brain_owned_outside_workflow(
                 conversation_id,

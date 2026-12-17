@@ -581,6 +581,36 @@ class CodexAgentRuntime(AgentRuntime):
         )
         if not records:
             return
+        resolved_workflow = workflow_directory.resolve()
+        in_session_thread_ids: list[str] = []
+        external_records: list[tuple[str, str, str | None, str]] = []
+        for row in records:
+            is_in_session_home = False
+            with suppress(OSError):
+                is_in_session_home = (
+                    Path(row[0]).expanduser().resolve().is_relative_to(resolved_workflow)
+                )
+            if is_in_session_home:
+                in_session_thread_ids.append(row[3])
+            else:
+                external_records.append(row)
+        if in_session_thread_ids:
+            with open_thread_index() as index:
+                for thread_id in dict.fromkeys(in_session_thread_ids):
+                    index.execute(
+                        "DELETE FROM codex_threads WHERE workflow = ? AND thread_id = ?",
+                        (str(workflow_directory), thread_id),
+                    )
+                    index.execute(
+                        "DELETE FROM codex_thread_history WHERE workflow = ? AND thread_id = ?",
+                        (str(workflow_directory), thread_id),
+                    )
+                    index.execute(
+                        "DELETE FROM codex_subagent_threads WHERE workflow = ? AND thread_id = ?",
+                        (str(workflow_directory), thread_id),
+                    )
+        if not external_records:
+            return
         executable = cls.find_executable()
         if executable is None:
             with open_thread_index() as index:
@@ -597,7 +627,9 @@ class CodexAgentRuntime(AgentRuntime):
                     (str(workflow_directory),),
                 )
             return
-        for (home, sqlite_home, log_dir), threads in groupby(records, key=itemgetter(0, 1, 2)):
+        for (home, sqlite_home, log_dir), threads in groupby(
+            external_records, key=itemgetter(0, 1, 2)
+        ):
             server = CodexAppServer()
             settings = ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
             if log_dir is not None:
