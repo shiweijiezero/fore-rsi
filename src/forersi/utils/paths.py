@@ -57,7 +57,7 @@ def replace_path(source: Path, destination: Path) -> None:
     Replacement flow:
         source.replace(destination)
             +-- succeeds                          --> return
-            +-- POSIX or non-transient OSError    --> re-raise immediately
+            +-- POSIX, type mismatch, or other    --> re-raise immediately
             +-- Windows WinError 5 / WinError 32  --> bounded backoff sleep --> retry
                 +-- retries exhausted             --> re-raise last OSError
     """
@@ -70,6 +70,7 @@ def replace_path(source: Path, destination: Path) -> None:
                 os.name != "nt"
                 or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
                 or retry_delay is None
+                or (destination.exists() and source.is_dir() != destination.is_dir())
             ):
                 raise
             time.sleep(retry_delay)

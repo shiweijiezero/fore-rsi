@@ -21,6 +21,7 @@ MCP_ADDRESS_FILE_ENV = "FORERSI_MCP_ADDRESS_FILE"
 USER_STATUSLINE_ENV = "FORERSI_AGY_USER_STATUSLINE"
 RUNNER_DIR_ENV = "FORERSI_AGY_RUNNER_DIR"
 WINDOWS_RUNNER_NAME = "run_agy_python.cmd"
+# Standalone hook script (`python -I -S`) cannot import `forersi.utils.paths`.
 WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
@@ -319,6 +320,7 @@ def replace_path_with_retry(source: Path, destination: Path) -> None:
                 os.name != "nt"
                 or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
                 or retry_delay is None
+                or (destination.exists() and source.is_dir() != destination.is_dir())
             ):
                 raise
             time.sleep(retry_delay)

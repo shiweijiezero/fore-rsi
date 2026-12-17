@@ -364,7 +364,7 @@ class PiAgentRuntime(AgentRuntime):
             record = self.session_directory / "session.jsonl"
             if record.is_file():
                 archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                replace_path(record, archive_path)
+                await asyncio.to_thread(replace_path, record, archive_path)
                 archived = True
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()

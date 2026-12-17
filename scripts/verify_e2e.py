@@ -20719,12 +20719,17 @@ def verify_atomic_replace_retry() -> None:
         non_empty_dir = root / "occupied-dir"
         non_empty_dir.mkdir()
         (non_empty_dir / "keep.txt").write_text("keep", encoding="utf-8")
+        mismatch_started = time.monotonic()
         try:
             write_private_text(non_empty_dir, "should-fail")
         except OSError:
             pass
         else:
             raise AssertionError("Expected `write_private_text` onto non-empty directory to fail.")
+        if time.monotonic() - mismatch_started >= 0.5:
+            raise AssertionError(
+                "Expected file-over-directory replacement to fast-fail without sleeping."
+            )
 
         expected_entries = {path.name for path, _, _ in cases} | {"direct.txt", "occupied-dir"}
         remaining = {entry.name for entry in root.iterdir()}
