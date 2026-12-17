@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.task import Task, TaskRevision
 
 from . import PROMPTS_DIR
 from .agents import AuditorAgent, CheckerAgent, CoordinatorAgent
@@ -135,6 +136,24 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             return None
         self.checkpoint.target_session = str(resolved)
         return resolved
+
+    def resolve_target_task_file(
+        self,
+        target_session_dir: Path,
+        fallback_revision: TaskRevision,
+    ) -> Path:
+        """Resolve the monitored target session's real `task_file` across companion and standalone modes."""
+        if self.attached_parent is not None and self.attached_parent.task.current_task is not None:
+            return self.attached_parent.task.current_task.revision_file_path.resolve()
+        resolved_target = target_session_dir.expanduser().resolve()
+        if (
+            resolved_target != self.session_directory.resolve()
+            and (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / "task").is_dir()
+        ):
+            target_task = Task(resolved_target, auto_start_clock=False)
+            if target_task.current_task is not None:
+                return target_task.current_task.revision_file_path.resolve()
+        return fallback_revision.revision_file_path.resolve()
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return `<session>`, `<target_session>`, `--reference` sessions, and external workspaces."""

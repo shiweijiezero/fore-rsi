@@ -30,7 +30,6 @@ from forersi.agent_runtimes.usage_store import (
 from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
 
 __all__ = [
-    "AGY_SESSION_USAGE_CACHE",
     "AGY_SUBAGENT_CREATED_RE",
     "collect_agy_members",
     "collect_single_agy_member",
@@ -122,16 +121,29 @@ def collect_single_agy_member(
         return None
 
     acp_cost_usd = read_acp_usd_cost(cost_file)
-    root_cids = tuple(cid for cid in dict.fromkeys((*history_cids, conv_id)) if cid)
+    root_conversation_ids = tuple(
+        conversation_id
+        for conversation_id in dict.fromkeys((*history_cids, conv_id))
+        if conversation_id
+    )
     root_sources = [
-        (cid, tp)
-        for cid in root_cids
-        if (tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=member_stem)) is not None
+        (conversation_id, transcript_path)
+        for conversation_id in root_conversation_ids
+        if (
+            transcript_path := find_agy_transcript(
+                conversation_id, agy_dir=agy_dir, member_stem=member_stem
+            )
+        )
+        is not None
     ]
     sub_sources = [
-        (sub_id, sub_tp)
-        for sub_id in discover_agy_descendant_ids(root_cids, agy_dir=agy_dir)
-        if (sub_tp := find_agy_transcript(sub_id, agy_dir=agy_dir, member_stem=member_stem))
+        (subagent_id, subagent_transcript)
+        for subagent_id in discover_agy_descendant_ids(root_conversation_ids, agy_dir=agy_dir)
+        if (
+            subagent_transcript := find_agy_transcript(
+                subagent_id, agy_dir=agy_dir, member_stem=member_stem
+            )
+        )
         is not None
     ]
     if not root_sources and not sub_sources and acp_cost_usd is None:
@@ -144,10 +156,15 @@ def collect_single_agy_member(
         entry,
         stat_sig(entry),
         stat_sig(history_file),
-        tuple((sf, stat_sig(sf)) for sf in scope_files),
+        tuple((scope_file, stat_sig(scope_file)) for scope_file in scope_files),
         stat_sig(cost_file),
-        tuple((cid, stat_sig(tp)) for cid, tp in root_sources),
-        tuple((sid, stat_sig(tp)) for sid, tp in sub_sources),
+        tuple(
+            (conversation_id, stat_sig(transcript_path))
+            for conversation_id, transcript_path in root_sources
+        ),
+        tuple(
+            (session_id, stat_sig(transcript_path)) for session_id, transcript_path in sub_sources
+        ),
         role,
         pricing_sig,
     )
@@ -180,11 +197,12 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
         return 0
     if (
         not conv_id
-        or (tp := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem)) is None
+        or (transcript_path := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem))
+        is None
     ):
         return 0
     latest = 0
-    for record in iter_jsonl_dicts(tp, slim_agy_record):
+    for record in iter_jsonl_dicts(transcript_path, slim_agy_record):
         if record.get("type") == "PLANNER_RESPONSE":
             latest = (
                 int_field(record, "input_tokens")

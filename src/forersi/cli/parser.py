@@ -14,7 +14,6 @@ from forersi.cli.validation import validate_config
 from forersi.config import Config
 
 __all__ = [
-    "SESSION_ACTIONS",
     "parse_args",
     "try_fast_parse_args",
 ]

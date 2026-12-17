@@ -82,12 +82,6 @@ from .usage import (
 )
 
 __all__ = [
-    "AGY_EFFORT_SUFFIXES",
-    "AGY_MESSAGE_SENT_RE",
-    "AGY_SUFFIXED_EFFORT_FAMILIES",
-    "AGY_SYSTEM_SENDER_RE",
-    "ANSI_DIM_COMPOSER_RE",
-    "PLACEHOLDER_PREFIXES",
     "SETTLED_COMPOSER_STATES",
     "AntigravityAgentRuntime",
     "resolve_agy_model_args",
@@ -1046,30 +1040,32 @@ class AntigravityAgentRuntime(AgentRuntime):
             write_private_text(self.id_file, normalized + "\n")
         if changed or not self.transcript_published:
             self.sync_owned_conversations(in_flight=self.workflow_turn_active or self.active_turn)
-            has_owned_tp = any(
-                tp.is_relative_to(self.workflow_directory) for tp in self.conversation_files()
+            has_owned_transcript = any(
+                transcript_path.is_relative_to(self.workflow_directory)
+                for transcript_path in self.conversation_files()
             )
-            if has_owned_tp:
+            if has_owned_transcript:
                 self.transcript_published = True
-            if (changed or has_owned_tp) and self.on_model_selection_changed is not None:
+            if (changed or has_owned_transcript) and self.on_model_selection_changed is not None:
                 self.on_model_selection_changed()
         return changed
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
-        conv_id = self.native_session_id()
-        if conv_id is None:
+        conversation_id = self.native_session_id()
+        if conversation_id is None:
             return ()
-        tp = find_agy_transcript(
-            conv_id,
+        transcript_path = find_agy_transcript(
+            conversation_id,
             agy_dir=self.id_file.parent,
             member_stem=self.id_file.stem,
         )
-        return (tp,) if tp is not None else ()
+        return (transcript_path,) if transcript_path is not None else ()
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
+        # Break import cycle with `usage_store` -> `agent_runtimes`.
         from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
 
         if is_unrebased_session_copy(workflow_directory):
@@ -1125,10 +1121,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         resolved_workflow = workflow_directory.resolve()
         foreign_ids = cls.read_foreign_host_ids(agy_directory)
         owned_session_ids = {
-            cid
-            for cid in session_ids
+            conversation_id
+            for conversation_id in session_ids
             if not cls.is_brain_owned_outside_workflow(
-                cid,
+                conversation_id,
                 resolved_workflow,
                 native_root,
                 foreign_host_ids=foreign_ids,
@@ -1177,6 +1173,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
+        # Break import cycle with `usage_store` -> `agent_runtimes`.
         from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
 
         agy_directory = cls.harness_dir(workflow_directory)

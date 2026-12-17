@@ -937,6 +937,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
         Called by `WorkflowRunner.delete_workflow_session` during `forersi delete`.
         """
+        # Break import cycle with `usage_store` -> `agent_runtimes`.
         from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
 
         if is_unrebased_session_copy(workflow_directory):
@@ -969,8 +970,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             conversation = str(binding["id"])
             project_directory = session_directory(record)
             if "transcript_link" in binding:
-                from uuid import UUID
-
                 link_path = Path(str(binding["transcript_link"]))
                 expected_target = project_directory / f"{conversation}.jsonl"
                 owned_link = False

@@ -28,8 +28,6 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
-    "catalog_context_window",
-    "terminate_process_tree",
 ]
 
 

@@ -5,8 +5,9 @@
 
 Persists the pre-review baseline under `<sidecar>/runtime/workflow/pending_audit_baseline/` so
 direct file modifications across `<target_session>/{knowledge_base,shared,workspaces}` and
-`<target_session>/runtime/.workflow-switch` survive transient retries, model-quota failovers, and
-session pause/resume without losing change attribution or rollback fidelity:
+`<target_session>/runtime/.workflow-switch` (plus unleased external workspaces) survive transient
+retries, model-quota failovers, and session pause/resume without losing change attribution or
+rollback fidelity:
 
     `ensure_pending_watchdog_baseline` (at review `#N` start)
         +-- matching `manifest.json` exists --> reload persisted baseline without overwriting
@@ -16,14 +17,18 @@ session pause/resume without losing change attribution or rollback fidelity:
         --> fold non-`Auditor` teammate writes into baseline & lock `settlement_entered=True`
     `detect_changed_target_mutable_files`
         --> compare `knowledge_base/`, `shared/`, `.workflow-switch`, & unleased `workspaces/`
+            (attributing concurrent `shared/`/`knowledge_base/` changes only via write/edit/shell
+             tool calls in `Auditor`'s full appended transcript, never read-only citations)
     `Checker` `approved=False` or interrupted turn (`rollback_unapproved_watchdog_edits`)
-        --> restore `backups/<sha256>` / `git show <head>:<rel>` or unlink new files atomically
+        --> reset committed Git `HEAD` drift -> restore `backups/<sha256>` / `git show <head>:<rel>`
+            or unlink newly created files and directories atomically
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -47,6 +52,7 @@ from forersi.workflow_runtimes.knowledge_base import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     KNOWLEDGE_BASE_DIR_NAME,
 )
+from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.workspace_provisioning import is_ignored_fingerprint_rel_path
 
@@ -68,7 +74,70 @@ __all__ = [
 PENDING_BASELINE_DIR_NAME = "pending_audit_baseline"
 BASELINE_MANIFEST_FILENAME = "manifest.json"
 BASELINE_BACKUPS_DIR_NAME = "backups"
-TRANSCRIPT_TAIL_READ_LIMIT = 4 * 1024 * 1024
+ACTIVE_EXPLORATION_STATUSES: frozenset[str] = frozenset(
+    {"exploring", "queued_for_experiment", "experimenting"}
+)
+WRITE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "write_to_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "apply_patch",
+        "patch_file",
+        "create_file",
+        "delete_file",
+        "str_replace_editor",
+        "str_replace_based_edit_tool",
+        "write",
+        "edit",
+        "multiedit",
+        "notebookedit",
+        "file_change",
+        "filechange",
+    }
+)
+SHELL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "bash",
+        "run_command",
+        "shell_command",
+        "exec_command",
+        "shell",
+        "command_execution",
+        "commandexecution",
+        "local_shell_call",
+        "terminal",
+    }
+)
+READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "read",
+        "grep",
+        "grep_search",
+        "glob",
+        "find_by_name",
+        "list_dir",
+        "ls",
+        "read_resource",
+        "list_resources",
+        "search_web",
+        "read_url_content",
+    }
+)
+READ_ONLY_SHELL_PREFIX_RE = re.compile(
+    r"^\s*(?:cat|head|tail|less|more|ls|ll|find|rg|grep|egrep|fgrep|stat|wc|file|du|df|pwd|"
+    r"git\s+(?:status|diff|log|show|rev-parse|branch|ls-files|cat-file))\b"
+)
+SHELL_MUTATION_OPERATOR_RE = re.compile(
+    r"(?:>>?|\|\s*tee\b|\bsed\s+-i\b|\bperl\s+-i\b|\brm\b|\bmv\b|\bcp\b|\btouch\b|\bmkdir\b|"
+    r"\bchmod\b|\bpython3?\b|\bsh\b|\bbash\b|\bgit\s+(?:commit|add|checkout|reset|apply|clean|mv|rm)\b)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,11 +202,13 @@ def advance_baseline_before_settlement(
     if baseline_snapshot.settlement_entered:
         return baseline_snapshot
 
+    resolved_target = target_dir.expanduser().resolve()
     baseline_root = pending_baseline_directory(workflow.session_directory)
     concurrent_activity = (
         baseline_snapshot.workers_active_at_snapshot
-        or has_running_target_workers(workflow)
-        or current_target_pool_signature(workflow) != baseline_snapshot.pool_signature
+        or has_running_target_workers(workflow, resolved_target)
+        or current_target_pool_signature(workflow, resolved_target)
+        != baseline_snapshot.pool_signature
     )
     if not concurrent_activity:
         locked = TargetMutableSnapshot(
@@ -164,17 +235,16 @@ def advance_baseline_before_settlement(
         else baseline_root / BASELINE_BACKUPS_DIR_NAME
     )
     fresh = snapshot_target_mutable_files(
-        target_dir,
+        resolved_target,
         workflow=workflow,
         auditor=auditor,
         review_number=baseline_snapshot.review_number,
         backup_directory=backups_dir,
     )
-    appended_transcript = read_appended_auditor_transcript(
+    write_payloads = collect_auditor_write_tool_payloads(
         auditor,
         baseline_snapshot.auditor_transcript_offsets,
     )
-    resolved_target = target_dir.expanduser().resolve()
     switch_path = str(
         (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
     )
@@ -182,16 +252,26 @@ def advance_baseline_before_settlement(
     steering_unchanged = (
         fresh.parent_steering_revision == baseline_snapshot.parent_steering_revision
     )
+    settled_workspace_roots = tuple(
+        Path(raw_root).resolve()
+        for raw_root in (
+            *baseline_snapshot.git_workspaces,
+            *baseline_snapshot.non_git_workspaces,
+        )
+    )
 
     merged_digests = dict(baseline_snapshot.digests)
     for path in sorted(set(baseline_snapshot.digests) | set(fresh.digests)):
         if baseline_snapshot.digests.get(path) == fresh.digests.get(path):
             continue
-        filename = Path(path).name
+        in_settled_workspace = any(
+            Path(path).is_relative_to(workspace_root) for workspace_root in settled_workspace_roots
+        )
         auditor_owned = (
             path == switch_path
             or (path == intent_path and steering_unchanged)
-            or (bool(filename) and filename in appended_transcript)
+            or in_settled_workspace
+            or path_referenced_in_write_payloads(path, resolved_target, write_payloads)
         )
         if auditor_owned:
             continue
@@ -288,15 +368,12 @@ def snapshot_target_mutable_files(
             if head_commit is not None:
                 git_workspaces[str(workspace_dir)] = head_commit
                 continue
-        if workspace_dir.is_relative_to(
-            (resolved_target / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
-        ):
-            non_git_workspaces.append(str(workspace_dir))
-            snapshot_non_git_workspace_files(
-                workspace_dir,
-                backup_directory=effective_backups,
-                digests=digests,
-            )
+        non_git_workspaces.append(str(workspace_dir))
+        snapshot_non_git_workspace_files(
+            workspace_dir,
+            backup_directory=effective_backups,
+            digests=digests,
+        )
 
     return TargetMutableSnapshot(
         target_directory=str(resolved_target),
@@ -309,8 +386,8 @@ def snapshot_target_mutable_files(
         has_workflow_context=workflow is not None,
         settlement_entered=False,
         parent_steering_revision=parent_current_steering_revision(workflow),
-        workers_active_at_snapshot=has_running_target_workers(workflow),
-        pool_signature=current_target_pool_signature(workflow),
+        workers_active_at_snapshot=has_running_target_workers(workflow, resolved_target),
+        pool_signature=current_target_pool_signature(workflow, resolved_target),
         auditor_transcript_offsets=capture_auditor_transcript_offsets(auditor),
     )
 
@@ -330,6 +407,8 @@ def detect_changed_target_mutable_files(
     current_digests = collect_current_session_digests(
         resolved_target,
         non_git_workspaces=baseline_snapshot.non_git_workspaces,
+        git_workspaces=tuple(baseline_snapshot.git_workspaces),
+        workflow=workflow,
     )
     baseline_session_keys = {
         key
@@ -352,7 +431,7 @@ def detect_changed_target_mutable_files(
 
     current_offsets = capture_auditor_transcript_offsets(auditor)
     has_live_transcript = bool(current_offsets)
-    current_pool = current_target_pool_signature(workflow)
+    current_pool = current_target_pool_signature(workflow, resolved_target)
     pool_advanced = (
         baseline_snapshot.has_workflow_context
         and has_live_transcript
@@ -361,30 +440,40 @@ def detect_changed_target_mutable_files(
     concurrent_workers_active = baseline_snapshot.workers_active_at_snapshot or (
         baseline_snapshot.has_workflow_context
         and has_live_transcript
-        and (has_running_target_workers(workflow) or pool_advanced)
+        and (has_running_target_workers(workflow, resolved_target) or pool_advanced)
     )
     steering_unchanged = (
         not baseline_snapshot.has_workflow_context
         or parent_current_steering_revision(workflow) == baseline_snapshot.parent_steering_revision
     )
-    appended_transcript = (
-        read_appended_auditor_transcript(auditor, baseline_snapshot.auditor_transcript_offsets)
+    write_payloads = (
+        collect_auditor_write_tool_payloads(auditor, baseline_snapshot.auditor_transcript_offsets)
         if concurrent_workers_active
-        else ""
+        else ()
     )
     switch_path = str(
         (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
     )
     intent_path = str((resolved_target / "shared" / "operator_intent.md").resolve())
+    settled_workspace_roots = tuple(
+        Path(raw_root).resolve()
+        for raw_root in (
+            *baseline_snapshot.git_workspaces,
+            *baseline_snapshot.non_git_workspaces,
+        )
+    )
 
     attributed: list[str] = []
     for path in sorted(raw_candidates):
-        filename = Path(path).name
+        in_settled_workspace = any(
+            Path(path).is_relative_to(workspace_root) for workspace_root in settled_workspace_roots
+        )
         if (
             path == switch_path
             or (path == intent_path and steering_unchanged)
+            or in_settled_workspace
             or not concurrent_workers_active
-            or (bool(filename) and filename in appended_transcript)
+            or path_referenced_in_write_payloads(path, resolved_target, write_payloads)
         ):
             attributed.append(path)
     return attributed
@@ -395,7 +484,7 @@ def rollback_unapproved_watchdog_edits(
     modified_paths: Sequence[str],
     target_dir: Path,
 ) -> list[str]:
-    """Restore unapproved `modified_paths` across `knowledge_base/`, `shared/`, `.workflow-switch`, and `workspaces/`."""
+    """Restore unapproved `modified_paths` (files or directories) across `knowledge_base/`, `shared/`, `.workflow-switch`, and `workspaces/`."""
     if baseline_snapshot is None or not modified_paths:
         return []
     resolved_target = target_dir.expanduser().resolve()
@@ -419,7 +508,8 @@ def rollback_unapproved_watchdog_edits(
     )
     deleted_git_set = set(baseline_snapshot.deleted_git_paths)
 
-    rolled_back: list[str] = []
+    expanded_paths: list[Path] = []
+    new_directories_to_remove: list[Path] = []
     for raw_path in modified_paths:
         cleaned = raw_path.strip()
         if not cleaned:
@@ -428,7 +518,60 @@ def rollback_unapproved_watchdog_edits(
         if not candidate.is_absolute():
             candidate = resolved_target / candidate
         resolved = candidate.resolve()
+        if resolved.is_dir():
+            if not is_rollback_directory_in_scope(
+                resolved,
+                knowledge_base_root=knowledge_base_root,
+                shared_root=shared_root,
+                excluded_messages_dir=excluded_messages_dir,
+                excluded_workgroups_dir=excluded_workgroups_dir,
+                workspaces_root=workspaces_root,
+                git_roots=git_roots,
+                non_git_roots=non_git_roots,
+            ):
+                continue
+            had_baseline_entries = False
+            for existing_key in baseline_snapshot.digests:
+                existing_path = Path(existing_key)
+                if existing_path.is_relative_to(resolved):
+                    had_baseline_entries = True
+                    expanded_paths.append(existing_path)
+            for child in sorted(resolved.rglob("*")):
+                if child.is_file() or child.is_symlink():
+                    expanded_paths.append(child.resolve())
+            if not had_baseline_entries and resolved not in {
+                knowledge_base_root,
+                shared_root,
+                workspaces_root,
+                *git_roots,
+                *non_git_roots,
+            }:
+                new_directories_to_remove.append(resolved)
+        else:
+            expanded_paths.append(resolved)
+
+    # Reset committed Git `HEAD` drift on any touched Git workspace before restoring files.
+    reset_git_roots: set[Path] = set()
+    for resolved in expanded_paths:
+        matching_git_root = next(
+            (
+                git_root
+                for git_root in git_roots
+                if resolved == git_root or resolved.is_relative_to(git_root)
+            ),
+            None,
+        )
+        if matching_git_root is not None and matching_git_root not in reset_git_roots:
+            reset_git_roots.add(matching_git_root)
+            reset_git_workspace_head_if_drifted(matching_git_root, git_roots[matching_git_root])
+
+    rolled_back: list[str] = []
+    seen_paths: set[str] = set()
+    for resolved in expanded_paths:
         key = str(resolved)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
 
         matching_git_root = next(
             (
@@ -467,6 +610,7 @@ def rollback_unapproved_watchdog_edits(
                 and not resolved.is_relative_to(excluded_messages_dir)
                 and not resolved.is_relative_to(excluded_workgroups_dir)
             )
+            or (resolved != workspaces_root and resolved.is_relative_to(workspaces_root))
             or matching_non_git_root is not None
         )
         if not in_session_scope:
@@ -490,6 +634,15 @@ def rollback_unapproved_watchdog_edits(
                     else workspaces_root
                 )
                 prune_empty_ancestor_directories(resolved.parent, stop_root=stop_root)
+
+    for created_dir in sorted(
+        new_directories_to_remove, key=lambda path: len(path.parts), reverse=True
+    ):
+        if created_dir.is_dir():
+            remove_directory_tree(created_dir, ignore_errors=True)
+            dir_key = str(created_dir)
+            if dir_key not in rolled_back:
+                rolled_back.append(dir_key)
     return rolled_back
 
 
@@ -656,13 +809,13 @@ def restore_backed_up_blob(blob_path: Path, destination: Path) -> bool:
                 temporary_path.unlink(missing_ok=True)
 
 
-def collect_unleased_target_workspaces(
+def collect_active_item_ids(
     target_dir: Path,
     *,
     workflow: SidecarWatchdogWorkflow | None = None,
-) -> tuple[Path, ...]:
-    """Return unleased `#0` and candidate workspace directories eligible for Watchdog repair/rollback."""
-    leased_item_ids: set[str] = set()
+) -> tuple[ExplorationPool | None, set[str]]:
+    """Return `(target_pool, active_or_leased_item_ids)` across companion and standalone modes."""
+    active_item_ids: set[str] = set()
     parent = workflow.attached_parent if workflow is not None else None
     pool: ExplorationPool | None = None
     if parent is not None:
@@ -671,18 +824,31 @@ def collect_unleased_target_workspaces(
         if experiment_subflow is not None and hasattr(experiment_subflow, "entries"):
             for item_id, entry in experiment_subflow.entries.items():
                 if getattr(entry, "leased_units", ()):
-                    leased_item_ids.add(str(item_id))
+                    active_item_ids.add(str(item_id))
     elif (target_dir / "explorations" / "lineage.sqlite3").is_file():
         with suppress(OSError, ValueError):
             pool = ExplorationPool(target_dir, read_only=True)
 
+    if pool is not None:
+        with suppress(OSError, ValueError):
+            for item in pool.list():
+                if item.status in ACTIVE_EXPLORATION_STATUSES:
+                    active_item_ids.add(str(item.exploration_id))
+    return pool, active_item_ids
+
+
+def collect_unleased_target_workspaces(
+    target_dir: Path,
+    *,
+    workflow: SidecarWatchdogWorkflow | None = None,
+) -> tuple[Path, ...]:
+    """Return settled/unleased `#0` and candidate workspace directories eligible for Watchdog repair/rollback."""
+    pool, active_item_ids = collect_active_item_ids(target_dir, workflow=workflow)
     workspaces: list[Path] = []
     if pool is not None:
         with suppress(OSError, ValueError):
             for item in pool.list():
-                if not item.code_workspace_path or item.exploration_id in leased_item_ids:
-                    continue
-                if parent is None and item.status == "experimenting":
+                if not item.code_workspace_path or item.exploration_id in active_item_ids:
                     continue
                 resolved_workspace = Path(item.code_workspace_path).expanduser().resolve()
                 if resolved_workspace.is_dir() and resolved_workspace not in workspaces:
@@ -694,7 +860,7 @@ def collect_unleased_target_workspaces(
                 if child.is_dir() and not child.is_symlink():
                     resolved_child = child.resolve()
                     prefix = resolved_child.name.split("-", 1)[0]
-                    if prefix not in leased_item_ids and resolved_child not in workspaces:
+                    if prefix not in active_item_ids and resolved_child not in workspaces:
                         workspaces.append(resolved_child)
     return tuple(workspaces)
 
@@ -707,19 +873,10 @@ def snapshot_git_workspace_dirty_files(
     deleted_git_paths: set[str],
 ) -> str | None:
     """Record `HEAD` commit and stage rollback blobs for any dirty/untracked files in `workspace_dir`."""
+    head_commit = read_git_head_commit(workspace_dir)
+    if head_commit is None:
+        return None
     try:
-        head_proc = subprocess.run(
-            ["git", "-C", str(workspace_dir), "rev-parse", "--verify", "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        if head_proc.returncode != 0 or not head_proc.stdout.strip():
-            return None
-        head_commit = head_proc.stdout.strip()
         for relative_posix, status_code in list_git_status_entries(workspace_dir):
             full_path = (workspace_dir / relative_posix).resolve()
             if not full_path.is_relative_to(workspace_dir):
@@ -736,9 +893,28 @@ def snapshot_git_workspace_dirty_files(
         return None
 
 
+def read_git_head_commit(workspace_dir: Path) -> str | None:
+    """Return resolved `HEAD` commit SHA for `workspace_dir`, or `None` when unavailable."""
+    try:
+        head_process = subprocess.run(
+            ["git", "-C", str(workspace_dir), "rev-parse", "--verify", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if head_process.returncode != 0 or not head_process.stdout.strip():
+        return None
+    return head_process.stdout.strip()
+
+
 def list_git_status_entries(workspace_dir: Path) -> list[tuple[str, str]]:
     """Return `(relative_posix_path, two_char_status)` entries from `git status --porcelain=v1 -z`."""
-    status_proc = subprocess.run(
+    status_process = subprocess.run(
         [
             "git",
             "-C",
@@ -755,7 +931,7 @@ def list_git_status_entries(workspace_dir: Path) -> list[tuple[str, str]]:
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     entries: list[tuple[str, str]] = []
-    tokens = status_proc.stdout.split(b"\x00")
+    tokens = status_process.stdout.split(b"\x00")
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -764,12 +940,17 @@ def list_git_status_entries(workspace_dir: Path) -> list[tuple[str, str]]:
             continue
         status_code = token[:2].decode("ascii", errors="replace")
         raw_relative = token[3:].decode("utf-8", errors="surrogateescape")
+        old_relative: str | None = None
         if status_code[0] in {"R", "C"} and index < len(tokens):
+            old_relative = tokens[index].decode("utf-8", errors="surrogateescape")
             index += 1
         relative_posix = Path(raw_relative).as_posix()
-        if is_ignored_fingerprint_rel_path(relative_posix, untracked=(status_code == "??")):
-            continue
-        entries.append((relative_posix, status_code))
+        if not is_ignored_fingerprint_rel_path(relative_posix, untracked=(status_code == "??")):
+            entries.append((relative_posix, status_code))
+        if status_code[0] == "R" and old_relative:
+            old_posix = Path(old_relative).as_posix()
+            if not is_ignored_fingerprint_rel_path(old_posix, untracked=False):
+                entries.append((old_posix, "D "))
     return entries
 
 
@@ -779,7 +960,7 @@ def snapshot_non_git_workspace_files(
     backup_directory: Path,
     digests: dict[str, str],
 ) -> None:
-    """Hash and backup files inside a non-Git `<target_session>/workspaces/*` directory."""
+    """Hash and backup files inside a non-Git workspace directory."""
     for entry in sorted(workspace_dir.rglob("*")):
         if not entry.is_file() or entry.is_symlink():
             continue
@@ -796,8 +977,10 @@ def collect_current_session_digests(
     resolved_target: Path,
     *,
     non_git_workspaces: Sequence[str] = (),
+    git_workspaces: Sequence[str] = (),
+    workflow: SidecarWatchdogWorkflow | None = None,
 ) -> dict[str, str]:
-    """Compute live SHA-256 digests across `<resolved_target>/{knowledge_base,shared,.workflow-switch}` and `non_git_workspaces`."""
+    """Compute live SHA-256 digests across `<resolved_target>/{knowledge_base,shared,.workflow-switch}` and non-Git workspaces."""
     digests: dict[str, str] = {}
     excluded_messages_dir = (resolved_target / "shared" / "messages").resolve()
     excluded_workgroups_dir = (resolved_target / "shared" / "workgroups").resolve()
@@ -827,8 +1010,28 @@ def collect_current_session_digests(
         if digest is not None:
             digests[str(switch_file)] = digest
 
-    for raw_workspace in non_git_workspaces:
-        workspace_dir = Path(raw_workspace).resolve()
+    git_root_set = {Path(raw_git).resolve() for raw_git in git_workspaces}
+    _, active_item_ids = collect_active_item_ids(resolved_target, workflow=workflow)
+    non_git_candidates: list[Path] = [
+        Path(raw_workspace).resolve() for raw_workspace in non_git_workspaces
+    ]
+    workspaces_root = (resolved_target / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
+    if workspaces_root.is_dir():
+        with suppress(OSError):
+            for child in sorted(workspaces_root.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                resolved_child = child.resolve()
+                prefix = resolved_child.name.split("-", 1)[0]
+                if (
+                    prefix not in active_item_ids
+                    and resolved_child not in git_root_set
+                    and resolved_child not in non_git_candidates
+                    and not (resolved_child / ".git").exists()
+                ):
+                    non_git_candidates.append(resolved_child)
+
+    for workspace_dir in non_git_candidates:
         if not workspace_dir.is_dir():
             continue
         for entry in sorted(workspace_dir.rglob("*")):
@@ -845,13 +1048,43 @@ def collect_current_session_digests(
 
 
 def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> set[str]:
-    """Return paths inside `baseline_snapshot.git_workspaces` whose working-tree state changed."""
+    """Return paths inside `baseline_snapshot.git_workspaces` whose working tree or `HEAD` changed."""
     changed: set[str] = set()
     pre_deleted = set(baseline_snapshot.deleted_git_paths)
-    for raw_workspace in baseline_snapshot.git_workspaces:
+    for raw_workspace, baseline_head in baseline_snapshot.git_workspaces.items():
         workspace_dir = Path(raw_workspace).resolve()
         if not workspace_dir.is_dir() or not (workspace_dir / ".git").exists():
             continue
+        current_head = read_git_head_commit(workspace_dir)
+        if current_head is not None and current_head != baseline_head:
+            with suppress(OSError, subprocess.SubprocessError):
+                diff_process = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(workspace_dir),
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        baseline_head,
+                        current_head,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                if diff_process.returncode == 0:
+                    for token in diff_process.stdout.split(b"\x00"):
+                        if not token:
+                            continue
+                        relative_posix = Path(
+                            token.decode("utf-8", errors="surrogateescape")
+                        ).as_posix()
+                        if is_ignored_fingerprint_rel_path(relative_posix, untracked=False):
+                            continue
+                        changed.add(str((workspace_dir / relative_posix).resolve()))
         try:
             current_dirty = list_git_status_entries(workspace_dir)
         except (OSError, subprocess.SubprocessError):
@@ -876,6 +1109,22 @@ def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> se
     return changed
 
 
+def reset_git_workspace_head_if_drifted(workspace_root: Path, baseline_head: str) -> None:
+    """Reset `workspace_root` back to `baseline_head` when unapproved commits moved `HEAD`."""
+    current_head = read_git_head_commit(workspace_root)
+    if current_head is None or current_head == baseline_head:
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["git", "-C", str(workspace_root), "reset", "--mixed", "-q", baseline_head],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+
+
 def rollback_git_workspace_path(
     resolved_path: Path,
     *,
@@ -885,7 +1134,7 @@ def rollback_git_workspace_path(
     backups_dir: Path | None,
     was_pre_deleted: bool,
 ) -> bool:
-    """Restore one modified, deleted, or newly created file inside a Git `workspace_root`."""
+    """Restore one modified, deleted, renamed, or newly created file inside a Git `workspace_root`."""
     key = str(resolved_path)
     if key in baseline_snapshot.digests:
         return backups_dir is not None and restore_backed_up_blob(
@@ -916,7 +1165,7 @@ def rollback_git_workspace_path(
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         if cat_check.returncode == 0:
-            show_proc = subprocess.run(
+            show_process = subprocess.run(
                 ["git", "-C", str(workspace_root), "show", f"{head_commit}:{relative_posix}"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -924,7 +1173,7 @@ def rollback_git_workspace_path(
                 check=True,
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
-            write_private_bytes(resolved_path, show_proc.stdout)
+            write_private_bytes(resolved_path, show_process.stdout)
             return True
     if resolved_path.is_file() or resolved_path.is_symlink():
         with suppress(OSError):
@@ -932,6 +1181,31 @@ def rollback_git_workspace_path(
             prune_empty_ancestor_directories(resolved_path.parent, stop_root=workspace_root)
             return True
     return False
+
+
+def is_rollback_directory_in_scope(
+    resolved_dir: Path,
+    *,
+    knowledge_base_root: Path,
+    shared_root: Path,
+    excluded_messages_dir: Path,
+    excluded_workgroups_dir: Path,
+    workspaces_root: Path,
+    git_roots: dict[Path, str],
+    non_git_roots: tuple[Path, ...],
+) -> bool:
+    """Return `True` when `resolved_dir` sits inside an eligible Watchdog-rollback subtree."""
+    return (
+        resolved_dir.is_relative_to(knowledge_base_root)
+        or (
+            resolved_dir.is_relative_to(shared_root)
+            and not resolved_dir.is_relative_to(excluded_messages_dir)
+            and not resolved_dir.is_relative_to(excluded_workgroups_dir)
+        )
+        or resolved_dir.is_relative_to(workspaces_root)
+        or any(resolved_dir.is_relative_to(git_root) for git_root in git_roots)
+        or any(resolved_dir.is_relative_to(workspace_root) for workspace_root in non_git_roots)
+    )
 
 
 def prune_empty_ancestor_directories(start_dir: Path, *, stop_root: Path) -> None:
@@ -949,21 +1223,31 @@ def prune_empty_ancestor_directories(start_dir: Path, *, stop_root: Path) -> Non
         current = current.parent
 
 
-def has_running_target_workers(workflow: SidecarWatchdogWorkflow | None) -> bool:
-    """Return `True` when an attached parent session currently has running worker agents or leased units."""
+def has_running_target_workers(
+    workflow: SidecarWatchdogWorkflow | None,
+    target_dir: Path,
+) -> bool:
+    """Return `True` when the monitored target session currently has active worker agents or leases."""
     parent = workflow.attached_parent if workflow is not None else None
-    if parent is None:
+    if parent is not None:
+        if any(
+            member.state == AgentState.RUNNING
+            for member in tuple(parent.agent_scheduler.active_agents)
+            if not isinstance(member, BaseCoordinatorAgent)
+        ):
+            return True
+        experiment_subflow = getattr(parent, "experiments", None)
+        return bool(
+            experiment_subflow is not None
+            and any(entry.leased_units for entry in experiment_subflow.entries.values())
+        )
+    if workflow is None:
         return False
-    if any(
-        member.state == AgentState.RUNNING
-        for member in tuple(parent.agent_scheduler.active_agents)
-        if not isinstance(member, BaseCoordinatorAgent)
-    ):
-        return True
-    experiment_subflow = getattr(parent, "experiments", None)
+    snapshot = capture_session_snapshot(target_dir.parent, target_dir.name)
     return bool(
-        experiment_subflow is not None
-        and any(entry.leased_units for entry in experiment_subflow.entries.values())
+        snapshot.state == "running"
+        or snapshot.live_running_agents > 0
+        or snapshot.experimenting_items > 0
     )
 
 
@@ -978,15 +1262,26 @@ def parent_current_steering_revision(workflow: SidecarWatchdogWorkflow | None) -
 
 def current_target_pool_signature(
     workflow: SidecarWatchdogWorkflow | None,
+    target_dir: Path,
 ) -> tuple[tuple[object, ...], ...]:
-    """Capture node statuses and measurement counts on `attached_parent` to detect concurrent settlements."""
+    """Capture node statuses and measurement counts across companion or standalone target pools."""
     parent = workflow.attached_parent if workflow is not None else None
-    if parent is None:
+    if parent is not None:
+        pool: ExplorationPool | None = parent.exploration_pool
+    elif (target_dir / "explorations" / "lineage.sqlite3").is_file():
+        try:
+            pool = ExplorationPool(target_dir, read_only=True)
+        except (OSError, ValueError):
+            pool = None
+    else:
+        pool = None
+    if pool is None:
         return ()
-    return tuple(
-        (item.exploration_id, item.status, len(item.measurements))
-        for item in parent.exploration_pool.list()
-    )
+    with suppress(OSError, ValueError):
+        return tuple(
+            (item.exploration_id, item.status, len(item.measurements)) for item in pool.list()
+        )
+    return ()
 
 
 def capture_auditor_transcript_offsets(auditor: AuditorAgent | None) -> dict[str, int]:
@@ -1002,14 +1297,14 @@ def capture_auditor_transcript_offsets(auditor: AuditorAgent | None) -> dict[str
     return offsets
 
 
-def read_appended_auditor_transcript(
+def collect_auditor_write_tool_payloads(
     auditor: AuditorAgent | None,
     baseline_offsets: dict[str, int],
-) -> str:
-    """Read UTF-8 bytes appended to `auditor`'s conversation transcript files since `baseline_offsets`."""
+) -> tuple[str, ...]:
+    """Stream `auditor`'s full appended transcript to EOF and extract only write/edit/shell-mutation tool payloads."""
     if auditor is None:
-        return ""
-    chunks: list[str] = []
+        return ()
+    payloads: list[str] = []
     with suppress(OSError):
         for transcript_file in auditor.agent_runtime.conversation_files():
             if not transcript_file.is_file():
@@ -1019,7 +1314,106 @@ def read_appended_auditor_transcript(
             with resolved.open("rb") as handle:
                 if start_offset > 0:
                     handle.seek(start_offset)
-                raw = handle.read(TRANSCRIPT_TAIL_READ_LIMIT)
-            if raw:
-                chunks.append(raw.decode("utf-8", errors="ignore"))
-    return "\n".join(chunks)
+                for raw_line in handle:
+                    decoded_line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not decoded_line:
+                        continue
+                    try:
+                        parsed = json.loads(decoded_line)
+                    except ValueError:
+                        continue
+                    extract_write_payloads_from_json(parsed, payloads)
+    return tuple(payloads)
+
+
+def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:
+    """Recursively collect argument/command strings from mutating tool calls in a JSON transcript record."""
+    if isinstance(node, list):
+        for item in node:
+            extract_write_payloads_from_json(item, payloads)
+        return
+    if not isinstance(node, dict):
+        return
+
+    tool_name = ""
+    for name_key in ("name", "tool_name", "toolName", "type"):
+        raw_name = node.get(name_key)
+        if isinstance(raw_name, str) and raw_name.strip():
+            lowered_name = raw_name.strip().lower()
+            if (
+                lowered_name in WRITE_TOOL_NAMES
+                or lowered_name in SHELL_TOOL_NAMES
+                or lowered_name in READ_ONLY_TOOL_NAMES
+            ):
+                tool_name = lowered_name
+                break
+
+    if tool_name in READ_ONLY_TOOL_NAMES:
+        return
+    if tool_name in WRITE_TOOL_NAMES:
+        payloads.append(json.dumps(node, ensure_ascii=False))
+        return
+    if tool_name in SHELL_TOOL_NAMES:
+        serialized = json.dumps(node, ensure_ascii=False)
+        command_text = extract_shell_command_text(node)
+        if not command_text or is_potentially_mutating_shell_command(command_text):
+            payloads.append(serialized)
+        return
+
+    for child_value in node.values():
+        if isinstance(child_value, (dict, list)):
+            extract_write_payloads_from_json(child_value, payloads)
+
+
+def extract_shell_command_text(node: dict[str, object]) -> str:
+    """Extract command text from common shell tool call JSON shapes across all 4 harnesses."""
+    for direct_key in ("command", "cmd", "CommandLine", "script"):
+        direct_value = node.get(direct_key)
+        if isinstance(direct_value, str) and direct_value.strip():
+            return direct_value.strip()
+    for container_key in ("input", "arguments", "args", "parameters"):
+        container = node.get(container_key)
+        if isinstance(container, str) and container.strip():
+            try:
+                decoded = json.loads(container)
+            except ValueError:
+                return container.strip()
+            if isinstance(decoded, dict):
+                nested = extract_shell_command_text(decoded)
+                if nested:
+                    return nested
+        elif isinstance(container, dict):
+            nested = extract_shell_command_text(container)
+            if nested:
+                return nested
+    return ""
+
+
+def is_potentially_mutating_shell_command(command_text: str) -> bool:
+    """Return `False` for unambiguous read-only shell commands (`cat`, `rg`, `git status/diff/log`)."""
+    stripped = command_text.strip()
+    if not stripped:
+        return False
+    if SHELL_MUTATION_OPERATOR_RE.search(stripped):
+        return True
+    return not bool(READ_ONLY_SHELL_PREFIX_RE.match(stripped))
+
+
+def path_referenced_in_write_payloads(
+    path_str: str,
+    resolved_target: Path,
+    write_payloads: Sequence[str],
+) -> bool:
+    """Return `True` when `path_str` is targeted by an `Auditor` write/edit/mutating-shell payload."""
+    if not write_payloads:
+        return False
+    resolved_path = Path(path_str)
+    tokens: list[str] = [path_str]
+    with suppress(ValueError):
+        relative_posix = resolved_path.relative_to(resolved_target).as_posix()
+        if relative_posix:
+            tokens.append(relative_posix)
+    filename = resolved_path.name
+    if filename:
+        tokens.append(filename)
+    return any(any(token in payload for token in tokens) for payload in write_payloads)

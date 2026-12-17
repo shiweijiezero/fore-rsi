@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
 from ..agents.auditor.baseline_snapshot import (
@@ -233,16 +234,32 @@ async def run_watchdog_sidecar_subflow(
             return
         finally:
             if not cycle_completed:
-                rollback_uncommitted_watchdog_mutations(
+                rolled_back = rollback_uncommitted_watchdog_mutations(
                     workflow,
                     target_dir,
                     auditor=active_auditor,
                 )
-                if feedback:
+                review_label = (
+                    active_auditor.review_number
+                    if active_auditor is not None
+                    else workflow.checkpoint.review_number + 1
+                )
+                rollback_notice = (
+                    f"Previous Watchdog review #{review_label} was interrupted before settlement "
+                    f"and its uncommitted disk edits were rolled back ({rolled_back}); re-apply "
+                    "verified repairs in Step 5 if still needed."
+                    if rolled_back
+                    else None
+                )
+                if feedback or rollback_notice:
                     workflow.checkpoint.pending_feedback = (
                         "\n\n".join(
                             part
-                            for part in (feedback, workflow.checkpoint.pending_feedback)
+                            for part in (
+                                feedback,
+                                rollback_notice,
+                                workflow.checkpoint.pending_feedback,
+                            )
                             if part
                         )
                         or None
@@ -314,12 +331,25 @@ async def execute_watchdog_decision(
         )
     except BaseException:
         if decision.modified_paths:
-            rollback_unapproved_watchdog_edits(
+            rolled_back = rollback_unapproved_watchdog_edits(
                 auditor.pre_turn_mutable_snapshot,
                 decision.modified_paths,
                 target_dir,
             )
             auditor.clear_turn_mutable_snapshot()
+            if rolled_back:
+                notice = (
+                    f"Blind Checker verification for review #{auditor.review_number} was interrupted "
+                    f"and its uncommitted disk edits were rolled back ({rolled_back}); re-apply "
+                    "verified repairs in Step 5 if still needed."
+                )
+                workflow.checkpoint.pending_feedback = (
+                    "\n\n".join(
+                        part for part in (notice, workflow.checkpoint.pending_feedback) if part
+                    )
+                    or None
+                )
+                workflow.save_checkpoint()
         raise
     assert isinstance(verdict, InterventionCheckDecision)
     if not verdict.approved:
@@ -434,6 +464,16 @@ async def apply_verified_intervention(
                     demote_hook = getattr(parent, "broadcast_demoted_node_notice", None)
                     if callable(demote_hook):
                         demote_hook(invalidation.exploration_item_id, invalidation.reason)
+
+        if decision.modified_paths:
+            reconciled_ids = reconcile_verified_workspace_fingerprints(
+                target_pool,
+                modified_paths=decision.modified_paths,
+                excluded_ids=demoted_broadcast_ids
+                | {spec.exploration_item_id for spec in decision.invalidate_measurements},
+            )
+            if reconciled_ids:
+                target_report_dirty = True
 
     if parent is not None:
         experiment_subflow = getattr(parent, "experiments", None)
@@ -772,6 +812,53 @@ async def deliver_nudges_to_target(
                 message=f"[Watchdog #{published_sequence} (`{published_report}`)]\n{text}",
             )
     _ = revision
+
+
+def reconcile_verified_workspace_fingerprints(
+    target_pool: ExplorationPool,
+    *,
+    modified_paths: list[str],
+    excluded_ids: set[str],
+) -> list[str]:
+    """Refresh stored deliverable fingerprints on un-invalidated nodes repaired by `Checker`-approved edits."""
+    resolved_modified = [
+        Path(raw_path).expanduser().resolve() for raw_path in modified_paths if raw_path.strip()
+    ]
+    if not resolved_modified:
+        return []
+    reconciled: list[str] = []
+    for item in target_pool.list():
+        item_id = item.exploration_id
+        if not item_id or item_id in excluded_ids or not item.code_workspace_path:
+            continue
+        if not item.submitted_workspace_fingerprint and not item.verified_workspace_fingerprint:
+            continue
+        workspace_path = Path(item.code_workspace_path).expanduser().resolve()
+        if not workspace_path.is_dir():
+            continue
+        if not any(
+            modified == workspace_path or modified.is_relative_to(workspace_path)
+            for modified in resolved_modified
+        ):
+            continue
+        new_fingerprint = compute_workspace_fingerprint(workspace_path)
+        if not new_fingerprint:
+            continue
+        updates: dict[str, object] = {}
+        if (
+            item.submitted_workspace_fingerprint
+            and item.submitted_workspace_fingerprint != new_fingerprint
+        ):
+            updates["submitted_workspace_fingerprint"] = new_fingerprint
+        if (
+            item.verified_workspace_fingerprint
+            and item.verified_workspace_fingerprint != new_fingerprint
+        ):
+            updates["verified_workspace_fingerprint"] = new_fingerprint
+        if updates:
+            target_pool.update(item_id, changes=updates)
+            reconciled.append(item_id)
+    return reconciled
 
 
 def target_pool_audit_signature(pool: ExplorationPool) -> tuple[tuple[object, ...], ...]:

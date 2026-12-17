@@ -79,7 +79,7 @@ def build_pypi_readme(readme_path: Path, version: str) -> str:
         text,
     )
     text = re.sub(
-        r"(!\[[^\]]*\]\()(?!https?://|/|#)([^)\s]+)(\))",
+        r'(!\[[^\]]*\]\()(?!https?://|/|#)([^)\s]+)(\))',
         rf"\1{RAW_REPO_URL}/{ref}/\2\3",
         text,
     )
@@ -102,23 +102,18 @@ setup(
     distclass=DataDistribution,
     long_description=build_pypi_readme(root / "README.md", project["version"]),
     long_description_content_type="text/markdown",
-    data_files=[
-        (
-            "libexec/forersi",
-            [
-                "terminal/src/integration/assets/pi/herdr-agent-state.ts",
-                # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
-                "src/forersi/agent_runtimes/pi/tool_mcp.ts",
-                "src/forersi/agent_runtimes/pi/ipc.ts",
-                "src/forersi/agent_runtimes/pi/context_window.ts",
-                "src/forersi/agent_runtimes/pi/login.ts",
-                "src/forersi/agent_runtimes/tool_stdio.py",
-                "src/forersi/agent_runtimes/antigravity/agy_launch.py",
-                "src/forersi/agent_runtimes/antigravity/native_status.py",
-                "src/forersi/agent_runtimes/antigravity/turn_events.py",
-            ],
-        )
-    ],
+    data_files=[("libexec/forersi", [
+        "terminal/src/integration/assets/pi/herdr-agent-state.ts",
+        # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
+        "src/forersi/agent_runtimes/pi/tool_mcp.ts",
+        "src/forersi/agent_runtimes/pi/ipc.ts",
+        "src/forersi/agent_runtimes/pi/context_window.ts",
+        "src/forersi/agent_runtimes/pi/login.ts",
+        "src/forersi/agent_runtimes/tool_stdio.py",
+        "src/forersi/agent_runtimes/antigravity/agy_launch.py",
+        "src/forersi/agent_runtimes/antigravity/native_status.py",
+        "src/forersi/agent_runtimes/antigravity/turn_events.py",
+    ])],
     rust_extensions=[
         RustExtension(
             target="forersi-terminal",
@@ -126,8 +121,7 @@ setup(
             binding=Binding.Exec,
             cargo_manifest_args=[
                 "--locked",
-                "--config",
-                str(root / "terminal/.cargo/config.toml"),
+                "--config", str(root / "terminal/.cargo/config.toml"),
             ],
             env={
                 **os.environ,

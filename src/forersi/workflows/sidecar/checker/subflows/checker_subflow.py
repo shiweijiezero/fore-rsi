@@ -13,18 +13,23 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.session_monitor import summarize_session_agent_conversations
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
 
 from ..agents.checker import CheckerAgent, PublicationCandidateSpec
-from ..agents.checker.tools import validate_publication_check
+from ..agents.checker.tools import PublicationCheck, validate_publication_check
 from ..agents.verifier import VerifierAgent
+from ..agents.verifier.agent import (
+    describe_workspace_verification,
+    resolve_parent_workspaces,
+)
 
 if TYPE_CHECKING:
     from ..workflow import SidecarCheckerWorkflow
@@ -209,8 +214,6 @@ async def run_standalone_verifier_turn(
     conversation_records: dict[str, tuple[str, tuple[Path, ...]]],
 ):
     """Run one `Verifier` probe with transient retry and quota failover in standalone mode."""
-    from forersi.workflow_runtimes.task import TaskRevision
-
     assert isinstance(target_revision, TaskRevision)
     assert candidate.exploration_id is not None
     transient_failures = 0
@@ -261,15 +264,6 @@ async def run_readonly_publication_audit(
     conversation_records: dict[str, tuple[str, tuple[Path, ...]]],
 ):
     """Run blind `Checker` publication verification without mutating a read-only `--reference` DB."""
-    from forersi.utils.prompt_renderer import merge_prompts
-    from forersi.workflow_runtimes.task import TaskRevision
-
-    from ..agents.checker.tools import PublicationCheck
-    from ..agents.verifier.agent import (
-        describe_workspace_verification,
-        resolve_parent_workspaces,
-    )
-
     assert isinstance(target_revision, TaskRevision)
     await checker.agent_runtime.reset_conversation()
     item = target_pool.get(spec.item_id)

@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.quota_recovery import (
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
+    collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
@@ -139,8 +140,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Include managed and active inner sessions so outer roles can inspect external inner roots."""
-        from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
-
         base_dirs = list(super().workflow_accessible_directories())
         output_root = self.session_directory.parent.resolve()
         inner_refs = (

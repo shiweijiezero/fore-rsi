@@ -208,6 +208,7 @@ def build_agy_headless_command(
     prompt: str,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the `agy --print --output-format stream-json` argv and hook-enabled environment."""
+    # Break import cycle with `.runtime`.
     from .runtime import resolve_agy_model_args, sanitize_composer_prompt
 
     runtime.prepare_member_customizations(system_prompt=runtime.effective_system_prompt())

@@ -75,7 +75,7 @@ class CheckerAgent(BaseAgent):
         )
         context = {
             "revision": revision.revision_number,
-            "task_file": revision.revision_file_path.resolve(),
+            "task_file": self.workflow.resolve_target_task_file(target_session_dir, revision),
             "target_session_dir": target_session_dir.resolve(),
             "draft_report_path": draft_report_path.resolve(),
             "decision": decision.model_dump(mode="json", exclude_none=True),

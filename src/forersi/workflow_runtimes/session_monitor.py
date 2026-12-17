@@ -319,17 +319,17 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     stop_reason = str(session_info["stop_reason"]) if session_info.get("stop_reason") else None
 
     active_wf = session_info.get("active_workflow")
-    aw_status = (
+    active_workflow_status = (
         str(active_wf.get("status"))
         if isinstance(active_wf, dict) and active_wf.get("status")
         else None
     )
-    aw_dir = (
+    active_workflow_dir = (
         str(active_wf.get("workflow_dir"))
         if isinstance(active_wf, dict) and active_wf.get("workflow_dir")
         else None
     )
-    aw_err = (
+    active_workflow_error = (
         str(active_wf.get("error"))
         if isinstance(active_wf, dict) and active_wf.get("error")
         else None
@@ -344,17 +344,17 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     stage_evaluations_count = 0
     failed_attempts = 0
     baseline_settled = False
-    exp_blocker: str | None = None
+    experiment_blocker: str | None = None
     db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     if db_path.is_file():
         with suppress(Exception):
             pool = ExplorationPool(session_dir, read_only=True)
             items, session_progress = pool.read_progress()
-            exp_blocker = session_progress.experiment_blocker
+            experiment_blocker = session_progress.experiment_blocker
             total_items = len(items)
             for item in items:
-                eid = item.exploration_id or ""
-                if eid == BASELINE_ID and item.status in ("mature", "retired"):
+                exploration_id = item.exploration_id or ""
+                if exploration_id == BASELINE_ID and item.status in ("mature", "retired"):
                     baseline_settled = True
                 if item.status == "queued_for_experiment":
                     queued_items += 1
@@ -362,15 +362,15 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
                     experimenting_items += 1
                 elif item.status == "mature":
                     mature_items += 1
-                    if eid != BASELINE_ID:
+                    if exploration_id != BASELINE_ID:
                         settled_items += 1
                 elif item.status in ("retired", "rejected"):
                     settled_items += 1
                 stage_evaluations_count += len(item.prior_stage_evaluations)
-                if eid:
-                    failed_attempts += pool.archived_attempt_count(eid, name=item.name)
+                if exploration_id:
+                    failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
 
-    wd_count = len(WatchdogReports(session_dir).published_names())
+    watchdog_reports_count = len(WatchdogReports(session_dir).published_names())
     return SessionSnapshot(
         session_name=session_name,
         session_directory=str(session_dir),
@@ -378,10 +378,10 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         state=state,
         workflow_spec=wf_spec,
         stop_reason=stop_reason,
-        active_workflow_status=aw_status,
-        active_workflow_dir=aw_dir,
-        active_workflow_error=aw_err,
-        experiment_blocker=exp_blocker,
+        active_workflow_status=active_workflow_status,
+        active_workflow_dir=active_workflow_dir,
+        active_workflow_error=active_workflow_error,
+        experiment_blocker=experiment_blocker,
         live_running_agents=running_agents,
         baseline_settled=baseline_settled,
         total_items=total_items,
@@ -391,7 +391,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         mature_items=mature_items,
         stage_evaluations_count=stage_evaluations_count,
         failed_attempts=failed_attempts,
-        watchdog_reports_count=wd_count,
+        watchdog_reports_count=watchdog_reports_count,
     )
 
 
@@ -490,13 +490,13 @@ def build_monitored_session_context(
         target_pool_for_paths = (
             ExplorationPool(session_dir, read_only=True) if db_path.is_file() else None
         )
-        for it in items:
-            eid = it.exploration_id or ""
-            nu = usage.by_node.get(eid)
+        for item in items:
+            exploration_id = item.exploration_id or ""
+            node_usage = usage.by_node.get(exploration_id)
             artifacts_dir: str | None = None
             patch_path: str | None = None
-            if target_pool_for_paths is not None and eid:
-                item_dir = target_pool_for_paths.item_directory(eid, it.name)
+            if target_pool_for_paths is not None and exploration_id:
+                item_dir = target_pool_for_paths.item_directory(exploration_id, item.name)
                 candidate_artifacts = (item_dir / "artifacts").resolve()
                 if candidate_artifacts.is_dir():
                     artifacts_dir = str(candidate_artifacts)
@@ -504,37 +504,37 @@ def build_monitored_session_context(
                 if candidate_patch.is_file():
                     patch_path = str(candidate_patch)
             workspace_path = (
-                str(Path(it.code_workspace_path).resolve())
-                if it.code_workspace_path and Path(it.code_workspace_path).exists()
+                str(Path(item.code_workspace_path).resolve())
+                if item.code_workspace_path and Path(item.code_workspace_path).exists()
                 else patch_path
             )
             nodes_summary.append(
                 {
-                    "id": eid,
-                    "name": it.name,
-                    "status": it.status,
-                    "parents": list(it.parent_exploration_ids),
-                    "reused_from": it.reused_from,
-                    "stages": len(it.prior_stage_evaluations) + (1 if it.measurements else 0),
-                    "adopted_conditions": list(it.adopted_conditions),
-                    "started_at_seconds": it.started_at_seconds,
-                    "measured_at_seconds": it.measured_at_seconds,
-                    "experiment_seconds": it.total_experiment_seconds(),
-                    "turns": nu.turns if nu is not None else 0,
-                    "cost_usd": round(nu.cost_usd, 4) if nu is not None else 0.0,
-                    "author": it.explorer_name,
-                    "model": it.explorer_model,
-                    "workflow_source": it.workflow_source,
+                    "id": exploration_id,
+                    "name": item.name,
+                    "status": item.status,
+                    "parents": list(item.parent_exploration_ids),
+                    "reused_from": item.reused_from,
+                    "stages": len(item.prior_stage_evaluations) + (1 if item.measurements else 0),
+                    "adopted_conditions": list(item.adopted_conditions),
+                    "started_at_seconds": item.started_at_seconds,
+                    "measured_at_seconds": item.measured_at_seconds,
+                    "experiment_seconds": item.total_experiment_seconds(),
+                    "turns": node_usage.turns if node_usage is not None else 0,
+                    "cost_usd": round(node_usage.cost_usd, 4) if node_usage is not None else 0.0,
+                    "author": item.explorer_name,
+                    "model": item.explorer_model,
+                    "workflow_source": item.workflow_source,
                     "workspace_or_patch_path": workspace_path,
                     "artifacts_directory": artifacts_dir,
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
         stateful_resets = {
-            str(row["member"]): rc
+            str(row["member"]): reset_count
             for row in conversations
-            if isinstance(rc := row.get("reset_count"), int)
-            and rc > 0
+            if isinstance(reset_count := row.get("reset_count"), int)
+            and reset_count > 0
             and str(row.get("workgroup") or "") not in {"checkers", "global"}
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }

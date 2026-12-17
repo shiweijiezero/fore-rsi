@@ -21,7 +21,6 @@ __all__ = [
     "can_use_native_agy_brain",
     "is_link_or_junction",
     "link_directory",
-    "mirror_agy_brain_logs",
     "read_agy_foreign_host_ids",
     "remove_agy_brain_entry",
     "snapshot_agy_member_conversations",
@@ -53,11 +52,14 @@ def bind_agy_member_conversations(
                 +-- `in_flight=False` --> move/merge to `<owned>` & link `<native> -> <owned>`
             --> active `<uuid>` not yet created on disk? pre-create `<owned>` & link `<native> -> <owned>`
     """
+    # Break import cycle with `.usage`.
     from .usage import discover_agy_descendant_ids, read_agy_member_ids
 
     agy_dir = member_id_file.parent
     explicit_raw: list[str] = [
-        cid for cid in conversation_ids if isinstance(cid, str) and cid.strip()
+        conversation_id
+        for conversation_id in conversation_ids
+        if isinstance(conversation_id, str) and conversation_id.strip()
     ]
     active_id, history_ids = read_agy_member_ids(member_id_file)
     if active_id:
@@ -72,25 +74,25 @@ def bind_agy_member_conversations(
     normalized_roots: list[str] = []
     for raw in seeds:
         with suppress(ValueError):
-            cid = str(UUID(raw.strip()))
-            if cid not in normalized_roots:
-                normalized_roots.append(cid)
+            conversation_id = str(UUID(raw.strip()))
+            if conversation_id not in normalized_roots:
+                normalized_roots.append(conversation_id)
     if not normalized_roots:
         return
 
     all_ids = list(normalized_roots)
-    for sub_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
+    for subagent_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
         with suppress(ValueError):
-            norm_sub = str(UUID(sub_id))
-            if norm_sub not in all_ids:
-                all_ids.append(norm_sub)
+            normalized_subagent = str(UUID(subagent_id))
+            if normalized_subagent not in all_ids:
+                all_ids.append(normalized_subagent)
 
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = Path.home() / ".gemini"
-    for cid in all_ids:
-        owned = member_conv_root / cid
+    for conversation_id in all_ids:
+        owned = member_conv_root / conversation_id
         for store in AGY_BRAIN_STORES:
-            native = native_root / store / "brain" / cid
+            native = native_root / store / "brain" / conversation_id
             if is_link_or_junction(native):
                 continue
             if native.is_dir():
@@ -116,11 +118,11 @@ def bind_agy_member_conversations(
                 except OSError:
                     continue
         if (
-            cid in active_set
+            conversation_id in active_set
             and not owned.exists()
             and not any(
-                (native_root / store / "brain" / cid).exists()
-                or is_link_or_junction(native_root / store / "brain" / cid)
+                (native_root / store / "brain" / conversation_id).exists()
+                or is_link_or_junction(native_root / store / "brain" / conversation_id)
                 for store in AGY_BRAIN_STORES
             )
         ):
@@ -130,7 +132,7 @@ def bind_agy_member_conversations(
             for store in AGY_BRAIN_STORES:
                 if store != "antigravity-cli" and not (native_root / store).is_dir():
                     continue
-                store_native = native_root / store / "brain" / cid
+                store_native = native_root / store / "brain" / conversation_id
                 if not store_native.exists() and not is_link_or_junction(store_native):
                     with suppress(OSError):
                         store_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -170,6 +172,7 @@ def snapshot_agy_member_conversations(
     *conversation_ids: str | None,
 ) -> None:
     """Mirror unlinked native `brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
+    # Break import cycle with `.usage`.
     from .usage import discover_agy_descendant_ids, read_agy_member_ids
 
     agy_dir = member_id_file.parent
@@ -183,7 +186,11 @@ def snapshot_agy_member_conversations(
                 if raw_scope:
                     scope_ids.append(raw_scope)
     seeds: list[str] = [
-        *(cid for cid in conversation_ids if isinstance(cid, str) and cid.strip()),
+        *(
+            conversation_id
+            for conversation_id in conversation_ids
+            if isinstance(conversation_id, str) and conversation_id.strip()
+        ),
         *([active_id] if active_id else []),
         *history_ids,
         *scope_ids,
@@ -191,27 +198,27 @@ def snapshot_agy_member_conversations(
     normalized_roots: list[str] = []
     for raw in seeds:
         with suppress(ValueError):
-            cid = str(UUID(raw.strip()))
-            if cid not in normalized_roots:
-                normalized_roots.append(cid)
+            conversation_id = str(UUID(raw.strip()))
+            if conversation_id not in normalized_roots:
+                normalized_roots.append(conversation_id)
     if not normalized_roots:
         return
     all_ids = list(normalized_roots)
-    for sub_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
+    for subagent_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
         with suppress(ValueError):
-            norm_sub = str(UUID(sub_id))
-            if norm_sub not in all_ids:
-                all_ids.append(norm_sub)
+            normalized_subagent = str(UUID(subagent_id))
+            if normalized_subagent not in all_ids:
+                all_ids.append(normalized_subagent)
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = Path.home() / ".gemini"
-    for cid in all_ids:
-        owned = member_conv_root / cid
+    for conversation_id in all_ids:
+        owned = member_conv_root / conversation_id
         for store in AGY_BRAIN_STORES:
-            native = native_root / store / "brain" / cid
+            native = native_root / store / "brain" / conversation_id
             if (
                 is_link_or_junction(native)
                 or not native.is_dir()
-                or not can_use_native_agy_brain(cid, native, agy_dir=agy_dir)
+                or not can_use_native_agy_brain(conversation_id, native, agy_dir=agy_dir)
             ):
                 continue
             mirror_agy_brain_logs(native, owned)

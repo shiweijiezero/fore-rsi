@@ -34,8 +34,6 @@ type JsonRecordSlimmer = Callable[[dict[str, object]], dict[str, object] | None]
 __all__ = [
     "AGENT_NUMBER_SUFFIX_RE",
     "JSONL_CACHE_LOCK",
-    "JSONL_USAGE_CACHE",
-    "MAX_CACHED_TRANSCRIPTS",
     "MEMBER_USAGE_CACHE",
     "MemberAccumulator",
     "MemberUsage",
@@ -268,35 +266,33 @@ class MemberAccumulator:
         pricing_overrides: Mapping[str, ModelPricing],
     ) -> None:
         """Record one unique model call if it consumed tokens or reported positive cost."""
-        inp, cr, cw, out = (
-            max(0, input_tokens),
-            max(0, cache_read_tokens),
-            max(0, cache_write_tokens),
-            max(0, output_tokens),
-        )
-        total_tok = inp + cr + cw + out
-        if total_tok == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
+        clamped_input = max(0, input_tokens)
+        clamped_cache_read = max(0, cache_read_tokens)
+        clamped_cache_write = max(0, cache_write_tokens)
+        clamped_output = max(0, output_tokens)
+        total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
+        if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
             return
         clean_model = model.strip() if model and model.strip() else None
         label = clean_model or f"{self.harness}:default"
         cost, is_priced = estimate_call_cost(
             clean_model,
-            input_tokens=inp,
-            cache_read_tokens=cr,
-            cache_write_tokens=cw,
-            output_tokens=out,
+            input_tokens=clamped_input,
+            cache_read_tokens=clamped_cache_read,
+            cache_write_tokens=clamped_cache_write,
+            output_tokens=clamped_output,
             provider_cost_usd=provider_cost_usd,
             custom_pricing=pricing_overrides,
         )
         call_usage = TokenUsage(
             turns=1,
-            input_tokens=inp,
-            cache_read_tokens=cr,
-            cache_write_tokens=cw,
-            output_tokens=out,
+            input_tokens=clamped_input,
+            cache_read_tokens=clamped_cache_read,
+            cache_write_tokens=clamped_cache_write,
+            output_tokens=clamped_output,
             cost_usd=cost,
-            priced_tokens=total_tok if is_priced else 0,
-            unpriced_tokens=0 if is_priced else total_tok,
+            priced_tokens=total_tokens if is_priced else 0,
+            unpriced_tokens=0 if is_priced else total_tokens,
         )
         if label not in self.by_model:
             self.model_order.append(label)
@@ -399,10 +395,10 @@ def iter_jsonl_dicts(
 def stat_sig(path: Path) -> tuple[int, int] | None:
     """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
     try:
-        st = path.stat()
+        file_stat = path.stat()
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (file_stat.st_mtime_ns, file_stat.st_size)
 
 
 def lookup_cached_member(key: tuple[object, ...]) -> tuple[bool, MemberUsage | None]:

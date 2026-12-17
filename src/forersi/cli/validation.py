@@ -95,6 +95,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             print("forersi: --ssh only accepts --detach with 'resume'.", file=sys.stderr)
             raise SystemExit(2)
         if config.session is not None:
+            # Lazy import to keep `--help`/`--version` CLI startup lightweight.
             from forersi.workflow_runtimes.session_portability import (
                 is_valid_terminal_session_name,
             )
@@ -114,6 +115,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             config.session = trimmed_remote_session
 
     if config.ssh is None and config.session is not None:
+        # Lazy import to keep `--help`/`--version` CLI startup lightweight.
         from forersi.workflow_runtimes.session_portability import is_valid_terminal_session_name
 
         cleaned_session = config.session.strip()
@@ -156,6 +158,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         config.session = cleaned_session
 
     if config.workflow.references:
+        # Lazy imports to keep CLI startup fast when `--reference` is not supplied.
         from forersi.sessions.manager import read_session_bindings
         from forersi.utils.paths import resolve_project_path
         from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
@@ -209,6 +212,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
 
     if "--workflow" in supplied_options:
+        # Lazy import to avoid scanning workflow plugins during fast CLI parsing.
         from forersi.workflow_runtimes.loader import (
             canonicalize_workflow_spec,
             validate_workflow_spec,
@@ -224,6 +228,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2) from None
 
     if config.workflow.harness is not None:
+        # Lazy import to keep CLI validation lightweight when `--harness` is omitted.
         from forersi.agent_runtimes import canonical_harness_name
 
         try:

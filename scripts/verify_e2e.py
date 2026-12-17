@@ -11693,10 +11693,141 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected rejected Watchdog edits (including Git workspace & failover) to roll back cleanly: {rolled_back_paths!r}"
             )
 
+        # Verify committed Git `HEAD` drift, `git mv` renames, external non-Git `#0` workspaces,
+        # directory `modified_paths`, standalone `resolve_target_task_file`, and read-only vs write
+        # tool attribution under concurrent workers.
+        ws_git_head_before = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        ext_non_git_ws = ev_outputs / "ext-non-git-baseline"
+        write_private_text(ext_non_git_ws / "solver.py", "SOLVER_V = 1\n")
+        ext_item_id = cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="External Plain Baseline",
+                description="Non-git external workspace",
+                status="mature",
+                code_workspace_path=str(ext_non_git_ws),
+            ),
+            task_revision_number=ev_rev.revision_number,
+        )
+        assert ext_item_id is not None
+        git_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=100,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "mv", "engine.py", "engine_renamed.py"],
+            check=True,
+        )
+        write_private_text(ws_git_probe / "engine_renamed.py", "LIMIT = 999\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "unapproved watchdog commit",
+            ],
+            check=True,
+        )
+        write_private_text(ext_non_git_ws / "solver.py", "SOLVER_V = 999\n")
+        unapproved_new_dir = cq_wf.session_directory / "shared" / "unapproved_tools"
+        write_private_text(unapproved_new_dir / "helper.py", "BAD = 1\n")
+        write_private_text(switch_probe_file, "/tmp/interrupted-overlay\n")
+        wd_auditor.pre_turn_mutable_snapshot = git_snap
+        committed_git_drift = commit_watchdog_audit(
+            wd_auditor,
+            WatchdogAuditDecision(
+                action="intervene",
+                modified_paths=[str(unapproved_new_dir)],
+                summary="Committed workspace rename + external workspace + new shared directory.",
+            ),
+        )
+        rolled_back_git = rollback_unapproved_watchdog_edits(
+            git_snap,
+            committed_git_drift.modified_paths,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        ws_git_head_after = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if (
+            ws_git_head_after != ws_git_head_before
+            or not (ws_git_probe / "engine.py").is_file()
+            or (ws_git_probe / "engine.py").read_text(encoding="utf-8") != "LIMIT = 64\n"
+            or (ws_git_probe / "engine_renamed.py").exists()
+            or (ext_non_git_ws / "solver.py").read_text(encoding="utf-8") != "SOLVER_V = 1\n"
+            or unapproved_new_dir.exists()
+            or switch_probe_file.exists()
+        ):
+            raise AssertionError(
+                f"Expected Git HEAD/rename, external non-Git, and directory rollback cleanly: "
+                f"head={ws_git_head_after!r} vs {ws_git_head_before!r}, rolled_back={rolled_back_git!r}"
+            )
+
+        # Verify standalone `resolve_target_task_file` resolves the target session's real `task_file`.
+        cq_target_rev = cq_wf.task.publish_task(ev_rev.task_submission)
+        standalone_wd_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            ev_outputs / "wd-standalone-task-file",
+        )
+        standalone_wd_rev = standalone_wd_wf.task.publish_task(ev_rev.task_submission)
+        resolved_standalone_task = standalone_wd_wf.resolve_target_task_file(
+            cq_wf.session_directory, standalone_wd_rev
+        )
+        if resolved_standalone_task != cq_target_rev.revision_file_path.resolve():
+            raise AssertionError(
+                f"Expected standalone Watchdog to resolve target task file {cq_target_rev.revision_file_path}, got {resolved_standalone_task}"
+            )
+
+        # Verify `reconcile_verified_workspace_fingerprints` keeps approved Watchdog workspace repairs
+        # aligned with deliverable fingerprint verification.
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            compute_workspace_fingerprint as compute_wd_fp,
+        )
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            reconcile_verified_workspace_fingerprints,
+        )
+
+        orig_ext_fp = compute_wd_fp(ext_non_git_ws)
+        cq_wf.exploration_pool.update(
+            ext_item_id,
+            submitted_workspace_fingerprint=orig_ext_fp,
+            verified_workspace_fingerprint=orig_ext_fp,
+        )
+        write_private_text(ext_non_git_ws / "solver.py", "SOLVER_V = 2\n")
+        reconciled_ids = reconcile_verified_workspace_fingerprints(
+            cq_wf.exploration_pool,
+            modified_paths=[str((ext_non_git_ws / "solver.py").resolve())],
+            excluded_ids=set(),
+        )
+        updated_ext_item = cq_wf.exploration_pool.get(ext_item_id)
+        if reconciled_ids != [
+            ext_item_id
+        ] or updated_ext_item.verified_workspace_fingerprint != compute_wd_fp(ext_non_git_ws):
+            raise AssertionError(
+                f"Expected approved Watchdog workspace repair to reconcile stored fingerprint: {reconciled_ids!r}"
+            )
+
         # Uncommitted edits during an interrupted review must also roll back via `rollback_uncommitted_watchdog_mutations`.
         ensure_pending_watchdog_baseline(
             cq_wf.session_directory,
-            review_number=100,
+            review_number=101,
             workflow=wd_wf,
             auditor=wd_auditor,
         )
@@ -11720,7 +11851,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
         wd_auditor.pre_turn_mutable_snapshot = TargetMutableSnapshot(
             target_directory=base_snap.target_directory,
-            review_number=101,
+            review_number=102,
             backup_directory=base_snap.backup_directory,
             digests=base_snap.digests,
             git_workspaces=base_snap.git_workspaces,
@@ -11737,12 +11868,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
             cq_wf.session_directory / "shared" / "teammate_probe_log.txt",
             "Explorer concurrent run output.\n",
         )
+        # Reading or citing a teammate-updated file in read-only tools must NOT falsely attribute it to `Auditor`.
+        write_private_text(
+            auditor_record_path,
+            '{"role":"assistant","content":"Step 1-4 audit"}\n'
+            '{"type":"tool_use","name":"read_file","input":{"path":"shared/teammate_probe_log.txt"}}\n'
+            '{"type":"tool_use","name":"bash","input":{"command":"cat shared/teammate_probe_log.txt"}}\n',
+        )
         concurrent_observe = commit_watchdog_audit(
             wd_auditor,
             WatchdogAuditDecision(
                 action="observe",
                 nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
-                summary="Concurrent teammate writes must not block `action='observe'`.",
+                summary="Concurrent teammate writes read by Auditor must not block `action='observe'`.",
             ),
         )
         if concurrent_observe.modified_paths:
@@ -11754,7 +11892,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
         write_private_text(
             auditor_record_path,
             '{"role":"assistant","content":"Step 1-4 audit"}\n'
-            '{"role":"assistant","content":"write shared/auditor_sneaked.py"}\n',
+            '{"type":"tool_use","name":"read_file","input":{"path":"shared/teammate_probe_log.txt"}}\n'
+            '{"type":"tool_use","name":"write_file","input":{"path":"shared/auditor_sneaked.py"}}\n',
         )
         sneaked_shared_blocked = False
         try:

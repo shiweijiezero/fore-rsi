@@ -52,6 +52,7 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_monitor import has_live_watchdog_audit_marker
 from forersi.workflow_runtimes.session_portability import (
     rebase_session_internal_path,
     resolve_archived_workflow_source,
@@ -1410,8 +1411,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     async def watch_workflow_switches(self) -> None:
         """Watch `<session>/runtime/.workflow-switch` for live workflow directory switches."""
-        from forersi.workflow_runtimes.session_monitor import has_live_watchdog_audit_marker
-
         request_file = self.workflow_switch_request_path(self.session_directory)
         while not self.shutting_down:
             if (

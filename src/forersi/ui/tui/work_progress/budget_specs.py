@@ -30,17 +30,13 @@ COLOR_SLATE = "#64748b"
 
 __all__ = [
     "ALL_HARNESS_KEYS",
-    "COLOR_SLATE",
     "DEFAULT_HARNESS_MODELS",
-    "HARNESS_PROVIDER_LABELS",
     "LEAD_REVIEW_ROLES",
-    "VALID_EFFORTS",
     "HarnessAccountStatus",
     "build_interactive_login_script",
     "count_active_role_slots",
     "format_allocation_spec",
     "format_duration_input",
-    "format_signed_in_badge",
     "format_token_input",
     "mask_email_short",
     "parse_duration_input",

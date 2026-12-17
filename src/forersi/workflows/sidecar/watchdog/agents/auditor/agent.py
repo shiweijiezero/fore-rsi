@@ -216,11 +216,9 @@ class AuditorAgent(BaseAgent):
             or (target_session_dir / "explorations" / "lineage.sqlite3").is_file()
         )
         parent = self.workflow.attached_parent
-        target_task_file = revision.revision_file_path.resolve()
+        target_task_file = self.workflow.resolve_target_task_file(target_session_dir, revision)
         live_queues: dict[str, object] = {}
         if parent is not None:
-            if parent.task.current_task is not None:
-                target_task_file = parent.task.current_task.revision_file_path.resolve()
             experiment_subflow = getattr(parent, "experiments", None)
             if experiment_subflow is not None and hasattr(experiment_subflow, "entries"):
                 live_queues["experiment_entries"] = [

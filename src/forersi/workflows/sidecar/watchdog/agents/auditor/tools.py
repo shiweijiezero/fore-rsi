@@ -771,36 +771,6 @@ def commit_watchdog_audit(
     )
 
 
-def normalize_watchdog_modified_paths(
-    raw_paths: list[str],
-    *,
-    target_dir: Path,
-    detected_paths: list[str],
-    excluded_draft_path: Path | None = None,
-) -> list[str]:
-    """Resolve `raw_paths` (including deleted file paths whose parent exists) and merge `detected_paths`."""
-    resolved_draft = excluded_draft_path.resolve() if excluded_draft_path is not None else None
-    normalized: list[str] = []
-    for raw_path in (*raw_paths, *detected_paths):
-        cleaned = raw_path.strip()
-        if not cleaned:
-            continue
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = target_dir / candidate
-        resolved = candidate.resolve()
-        if resolved_draft is not None and resolved == resolved_draft:
-            continue
-        if not resolved.exists() and not resolved.parent.exists():
-            raise ToolError(
-                f"Modified path `{cleaned}` (and its parent directory) does not exist on disk."
-            )
-        resolved_str = str(resolved)
-        if resolved_str not in normalized:
-            normalized.append(resolved_str)
-    return normalized
-
-
 def target_knowledge_was_modified(
     modified_paths: list[str],
     target_knowledge_base: Path,
@@ -852,6 +822,36 @@ def validate_clean_session_knowledge_tree(knowledge_base_directory: Path) -> Non
                     f"Knowledge article `{relative_article_path}:{line_number}` uses banned buzzword "
                     f"`{matched.group(0)}`; write plain everyday prose (`实验` instead of `实测`)."
                 )
+
+
+def normalize_watchdog_modified_paths(
+    raw_paths: list[str],
+    *,
+    target_dir: Path,
+    detected_paths: list[str],
+    excluded_draft_path: Path | None = None,
+) -> list[str]:
+    """Resolve `raw_paths` (including deleted file paths whose parent exists) and merge `detected_paths`."""
+    resolved_draft = excluded_draft_path.resolve() if excluded_draft_path is not None else None
+    normalized: list[str] = []
+    for raw_path in (*raw_paths, *detected_paths):
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = target_dir / candidate
+        resolved = candidate.resolve()
+        if resolved_draft is not None and resolved == resolved_draft:
+            continue
+        if not resolved.exists() and not resolved.parent.exists():
+            raise ToolError(
+                f"Modified path `{cleaned}` (and its parent directory) does not exist on disk."
+            )
+        resolved_str = str(resolved)
+        if resolved_str not in normalized:
+            normalized.append(resolved_str)
+    return normalized
 
 
 def resolve_existing_watchdog_paths(

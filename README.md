@@ -127,7 +127,7 @@ forersi --session sglang-throughput \
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
+- `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
@@ -197,7 +197,7 @@ In the built-in general workflow, five roles divide the work:
 | Explorer | Researches the problem and prior evidence, proposes and implements candidates, and concludes each branch from measured results |
 | Checker | Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints and evidence |
 | Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
-| Watchdog | Independently critiques cross-branch regressions, blind spots, and process waste, nudges teammates when needed, and curates the session knowledge base |
+| Watchdog | Acts as the team's 5-step strategic quality gate, surveying external SOTA and true ceilings, checking task contracts and measurement parity, nudging teammates, and directly repairing shared harnesses, workspaces, or the session knowledge base with blind Checker verification |
 
 ### Workflow layer: supervise and refine workflows
 
