@@ -26,11 +26,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     resolve_git_common_dir,
 )
-from forersi.workflows.maintain.craft_audit import (
-    audit_fore_rsi_craft,
-    missing_cited_surface_tokens,
-    resolve_candidate_git_base,
-)
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -122,7 +118,11 @@ class MaintenanceDeepIssueExcavation(BaseModel):
         description="Sibling or earlier-draft defects uncovered across the codebase by treating the initial issue as a canary.",
     )
     deeper_root_cause: RequiredText = Field(
-        description="Underlying architectural, lifecycle, or process root cause behind the discovered issue cluster.",
+        description=(
+            "Underlying architectural, lifecycle, or process root cause explaining why earlier "
+            "design/review passes missed this class of issue and what first-principles workflow, "
+            "prompt, or deterministic runtime invariant prevents the entire class going forward."
+        ),
     )
     unified_fix_surfaces: list[str] = Field(
         default_factory=list,
@@ -230,16 +230,6 @@ class ModuleArchitectureSelfAudit(BaseModel):
             "and unabbreviated (zero `_foo`, zero `sdir`/`wg`/`cur`/`hb`), and multi-stage flows "
             "carry code-aligned ASCII diagrams."
         )
-    )
-    zero_ceremony_and_numeric_bounds_check: str = Field(
-        default="",
-        description=(
-            "Audit of every AST-extracted `added_cli_surfaces` entry (confirming zero unnecessary "
-            "subcommands, flags, or bundle formats where existing commands + crash-safe live on-disk "
-            "state suffice) and every `added_numeric_cap_constants` entry (confirming zero heuristic "
-            "calendar/round/retry caps like `8 days` or `N rounds` substituting for causal state/event "
-            "termination), citing each detected surface/constant name explicitly."
-        ),
     )
     unresolved_architecture_defects: list[str] = Field(
         default_factory=list,
@@ -887,16 +877,10 @@ def validate_module_architecture_self_audit(
                 else ()
             ),
         ]
-        repository_root = (
-            Path(workflow.checkpoint.repository_root).expanduser().resolve()
-            if workflow.checkpoint.repository_root
-            else None
-        )
         craft_report = audit_fore_rsi_craft(
             worktree_root,
             target_paths=touched_targets,
             expected_deleted_paths=deleted_targets,
-            git_base=resolve_candidate_git_base(worktree_root, repository_root),
         )
         if craft_report.hard_violations and not cleaned_defects:
             raise ToolError(
@@ -904,29 +888,6 @@ def validate_module_architecture_self_audit(
                 f"({list(craft_report.hard_violations)}); fix them in place inside `{worktree_root}` "
                 "before submitting clean Step-5 architecture audit."
             )
-        if not cleaned_defects:
-            combined_surface_audit = (
-                f"{architecture_audit.zero_ceremony_and_numeric_bounds_check}\n"
-                f"{architecture_audit.dead_and_redundant_code_cleanup_check}"
-            )
-            missing_cli = missing_cited_surface_tokens(
-                craft_report.added_cli_surfaces,
-                combined_surface_audit,
-            )
-            missing_caps = missing_cited_surface_tokens(
-                craft_report.added_numeric_cap_constants,
-                combined_surface_audit,
-            )
-            if missing_cli or missing_caps:
-                raise ToolError(
-                    "Deterministic diff-surface audit found newly added CLI surfaces or numeric "
-                    "cap/duration constants not explicitly audited in "
-                    "`zero_ceremony_and_numeric_bounds_check` "
-                    f"(unreviewed_cli={missing_cli}, unreviewed_numeric_caps={missing_caps}). "
-                    "Delete gratuitous CLI ceremony (prep/export/import subcommands, wrapper flags) "
-                    "and arbitrary heuristic/calendar/count caps (use state/event/provider-driven "
-                    "termination), or cite and justify each irreducible OS/protocol contract by name."
-                )
     return architecture_audit.model_copy(
         update={
             "inspected_complete_modules": cleaned_modules,

@@ -64,6 +64,10 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.refresh_system_prompt()
 
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Expose `<target_session>`, `--reference` sessions, and external checkouts via `--add-dir`."""
+        return self.workflow.target_accessible_directories()
+
     def refresh_system_prompt(self) -> None:
         """Render or refresh `Checker` system instructions against active prompt directories."""
         target_pool = self.workflow.effective_target_pool()
@@ -101,6 +105,7 @@ class CheckerAgent(BaseAgent):
         reference_sessions: Sequence[ReferenceSession],
     ) -> tuple[bool, str]:
         """Run a fresh-context blind audit on a proposed `--reference` frontier adoption plan."""
+        self.sync_accessible_directories()
         await self.agent_runtime.reset_conversation()
         self.active_node_ids = ("0",)
         try:
@@ -151,6 +156,7 @@ class CheckerAgent(BaseAgent):
         validate_conclusion_fn: ConclusionValidator | None = None,
     ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
         """Run a fresh-context blind audit on `specs` and commit verified verdicts to `target_pool`."""
+        self.sync_accessible_directories()
         await self.agent_runtime.reset_conversation()
         self.active_node_ids = tuple(spec.item_id for spec in specs)
         try:

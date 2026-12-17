@@ -213,6 +213,11 @@ def build_agy_headless_command(
     runtime.prepare_member_customizations(system_prompt=runtime.effective_system_prompt())
     conv_id = runtime.native_session_id()
     safe_prompt = sanitize_composer_prompt(prompt)
+    add_dir_args: list[str] = []
+    for directory in dict.fromkeys(
+        (*runtime.accessible_directories(), runtime.member_workspace.resolve())
+    ):
+        add_dir_args.extend(["--add-dir", str(directory)])
     command = [
         str(executable),
         *([f"--conversation={conv_id}"] if conv_id else []),
@@ -220,10 +225,7 @@ def build_agy_headless_command(
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
-        "--add-dir",
-        str(runtime.workflow_directory.resolve()),
-        "--add-dir",
-        str(runtime.member_workspace.resolve()),
+        *add_dir_args,
         "--settings",
         str(runtime.settings_file.resolve()),
         *resolve_agy_model_args(runtime.agent_config.model, runtime.agent_config.effort),

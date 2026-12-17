@@ -11,11 +11,10 @@ from typing import TYPE_CHECKING
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.knowledge_trees import KnowledgeTreeDiff
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
 
-from ..auditor.tools import WatchdogAuditDecision
+from ..auditor.tools import WatchdogAuditDecision, target_knowledge_was_modified
 from .tools import InterventionCheckDecision, validate_intervention_check
 
 if TYPE_CHECKING:
@@ -57,6 +56,10 @@ class CheckerAgent(BaseAgent):
             ]
         )
 
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Expose `<target_session>` and external target workspaces to `Checker` via `--add-dir`."""
+        return self.workflow.target_accessible_directories()
+
     async def review_intervention(
         self,
         *,
@@ -64,22 +67,25 @@ class CheckerAgent(BaseAgent):
         target_session_dir: Path,
         draft_report_path: Path,
         decision: WatchdogAuditDecision,
-        staged_kb_dir: Path | None,
         target_kb_dir: Path | None,
-        tree_diff: KnowledgeTreeDiff | None,
         target_context: dict[str, object],
     ) -> InterventionCheckDecision:
         """Run a fresh-context blind audit on `decision` (`action='intervene'`)."""
+        self.sync_accessible_directories()
         await self.agent_runtime.reset_conversation()
+        kb_modified = (
+            target_kb_dir is not None
+            and target_kb_dir.is_dir()
+            and target_knowledge_was_modified(decision.modified_paths, target_kb_dir)
+        )
         context = {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
             "target_session_dir": target_session_dir.resolve(),
             "draft_report_path": draft_report_path.resolve(),
             "decision": decision.model_dump(mode="json", exclude_none=True),
-            "staged_kb_dir": staged_kb_dir.resolve() if staged_kb_dir is not None else None,
+            "modified_paths": list(decision.modified_paths),
             "target_kb_dir": target_kb_dir.resolve() if target_kb_dir is not None else None,
-            "tree_diff": tree_diff,
             "target_context": target_context,
             "tool": InterventionCheckDecision.tool_name,
         }
@@ -97,7 +103,7 @@ class CheckerAgent(BaseAgent):
             ]
         )
         has_primary_records = bool(
-            staged_kb_dir is not None
+            decision.modified_paths
             or target_context.get("all_transcript_paths")
             or (target_session_dir / "explorations" / "lineage.sqlite3").is_file()
         )
@@ -106,13 +112,13 @@ class CheckerAgent(BaseAgent):
             InterventionCheckDecision,
             step="check_watchdog_intervention",
             validate=lambda item: validate_intervention_check(
-                staged_kb_dir=staged_kb_dir,
+                target_kb_dir=target_kb_dir if kb_modified else None,
                 decision=item,
                 target_dir=target_session_dir,
                 require_primary_inspection=has_primary_records,
             ),
             retry_prompt=(
-                "Inspect underlying primary target/staged files directly (recording them in "
+                "Inspect underlying primary target and modified files directly (recording them in "
                 f"`inspected_primary_paths`) and submit `{InterventionCheckDecision.tool_name}`."
             ),
         )

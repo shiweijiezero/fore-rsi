@@ -14,11 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflows.maintain.craft_audit import (
-    audit_fore_rsi_craft,
-    missing_cited_surface_tokens,
-    resolve_candidate_git_base,
-)
+from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -215,34 +211,6 @@ def validate_pass1_functional_review(
     cleaned_defects = [
         defect.strip() for defect in review.pass1_defects if defect and defect.strip()
     ]
-    if (
-        workflow.checkpoint.active_mode == "evolve"
-        and review.zero_ceremony_ux_and_crash_safe_state
-        and not cleaned_defects
-        and base_directory is not None
-    ):
-        repo_root = (
-            Path(workflow.checkpoint.repository_root).expanduser().resolve()
-            if workflow.checkpoint.repository_root
-            else None
-        )
-        report = audit_fore_rsi_craft(
-            base_directory,
-            target_paths=verified_paths,
-            git_base=resolve_candidate_git_base(base_directory, repo_root),
-        )
-        missing_cli = missing_cited_surface_tokens(
-            report.added_cli_surfaces,
-            review.pass1_findings,
-        )
-        if missing_cli:
-            raise ToolError(
-                "Deterministic diff-surface audit detected newly added CLI subcommands/flags "
-                f"({missing_cli}) not explicitly evaluated in `pass1_findings`. Audit each added "
-                "CLI surface against zero-ceremony UX and ungraceful-crash live on-disk state "
-                "(setting `zero_ceremony_ux_and_crash_safe_state=False` and recording a defect in "
-                "`pass1_defects` if existing commands + self-contained directories suffice)."
-            )
     return review.model_copy(
         update={
             "complete_modules_read": verified_paths,
@@ -278,39 +246,20 @@ def validate_pass2_architecture_review(
     ]
     if (
         workflow.checkpoint.active_mode == "evolve"
-        and (review.blank_slate_and_directory_clean or review.no_arbitrary_caps_or_magic_ceilings)
+        and review.blank_slate_and_directory_clean
         and not cleaned_defects
         and base_directory is not None
     ):
-        repo_root = (
-            Path(workflow.checkpoint.repository_root).expanduser().resolve()
-            if workflow.checkpoint.repository_root
-            else None
-        )
         report = audit_fore_rsi_craft(
             base_directory,
             target_paths=verified_paths,
-            git_base=resolve_candidate_git_base(base_directory, repo_root),
         )
-        if review.blank_slate_and_directory_clean and report.hard_violations:
+        if report.hard_violations:
             raise ToolError(
                 "Deterministic `craft_audit` detected hard violations in the inspected worktree "
                 f"({list(report.hard_violations)}); set `blank_slate_and_directory_clean=False` "
                 "and list them in `pass2_defects`."
             )
-        if review.no_arbitrary_caps_or_magic_ceilings:
-            missing_caps = missing_cited_surface_tokens(
-                report.added_numeric_cap_constants,
-                review.pass2_findings,
-            )
-            if missing_caps:
-                raise ToolError(
-                    "Deterministic diff-surface audit detected newly added numeric cap/duration "
-                    f"constants ({missing_caps}) not explicitly evaluated in `pass2_findings`. "
-                    "Inspect each constant and reject any invented calendar, round, or retry cap "
-                    "(such as fixed day ceilings) substituting for causal state/event/provider "
-                    "termination (`no_arbitrary_caps_or_magic_ceilings=False` + `pass2_defects`)."
-                )
     return review.model_copy(
         update={
             "inspected_files": verified_paths,

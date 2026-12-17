@@ -22,11 +22,7 @@ from forersi.workflow_runtimes.base_agent import (
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME, KnowledgeBase
-from forersi.workflow_runtimes.knowledge_trees import (
-    KnowledgeTreeDiff,
-    diff_knowledge_trees,
-    mirror_knowledge_tree,
-)
+from forersi.workflow_runtimes.knowledge_trees import mirror_knowledge_tree
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import Task
@@ -34,7 +30,10 @@ from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
-from ..agents.auditor.tools import valid_target_knowledge_compare_base
+from ..agents.auditor.tools import (
+    rollback_unapproved_watchdog_edits,
+    target_knowledge_was_modified,
+)
 from ..agents.checker import CheckerAgent, InterventionCheckDecision
 
 if TYPE_CHECKING:
@@ -151,7 +150,6 @@ async def run_watchdog_sidecar_subflow(
                 feedback=feedback,
             )
             transient_failures = 0
-            tree_diff = auditor.last_validated_diff
             if decision.next_review_after_seconds is not None:
                 workflow.checkpoint.next_review_after_seconds = decision.next_review_after_seconds
             workflow.checkpoint.wake_after_settled_nodes = decision.wake_after_settled_nodes
@@ -163,7 +161,6 @@ async def run_watchdog_sidecar_subflow(
                 target_dir=target_dir,
                 draft_report_path=draft_report_path,
                 decision=decision,
-                tree_diff=tree_diff,
                 target_context=target_context,
                 workspace_id=workspace_id,
             )
@@ -247,7 +244,6 @@ async def execute_watchdog_decision(
     target_dir: Path,
     draft_report_path: Path,
     decision: WatchdogAuditDecision,
-    tree_diff: KnowledgeTreeDiff | None,
     target_context: dict[str, object],
     workspace_id: str,
 ) -> tuple[str, ...]:
@@ -256,9 +252,10 @@ async def execute_watchdog_decision(
     Settlement flow:
         `decision.action`:
           +-- `observe` ----> publish report + deliver nudges/directions without waking `Checker`
-          +-- `intervene` --> blind `Checker` audit -> apply verified invalidations/quotas/directions or revert KB
+          +-- `intervene` --> blind `Checker` audit -> apply verified interventions or bounce `Auditor` rework
     """
     if decision.action == "observe":
+        auditor.clear_turn_mutable_snapshot()
         published_report, published_sequence = publish_target_watchdog_report(
             target_dir=target_dir,
             auditor_name=auditor.agent_name,
@@ -280,29 +277,8 @@ async def execute_watchdog_decision(
         )
         return ()
 
-    # High-impact `action == "intervene"` MUST pass blind `Checker` verification first.
-    staged_kb_dir: Path | None = None
+    # High-impact `action == "intervene"` (including direct file modifications) MUST pass blind `Checker`.
     target_kb_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
-    staged_candidate = None
-    prior_candidate_status = "exploring"
-    if decision.staged_knowledge_candidate_id:
-        staged_candidate = workflow.exploration_pool.get(decision.staged_knowledge_candidate_id)
-        prior_candidate_status = (
-            staged_candidate.status
-            if staged_candidate.status != "pending_confirmation"
-            else "exploring"
-        )
-        staged_kb_dir = workflow.item_knowledge_dir(staged_candidate)
-        if tree_diff is None and staged_kb_dir is not None:
-            compare_base = valid_target_knowledge_compare_base(target_kb_dir)
-            tree_diff = diff_knowledge_trees(compare_base, staged_kb_dir)
-        workflow.exploration_pool.update(
-            decision.staged_knowledge_candidate_id,
-            status="pending_confirmation",
-            experiment_summary=tree_diff.compact_badge() if tree_diff else None,
-            analysis_summary=decision.summary,
-        )
-
     try:
         checker, verdict = await workflow.run_resilient_checker_turn(
             workspace_id,
@@ -311,35 +287,44 @@ async def execute_watchdog_decision(
                 target_session_dir=target_dir,
                 draft_report_path=draft_report_path,
                 decision=decision,
-                staged_kb_dir=staged_kb_dir,
                 target_kb_dir=target_kb_dir,
-                tree_diff=tree_diff,
                 target_context=target_context,
             ),
             retry_delay_seconds=15.0,
         )
     except BaseException:
-        if staged_candidate is not None and staged_candidate.exploration_id is not None:
-            workflow.exploration_pool.update(
-                staged_candidate.exploration_id,
-                status=prior_candidate_status,
+        if decision.modified_paths:
+            rollback_unapproved_watchdog_edits(
+                auditor.pre_turn_mutable_snapshot,
+                decision.modified_paths,
+                target_dir,
             )
+            auditor.clear_turn_mutable_snapshot()
         raise
     assert isinstance(verdict, InterventionCheckDecision)
     if not verdict.approved:
-        if staged_candidate is not None and staged_candidate.exploration_id is not None:
-            workflow.exploration_pool.append_record(
-                staged_candidate.exploration_id,
-                f"## Checker Rejected Intervention (`{checker.agent_name}`)\n\n{verdict.summary}",
-            )
-            workflow.exploration_pool.update(staged_candidate.exploration_id, status="exploring")
+        rolled_back = rollback_unapproved_watchdog_edits(
+            auditor.pre_turn_mutable_snapshot,
+            decision.modified_paths,
+            target_dir,
+        )
+        auditor.clear_turn_mutable_snapshot()
+        unrolled_paths = [path for path in decision.modified_paths if path not in set(rolled_back)]
+        rollback_notes: list[str] = []
+        if rolled_back:
+            rollback_notes.append(f"rolled back unapproved target-session edits ({rolled_back})")
+        if unrolled_paths:
+            rollback_notes.append(f"revise or revert workspace edits ({unrolled_paths})")
+        modified_hint = f" ({'; '.join(rollback_notes)})" if rollback_notes else ""
         workflow.checkpoint.pending_feedback = (
-            f"Checker rejected intervention review #{auditor.review_number}:\n{verdict.summary}\n"
-            "Revise the intervention against primary evidence or submit `action='observe'` if no "
-            "high-impact mutation is warranted."
+            f"Checker rejected intervention review #{auditor.review_number}{modified_hint}:\n"
+            f"{verdict.summary}\n"
+            "Verify against primary evidence and re-apply corrected repairs in Step 5 or submit "
+            "`action='observe'`."
         )
         return ("checker_rework_intervention",)
 
+    auditor.clear_turn_mutable_snapshot()
     await apply_verified_intervention(
         workflow,
         revision=revision,
@@ -349,7 +334,6 @@ async def execute_watchdog_decision(
         target_dir=target_dir,
         draft_report_path=draft_report_path,
         decision=decision,
-        staged_kb_dir=staged_kb_dir,
         target_kb_dir=target_kb_dir,
     )
     return ()
@@ -365,10 +349,9 @@ async def apply_verified_intervention(
     target_dir: Path,
     draft_report_path: Path,
     decision: WatchdogAuditDecision,
-    staged_kb_dir: Path | None,
     target_kb_dir: Path,
 ) -> None:
-    """Atomically apply a `Checker`-approved intervention onto `<target_session>` and `attached_parent`."""
+    """Atomically finalize a `Checker`-approved intervention onto `<target_session>` and `attached_parent`."""
     published_report, published_sequence = publish_target_watchdog_report(
         target_dir=target_dir,
         auditor_name=auditor.agent_name,
@@ -377,29 +360,20 @@ async def apply_verified_intervention(
         checker_note=f"\n\n---\nVerified by `{checker.agent_name}`: {verdict.summary}\n",
     )
 
-    if decision.staged_knowledge_candidate_id and staged_kb_dir is not None:
-        mirror_knowledge_tree(staged_kb_dir, target_kb_dir)
-        mirror_knowledge_tree(
-            staged_kb_dir,
-            workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
-        )
-        checker_model, _ = checker.agent_runtime.model_selection()
-        workflow.exploration_pool.update(
-            decision.staged_knowledge_candidate_id,
-            status="mature",
-            analysis_summary=decision.summary,
-            checker_name=checker.agent_name,
-            checker_model=checker_model,
-        )
-        workflow.exploration_pool.append_record(
-            decision.staged_knowledge_candidate_id,
-            f"## Checker Approved & Mirrored (`{checker.agent_name}`)\n\n"
-            f"Mirrored verified knowledge tree to `{target_kb_dir}`.\n\n{verdict.summary}",
-        )
-        if workflow.checkpoint.active_candidate_id == decision.staged_knowledge_candidate_id:
-            workflow.checkpoint.active_candidate_id = None
+    kb_modified = target_knowledge_was_modified(decision.modified_paths, target_kb_dir)
+    if (
+        kb_modified
+        and target_kb_dir.is_dir()
+        and any(target_kb_dir.iterdir())
+        and workflow.session_directory.resolve() != target_dir.resolve()
+    ):
+        with suppress(OSError, ValueError):
+            mirror_knowledge_tree(
+                target_kb_dir,
+                workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
+            )
 
-    target_report_dirty = bool(decision.staged_knowledge_candidate_id)
+    target_report_dirty = bool(kb_modified or decision.modified_paths)
     parent = workflow.attached_parent
     if parent is not None:
         target_pool = parent.exploration_pool

@@ -8,7 +8,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -17,7 +16,6 @@ from forersi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     knowledge_template_path,
 )
-from forersi.workflow_runtimes.knowledge_trees import KnowledgeTreeDiff
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
@@ -30,13 +28,16 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
+    TargetMutableSnapshot,
     WatchdogAuditDecision,
     WatchdogCeilingAndExternalBenchmark,
     WatchdogDeepIssueExcavation,
     WatchdogDynamicsDiagnosis,
     WatchdogEvidenceAudit,
     commit_watchdog_audit,
-    stage_knowledge_intervention,
+    current_target_pool_signature,
+    has_running_target_workers,
+    snapshot_target_mutable_files,
     validate_watchdog_ceiling_benchmark,
     validate_watchdog_deep_issue_excavation,
     validate_watchdog_dynamics_diagnosis,
@@ -70,11 +71,13 @@ class AuditorAgent(BaseAgent):
                   --> Step 4 `auditor/excavate_deeper_issues.j2`
                       --> `ask(WatchdogDeepIssueExcavation)` (sweep untouched roles, earlier nodes & KB)
         Step 5 `auditor/review.j2`
-            --> update `shared/operator_intent.md` invariants + write `<draft_report_path>`
+            --> directly repair any target `shared/`, `knowledge_base/`, `workspaces/`, or
+                `operator_intent.md` files on disk + write `<draft_report_path>`
             --> `ask(WatchdogAuditDecision)` (`observe` with nudges/directions, or blind-checked `intervene`)
     """
 
     role_name = "Auditor"
+    full_filesystem_access = True
     step_models = (
         WatchdogEvidenceAudit,
         WatchdogCeilingAndExternalBenchmark,
@@ -91,20 +94,27 @@ class AuditorAgent(BaseAgent):
         *,
         workflow: SidecarWatchdogWorkflow,
     ) -> None:
-        """Bind `stage_knowledge_intervention` and 5-step `Auditor` submission models."""
+        """Initialize 5-step `Auditor` submission models with full filesystem authority."""
         self.workflow = workflow
         self.review_number = workflow.checkpoint.review_number
         self.current_draft_report_path: Path | None = None
-        self.last_validated_diff: KnowledgeTreeDiff | None = None
+        self.pre_turn_mutable_snapshot: TargetMutableSnapshot | None = None
+        self.pre_turn_snapshot_key: tuple[int, str] | None = None
         self.current_evidence: WatchdogEvidenceAudit | None = None
         self.current_ceiling: WatchdogCeilingAndExternalBenchmark | None = None
         self.current_diagnosis: WatchdogDynamicsDiagnosis | None = None
         self.current_excavation: WatchdogDeepIssueExcavation | None = None
-        tools = [
-            register_agent_tool(stage_knowledge_intervention, auditor=self),
-        ]
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.refresh_system_prompt()
+
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Grant `Auditor` direct CLI read/write access across `<target_session>` and target checkouts."""
+        return self.workflow.target_accessible_directories()
+
+    def clear_turn_mutable_snapshot(self) -> None:
+        """Clear the pre-review baseline file snapshot once an `observe` or approved `intervene` settles."""
+        self.pre_turn_mutable_snapshot = None
+        self.pre_turn_snapshot_key = None
 
     def refresh_system_prompt(self) -> None:
         """Render or refresh `Auditor` system instructions against active prompt directories."""
@@ -185,6 +195,15 @@ class AuditorAgent(BaseAgent):
         self.review_number = cycle.review_number
         draft_report_path = cycle.review_path
         self.current_draft_report_path = draft_report_path
+        self.sync_accessible_directories()
+        snapshot_key = (self.review_number, str(target_session_dir.resolve()))
+        if self.pre_turn_snapshot_key != snapshot_key or self.pre_turn_mutable_snapshot is None:
+            self.pre_turn_snapshot_key = snapshot_key
+            self.pre_turn_mutable_snapshot = snapshot_target_mutable_files(
+                target_session_dir,
+                workflow=self.workflow,
+                auditor=self,
+            )
         self.current_evidence = None
         self.current_ceiling = None
         self.current_diagnosis = None
@@ -241,10 +260,7 @@ class AuditorAgent(BaseAgent):
             "target_snapshot": target_snapshot.to_dict() if target_snapshot else None,
             "target_context": target_context,
             "live_queues": live_queues,
-            "active_staged_candidate_id": self.workflow.checkpoint.active_candidate_id,
-            "staged_items": self.workflow.exploration_pool.list(),
             "feedback": feedback,
-            "stage_tool": stage_knowledge_intervention.__name__,
             "tool": WatchdogAuditDecision.tool_name,
         }
         try:
@@ -344,6 +360,17 @@ class AuditorAgent(BaseAgent):
                     ),
                 )
 
+            if self.pre_turn_mutable_snapshot is not None and (
+                self.pre_turn_mutable_snapshot.workers_active_at_snapshot
+                or has_running_target_workers(self.workflow)
+                or current_target_pool_signature(self.workflow)
+                != self.pre_turn_mutable_snapshot.pool_signature
+            ):
+                self.pre_turn_mutable_snapshot = snapshot_target_mutable_files(
+                    target_session_dir,
+                    workflow=self.workflow,
+                    auditor=self,
+                )
             self.workflow.checkpoint.current_stage = "action_settlement"
             decision = await cycle.run_step(
                 None,
@@ -351,8 +378,6 @@ class AuditorAgent(BaseAgent):
                 template="auditor/review.j2",
                 context={
                     **base_context,
-                    "active_staged_candidate_id": self.workflow.checkpoint.active_candidate_id,
-                    "staged_items": self.workflow.exploration_pool.list(),
                     "evidence": evidence.model_dump(),
                     "ceiling": ceiling.model_dump(),
                     "diagnosis": diagnosis.model_dump(),

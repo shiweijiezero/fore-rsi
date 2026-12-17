@@ -100,6 +100,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Mount `/inputs` and `/turn` routes on `self.tool_mcp` and initialize turn queues."""
         super().__init__(
@@ -109,6 +111,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             agent_name=agent_name,
             tool_mcp_host=tool_mcp_host,
             tools=tools,
+            full_filesystem_access=full_filesystem_access,
+            extra_directories=extra_directories,
         )
         self.tool_mcp.custom_route("/inputs", methods=["GET"])(self.open_inputs)
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
@@ -130,6 +134,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             agent_config.auto_compact_percent,
         )
         self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
+        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -265,11 +270,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.agent_config.auto_compact_percent,
         )
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
+        self.launched_directories = self.accessible_directories()
         self.config_restart_pending = False
         options = [
             *session_arguments,
             "--permission-mode",
-            "dontAsk",
+            self.claude_permission_mode(),
+            *self.claude_add_dir_args(),
             # Plan mode and interactive question forms exit `dontAsk` and stall unattended turns.
             f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
@@ -348,6 +355,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.agent_config.auto_compact_percent,
         )
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
+        self.launched_directories = self.accessible_directories()
         self.config_restart_pending = False
 
         options = [
@@ -357,7 +365,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--verbose",
             *session_arguments,
             "--permission-mode",
-            "dontAsk",
+            self.claude_permission_mode(),
+            *self.claude_add_dir_args(),
             f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
@@ -697,8 +706,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
             or self.launched_context_settings != current_context
             or self.launched_tool_names != current_tools
+            or self.launched_directories != self.accessible_directories()
         ):
             self.config_restart_pending = True
+
+    def claude_permission_mode(self) -> str:
+        """Select `bypassPermissions` for full-access roles (unless POSIX root), else `dontAsk`."""
+        is_posix_root = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0
+        if self.full_filesystem_access and not is_posix_root:
+            return "bypassPermissions"
+        return "dontAsk"
+
+    def claude_add_dir_args(self) -> list[str]:
+        """Return repeatable `--add-dir <dir>` arguments for all `accessible_directories()`."""
+        args: list[str] = []
+        for directory in self.accessible_directories():
+            args.extend(["--add-dir", str(directory)])
+        return args
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring MCP routing and model-aware compaction."""
@@ -706,6 +730,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "FORERSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
             "FORERSI_PYTHON": sys.executable,
         }
+        if self.full_filesystem_access:
+            environment["FORERSI_FULL_ACCESS"] = "1"
         if "CLAUDE_CONFIG_DIR" in os.environ:
             environment["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
         return environment | self.profile_environment
@@ -1371,9 +1397,20 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
+        is_posix_root = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0
+        permission_mode = (
+            "bypassPermissions" if full_filesystem_access and not is_posix_root else "dontAsk"
+        )
+        add_dir_args: list[str] = []
+        for directory in dict.fromkeys(
+            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
+        ):
+            add_dir_args.extend(["--add-dir", str(directory)])
         cmd = [
             str(executable),
             "-p",
@@ -1381,7 +1418,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "json",
             "--no-session-persistence",
             "--permission-mode",
-            "dontAsk",
+            permission_mode,
+            *add_dir_args,
             f"--disallowedTools={','.join(disallowed)}",
         ]
         if model is not None:

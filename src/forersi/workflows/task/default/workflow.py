@@ -1412,7 +1412,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Watch `<session>/runtime/.workflow-switch` for live workflow directory switches."""
         request_file = self.workflow_switch_request_path(self.session_directory)
         while not self.shutting_down:
-            if request_file.is_file():
+            if request_file.is_file() and not self.watchdog_audit_in_progress:
                 raw_target = ""
                 try:
                     raw_target = request_file.read_text(encoding="utf-8", errors="replace").strip()

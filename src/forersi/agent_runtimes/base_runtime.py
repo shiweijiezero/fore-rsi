@@ -72,6 +72,8 @@ class AgentRuntime(ABC):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Bind member identity, MCP tool definitions, and storage paths without starting processes.
 
@@ -86,6 +88,10 @@ class AgentRuntime(ABC):
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
         self.session_display_name = f"{self.terminal_session_name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
+        self.full_filesystem_access = bool(full_filesystem_access)
+        self.extra_directories: tuple[Path, ...] = tuple(
+            dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
+        )
         self.terminal_id: str | None = None
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
@@ -866,6 +872,26 @@ class AgentRuntime(ABC):
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
+    def accessible_directories(self) -> tuple[Path, ...]:
+        """Return deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
+        candidates = (self.workflow_directory.resolve(), *self.extra_directories)
+        resolved: list[Path] = []
+        for directory in candidates:
+            if directory not in resolved and (
+                directory == self.workflow_directory.resolve() or directory.exists()
+            ):
+                resolved.append(directory)
+        return tuple(resolved)
+
+    def set_extra_directories(self, directories: Sequence[Path]) -> None:
+        """Update `extra_directories` and notify `refresh_agent_config()` when changed."""
+        normalized = tuple(
+            dict.fromkeys(Path(directory).expanduser().resolve() for directory in directories)
+        )
+        if normalized != self.extra_directories:
+            self.extra_directories = normalized
+            self.refresh_agent_config()
+
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
 
@@ -1281,8 +1307,11 @@ class AgentRuntime(ABC):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
+        _ = (executable, prompt, cwd, model, effort, timeout_seconds, full_filesystem_access, extra_directories)
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )

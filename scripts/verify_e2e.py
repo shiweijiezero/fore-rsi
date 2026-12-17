@@ -3535,7 +3535,7 @@ async def verify_submit_and_failure_reporting() -> None:
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
             commit_watchdog_audit,
-            stage_knowledge_intervention,
+            snapshot_target_mutable_files,
         )
         from forersi.workflows.sidecar.watchdog.agents.checker import (
             CheckerAgent as WatchdogCheckerAgent,
@@ -3693,15 +3693,73 @@ async def verify_submit_and_failure_reporting() -> None:
             except ToolError:
                 pass
 
-        staged_kb_res = await stage_knowledge_intervention(
-            name="C16 Epilogue Note",
-            description="Record C16 decode epilogue bandwidth bound.",
-            auditor=wd_auditor,
-        )
-        staged_kb_path = Path(str(staged_kb_res["staged_knowledge_dir"]))
-        (staged_kb_path / "knowledge" / "kernel").mkdir(parents=True, exist_ok=True)
+        if (
+            not wd_auditor.full_filesystem_access
+            or wd_checker.full_filesystem_access
+            or wf.session_directory.resolve()
+            not in wd_auditor.agent_runtime.accessible_directories()
+            or wf.session_directory.resolve()
+            not in wd_checker.agent_runtime.accessible_directories()
+        ):
+            raise AssertionError(
+                "Expected Watchdog `AuditorAgent` to hold `full_filesystem_access=True` and expose `<target_session>` in `accessible_directories()`."
+            )
+        # Verify 4-harness permission propagation for full-authority Watchdog (`AuditorAgent`):
+        from forersi.agent_runtimes.antigravity.headless import build_agy_headless_command
+        from forersi.agent_runtimes.codex.app_server import CodexAppServer
+
+        for wd_harness in ("codex", "claude", "agy"):
+            harness_auditor = AuditorAgent(
+                f"auditor-{wd_harness}",
+                auditor_wg,
+                AgentConfig(harness=wd_harness, model="gpt-5.4"),
+                workflow=wd_wf,
+            )
+            rt = harness_auditor.agent_runtime
+            if (
+                not rt.full_filesystem_access
+                or wf.session_directory.resolve() not in rt.accessible_directories()
+            ):
+                raise AssertionError(
+                    f"Expected `{wd_harness}` Watchdog runtime to enable `full_filesystem_access` and `<target_session>` access."
+                )
+            if wd_harness == "codex":
+                if 'sandbox_mode="danger-full-access"' not in rt.permission_settings():  # type: ignore[attr-defined]
+                    raise AssertionError(
+                        "Expected Codex Watchdog `permission_settings()` to grant `danger-full-access`."
+                    )
+                probe_codex_srv = CodexAppServer(full_filesystem_access=True)
+                probe_codex_srv.thread_id = "th-wd"
+                probe_codex_srv.pending_inputs["cid-1"] = "turn-wd"
+                approval_reply = probe_codex_srv.unattended_reply(
+                    "item/fileChange/requestApproval",
+                    {"threadId": "th-wd", "turnId": "turn-wd"},
+                )
+                if approval_reply != {"decision": "accept"}:
+                    raise AssertionError(
+                        f"Expected Codex full-access Watchdog to auto-accept file edits, got {approval_reply!r}"
+                    )
+            elif wd_harness == "claude":
+                if (
+                    rt.launch_environment().get("FORERSI_FULL_ACCESS") != "1"
+                    or str(wf.session_directory.resolve()) not in rt.claude_add_dir_args()  # type: ignore[attr-defined]
+                ):
+                    raise AssertionError(
+                        "Expected Claude Watchdog to enable `FORERSI_FULL_ACCESS=1` and `--add-dir`."
+                    )
+            elif wd_harness == "agy":
+                agy_cmd, _ = build_agy_headless_command(rt, Path("/usr/bin/agy"), "audit")  # type: ignore[arg-type]
+                if str(wf.session_directory.resolve()) not in agy_cmd:
+                    raise AssertionError(
+                        f"Expected Antigravity Watchdog command to include `--add-dir <target_session>`, got {agy_cmd!r}"
+                    )
+
+        wd_auditor.pre_turn_mutable_snapshot = snapshot_target_mutable_files(wf.session_directory)
+        target_kb_path = wf.session_directory / "knowledge_base"
+        (target_kb_path / "knowledge" / "kernel").mkdir(parents=True, exist_ok=True)
+        epilogue_note_path = target_kb_path / "knowledge" / "kernel" / "epilogue-bound.md"
         write_private_text(
-            staged_kb_path / "knowledge" / "kernel" / "epilogue-bound.md",
+            epilogue_note_path,
             "# Epilogue Bandwidth Bound\n\n"
             "Fusing cast into GEMM epilogue removes one global round-trip at C16.\n\n"
             "## Motivation\n\n"
@@ -3715,15 +3773,34 @@ async def verify_submit_and_failure_reporting() -> None:
             "## References\n\n- #1\n",
         )
         write_private_text(
-            staged_kb_path / "knowledge" / "index.md",
+            target_kb_path / "knowledge" / "index.md",
             "# Domain Knowledge\n\n## Kernel\n"
             "- [Epilogue Bandwidth Bound](kernel/epilogue-bound.md): Fuse epilogue cast in registers.\n",
         )
+        # Sneaking direct file edits on `action='observe'` (even without listing `modified_paths`) must be
+        # caught by `pre_turn_mutable_snapshot` so blind `Checker` always audits direct file modifications.
+        sneak_observe_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    summary="Tried to sneak direct KB edit on observe.",
+                    nudges={"explorers/explorer-1": "Read new KB note."},
+                ),
+            )
+        except ToolError:
+            sneak_observe_blocked = True
+        if not sneak_observe_blocked:
+            raise AssertionError(
+                "Expected `commit_watchdog_audit` to auto-detect direct file edits and require `action='intervene'`."
+            )
+
         validated_wd_dec = commit_watchdog_audit(
             wd_auditor,
             WatchdogAuditDecision(
                 action="intervene",
-                summary="Rebalance Experimenters to 4 slots, demote tainted shortcut foundation, stage KB note, and request trunk synthesis.",
+                summary="Rebalance Experimenters to 4 slots, demote tainted shortcut foundation, write KB note directly, and request trunk synthesis.",
                 nudges={
                     '"explorers/explorer-1"': "Synthesize unmerged mature branches.",
                     "`explorers/retired-9`": "Should be ignored cleanly.",
@@ -3734,7 +3811,6 @@ async def verify_submit_and_failure_reporting() -> None:
                         reason="Bypassed canonical evaluation split.",
                     )
                 ],
-                staged_knowledge_candidate_id=str(staged_kb_res["candidate_id"]),
                 requested_directions=["Synthesize mature leaves into a unified trunk."],
                 role_quotas={"Experimenter": 4},
                 experiment_resource_units={
@@ -3745,6 +3821,10 @@ async def verify_submit_and_failure_reporting() -> None:
                 },
             ),
         )
+        if str(epilogue_note_path.resolve()) not in validated_wd_dec.modified_paths:
+            raise AssertionError(
+                f"Expected `commit_watchdog_audit` to auto-populate `modified_paths` with direct file edits, got {validated_wd_dec.modified_paths!r}"
+            )
         if set(validated_wd_dec.nudges) != {"explorers/explorer-1", "explorers/retired-9"}:
             raise AssertionError(
                 f"Expected quoted nudge keys to normalize cleanly, got {validated_wd_dec.nudges!r}"
@@ -3753,7 +3833,7 @@ async def verify_submit_and_failure_reporting() -> None:
         async def approve_wd_intervention(*_a: object, **_kw: object) -> InterventionCheckDecision:
             return InterventionCheckDecision(
                 approved=True,
-                summary="Verified physical 4-GPU inventory, synthesis gap, and staged KB note.",
+                summary="Verified physical 4-GPU inventory, synthesis gap, and direct KB note.",
             )
 
         wd_checker.review_intervention = approve_wd_intervention  # type: ignore[method-assign]
@@ -3766,7 +3846,6 @@ async def verify_submit_and_failure_reporting() -> None:
             decision=validated_wd_dec,
             draft_report_path=wd_auditor.current_draft_report_path,
             target_context={},
-            tree_diff=wd_auditor.last_validated_diff,
             workspace_id="w1",
         )
         demoted_foundation = wf.exploration_pool.get(tainted_foundation_id)
@@ -3824,7 +3903,6 @@ async def verify_submit_and_failure_reporting() -> None:
             decision=obs_wd_dec,
             draft_report_path=wd_wf.session_directory / "watchdog" / "missing-draft.md",
             target_context={},
-            tree_diff="",
             workspace_id="w1",
         )
         if (
@@ -3966,7 +4044,6 @@ async def verify_submit_and_failure_reporting() -> None:
             decision=standalone_dec,
             draft_report_path=standalone_draft,
             target_context={},
-            tree_diff="",
             workspace_id="w-standalone",
         )
         refreshed_brief = (standalone_target_dir / "explorations" / "frontier_brief.md").read_text(
@@ -4032,10 +4109,7 @@ async def verify_submit_and_failure_reporting() -> None:
                     "target_snapshot": None,
                     "live_queues": {},
                     "target_context": {},
-                    "active_staged_candidate_id": None,
-                    "staged_items": (),
                     "feedback": None,
-                    "stage_tool": "stage_knowledge_intervention",
                     "tool": "submit_watchdog_audit",
                 },
                 step="stale_step_probe",
@@ -4660,10 +4734,7 @@ async def verify_submit_and_failure_reporting() -> None:
                     "usage_summary": pace,
                     "budget_status": watchdog_budget,
                 },
-                "active_staged_candidate_id": None,
-                "staged_items": (),
                 "feedback": None,
-                "stage_tool": "stage_knowledge_intervention",
                 "tool": "submit_watchdog_audit",
             },
         )
@@ -7349,7 +7420,6 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "is_attached": False,
                         "evidence": {"evaluation_complete_and_accurate": False},
                         "diagnosis": {"stagnating_in_shallow_tweaks": True},
-                        "stage_tool": "stage_knowledge_intervention",
                         "step_tool": "submit_watchdog_deep_issue_excavation",
                     },
                 ),
@@ -7368,10 +7438,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                             "knowledge_base_directory": str(scratch / "knowledge_base")
                         },
                         "live_queues": {},
-                        "active_staged_candidate_id": None,
-                        "staged_items": [],
                         "feedback": None,
-                        "stage_tool": "stage_knowledge_intervention",
                         "tool": "submit_watchdog_audit",
                     },
                 ),
@@ -7383,9 +7450,8 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "target_session_dir": scratch / "target-sess",
                         "draft_report_path": scratch / "watchdog-2.md",
                         "decision": {"action": "intervene", "summary": "Rebalance quotas."},
-                        "staged_kb_dir": None,
+                        "modified_paths": [str(scratch / "target-sess" / "shared" / "probe.py")],
                         "target_kb_dir": scratch / "knowledge_base",
-                        "tree_diff": None,
                         "target_context": {},
                         "tool": "submit_intervention_check",
                     },
@@ -9691,7 +9757,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError("User-configured per-harness budget cap must never auto-resume.")
 
         # Verify `agy` cli.log email detection, Watchdog `observe` with `requested_directions`,
-        # `snapshot_target_knowledge` dirty-tree recovery, 7-step `Supervisor` anti-laziness gate,
+        # direct on-disk `knowledge_base/` repair validation, 7-step `Supervisor` anti-laziness gate,
         # OSC-777 foldable transcript encoding, and `ForersiMaintainWorkflow` worktree + PR auth gate.
         from mcp.server.mcpserver.exceptions import ToolError as McpToolError
 
@@ -9757,18 +9823,21 @@ async def verify_directory_workflow_and_live_switching() -> None:
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
             MatureNodeDemotionSpec,
             MeasurementInvalidationSpec,
+            TargetMutableSnapshot,
             WatchdogAuditDecision,
             WatchdogCeilingAndExternalBenchmark,
             WatchdogDeepIssueExcavation,
             WatchdogDynamicsDiagnosis,
             WatchdogEvidenceAudit,
             commit_watchdog_audit,
-            snapshot_target_knowledge,
-            stage_knowledge_intervention,
+            rollback_unapproved_watchdog_edits,
             validate_watchdog_ceiling_benchmark,
             validate_watchdog_deep_issue_excavation,
             validate_watchdog_dynamics_diagnosis,
             validate_watchdog_evidence_audit,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+            snapshot_target_mutable_files as snapshot_watchdog_mutable_files,
         )
         from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
             InterventionCheckDecision as WatchdogInterventionCheckDecision,
@@ -9812,18 +9881,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
         fold_osc = encode_dormant_fold_marker(7, ["$ pytest -q", "1 passed"])
         if not fold_osc.startswith("\x1b]777;fold;7;") or not fold_osc.endswith("\x07"):
             raise AssertionError(f"Malformed OSC-777 fold marker: {fold_osc!r}")
-
-        dirty_kb = ev_outputs / "dirty-kb-src"
-        dirty_dest = ev_outputs / "dirty-kb-dest"
-        write_private_text(dirty_kb / "index.md", "malformed stray top-level index\n")
-        snapshot_target_knowledge(dirty_kb, dirty_dest)
-        if (
-            not (dirty_dest / "knowledge" / "index.md").is_file()
-            or (dirty_dest / "index.md").exists()
-        ):
-            raise AssertionError(
-                "Expected `snapshot_target_knowledge` to wipe dirty layout cleanly."
-            )
 
         stagnant_ev = PrimaryEvidenceCheck(
             inspected_files=[str(quota_rec_path)],
@@ -10064,19 +10121,18 @@ async def verify_directory_workflow_and_live_switching() -> None:
         committed_wd = commit_watchdog_audit(wd_auditor, wd_obs)
         if len(committed_wd.requested_directions) != 1:
             raise AssertionError("Expected `action='observe'` to preserve `requested_directions`.")
-        staged_dirty = await stage_knowledge_intervention(
-            name="Repair dirty KB",
-            description="Replace malformed top-level index with valid entry.",
-            auditor=wd_auditor,
+        wd_auditor.pre_turn_mutable_snapshot = snapshot_watchdog_mutable_files(
+            cq_wf.session_directory
         )
-        staged_kb_root = Path(str(staged_dirty["staged_knowledge_dir"]))
+        direct_kb_root = cq_wf.session_directory / "knowledge_base"
+        (direct_kb_root / "index.md").unlink(missing_ok=True)
         write_private_text(
-            staged_kb_root / "knowledge" / "index.md",
+            direct_kb_root / "knowledge" / "index.md",
             "# Domain Knowledge\n\n## Architecture\n\n"
             "- [Fast Warm Probe Harness Invariants](architecture/warm-probe.md): Fast warm probe harness invariants.\n",
         )
         write_private_text(
-            staged_kb_root / "knowledge" / "architecture" / "warm-probe.md",
+            direct_kb_root / "knowledge" / "architecture" / "warm-probe.md",
             "# Fast Warm Probe Harness Invariants\n\n"
             "Summary of how warm-pool probes screen candidate branches in under ten seconds with complete workload parity.\n\n"
             "## Motivation\n\n"
@@ -10098,19 +10154,126 @@ async def verify_directory_workflow_and_live_switching() -> None:
             wd_auditor,
             WatchdogAuditDecision(
                 action="intervene",
-                summary="Repair malformed knowledge_base layout.",
-                staged_knowledge_candidate_id=str(staged_dirty["candidate_id"]),
+                summary="Repair malformed knowledge_base layout directly on disk.",
             ),
         )
+        if not committed_repair.modified_paths:
+            raise AssertionError(
+                "Expected `commit_watchdog_audit` to detect and validate direct on-disk `knowledge_base/` repair."
+            )
+        wd_auditor.clear_turn_mutable_snapshot()
+
+        # Verify automatic rollback of unapproved `Auditor` edits (`shared/` + `.workflow-switch`)
+        # and concurrent teammate immunity on `action='observe'`.
+        shared_probe_file = cq_wf.session_directory / "shared" / "fast_probe.py"
+        write_private_text(shared_probe_file, "BATCH_SIZE = 32\n")
+        switch_probe_file = cq_wf.session_directory / "runtime" / ".workflow-switch"
+        switch_probe_file.unlink(missing_ok=True)
+        wd_auditor.pre_turn_mutable_snapshot = snapshot_watchdog_mutable_files(
+            cq_wf.session_directory,
+            workflow=wd_wf,
+        )
+        write_private_text(shared_probe_file, "BATCH_SIZE = 1\n")
+        write_private_text(switch_probe_file, "/tmp/unapproved-overlay\n")
+        unapproved_intervene = commit_watchdog_audit(
+            wd_auditor,
+            WatchdogAuditDecision(
+                action="intervene",
+                summary="Propose fast probe and live overlay switch.",
+            ),
+        )
+        rolled_back_paths = rollback_unapproved_watchdog_edits(
+            wd_auditor.pre_turn_mutable_snapshot,
+            unapproved_intervene.modified_paths,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
         if (
-            committed_repair.staged_knowledge_candidate_id != str(staged_dirty["candidate_id"])
-            or wd_auditor.last_validated_diff is None
-            or not wd_auditor.last_validated_diff.has_changes
+            len(rolled_back_paths) != 2
+            or shared_probe_file.read_text(encoding="utf-8") != "BATCH_SIZE = 32\n"
+            or switch_probe_file.exists()
         ):
             raise AssertionError(
-                "Expected `commit_watchdog_audit` to validate staged repair over a dirty target KB."
+                f"Expected rejected Watchdog edits to roll back cleanly: {rolled_back_paths!r}"
             )
-        (cq_wf.session_directory / "knowledge_base" / "index.md").unlink(missing_ok=True)
+
+        auditor_record_path = wd_auditor.agent_runtime.record_file  # type: ignore[attr-defined]
+        write_private_text(auditor_record_path, '{"role":"assistant","content":"Step 1-4 audit"}\n')
+        base_snap = snapshot_watchdog_mutable_files(
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        wd_auditor.pre_turn_mutable_snapshot = TargetMutableSnapshot(
+            digests=base_snap.digests,
+            contents=base_snap.contents,
+            has_workflow_context=True,
+            parent_steering_revision=base_snap.parent_steering_revision,
+            workers_active_at_snapshot=True,
+            pool_signature=base_snap.pool_signature,
+            auditor_transcript_offsets=base_snap.auditor_transcript_offsets,
+        )
+        write_private_text(
+            cq_wf.session_directory / "shared" / "teammate_probe_log.txt",
+            "Explorer concurrent run output.\n",
+        )
+        concurrent_observe = commit_watchdog_audit(
+            wd_auditor,
+            WatchdogAuditDecision(
+                action="observe",
+                nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
+                summary="Concurrent teammate writes must not block `action='observe'`.",
+            ),
+        )
+        if concurrent_observe.modified_paths:
+            raise AssertionError(
+                f"Expected concurrent teammate `shared/` writes not to pollute `Auditor` `observe`: {concurrent_observe.modified_paths!r}"
+            )
+        sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
+        write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")
+        write_private_text(
+            auditor_record_path,
+            '{"role":"assistant","content":"Step 1-4 audit"}\n'
+            '{"role":"assistant","content":"write shared/auditor_sneaked.py"}\n',
+        )
+        sneaked_shared_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
+                    summary="Attempt sneaking Auditor's own `shared/` edit through `observe`.",
+                ),
+            )
+        except McpToolError:
+            sneaked_shared_blocked = True
+        finally:
+            sneaked_shared_file.unlink(missing_ok=True)
+        if not sneaked_shared_blocked:
+            raise AssertionError(
+                "Expected Auditor's own transcript-evidenced `shared/` edit to be caught even while concurrent workers run."
+            )
+        write_private_text(switch_probe_file, "/tmp/sneaked-switch\n")
+        sneaked_switch_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
+                    summary="Attempt sneaking `.workflow-switch` through `observe`.",
+                ),
+            )
+        except McpToolError:
+            sneaked_switch_blocked = True
+        finally:
+            switch_probe_file.unlink(missing_ok=True)
+            wd_auditor.clear_turn_mutable_snapshot()
+        if not sneaked_switch_blocked:
+            raise AssertionError(
+                "Expected `.workflow-switch` write to be caught even while concurrent workers run."
+            )
 
         # Verify `ForersiMaintainWorkflow` isolated Git worktrees, multi-hop parent commit inheritance,
         # committed `workspace.patch` archiving + worktree pruning on `retire_candidate`, and PR auth block.
@@ -10400,86 +10563,38 @@ async def verify_directory_workflow_and_live_switching() -> None:
             base_directory=wt1_path,
         )
 
-        # Verify automated AST diff-surface & arbitrary-numeric-cap enforcement across `craft_audit`,
-        # `Maintainer` Step 5, and blind `Checker` Passes 1, 2, and 4.
-        cap_probe_mod = wt1_path / "src" / "forersi" / "cap_surface_probe.py"
-        write_private_text(
-            cap_probe_mod,
-            "# SPDX-License-Identifier: Apache-2.0\n"
-            "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
-            "MAX_FAKE_QUOTA_WAIT_SECONDS = 8 * 86400.0\n",
-        )
-        try:
-            surface_report = audit_fore_rsi_craft(wt1_path, target_paths=[cap_probe_mod])
-            if not any(
-                "MAX_FAKE_QUOTA_WAIT_SECONDS=8 * 86400.0" in item
-                for item in surface_report.added_numeric_cap_constants
-            ):
-                raise AssertionError(
-                    f"Expected `audit_fore_rsi_craft` to auto-extract `MAX_FAKE_QUOTA_WAIT_SECONDS=8 * 86400.0`, got {surface_report!r}"
-                )
-            repo_maint.current_implementation = WorktreeImplementationReport(
-                candidate_id=worktree1_candidate_id,
-                touched_or_reviewed_files=[str(cap_probe_mod)],
-                deleted_paths=[],
-                implementation_summary="Probe magic cap constant detection.",
-            )
-            maint_cap_blocked = False
-            try:
-                validate_module_architecture_self_audit(
-                    repo_maint,
-                    ModuleArchitectureSelfAudit(
-                        inspected_complete_modules=[str(cap_probe_mod)],
-                        dead_and_redundant_code_cleanup_check="Checked imports.",
-                        single_owner_decomposition_check="Single module.",
-                        top_down_order_and_contracts_check="Top-down order.",
-                    ),
-                )
-            except McpToolError as cap_err:
-                maint_cap_blocked = "MAX_FAKE_QUOTA_WAIT_SECONDS" in str(cap_err)
-            checker_cap_blocked = False
-            try:
-                validate_pass2_architecture_review(
-                    repo_wf,
-                    Pass2ArchitectureAndAgnosticismReview(
-                        inspected_files=[str(cap_probe_mod)],
-                        historical_invariants_preserved=True,
-                        blank_slate_and_directory_clean=True,
-                        no_arbitrary_caps_or_magic_ceilings=True,
-                        optimization_task_agnostic=True,
-                        pass2_findings="Skipped citing added cap constant.",
-                        pass2_defects=[],
-                    ),
-                    base_directory=wt1_path,
-                )
-            except McpToolError as checker_cap_err:
-                checker_cap_blocked = "MAX_FAKE_QUOTA_WAIT_SECONDS" in str(checker_cap_err)
-            if not maint_cap_blocked or not checker_cap_blocked:
-                raise AssertionError(
-                    f"Expected deterministic diff-surface `ToolError` when magic cap is uninspected: maint={maint_cap_blocked}, checker={checker_cap_blocked}"
-                )
-            ceremony_gate_blocked = False
+        # Verify first-principles zero-ceremony UX and non-heuristic causal-bound gates in
+        # `validate_maintenance_check` (without brittle AST constant-name scraping).
+        for failed_gate_kwargs in (
+            {
+                "pass1": maintainer_pass1.model_copy(
+                    update={"zero_ceremony_ux_and_crash_safe_state": False}
+                ),
+                "pass2": maintainer_pass2,
+            },
+            {
+                "pass1": maintainer_pass1,
+                "pass2": maintainer_pass2.model_copy(
+                    update={"no_arbitrary_caps_or_magic_ceilings": False}
+                ),
+            },
+        ):
+            gate_blocked = False
             try:
                 validate_maintenance_check(
                     repo_wf,
                     MaintenanceCheckDecision(
                         approved=True,
-                        reason="Attempted approval despite gratuitous CLI ceremony.",
+                        reason="Attempted approval despite failing first-principles UX/bound gate.",
                     ),
-                    pass1=maintainer_pass1.model_copy(
-                        update={"zero_ceremony_ux_and_crash_safe_state": False}
-                    ),
-                    pass2=maintainer_pass2,
+                    **failed_gate_kwargs,
                 )
             except McpToolError:
-                ceremony_gate_blocked = True
-            if not ceremony_gate_blocked:
+                gate_blocked = True
+            if not gate_blocked:
                 raise AssertionError(
-                    "Expected `validate_maintenance_check` to block `approved=True` when `zero_ceremony_ux_and_crash_safe_state=False`."
+                    f"Expected `validate_maintenance_check` to block `approved=True` on {failed_gate_kwargs!r}."
                 )
-        finally:
-            cap_probe_mod.unlink(missing_ok=True)
-            repo_maint.current_implementation = None
         maintainer_pass3_defect = validate_pass3_craft_and_docs_review(
             repo_wf,
             Pass3CraftUiAndDocsReview(
@@ -10691,7 +10806,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 )
             ),
             lambda: validate_intervention_check(
-                staged_kb_dir=None,
+                target_kb_dir=None,
                 decision=WatchdogInterventionCheckDecision(
                     approved=True,
                     inspected_primary_paths=[str(report_only_file)],
@@ -10918,7 +11033,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             bad_kb_rejected = False
             try:
                 validate_intervention_check(
-                    staged_kb_dir=bad_kb_stage,
+                    target_kb_dir=bad_kb_stage,
                     decision=WatchdogInterventionCheckDecision(
                         approved=True,
                         inspected_primary_paths=[
@@ -18108,7 +18223,6 @@ async def verify_checker_pool_and_subagents() -> None:
                 ],
                 requested_directions=["Synthesize #1 + fast screen"],
             ),
-            staged_kb_dir=None,
             target_kb_dir=(sub_sess / "knowledge_base").resolve(),
         )
         if (
@@ -18385,7 +18499,6 @@ async def verify_checker_pool_and_subagents() -> None:
                     requested_directions=["Synthesize #1 with persistent warp specialization"],
                     role_allocations={"Explorer": rebalanced_explorer_allocs},
                 ),
-                staged_kb_dir=None,
                 target_kb_dir=(sub_sess / "knowledge_base").resolve(),
             )
             explorer_quotas_now = sub_wf.agent_scheduler.quotas.get(ExplorerAgent, {})

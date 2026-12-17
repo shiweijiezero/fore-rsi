@@ -71,6 +71,7 @@ class CodexAppServer:
         on_model_selection: Callable[[object, object], None] | None = None,
         on_subagent_changed: Callable[[], None] | None = None,
         on_subagent_thread: Callable[[str], None] | None = None,
+        full_filesystem_access: bool = False,
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
@@ -79,6 +80,7 @@ class CodexAppServer:
         self.on_model_selection = on_model_selection
         self.on_subagent_changed = on_subagent_changed
         self.on_subagent_thread = on_subagent_thread
+        self.full_filesystem_access = bool(full_filesystem_access)
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -227,6 +229,9 @@ class CodexAppServer:
             overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
+        if self.full_filesystem_access:
+            overrides["sandbox_mode"] = "danger-full-access"
+            overrides["approval_policy"] = "never"
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         if thread_id is not None:
@@ -610,8 +615,13 @@ class CodexAppServer:
             return None
         match method:
             case "item/commandExecution/requestApproval" | "item/fileChange/requestApproval":
-                return {"decision": "decline"}
+                return {"decision": "accept" if self.full_filesystem_access else "decline"}
             case "item/permissions/requestApproval":
+                if self.full_filesystem_access:
+                    return {
+                        "permissions": parameters.get("permissions") or {},
+                        "scope": "session",
+                    }
                 return {"permissions": {}, "scope": "turn"}
             case _:
                 return None

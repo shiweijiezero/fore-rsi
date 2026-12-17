@@ -20,10 +20,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.maintain.craft_audit import (
-    audit_fore_rsi_craft,
-    resolve_candidate_git_base,
-)
 
 from .tools import (
     BlankSlateDesignPlan,
@@ -282,21 +278,7 @@ class MaintainerAgent(BaseAgent):
                 implementation_dump = implementation.model_dump()
 
                 worktree_root = resolve_active_maintainer_worktree(self)
-                baseline_repo_root = (
-                    Path(self.workflow.checkpoint.repository_root).expanduser().resolve()
-                    if self.workflow.checkpoint.repository_root
-                    else None
-                )
-                surface_probe = audit_fore_rsi_craft(
-                    worktree_root,
-                    target_paths=implementation.touched_or_reviewed_files or None,
-                    git_base=resolve_candidate_git_base(worktree_root, baseline_repo_root),
-                )
-                worktree_context = {
-                    "active_worktree_path": str(worktree_root),
-                    "added_cli_surfaces": surface_probe.added_cli_surfaces,
-                    "added_numeric_cap_constants": surface_probe.added_numeric_cap_constants,
-                }
+                worktree_context = {"active_worktree_path": str(worktree_root)}
 
                 self.workflow.checkpoint.current_stage = "module_architecture_audit"
                 architecture_audit = await cycle.run_step(

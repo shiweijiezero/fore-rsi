@@ -10,13 +10,14 @@
    - Sleeps at zero idle tokens between scheduled or event-driven wakeups.
    - Observational pulses (`action='observe'`) publish `<session>/watchdog/<agent>-review-<n>.md`
      and deliver low-impact peer `nudges` and `requested_directions` directly without waking `Checker`.
-   - High-impact interventions (`action='intervene'`: staged `knowledge_base/` edits, measurement
-     invalidations, tainted `mature`-node demotions, queued experiment cancellations, or
-     role/resource rebalancing) pass blind cross-family `Checker` verification before live commit.
+   - High-impact interventions (`action='intervene'`: direct file repairs across `shared/`,
+     `knowledge_base/`, `workspaces/`, or `.workflow-switch`, measurement invalidations, tainted
+     `mature`-node demotions, queued experiment cancellations, or role/resource rebalancing) pass
+     blind cross-family `Checker` verification before live commit.
 2. Standalone oversight session (`forersi --workflow sidecar-watchdog --reference <session>`):
    monitors a detached session via `SessionMonitor(..., wake_on_watchdog_reports=False)` and
-   applies blind-checked `knowledge_base/`, `invalidate_measurements`, and `demote_mature_nodes`
-   repairs while refreshing `<session>/report.md` and `explorations/frontier_brief.md`.
+   applies blind-checked direct file/`knowledge_base/` repairs, `invalidate_measurements`, and
+   `demote_mature_nodes` while refreshing `<session>/report.md` and `explorations/frontier_brief.md`.
 """
 
 from __future__ import annotations
@@ -28,10 +29,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from forersi.config import WorkflowConfig
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
+    collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
@@ -50,7 +51,6 @@ from .checkpoint import (
 from .subflows import run_watchdog_sidecar_subflow
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -116,15 +116,6 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         """Drive the reactive zero-idle-token `Auditor` + blind `Checker` oversight loop."""
         await run_watchdog_sidecar_subflow(self, workspace_id)
 
-    @classmethod
-    def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `active_candidate_id` when a paused watchdog session is finalized offline."""
-        return {"active_candidate_id": None}
-
-    def extra_retire_cleanup(self) -> None:
-        """Clear `active_candidate_id` when retiring unfinished staged knowledge batches."""
-        self.checkpoint.active_candidate_id = None
-
     def resolve_target_session_dir(self) -> Path | None:
         """Return the attached parent session directory or resolved standalone `--reference` target."""
         if self.attached_parent is not None:
@@ -145,20 +136,12 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         self.checkpoint.target_session = str(resolved)
         return resolved
 
-    def item_knowledge_dir(self, item: ExplorationItem | None) -> Path | None:
-        """Return `<item.code_workspace_path>/knowledge_base` when present."""
-        if item is None or not item.code_workspace_path:
-            return None
-        return (Path(item.code_workspace_path) / KNOWLEDGE_BASE_DIR_NAME).resolve()
-
-    def latest_mature_id(self) -> str | None:
-        """Return the most recent `'mature'` staged batch ID in `exploration_pool`."""
-        mature = [
-            pool_item.exploration_id
-            for pool_item in self.exploration_pool.list()
-            if pool_item.exploration_id and pool_item.status == "mature"
-        ]
-        return mature[-1] if mature else None
+    def target_accessible_directories(self) -> tuple[Path, ...]:
+        """Return `<target_session>` and any external target workspace roots for `--add-dir`."""
+        return collect_target_accessible_directories(
+            self.resolve_target_session_dir(),
+            pool=self.attached_parent.exploration_pool if self.attached_parent is not None else None,
+        )
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the monitored target session."""

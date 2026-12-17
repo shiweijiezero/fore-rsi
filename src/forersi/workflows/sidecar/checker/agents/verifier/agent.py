@@ -60,6 +60,10 @@ class VerifierAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.refresh_system_prompt()
 
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Expose `<target_session>`, `--reference` sessions, and external checkouts via `--add-dir`."""
+        return self.workflow.target_accessible_directories()
+
     def refresh_system_prompt(self) -> None:
         """Render or refresh `Verifier` system instructions against active prompt directories."""
         self.update_system_prompt(
@@ -95,6 +99,7 @@ class VerifierAgent(BaseAgent):
         assert candidate.exploration_id is not None
         item_id = candidate.exploration_id
         self.active_candidate_id = item_id
+        self.sync_accessible_directories()
         try:
             item_dir = target_pool.item_directory(item_id, candidate.name)
             record_path = (item_dir / candidate.exploration_record_path).resolve()

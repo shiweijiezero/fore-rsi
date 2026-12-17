@@ -28,6 +28,7 @@ from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 
 from . import PROMPTS_DIR
@@ -108,6 +109,15 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         if self.reference_sessions:
             return self.reference_sessions[0].directory.resolve()
         return self.session_directory.resolve()
+
+    def target_accessible_directories(self) -> tuple[Path, ...]:
+        """Return `<target_session>` and any external target workspace roots for `--add-dir`."""
+        extra_refs = tuple(ref.directory.resolve() for ref in self.reference_sessions if ref.directory.is_dir())
+        primary = collect_target_accessible_directories(
+            self.resolve_target_session_dir(),
+            pool=self.effective_target_pool(),
+        )
+        return tuple(dict.fromkeys((*primary, *extra_refs)))
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the target session being verified."""

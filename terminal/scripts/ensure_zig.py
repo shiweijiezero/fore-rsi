@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-from pathlib import Path
 import os
 import re
 import shutil
@@ -16,9 +15,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from urllib.error import URLError
 import urllib.request
 import zipfile
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
 
 
 def main() -> None:
@@ -73,27 +74,6 @@ def cache_directory() -> Path:
     return (base / "forersi" / "zig").resolve()
 
 
-def download_file(url: str, destination: Path) -> None:
-    """Download a file through a temporary path so partial files are never reused."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(3):
-        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{attempt}")
-        try:
-            request = urllib.request.Request(
-                url,
-                headers={"User-Agent": "ForeRSI terminal dependency bootstrap"},
-            )
-            with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
-                shutil.copyfileobj(response, output)
-            temporary.replace(destination)
-            return
-        except (OSError, URLError) as error:
-            temporary.unlink(missing_ok=True)
-            if attempt == 2:
-                raise
-            print(f"download attempt {attempt + 1} failed; retrying: {error}", file=sys.stderr)
-
-
 def install_compiler(url: str, destination: Path) -> None:
     """Extract an official archive and atomically publish the complete toolchain."""
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -134,26 +114,6 @@ def install_compiler(url: str, destination: Path) -> None:
     raise RuntimeError(f"Zig installation failed: {last_error}")
 
 
-def archive_url(url: str) -> tuple[str, str]:
-    """Map a package URL to a local-download URL and stable cache filename."""
-    if url.startswith("git+https://github.com/"):
-        repository, commit = url[len("git+https://github.com/") :].rsplit("#", 1)
-        repository = repository.removesuffix(".git")
-        name = repository.rsplit("/", 1)[-1]
-        return f"https://codeload.github.com/{repository}/tar.gz/{commit}", f"{name}-{commit}.tar.gz"
-    return url, url.rsplit("/", 1)[-1].split("?", 1)[0]
-
-
-def dependency_urls(vendor_dir: Path) -> list[str]:
-    """Collect URLs from the top-level and already materialized nested packages."""
-    manifests = sorted(vendor_dir.rglob("build.zig.zon"))
-    return sorted({
-        url
-        for manifest in manifests
-        for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
-    })
-
-
 def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> None:
     """Recursively prefetch Ghostty packages before Zig builds the vendored source."""
     manifest = global_cache / "forersi-dependencies.txt"
@@ -175,13 +135,112 @@ def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> Non
             if not archive.is_file():
                 print(f"Downloading terminal dependency {filename}", file=sys.stderr)
                 download_file(download, archive)
-            subprocess.run(
-                [str(zig), "fetch", "--global-cache-dir", str(global_cache), str(archive)],
-                check=True,
-                cwd=vendor_dir,
-                stdout=subprocess.DEVNULL,
-            )
+            try:
+                subprocess.run(
+                    [str(zig), "fetch", "--global-cache-dir", str(global_cache), str(archive)],
+                    check=True,
+                    cwd=vendor_dir,
+                    stdout=subprocess.DEVNULL,
+                )
+            except subprocess.CalledProcessError:
+                print(f"Cached terminal dependency {filename} failed verification; redownloading", file=sys.stderr)
+                archive.unlink(missing_ok=True)
+                download_file(download, archive)
+                subprocess.run(
+                    [str(zig), "fetch", "--global-cache-dir", str(global_cache), str(archive)],
+                    check=True,
+                    cwd=vendor_dir,
+                    stdout=subprocess.DEVNULL,
+                )
             processed.add(url)
+
+
+def dependency_urls(vendor_dir: Path) -> list[str]:
+    """Collect URLs from the top-level and already materialized nested packages."""
+    manifests = sorted(vendor_dir.rglob("build.zig.zon"))
+    return sorted({
+        url
+        for manifest in manifests
+        for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
+    })
+
+
+def archive_url(url: str) -> tuple[str, str]:
+    """Map a package URL to a local-download URL and stable cache filename."""
+    if url.startswith("git+https://github.com/"):
+        repository, commit = url[len("git+https://github.com/") :].rsplit("#", 1)
+        repository = repository.removesuffix(".git")
+        name = repository.rsplit("/", 1)[-1]
+        return f"https://codeload.github.com/{repository}/tar.gz/{commit}", f"{name}-{commit}.tar.gz"
+    return url, url.rsplit("/", 1)[-1].split("?", 1)[0]
+
+
+def download_file(url: str, destination: Path) -> None:
+    """Download a file through a resumable temporary path so partial files are never published."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.part")
+    temporary.unlink(missing_ok=True)
+    stalled_attempts = 0
+    attempt = 0
+    try:
+        while True:
+            attempt += 1
+            offset = temporary.stat().st_size if temporary.is_file() else 0
+            headers = {"User-Agent": "ForeRSI terminal dependency bootstrap"}
+            if offset > 0:
+                headers["Range"] = f"bytes={offset}-"
+            try:
+                request = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    status_code = getattr(response, "status", 200)
+                    write_mode = "ab" if offset > 0 and status_code == 206 else "wb"
+                    effective_offset = offset if write_mode == "ab" else 0
+                    with temporary.open(write_mode) as output:
+                        shutil.copyfileobj(response, output)
+                    expected_total = parse_expected_total_bytes(response, effective_offset, status_code)
+                written_bytes = temporary.stat().st_size
+                if expected_total is not None and written_bytes != expected_total:
+                    if written_bytes > expected_total:
+                        temporary.unlink(missing_ok=True)
+                    raise OSError(
+                        f"incomplete download for {url}: received {written_bytes} of {expected_total} bytes"
+                    )
+                temporary.replace(destination)
+                return
+            except HTTPError as error:
+                if error.code == 416:
+                    temporary.unlink(missing_ok=True)
+                stalled_attempts += 1
+                if stalled_attempts >= 3:
+                    raise
+                print(f"download attempt {attempt} failed; retrying: {error}", file=sys.stderr)
+            except (OSError, URLError) as error:
+                current_size = temporary.stat().st_size if temporary.is_file() else 0
+                if current_size > offset:
+                    stalled_attempts = 0
+                else:
+                    stalled_attempts += 1
+                if stalled_attempts >= 3:
+                    raise
+                print(f"download attempt {attempt} resumed ({current_size} bytes): {error}", file=sys.stderr)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def parse_expected_total_bytes(response: Any, resume_offset: int, status_code: int) -> int | None:
+    """Resolve total expected file size across full (200) and resumed (206) HTTP responses."""
+    if status_code == 206:
+        content_range = response.headers.get("Content-Range", "")
+        if "/" in content_range:
+            total_token = content_range.rsplit("/", 1)[-1].strip()
+            if total_token.isdigit():
+                return int(total_token)
+        content_length = response.headers.get("Content-Length", "").strip()
+        if content_length.isdigit():
+            return resume_offset + int(content_length)
+        return None
+    content_length = response.headers.get("Content-Length", "").strip()
+    return int(content_length) if content_length.isdigit() else None
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
+from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, TypeVar, overload
 
@@ -341,6 +342,7 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
+    full_filesystem_access: ClassVar[bool] = False
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
@@ -404,6 +406,8 @@ class BaseAgent:
             agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
             tools=self.core_observed_tools,
+            full_filesystem_access=self.full_filesystem_access,
+            extra_directories=self.extra_accessible_directories(),
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
@@ -464,6 +468,14 @@ class BaseAgent:
             self.agent_runtime.refresh_agent_config()
             return True
         return False
+
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Return additional host directories this role may read/write outside `session_directory`."""
+        return ()
+
+    def sync_accessible_directories(self) -> None:
+        """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
+        self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
 
     def update_system_prompt(self, system_prompt: str) -> None:
         """Update `self.system_prompt` and refresh on-disk/runtime instructions for future turns."""

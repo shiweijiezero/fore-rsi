@@ -45,6 +45,7 @@ __all__ = [
     "SessionSnapshot",
     "build_monitored_session_context",
     "capture_session_snapshot",
+    "collect_target_accessible_directories",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
     "is_derived_summary_report_path",
@@ -659,3 +660,31 @@ def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[
                             }
                         )
     return session_info, live_agents
+
+
+def collect_target_accessible_directories(
+    target_dir: Path | None,
+    *,
+    pool: ExplorationPool | None = None,
+) -> tuple[Path, ...]:
+    """Return `<target_dir>` and any existing external `code_workspace_path` roots for `--add-dir`."""
+    if target_dir is None:
+        return ()
+    resolved_target = target_dir.expanduser().resolve()
+    directories: list[Path] = [resolved_target]
+    effective_pool = pool
+    if (
+        effective_pool is None
+        and (resolved_target / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        with suppress(OSError, ValueError):
+            effective_pool = ExplorationPool(resolved_target, read_only=True)
+    if effective_pool is not None:
+        with suppress(OSError, ValueError):
+            for item in effective_pool.list():
+                if not item.code_workspace_path:
+                    continue
+                workspace_path = Path(item.code_workspace_path).expanduser().resolve()
+                if workspace_path.is_dir() and workspace_path not in directories:
+                    directories.append(workspace_path)
+    return tuple(directories)

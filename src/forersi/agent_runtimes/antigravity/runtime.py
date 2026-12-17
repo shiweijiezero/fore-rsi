@@ -145,6 +145,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Mount `/status` and `/turn` routes on `self.tool_mcp` and initialize turn state."""
         super().__init__(
@@ -154,6 +156,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             agent_name=agent_name,
             tool_mcp_host=tool_mcp_host,
             tools=tools,
+            full_filesystem_access=full_filesystem_access,
+            extra_directories=extra_directories,
         )
         self.tool_mcp.custom_route("/status", methods=["POST"])(self.on_status_event)
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
@@ -381,6 +385,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Build the replayable command launching native `agy` inside this member's terminal pane."""
         self.prepare_member_customizations(system_prompt=system_prompt)
         launcher = stage_agy_script("agy_launch.py")
+        add_dir_args: list[str] = []
+        for directory in dict.fromkeys(
+            (*self.accessible_directories(), self.member_workspace.resolve())
+        ):
+            add_dir_args.extend(["--add-dir", str(directory)])
         command = [
             sys.executable,
             "-I",
@@ -389,10 +398,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             str(self.id_file.resolve()),
             str(executable),
             "--dangerously-skip-permissions",
-            "--add-dir",
-            str(self.workflow_directory.resolve()),
-            "--add-dir",
-            str(self.member_workspace.resolve()),
+            *add_dir_args,
             "--settings",
             str(self.settings_file.resolve()),
         ]
@@ -2199,8 +2205,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
+        _ = full_filesystem_access
         model_args = resolve_agy_model_args(model, effort)
         resolved_model = (
             model_args[model_args.index("--model") + 1] if "--model" in model_args else model
@@ -2213,6 +2222,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             model_args=model_args,
             environment=cls.agy_environment(),
             timeout_seconds=timeout_seconds,
+            extra_directories=extra_directories,
         )
 
 
