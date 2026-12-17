@@ -1169,8 +1169,6 @@ def render_knowledge_digest_lines(
         if is_zh:
             out.append(f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}），索引：{idx_paths}")
         else:
-            out.append(
-                f"- [{label_en}] {len(entries)} entries ({cat_summary}), index: {idx_paths}"
-            )
+            out.append(f"- [{label_en}] {len(entries)} entries ({cat_summary}), index: {idx_paths}")
     out.append("")
     return out

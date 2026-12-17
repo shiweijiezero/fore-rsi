@@ -95,6 +95,7 @@ flowchart TD
 1. 任务发布与在线修订：`Coordinator` 发布首版 `TaskRevision` 后，探索、实验、巡检与报告子流程并发启动。后续目标变更会实时通知在岗成员；仅调整配额或预算时写入收件箱，不打断在跑实验。
 2. 基线建立、连续会话与异步探索：首名 `Explorer` 从 `--reference` 迁入前沿节点，或登记 `#0` 优先送测并编写 `shared/target_profile.md`，同时放开 `explorers` 并发配额。每名 `Explorer` 全程保持一条连续自动压缩对话，在独立目录验证单一核心假设，提交 `experiment_spec` 后立即腾出槽位推进新方向，结果返回后优先回到原作者连续热会话结项，申请晋级 `mature` 时交由 `Checker` 终审。
 3. 评测基建持续演进、自主选单与前段止损：首名 `Experimenter` 开局先现场调通资源锁、热复用与渐进快筛流程，后续轮次遇到新瓶颈或评测变慢时继续升级 `shared/` 快筛脚本与微探针，并在连续对话中对照待测队列自主选单认领实验。重复方案直接退回归档，启动报错直接弹回原作者热对话修复，运行中明显落后的分支提前终止并释放设备。
+   退回实验被拒后，原负责人仍可重试。实验池会恢复对排队中和运行中实验的完成监听，并找回中断实验中通过校验的报告。复查超时不会打断当前轮次。连续两次停滞后，空闲同伴可在轮次间接管实验及其独占资源。资源在 `Experimenter` 确认释放前保持占用。清理待确认满十分钟会触发 `Watchdog` 复查，清理仍会继续。
 4. 实时报告与异常巡检：状态变更自动刷新 `report.md`、`frontier_brief.md` 与进展曲线。`Watchdog` 拥有目标会话全目录直接读写修改权限（涵盖 `shared/`、`knowledge_base/`、`workspaces/` 与 `.workflow-switch`），按异常信号与阶段进展唤醒，直读完整源码、`operator_intent.md` 与原始对话，对标外部最新方案与物理或设计上限，直接修复 `shared/` 评测脚本与 `knowledge_base/` 条目，通过 `invalidate_measurements` 作废截断或不准确的测量、通过 `demote_mature_nodes` 将违规或投机的 `mature` 节点撤回 `retired`，同时补齐空白子目标、促成互补分支合流并调配配额。
 
 ### 推理优化任务工作流（`task-inference`）

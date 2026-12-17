@@ -72,6 +72,7 @@ class CodexAppServer:
         on_subagent_changed: Callable[[], None] | None = None,
         on_subagent_thread: Callable[[str], None] | None = None,
         full_filesystem_access: bool = False,
+        writable_roots: Sequence[str] = (),
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
@@ -81,6 +82,7 @@ class CodexAppServer:
         self.on_subagent_changed = on_subagent_changed
         self.on_subagent_thread = on_subagent_thread
         self.full_filesystem_access = bool(full_filesystem_access)
+        self.writable_roots: tuple[str, ...] = tuple(dict.fromkeys(writable_roots))
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -232,6 +234,8 @@ class CodexAppServer:
         if self.full_filesystem_access:
             overrides["sandbox_mode"] = "danger-full-access"
             overrides["approval_policy"] = "never"
+        elif self.writable_roots:
+            overrides["sandbox_workspace_write"] = {"writable_roots": list(self.writable_roots)}
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         if thread_id is not None:

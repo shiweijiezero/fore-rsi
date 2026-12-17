@@ -136,12 +136,15 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         self.checkpoint.target_session = str(resolved)
         return resolved
 
-    def target_accessible_directories(self) -> tuple[Path, ...]:
-        """Return `<target_session>` and any external target workspace roots for `--add-dir`."""
-        return collect_target_accessible_directories(
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Return `<session>`, `<target_session>`, `--reference` sessions, and external workspaces."""
+        target_dirs = collect_target_accessible_directories(
             self.resolve_target_session_dir(),
-            pool=self.attached_parent.exploration_pool if self.attached_parent is not None else None,
+            pool=self.attached_parent.exploration_pool
+            if self.attached_parent is not None
+            else None,
         )
+        return tuple(dict.fromkeys((*super().workflow_accessible_directories(), *target_dirs)))
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the monitored target session."""

@@ -471,7 +471,7 @@ class BaseAgent:
 
     def extra_accessible_directories(self) -> tuple[Path, ...]:
         """Return additional host directories this role may read/write outside `session_directory`."""
-        return ()
+        return self.base_workflow.workflow_accessible_directories()
 
     def sync_accessible_directories(self) -> None:
         """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
@@ -939,6 +939,7 @@ class BaseAgent:
                                          +-- queued     --> set_state(RUNNING)
         """
         if mode == "queue":
+            self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):

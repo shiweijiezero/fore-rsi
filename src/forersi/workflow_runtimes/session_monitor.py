@@ -23,6 +23,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
 
+import psutil
+
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
@@ -31,6 +33,8 @@ from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
+from forersi.utils.paths import write_private_text
+from forersi.utils.process import process_create_time
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -45,15 +49,19 @@ __all__ = [
     "SessionSnapshot",
     "build_monitored_session_context",
     "capture_session_snapshot",
+    "clear_watchdog_audit_active_marker",
     "collect_target_accessible_directories",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
+    "has_live_watchdog_audit_marker",
     "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
+    "write_watchdog_audit_active_marker",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
+WATCHDOG_AUDIT_ACTIVE_FILENAME = ".watchdog-audit-active"
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
@@ -688,3 +696,77 @@ def collect_target_accessible_directories(
                 if workspace_path.is_dir() and workspace_path not in directories:
                     directories.append(workspace_path)
     return tuple(directories)
+
+
+def write_watchdog_audit_active_marker(
+    target_dir: Path,
+    *,
+    sidecar_session_dir: Path,
+) -> None:
+    """Write `<target_dir>/runtime/.watchdog-audit-active` so live `.workflow-switch` awaits blind `Checker`."""
+    marker_path = (
+        target_dir.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WATCHDOG_AUDIT_ACTIVE_FILENAME
+    )
+    current_pid = os.getpid()
+    created_at: float | None = None
+    with suppress(OSError, psutil.Error):
+        created_at = process_create_time(psutil.Process(current_pid))
+    payload: dict[str, object] = {
+        "pid": current_pid,
+        "sidecar_session": str(sidecar_session_dir.expanduser().resolve()),
+    }
+    if created_at is not None:
+        payload["process_created_at"] = created_at
+    with suppress(OSError):
+        write_private_text(
+            marker_path,
+            json.dumps(payload, ensure_ascii=False) + "\n",
+        )
+
+
+def clear_watchdog_audit_active_marker(target_dir: Path) -> None:
+    """Remove `<target_dir>/runtime/.watchdog-audit-active` after an audit settles or rolls back."""
+    marker_path = (
+        target_dir.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WATCHDOG_AUDIT_ACTIVE_FILENAME
+    )
+    with suppress(OSError):
+        marker_path.unlink(missing_ok=True)
+
+
+def has_live_watchdog_audit_marker(target_dir: Path) -> bool:
+    """Return `True` when a live `sidecar-watchdog` process holds `<target_dir>/runtime/.watchdog-audit-active`."""
+    marker_path = (
+        target_dir.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WATCHDOG_AUDIT_ACTIVE_FILENAME
+    )
+    if not marker_path.is_file():
+        return False
+    try:
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        with suppress(OSError):
+            marker_path.unlink(missing_ok=True)
+        return False
+    raw_pid = payload.get("pid") if isinstance(payload, dict) else None
+    expected_created = payload.get("process_created_at") if isinstance(payload, dict) else None
+    if isinstance(raw_pid, int) and raw_pid > 0 and psutil.pid_exists(raw_pid):
+        try:
+            live_process = psutil.Process(raw_pid)
+            if live_process.status() != psutil.STATUS_ZOMBIE and (
+                not isinstance(expected_created, (int, float))
+                or abs(process_create_time(live_process) - float(expected_created)) <= 2.0
+            ):
+                return True
+        except psutil.AccessDenied:
+            if not isinstance(expected_created, (int, float)):
+                return True
+        except psutil.Error:
+            pass
+    with suppress(OSError):
+        marker_path.unlink(missing_ok=True)
+    return False

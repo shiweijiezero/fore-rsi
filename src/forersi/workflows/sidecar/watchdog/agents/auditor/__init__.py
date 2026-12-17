@@ -14,13 +14,6 @@ from .tools import (
     WatchdogDeepIssueExcavation,
     WatchdogDynamicsDiagnosis,
     WatchdogEvidenceAudit,
-    commit_watchdog_audit,
-    snapshot_target_mutable_files,
-    validate_clean_session_knowledge_tree,
-    validate_watchdog_ceiling_benchmark,
-    validate_watchdog_deep_issue_excavation,
-    validate_watchdog_dynamics_diagnosis,
-    validate_watchdog_evidence_audit,
 )
 
 __all__ = [
@@ -34,11 +27,4 @@ __all__ = [
     "WatchdogDeepIssueExcavation",
     "WatchdogDynamicsDiagnosis",
     "WatchdogEvidenceAudit",
-    "commit_watchdog_audit",
-    "snapshot_target_mutable_files",
-    "validate_clean_session_knowledge_tree",
-    "validate_watchdog_ceiling_benchmark",
-    "validate_watchdog_deep_issue_excavation",
-    "validate_watchdog_dynamics_diagnosis",
-    "validate_watchdog_evidence_audit",
 ]

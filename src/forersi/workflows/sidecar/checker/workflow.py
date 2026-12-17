@@ -28,7 +28,10 @@ from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
+from forersi.workflow_runtimes.session_monitor import (
+    collect_target_accessible_directories,
+    resolve_monitored_session_target,
+)
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 
 from . import PROMPTS_DIR
@@ -103,21 +106,32 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         return None
 
     def resolve_target_session_dir(self) -> Path:
-        """Return the attached parent session directory, `--reference` session root, or `session_directory`."""
+        """Return the attached parent session directory, persisted/referenced target session, or `session_directory`."""
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
+        raw_target = (self.checkpoint.target_session or "").strip()
+        if raw_target:
+            _, _, candidate = resolve_monitored_session_target(
+                self.session_directory.parent,
+                raw_target,
+            )
+            if candidate.is_dir() or not self.reference_sessions:
+                return candidate
         if self.reference_sessions:
-            return self.reference_sessions[0].directory.resolve()
+            _, _, resolved = resolve_monitored_session_target(
+                self.session_directory.parent,
+                str(self.reference_sessions[0].directory),
+            )
+            return resolved
         return self.session_directory.resolve()
 
-    def target_accessible_directories(self) -> tuple[Path, ...]:
-        """Return `<target_session>` and any external target workspace roots for `--add-dir`."""
-        extra_refs = tuple(ref.directory.resolve() for ref in self.reference_sessions if ref.directory.is_dir())
-        primary = collect_target_accessible_directories(
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Return `<session>`, `<target_session>`, `--reference` sessions, and external workspaces."""
+        target_dirs = collect_target_accessible_directories(
             self.resolve_target_session_dir(),
             pool=self.effective_target_pool(),
         )
-        return tuple(dict.fromkeys((*primary, *extra_refs)))
+        return tuple(dict.fromkeys((*super().workflow_accessible_directories(), *target_dirs)))
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the target session being verified."""
@@ -133,11 +147,11 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            active_ctx_fn = getattr(parent, "active_prompt_context", None)
-            if callable(active_ctx_fn):
-                raw_ctx = active_ctx_fn()
-                if isinstance(raw_ctx, Mapping):
-                    inherited.update(raw_ctx)
+            active_context_hook = getattr(parent, "active_prompt_context", None)
+            if callable(active_context_hook):
+                raw_context = active_context_hook()
+                if isinstance(raw_context, Mapping):
+                    inherited.update(raw_context)
             else:
                 inherited.update(parent.extra_prompt_context())
         target_root = self.resolve_target_session_dir()
@@ -178,11 +192,11 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
             }
             parent = self.attached_parent
             if parent is not None and exploration_id is not None:
-                active_ctx_fn = getattr(parent, "active_prompt_context", None)
-                if callable(active_ctx_fn):
-                    node_ctx = active_ctx_fn(exploration_id)
-                    if isinstance(node_ctx, Mapping):
-                        merged.update(node_ctx)
+                active_context_hook = getattr(parent, "active_prompt_context", None)
+                if callable(active_context_hook):
+                    node_context = active_context_hook(exploration_id)
+                    if isinstance(node_context, Mapping):
+                        merged.update(node_context)
                         merged["session_directory"] = self.session_directory
                         merged["workspaces_directory"] = self.workspaces_directory
                         merged["shared_docs"] = self.target_shared_docs()

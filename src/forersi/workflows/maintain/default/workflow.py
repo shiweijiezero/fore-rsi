@@ -109,6 +109,16 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
         """Drive the 8-step `Maintainer` + 4-pass blind `Checker` loop."""
         await run_maintenance_subflow(self, workspace_id)
 
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Include `checkpoint.repository_root` when maintaining an external checkout."""
+        base_dirs = list(super().workflow_accessible_directories())
+        raw_repo = (self.checkpoint.repository_root or "").strip()
+        if raw_repo:
+            repo_path = Path(raw_repo).expanduser().resolve()
+            if repo_path.is_dir() and repo_path not in base_dirs:
+                base_dirs.append(repo_path)
+        return tuple(base_dirs)
+
     async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:
         """Ensure one live quota-eligible `MaintainerAgent` in `maintainers`."""
         return cast("MaintainerAgent", await self.ensure_lead_member(workspace_id))

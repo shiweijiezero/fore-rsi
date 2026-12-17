@@ -93,6 +93,17 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
         """Drive the continuous `Curator` + blind `Checker` curation loop."""
         await run_curation_subflow(self, workspace_id)
 
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Include `checkpoint.sync_target_dir` when curating into an external formal knowledge tree."""
+        base_dirs = list(super().workflow_accessible_directories())
+        raw_sync = (self.checkpoint.sync_target_dir or "").strip()
+        if raw_sync:
+            sync_path = Path(raw_sync).expanduser().resolve()
+            target_root = sync_path if sync_path.is_dir() else sync_path.parent
+            if target_root.is_dir() and target_root not in base_dirs:
+                base_dirs.append(target_root)
+        return tuple(base_dirs)
+
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
         """Clear `active_candidate_id` when a paused curation session is finalized offline."""

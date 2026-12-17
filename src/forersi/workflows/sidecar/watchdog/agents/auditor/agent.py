@@ -27,17 +27,19 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
 
-from .tools import (
+from .baseline_snapshot import (
     TargetMutableSnapshot,
+    advance_baseline_before_settlement,
+    clear_pending_watchdog_baseline,
+    ensure_pending_watchdog_baseline,
+)
+from .tools import (
     WatchdogAuditDecision,
     WatchdogCeilingAndExternalBenchmark,
     WatchdogDeepIssueExcavation,
     WatchdogDynamicsDiagnosis,
     WatchdogEvidenceAudit,
     commit_watchdog_audit,
-    current_target_pool_signature,
-    has_running_target_workers,
-    snapshot_target_mutable_files,
     validate_watchdog_ceiling_benchmark,
     validate_watchdog_deep_issue_excavation,
     validate_watchdog_dynamics_diagnosis,
@@ -99,7 +101,6 @@ class AuditorAgent(BaseAgent):
         self.review_number = workflow.checkpoint.review_number
         self.current_draft_report_path: Path | None = None
         self.pre_turn_mutable_snapshot: TargetMutableSnapshot | None = None
-        self.pre_turn_snapshot_key: tuple[int, str] | None = None
         self.current_evidence: WatchdogEvidenceAudit | None = None
         self.current_ceiling: WatchdogCeilingAndExternalBenchmark | None = None
         self.current_diagnosis: WatchdogDynamicsDiagnosis | None = None
@@ -107,14 +108,10 @@ class AuditorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.refresh_system_prompt()
 
-    def extra_accessible_directories(self) -> tuple[Path, ...]:
-        """Grant `Auditor` direct CLI read/write access across `<target_session>` and target checkouts."""
-        return self.workflow.target_accessible_directories()
-
     def clear_turn_mutable_snapshot(self) -> None:
-        """Clear the pre-review baseline file snapshot once an `observe` or approved `intervene` settles."""
+        """Clear the pre-review baseline snapshot in memory and on disk once an audit settles."""
         self.pre_turn_mutable_snapshot = None
-        self.pre_turn_snapshot_key = None
+        clear_pending_watchdog_baseline(self.workflow.session_directory)
 
     def refresh_system_prompt(self) -> None:
         """Render or refresh `Auditor` system instructions against active prompt directories."""
@@ -195,15 +192,12 @@ class AuditorAgent(BaseAgent):
         self.review_number = cycle.review_number
         draft_report_path = cycle.review_path
         self.current_draft_report_path = draft_report_path
-        self.sync_accessible_directories()
-        snapshot_key = (self.review_number, str(target_session_dir.resolve()))
-        if self.pre_turn_snapshot_key != snapshot_key or self.pre_turn_mutable_snapshot is None:
-            self.pre_turn_snapshot_key = snapshot_key
-            self.pre_turn_mutable_snapshot = snapshot_target_mutable_files(
-                target_session_dir,
-                workflow=self.workflow,
-                auditor=self,
-            )
+        self.pre_turn_mutable_snapshot = ensure_pending_watchdog_baseline(
+            target_session_dir,
+            review_number=self.review_number,
+            workflow=self.workflow,
+            auditor=self,
+        )
         self.current_evidence = None
         self.current_ceiling = None
         self.current_diagnosis = None
@@ -360,13 +354,9 @@ class AuditorAgent(BaseAgent):
                     ),
                 )
 
-            if self.pre_turn_mutable_snapshot is not None and (
-                self.pre_turn_mutable_snapshot.workers_active_at_snapshot
-                or has_running_target_workers(self.workflow)
-                or current_target_pool_signature(self.workflow)
-                != self.pre_turn_mutable_snapshot.pool_signature
-            ):
-                self.pre_turn_mutable_snapshot = snapshot_target_mutable_files(
+            if self.pre_turn_mutable_snapshot is not None:
+                self.pre_turn_mutable_snapshot = advance_baseline_before_settlement(
+                    self.pre_turn_mutable_snapshot,
                     target_session_dir,
                     workflow=self.workflow,
                     auditor=self,

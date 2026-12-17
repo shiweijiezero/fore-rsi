@@ -137,6 +137,27 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.lead_subflow_concluded = False
         self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
 
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Include managed and active inner sessions so outer roles can inspect external inner roots."""
+        from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
+
+        base_dirs = list(super().workflow_accessible_directories())
+        output_root = self.session_directory.parent.resolve()
+        inner_refs = (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        )
+        for raw_inner in inner_refs:
+            cleaned = raw_inner.strip()
+            if not cleaned:
+                continue
+            _, _, inner_directory = resolve_monitored_session_target(output_root, cleaned)
+            if inner_directory.is_dir():
+                for inner_dir in collect_target_accessible_directories(inner_directory):
+                    if inner_dir not in base_dirs:
+                        base_dirs.append(inner_dir)
+        return tuple(base_dirs)
+
     async def after_lead_subflow(self) -> None:
         """Stop still-running detached inner sessions when the outer RSI session stops or concludes.
 

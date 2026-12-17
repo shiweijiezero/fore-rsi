@@ -26,9 +26,15 @@ def main() -> None:
     """Print the compiler and Zig global-cache paths for the Cargo build script."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Cargo host triple")
-    parser.add_argument("--version", required=True, help="Compiler version selected by the build script")
-    parser.add_argument("--vendor-dir", required=True, type=Path, help="Vendored libghostty-vt directory")
-    parser.add_argument("--zig", type=Path, help="Use an existing compiler instead of the cached one")
+    parser.add_argument(
+        "--version", required=True, help="Compiler version selected by the build script"
+    )
+    parser.add_argument(
+        "--vendor-dir", required=True, type=Path, help="Vendored libghostty-vt directory"
+    )
+    parser.add_argument(
+        "--zig", type=Path, help="Use an existing compiler instead of the cached one"
+    )
     args = parser.parse_args()
 
     architecture, system = host_platform(args.host)
@@ -39,7 +45,7 @@ def main() -> None:
         archive_suffix = "zip" if system == "windows" else "tar.xz"
         url = f"https://ziglang.org/download/{args.version}/{directory}.{archive_suffix}"
         print(f"Downloading Zig {args.version} for {architecture}-{system}", file=sys.stderr)
-        install_compiler(url, destination)
+        install_compiler(url, destination, system=system)
     if not executable.is_file():
         raise SystemExit(f"Zig executable does not exist: {executable}")
 
@@ -74,9 +80,10 @@ def cache_directory() -> Path:
     return (base / "forersi" / "zig").resolve()
 
 
-def install_compiler(url: str, destination: Path) -> None:
+def install_compiler(url: str, destination: Path, *, system: str) -> None:
     """Extract an official archive and atomically publish the complete toolchain."""
     destination.parent.mkdir(parents=True, exist_ok=True)
+    executable_name = "zig.exe" if system == "windows" else "zig"
     last_error: Exception | None = None
     for attempt in range(3):
         try:
@@ -93,24 +100,33 @@ def install_compiler(url: str, destination: Path) -> None:
                     with tarfile.open(archive, "r:xz") as handle:
                         for member in handle.getmembers():
                             target = (extracted / member.name).resolve()
-                            if not (member.isfile() or member.isdir()) or not target.is_relative_to(extracted):
+                            if not (member.isfile() or member.isdir()) or not target.is_relative_to(
+                                extracted
+                            ):
                                 raise ValueError(f"Unsupported path in Zig archive: {member.name}")
                         handle.extractall(extracted)
                 installation = extracted / destination.name
-                executable = installation / ("zig.exe" if os.name == "nt" else "zig")
+                executable = installation / executable_name
                 if not executable.is_file():
-                    raise FileNotFoundError(f"Zig archive does not contain {executable.name}")
+                    raise FileNotFoundError(f"Zig archive does not contain {executable_name}")
+                if destination.exists() and not (destination / executable_name).is_file():
+                    shutil.rmtree(destination, ignore_errors=True)
                 try:
                     installation.rename(destination)
                 except OSError as error:
-                    if error.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not (destination / executable.name).is_file():
+                    if (
+                        error.errno not in {errno.EACCES, errno.EEXIST, errno.ENOTEMPTY}
+                        or not (destination / executable_name).is_file()
+                    ):
                         raise
                 return
         except (OSError, EOFError, tarfile.TarError, URLError, ValueError) as error:
             last_error = error
             if attempt == 2:
                 raise
-            print(f"Zig extraction attempt {attempt + 1} failed; retrying: {error}", file=sys.stderr)
+            print(
+                f"Zig extraction attempt {attempt + 1} failed; retrying: {error}", file=sys.stderr
+            )
     raise RuntimeError(f"Zig installation failed: {last_error}")
 
 
@@ -143,7 +159,10 @@ def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> Non
                     stdout=subprocess.DEVNULL,
                 )
             except subprocess.CalledProcessError:
-                print(f"Cached terminal dependency {filename} failed verification; redownloading", file=sys.stderr)
+                print(
+                    f"Cached terminal dependency {filename} failed verification; redownloading",
+                    file=sys.stderr,
+                )
                 archive.unlink(missing_ok=True)
                 download_file(download, archive)
                 subprocess.run(
@@ -158,11 +177,13 @@ def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> Non
 def dependency_urls(vendor_dir: Path) -> list[str]:
     """Collect URLs from the top-level and already materialized nested packages."""
     manifests = sorted(vendor_dir.rglob("build.zig.zon"))
-    return sorted({
-        url
-        for manifest in manifests
-        for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
-    })
+    return sorted(
+        {
+            url
+            for manifest in manifests
+            for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
+        }
+    )
 
 
 def archive_url(url: str) -> tuple[str, str]:
@@ -171,7 +192,10 @@ def archive_url(url: str) -> tuple[str, str]:
         repository, commit = url[len("git+https://github.com/") :].rsplit("#", 1)
         repository = repository.removesuffix(".git")
         name = repository.rsplit("/", 1)[-1]
-        return f"https://codeload.github.com/{repository}/tar.gz/{commit}", f"{name}-{commit}.tar.gz"
+        return (
+            f"https://codeload.github.com/{repository}/tar.gz/{commit}",
+            f"{name}-{commit}.tar.gz",
+        )
     return url, url.rsplit("/", 1)[-1].split("?", 1)[0]
 
 
@@ -197,7 +221,9 @@ def download_file(url: str, destination: Path) -> None:
                     effective_offset = offset if write_mode == "ab" else 0
                     with temporary.open(write_mode) as output:
                         shutil.copyfileobj(response, output)
-                    expected_total = parse_expected_total_bytes(response, effective_offset, status_code)
+                    expected_total = parse_expected_total_bytes(
+                        response, effective_offset, status_code
+                    )
                 written_bytes = temporary.stat().st_size
                 if expected_total is not None and written_bytes != expected_total:
                     if written_bytes > expected_total:
@@ -222,7 +248,10 @@ def download_file(url: str, destination: Path) -> None:
                     stalled_attempts += 1
                 if stalled_attempts >= 3:
                     raise
-                print(f"download attempt {attempt} resumed ({current_size} bytes): {error}", file=sys.stderr)
+                print(
+                    f"download attempt {attempt} resumed ({current_size} bytes): {error}",
+                    file=sys.stderr,
+                )
     finally:
         temporary.unlink(missing_ok=True)
 

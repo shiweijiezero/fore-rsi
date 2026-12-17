@@ -18,10 +18,7 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_monitor import (
-    resolve_monitored_session_target,
-    summarize_session_agent_conversations,
-)
+from forersi.workflow_runtimes.session_monitor import summarize_session_agent_conversations
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
 
@@ -52,21 +49,11 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
     if revision is None:
         return
 
-    raw_target = (workflow.checkpoint.target_session or "").strip()
-    target_dir: Path | None = None
-    if raw_target:
-        _, _, candidate_target = resolve_monitored_session_target(
-            workflow.session_directory.parent,
-            raw_target,
-        )
-        if candidate_target.is_dir() or not workflow.reference_sessions:
-            target_dir = candidate_target
-    if target_dir is None and workflow.reference_sessions:
-        _, _, target_dir = resolve_monitored_session_target(
-            workflow.session_directory.parent,
-            str(workflow.reference_sessions[0].directory),
-        )
-    if target_dir is None or not (target_dir / "explorations" / "lineage.sqlite3").is_file():
+    target_dir = workflow.resolve_target_session_dir()
+    if (
+        target_dir == workflow.session_directory.resolve()
+        or not (target_dir / "explorations" / "lineage.sqlite3").is_file()
+    ):
         workflow.report_outcome = "Attach a target session via `--reference <session>` to run standalone `sidecar-checker` audits."
         return
 
@@ -278,7 +265,10 @@ async def run_readonly_publication_audit(
     from forersi.workflow_runtimes.task import TaskRevision
 
     from ..agents.checker.tools import PublicationCheck
-    from ..agents.verifier.agent import resolve_parent_workspaces
+    from ..agents.verifier.agent import (
+        describe_workspace_verification,
+        resolve_parent_workspaces,
+    )
 
     assert isinstance(target_revision, TaskRevision)
     await checker.agent_runtime.reset_conversation()
@@ -301,6 +291,9 @@ async def run_readonly_publication_audit(
                 "record_path": record_path,
                 "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
                 "parent_workspaces": resolve_parent_workspaces(target_pool, item),
+                "workspace_verification": await asyncio.to_thread(
+                    describe_workspace_verification, item
+                ),
                 "comparison_catalog": target_pool.comparison_catalog(),
             }
         ],
@@ -339,6 +332,7 @@ async def run_readonly_publication_audit(
             target_revision=target_revision,
             active_specs=(spec,),
             submission=submission,
+            enforce_workspace_fingerprint=False,
         ),
         retry_prompt=f"Complete your audit and submit via `{PublicationCheck.tool_name}`.",
     )

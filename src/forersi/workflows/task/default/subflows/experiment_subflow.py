@@ -41,6 +41,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     read_submission,
 )
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    is_populated_checkout_directory,
+)
 
 from ..agents.experimenter import ExperimenterAgent
 from ..checkpoint import (
@@ -68,6 +72,7 @@ from .experiment_leases import (
 )
 from .experiment_recovery import (
     failover_exhausted_experimenter,
+    reconcile_experiment_ownership,
     record_fast_shutdown_interruption,
     recover_transient_experimenter,
     settle_failed_member_runs,
@@ -163,6 +168,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 try:
                     while not self.workflow.task.should_stop:
                         self.dispatch_requested.clear()
+                        # Restore missing resource holds before offering capacity to another worker.
+                        reconcile_experiment_ownership(self, monotonic())
                         current_task = self.workflow.task.current_task
                         experimenter_configured = current_task is not None and any(
                             alloc.quota != 0
@@ -489,7 +496,32 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     "terminate it and verify resources are clean before fast-bouncing."
                 )
 
-        self.exploration_pool.get(clean_id)
+        # A rejected write must leave the lease, completion watcher and turn retryable.
+        item = self.exploration_pool.get(clean_id)
+        actor = member.get_full_name()
+        if retire:
+            stop_note = f"Retired from experiment queue by {actor}: {clean_reason}"
+            self.exploration_pool.update(
+                clean_id,
+                status="retired",
+                cleanup_pending=False,
+                experiment_summary=f"Retired from queue ({member.agent_name}): {clean_reason}"[
+                    :240
+                ],
+                branch_stop_reason=stop_note,
+                record_entry=f"\n**Retired from experiment queue ({actor}):** {clean_reason}\n",
+            )
+        else:
+            self.exploration_pool.update(
+                clean_id,
+                status="exploring",
+                cleanup_pending=False,
+                experiment_result=None,
+                experiment_summary=f"Fast-bounced pre-measurement: {clean_reason}"[:240],
+                measurements=[],
+                record_entry=f"\n**Returned to Explorer pre-measurement ({actor}):** {clean_reason}\n",
+            )
+
         had_leased = bool(entry.leased_units)
         was_running = entry.running is not None
         held_units = entry.claimed_units(self.resource_units)
@@ -504,28 +536,14 @@ class ExperimentSubflow(ExperimenterPoolBase):
         member.turn_claimed_ids.discard(clean_id)
         member.turn_settled_ids.add(clean_id)
         member.record_turn_node_id(clean_id)
-        actor = member.get_full_name()
         exploration = getattr(self.workflow, "exploration", None)
 
         entry.completion.cancel()
         if retire:
-            retired_item = self.exploration_pool.get(clean_id)
-            stop_note = f"Retired from experiment queue by {actor}: {clean_reason}"
-            self.exploration_pool.update(
-                clean_id,
-                status="retired",
-                cleanup_pending=False,
-                experiment_summary=f"Retired from queue ({member.agent_name}): {clean_reason}"[
-                    :240
-                ],
-                branch_stop_reason=stop_note,
-                record_entry=f"\n**Retired from experiment queue ({actor}):** {clean_reason}\n",
-            )
             if exploration is not None:
                 if (
-                    retired_item.explorer_name
-                    and (author_slot := exploration.slots.get(retired_item.explorer_name))
-                    is not None
+                    item.explorer_name
+                    and (author_slot := exploration.slots.get(item.explorer_name)) is not None
                 ):
                     author_slot.rounds_without_progress += 1
                 exploration.record_settlement_telemetry(clean_id, published=False)
@@ -543,15 +561,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             bounce_feedback = (
                 f"Pre-measurement fast-bounce from {actor} (repair directly in-node and verify via "
                 f"shared/local preflight before re-submitting):\n\n{clean_reason}"
-            )
-            self.exploration_pool.update(
-                clean_id,
-                status="exploring",
-                cleanup_pending=False,
-                experiment_result=None,
-                experiment_summary=f"Fast-bounced pre-measurement: {clean_reason}"[:240],
-                measurements=[],
-                record_entry=f"\n**Returned to Explorer pre-measurement ({actor}):** {clean_reason}\n",
             )
             if exploration is not None:
                 exploration.enqueue_fast_fix_implementation(clean_id, feedback=bounce_feedback)
@@ -1191,7 +1200,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     "Lease at least one resource unit with set_experiment_resources before tracking a running experiment."
                 )
 
-        same_pid = existing is not None and tracked_pid is not None and tracked_pid == existing.pid
+        # A reminder or a new estimate is not evidence of process or artifact progress.
+        same_run = (
+            existing is not None
+            and tracked_pid == existing.pid
+            and pid_created_at == existing.pid_created_at
+        )
         overrun_deadline = (
             started_at
             + max(
@@ -1211,10 +1225,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 pid=tracked_pid,
                 pid_created_at=pid_created_at,
                 pid_exited=pid_exited,
-                last_sampled_at=existing.last_sampled_at if same_pid else 0.0,
-                last_activity_at=now,
-                last_activity_signature=existing.last_activity_signature if same_pid else None,
-                stall_wake_count=existing.stall_wake_count if same_pid else 0,
+                last_sampled_at=existing.last_sampled_at if same_run else 0.0,
+                last_activity_at=existing.last_activity_at if same_run else now,
+                stalled_owner=existing.stalled_owner if same_run else None,
+                last_activity_signature=existing.last_activity_signature if same_run else None,
+                stall_wake_count=existing.stall_wake_count if same_run else 0,
                 early_check_scheduled=early_check_scheduled,
                 early_check_woken=False,
                 overrun_woken=overrun_deadline is not None and now >= overrun_deadline,
@@ -1337,17 +1352,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         healthy_peers = [
             m for m in self.members if m.state not in (AgentState.RETIRED, AgentState.FAILED)
         ]
-        entry.defer_to_queue(
-            member,
-            peers=healthy_peers,
-            backoff_until=backoff_until,
-        )
-        member.turn_claimed_ids.discard(exploration_id)
-        member.record_turn_node_id(exploration_id)
-        if had_running or backoff_until > 0.0:
-            self.tracking_changed.set()
-        if self.member_capacity.get(member) == "multiplex_once":
-            self.member_capacity.pop(member, None)
         unit_word = "unit" if eff_req == 1 else "units"
         pool_updates: dict[str, object] = {
             "status": "queued_for_experiment",
@@ -1363,6 +1367,17 @@ class ExperimentSubflow(ExperimenterPoolBase):
             changes={k: v for k, v in pool_updates.items() if k != "record_entry"},
             record_entry=str(pool_updates["record_entry"]),
         )
+        entry.defer_to_queue(
+            member,
+            peers=healthy_peers,
+            backoff_until=backoff_until,
+        )
+        member.turn_claimed_ids.discard(exploration_id)
+        member.record_turn_node_id(exploration_id)
+        if had_running or backoff_until > 0.0:
+            self.tracking_changed.set()
+        if self.member_capacity.get(member) == "multiplex_once":
+            self.member_capacity.pop(member, None)
         member.turn_settled_ids.add(exploration_id)
         if had_running or had_leased:
             unblock_satisfied_deferrals(self, released_owner=member, exclude_item_id=exploration_id)
@@ -1396,12 +1411,29 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "queued_items": queued_experiment_summaries(self, member),
         }
 
+    async def compute_item_workspace_fingerprint(self, exploration_item_id: str) -> str | None:
+        """Compute `exploration_item_id`'s workspace fingerprint off the event loop via `asyncio.to_thread`."""
+        try:
+            item = self.exploration_pool.get(exploration_item_id)
+        except (FileNotFoundError, KeyError):
+            return None
+        if not item.code_workspace_path:
+            return None
+        checkout = Path(item.code_workspace_path)
+        if item.submitted_workspace_fingerprint is None and not is_populated_checkout_directory(
+            checkout
+        ):
+            return None
+        return await asyncio.to_thread(compute_workspace_fingerprint, checkout)
+
     def finish_measurement(
         self,
         exploration_item_id: str,
         report: ExperimentReport,
         *,
         cleanup_evidence: str | None = None,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
     ) -> None:
         """Persist `report` into `ExplorationPool`, return released leases to the shared pool, and resolve Futures.
 
@@ -1470,6 +1502,32 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "experiment_commands": final_commands,
             "estimated_seconds": final_estimate,
         }
+        if report.resources_released and item.code_workspace_path:
+            checkout_path = Path(item.code_workspace_path)
+            if item.submitted_workspace_fingerprint is None and not is_populated_checkout_directory(
+                checkout_path
+            ):
+                measured_fp = None
+            else:
+                measured_fp = (
+                    measured_workspace_fingerprint
+                    if fingerprint_checked
+                    else compute_workspace_fingerprint(checkout_path)
+                )
+            if measured_fp is not None:
+                drifted = (
+                    item.submitted_workspace_fingerprint is not None
+                    and measured_fp != item.submitted_workspace_fingerprint
+                )
+                if drifted:
+                    duration_fields["verified_workspace_fingerprint"] = None
+                    record += (
+                        f"\n**Workspace drift warning:** Checkout fingerprint changed between "
+                        f"submission (`{item.submitted_workspace_fingerprint}`) and measurement "
+                        f"completion (`{measured_fp}`); re-measure the clean checkout before publishing.\n"
+                    )
+                elif any(m.status != "failed" for m in report.measurements):
+                    duration_fields["verified_workspace_fingerprint"] = measured_fp
         if measured_seconds is not None:
             leased_count = max(item.required_units, len(held_units))
             duration_fields["experiment_duration_seconds"] = measured_seconds
@@ -1589,15 +1647,29 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self,
         member: ExperimenterAgent,
         exploration_id: str | None = None,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
     ) -> str:
         """Validate `<item>/experiment_report.json` and commit measurement completion (`submit_experiment_report`)."""
         target_id = self.resolve_owned_experiment_id(member, exploration_id)
         report = self.read_experiment_report(target_id)
-        self.finish_measurement(target_id, report)
+        self.finish_measurement(
+            target_id,
+            report,
+            measured_workspace_fingerprint=measured_workspace_fingerprint,
+            fingerprint_checked=fingerprint_checked,
+        )
         member.turn_settled_ids.add(target_id)
         return target_id
 
-    def record_external_report(self, exploration_item_id: str) -> None:
+    def record_external_report(
+        self,
+        exploration_item_id: str,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
+    ) -> None:
         """Accept an operator-written `experiment_report.json` (`relay_experiment_result` MCP tool)."""
         entry = self.entries.get(exploration_item_id)
         if entry is None or entry.mode != "external":
@@ -1609,9 +1681,21 @@ class ExperimentSubflow(ExperimenterPoolBase):
             raise ValueError(
                 "Confirm that the operator released the resources before relaying the report."
             )
-        self.finish_measurement(exploration_item_id, report)
+        self.finish_measurement(
+            exploration_item_id,
+            report,
+            measured_workspace_fingerprint=measured_workspace_fingerprint,
+            fingerprint_checked=fingerprint_checked,
+        )
 
-    def confirm_cleanup(self, exploration_item_id: str, evidence: str) -> None:
+    def confirm_cleanup(
+        self,
+        exploration_item_id: str,
+        evidence: str,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
+    ) -> None:
         """Release a `cleanup_pending` experiment hold (`confirm_experiment_cleanup` MCP tool)."""
         entry = self.entries.get(exploration_item_id)
         if entry is not None:
@@ -1623,7 +1707,13 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     resources_released=True,
                     measurements=item.measurements,
                 )
-                self.finish_measurement(exploration_item_id, report, cleanup_evidence=evidence)
+                self.finish_measurement(
+                    exploration_item_id,
+                    report,
+                    cleanup_evidence=evidence,
+                    measured_workspace_fingerprint=measured_workspace_fingerprint,
+                    fingerprint_checked=fingerprint_checked,
+                )
                 self.workflow.save_checkpoint()
                 return
         raise ValueError(
@@ -1676,11 +1766,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     ),
                 )
             elif item.status == "queued_for_experiment":
-                self.entries.pop(item_id, None)
-                entry.completion.cancel()
-                self.exploration_pool.append_record(
-                    item_id, "\nStopped before measurement started.\n"
-                )
                 baseline_ok = not item.experiment_spec or any(
                     m.status == "valid" for m in item.measurements
                 )
@@ -1692,7 +1777,10 @@ class ExperimentSubflow(ExperimenterPoolBase):
                         None if item.experiment_result is None else item.experiment_summary
                     ),
                     branch_stop_reason=reason,
+                    record_entry="\nStopped before measurement started.\n",
                 )
+                self.entries.pop(item_id, None)
+                entry.completion.cancel()
             else:
                 self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
@@ -1725,8 +1813,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         if item.status != "queued_for_experiment":
             return False
 
-        self.entries.pop(clean_id, None)
-        entry.completion.cancel()
         stop_note = f"Retired from experiment queue by {clean_actor}: {clean_reason}"
         self.exploration_pool.update(
             clean_id,
@@ -1735,6 +1821,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
             branch_stop_reason=stop_note,
             record_entry=f"\n**Retired from experiment queue ({clean_actor}):** {clean_reason}\n",
         )
+        self.entries.pop(clean_id, None)
+        entry.completion.cancel()
         exploration = getattr(self.workflow, "exploration", None)
         if exploration is not None:
             if (

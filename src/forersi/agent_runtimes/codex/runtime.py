@@ -129,6 +129,7 @@ class CodexAgentRuntime(AgentRuntime):
             agent_config.auto_compact_percent,
         )
         self.launched_system_prompt: str | None = None
+        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
@@ -260,6 +261,7 @@ class CodexAgentRuntime(AgentRuntime):
         """Launch this member's `CodexAppServer` with its MCP bridge and developer instructions."""
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
+        writable_roots = [str(directory) for directory in self.accessible_directories()]
         server = self.app_server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
@@ -267,6 +269,7 @@ class CodexAgentRuntime(AgentRuntime):
             on_subagent_changed=self.notify_subagent_activity,
             on_subagent_thread=self.record_subagent_thread,
             full_filesystem_access=self.full_filesystem_access,
+            writable_roots=writable_roots,
         )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
@@ -282,19 +285,26 @@ class CodexAgentRuntime(AgentRuntime):
             self.agent_config.auto_compact_percent,
         )
         self.launched_system_prompt = effective_prompt
+        self.launched_directories = self.accessible_directories()
         self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
         return server
 
     def permission_settings(self) -> list[str]:
-        """Return native Codex `-c` overrides granting full access when `full_filesystem_access` holds."""
-        if not self.full_filesystem_access:
+        """Return native Codex `-c` sandbox and writable-root overrides for this member."""
+        if self.full_filesystem_access:
+            return [
+                "-c",
+                'sandbox_mode="danger-full-access"',
+                "-c",
+                'approval_policy="never"',
+            ]
+        writable_roots = [str(directory) for directory in self.accessible_directories()]
+        if not writable_roots:
             return []
         return [
             "-c",
-            'sandbox_mode="danger-full-access"',
-            "-c",
-            'approval_policy="never"',
+            f"sandbox_workspace_write.writable_roots={json.dumps(writable_roots)}",
         ]
 
     def subagent_settings(self) -> list[str]:
@@ -336,7 +346,7 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent, context, or prompt config changes."""
+        """Schedule an `app_server` restart on the next idle boundary when subagent, context, directory, or prompt config changes."""
         current_context = (
             self.agent_config.context_window_tokens,
             self.agent_config.auto_compact_percent,
@@ -345,6 +355,7 @@ class CodexAgentRuntime(AgentRuntime):
             self.launched_max_subagents != self.agent_config.max_subagents
             or self.launched_context_settings != current_context
             or self.launched_system_prompt != self.effective_system_prompt()
+            or self.launched_directories != self.accessible_directories()
         ):
             self.config_restart_pending = True
 
@@ -989,7 +1000,28 @@ class CodexAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
-        _ = (full_filesystem_access, extra_directories)
+        writable_roots = list(
+            dict.fromkeys(
+                (
+                    str(cwd.resolve()),
+                    *(
+                        str(Path(item).expanduser().resolve())
+                        for item in extra_directories
+                        if Path(item).exists()
+                    ),
+                )
+            )
+        )
+        sandbox_args = (
+            ["-s", "danger-full-access"]
+            if full_filesystem_access
+            else [
+                "-s",
+                "workspace-write",
+                "-c",
+                f"sandbox_workspace_write.writable_roots={json.dumps(writable_roots)}",
+            ]
+        )
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
             cmd = [
@@ -1000,8 +1032,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "--skip-git-repo-check",
                 "-C",
                 str(cwd),
-                "-s",
-                "danger-full-access",
+                *sandbox_args,
                 "-o",
                 str(last_msg_file),
                 "-c",

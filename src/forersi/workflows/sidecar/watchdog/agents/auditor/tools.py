@@ -5,11 +5,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -19,29 +16,26 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.saved_transcript import discover_saved_members
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_bytes, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import (
-    IGNORED_KNOWLEDGE_ASSET_NAMES,
     KNOWLEDGE_BASE_DIR_NAME,
     validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
-from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflows.maintain.craft_audit import BANNED_DOC_BUZZWORD_RE, INLINE_CODE_SPAN_RE
 
+from .baseline_snapshot import detect_changed_target_mutable_files
+
 if TYPE_CHECKING:
-    from ...workflow import SidecarWatchdogWorkflow
     from .agent import AuditorAgent
 
 __all__ = [
     "MatureNodeDemotionSpec",
     "MeasurementInvalidationSpec",
     "QueuedExperimentCancellationSpec",
-    "TargetMutableSnapshot",
     "WatchdogAction",
     "WatchdogAuditDecision",
     "WatchdogCeilingAndExternalBenchmark",
@@ -49,10 +43,6 @@ __all__ = [
     "WatchdogDynamicsDiagnosis",
     "WatchdogEvidenceAudit",
     "commit_watchdog_audit",
-    "current_target_pool_signature",
-    "has_running_target_workers",
-    "rollback_unapproved_watchdog_edits",
-    "snapshot_target_mutable_files",
     "target_knowledge_was_modified",
     "validate_clean_session_knowledge_tree",
     "validate_watchdog_ceiling_benchmark",
@@ -62,20 +52,6 @@ __all__ = [
 ]
 
 FORBIDDEN_NUDGE_PREFIXES = ("coordinator", "global/coordinator", "checkers/", "watchdogs/")
-MAX_ROLLBACK_SNAPSHOT_BYTES = 4 * 1024 * 1024
-
-
-@dataclass(frozen=True, slots=True)
-class TargetMutableSnapshot:
-    """Pre-edit digest and byte snapshot of `<target_session>/{knowledge_base,shared}` and `.workflow-switch`."""
-
-    digests: dict[str, str] = field(default_factory=dict)
-    contents: dict[str, bytes] = field(default_factory=dict)
-    has_workflow_context: bool = False
-    parent_steering_revision: int = 0
-    workers_active_at_snapshot: bool = False
-    pool_signature: tuple[tuple[object, ...], ...] = ()
-    auditor_transcript_offsets: dict[str, int] = field(default_factory=dict)
 
 type WatchdogAction = Literal["observe", "intervene"]
 
@@ -280,12 +256,12 @@ class WatchdogAuditDecision(BaseModel):
 
     action: WatchdogAction = Field(
         description=(
-            "`'observe'` to publish the review directly without waking `Checker` (including peer `nudges`, "
-            "`shared/operator_intent.md` invariant notes, and companion `requested_directions`); "
+            "`'observe'` to publish the review directly without waking `Checker` (including peer `nudges` "
+            "and companion `requested_directions`); "
             "`'intervene'` whenever directly modifying target files (`modified_paths`: `shared/` harnesses/"
-            "profiles/runbooks, `knowledge_base/` entries & `index.md`, `workspaces/`, or `.workflow-switch`), "
-            "invalidating measurements, demoting tainted `mature` nodes, cancelling queued experiments, "
-            "or rebalancing quotas/resources so blind `Checker` verifies them."
+            "profiles/runbooks/`operator_intent.md`, `knowledge_base/` entries & `index.md`, `workspaces/`, "
+            "or `.workflow-switch`), invalidating measurements, demoting tainted `mature` nodes, cancelling "
+            "queued experiments, or rebalancing quotas/resources so blind `Checker` verifies them."
         )
     )
     summary: RequiredText = Field(
@@ -516,10 +492,10 @@ def commit_watchdog_audit(
 
     valid_workgroups = allowed_nudge_workgroups(auditor, target_dir)
     clean_nudges: dict[str, str] = {}
-    for raw_target, raw_msg in decision.nudges.items():
+    for raw_target, raw_message in decision.nudges.items():
         target = raw_target.strip().strip("'\"`").strip()
-        msg = raw_msg.strip()
-        if not target or not msg:
+        message = raw_message.strip()
+        if not target or not message:
             continue
         lowered = target.lower()
         if (
@@ -542,7 +518,7 @@ def commit_watchdog_audit(
                     f"Unknown Watchdog nudge workgroup in `{target}`; use plain `<workgroup>/<agent>` "
                     f"under {sorted(valid_workgroups)} (for example `explorers/explorer-1`)."
                 )
-        clean_nudges[target] = msg
+        clean_nudges[target] = message
 
     clean_directions = [
         direction.strip()
@@ -795,63 +771,6 @@ def commit_watchdog_audit(
     )
 
 
-def rollback_unapproved_watchdog_edits(
-    baseline_snapshot: TargetMutableSnapshot | None,
-    modified_paths: Sequence[str],
-    target_dir: Path,
-) -> list[str]:
-    """Restore unapproved `modified_paths` under `<target_dir>/{knowledge_base,shared}` and `.workflow-switch`."""
-    if baseline_snapshot is None or not modified_paths:
-        return []
-    resolved_target = target_dir.resolve()
-    kb_root = (resolved_target / KNOWLEDGE_BASE_DIR_NAME).resolve()
-    shared_root = (resolved_target / "shared").resolve()
-    excluded_messages_dir = (shared_root / "messages").resolve()
-    excluded_workgroups_dir = (shared_root / "workgroups").resolve()
-    switch_file = (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
-
-    rolled_back: list[str] = []
-    for raw_path in modified_paths:
-        cleaned = raw_path.strip()
-        if not cleaned:
-            continue
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = resolved_target / candidate
-        resolved = candidate.resolve()
-        in_scope = (
-            resolved == switch_file
-            or (resolved != kb_root and resolved.is_relative_to(kb_root))
-            or (
-                resolved != shared_root
-                and resolved.is_relative_to(shared_root)
-                and not resolved.is_relative_to(excluded_messages_dir)
-                and not resolved.is_relative_to(excluded_workgroups_dir)
-            )
-        )
-        if not in_scope:
-            continue
-        key = str(resolved)
-        with suppress(OSError):
-            if key in baseline_snapshot.contents:
-                write_private_bytes(resolved, baseline_snapshot.contents[key])
-                rolled_back.append(key)
-            elif key not in baseline_snapshot.digests and resolved.is_file():
-                resolved.unlink(missing_ok=True)
-                rolled_back.append(key)
-                parent_dir = resolved.parent
-                while (
-                    parent_dir.is_dir()
-                    and parent_dir != kb_root
-                    and parent_dir.parent != kb_root
-                    and parent_dir.is_relative_to(kb_root)
-                    and not any(parent_dir.iterdir())
-                ):
-                    parent_dir.rmdir()
-                    parent_dir = parent_dir.parent
-    return rolled_back
-
-
 def normalize_watchdog_modified_paths(
     raw_paths: list[str],
     *,
@@ -882,228 +801,39 @@ def normalize_watchdog_modified_paths(
     return normalized
 
 
-def detect_changed_target_mutable_files(
-    baseline_snapshot: TargetMutableSnapshot | None,
-    target_dir: Path,
-    *,
-    workflow: SidecarWatchdogWorkflow | None = None,
-    auditor: AuditorAgent | None = None,
-) -> list[str]:
-    """Return sorted `Auditor`-attributable file changes relative to `baseline_snapshot`.
-
-    `<target>/runtime/.workflow-switch` and (when operator steering did not advance) `<target>/shared/operator_intent.md`
-    are never written by `Explorer` or `Experimenter` workers and are always auto-detected. General
-    `<target>/{knowledge_base,shared}` changes are auto-detected whenever no concurrent target workers
-    ran across the snapshot window or when `Auditor`'s own live transcript referenced the changed file,
-    preventing false-positive attribution of concurrent teammate writes.
-    """
-    if baseline_snapshot is None:
-        return []
-    current_snapshot = snapshot_target_mutable_files(
-        target_dir,
-        workflow=workflow,
-        auditor=auditor,
-    )
-    has_live_transcript = bool(current_snapshot.auditor_transcript_offsets)
-    pool_advanced = (
-        baseline_snapshot.has_workflow_context
-        and has_live_transcript
-        and current_snapshot.pool_signature != baseline_snapshot.pool_signature
-    )
-    concurrent_workers_active = baseline_snapshot.workers_active_at_snapshot or (
-        baseline_snapshot.has_workflow_context
-        and has_live_transcript
-        and (current_snapshot.workers_active_at_snapshot or pool_advanced)
-    )
-    steering_unchanged = (
-        not baseline_snapshot.has_workflow_context
-        or current_snapshot.parent_steering_revision == baseline_snapshot.parent_steering_revision
-    )
-    appended_transcript = (
-        read_appended_auditor_transcript(auditor, baseline_snapshot.auditor_transcript_offsets)
-        if concurrent_workers_active
-        else ""
-    )
-    resolved_target = target_dir.resolve()
-    switch_path = str(
-        (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
-    )
-    intent_path = str((resolved_target / "shared" / "operator_intent.md").resolve())
-
-    changed: list[str] = []
-    for path in sorted(set(baseline_snapshot.digests) | set(current_snapshot.digests)):
-        if baseline_snapshot.digests.get(path) == current_snapshot.digests.get(path):
-            continue
-        filename = Path(path).name
-        if (
-            path == switch_path
-            or (path == intent_path and steering_unchanged)
-            or not concurrent_workers_active
-            or (bool(filename) and filename in appended_transcript)
-        ):
-            changed.append(path)
-    return changed
-
-
-def snapshot_target_mutable_files(
-    target_dir: Path,
-    *,
-    workflow: SidecarWatchdogWorkflow | None = None,
-    auditor: AuditorAgent | None = None,
-) -> TargetMutableSnapshot:
-    """Capture SHA-256 digests and rollback bytes of `<target_dir>/{knowledge_base,shared}` and `.workflow-switch`."""
-    resolved_target = target_dir.resolve()
-    digests: dict[str, str] = {}
-    contents: dict[str, bytes] = {}
-    excluded_messages_dir = (resolved_target / "shared" / "messages").resolve()
-    excluded_workgroups_dir = (resolved_target / "shared" / "workgroups").resolve()
-
-    for subtree_name in (KNOWLEDGE_BASE_DIR_NAME, "shared"):
-        subtree = (resolved_target / subtree_name).resolve()
-        if not subtree.is_dir():
-            continue
-        for entry in sorted(subtree.rglob("*")):
-            if not entry.is_file():
-                continue
-            resolved_entry = entry.resolve()
-            if (
-                resolved_entry.is_relative_to(excluded_messages_dir)
-                or resolved_entry.is_relative_to(excluded_workgroups_dir)
-                or any(part in IGNORED_KNOWLEDGE_ASSET_NAMES for part in resolved_entry.parts)
-                or resolved_entry.name.endswith(".pyc")
-            ):
-                continue
-            with suppress(OSError):
-                raw_bytes = resolved_entry.read_bytes()
-                key = str(resolved_entry)
-                digests[key] = hashlib.sha256(raw_bytes).hexdigest()
-                if len(raw_bytes) <= MAX_ROLLBACK_SNAPSHOT_BYTES:
-                    contents[key] = raw_bytes
-
-    switch_file = (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
-    if switch_file.is_file():
-        with suppress(OSError):
-            raw_bytes = switch_file.read_bytes()
-            key = str(switch_file)
-            digests[key] = hashlib.sha256(raw_bytes).hexdigest()
-            if len(raw_bytes) <= MAX_ROLLBACK_SNAPSHOT_BYTES:
-                contents[key] = raw_bytes
-
-    return TargetMutableSnapshot(
-        digests=digests,
-        contents=contents,
-        has_workflow_context=workflow is not None,
-        parent_steering_revision=parent_current_steering_revision(workflow),
-        workers_active_at_snapshot=has_running_target_workers(workflow),
-        pool_signature=current_target_pool_signature(workflow),
-        auditor_transcript_offsets=capture_auditor_transcript_offsets(auditor),
-    )
-
-
-def capture_auditor_transcript_offsets(auditor: AuditorAgent | None) -> dict[str, int]:
-    """Record byte offsets across `auditor`'s native conversation transcript files."""
-    if auditor is None:
-        return {}
-    offsets: dict[str, int] = {}
-    with suppress(OSError):
-        for transcript_file in auditor.agent_runtime.conversation_files():
-            if transcript_file.is_file():
-                resolved = transcript_file.resolve()
-                offsets[str(resolved)] = resolved.stat().st_size
-    return offsets
-
-
-def read_appended_auditor_transcript(
-    auditor: AuditorAgent | None,
-    baseline_offsets: dict[str, int],
-) -> str:
-    """Read UTF-8 bytes appended to `auditor`'s conversation transcript files since `baseline_offsets`."""
-    if auditor is None:
-        return ""
-    chunks: list[str] = []
-    with suppress(OSError):
-        for transcript_file in auditor.agent_runtime.conversation_files():
-            if not transcript_file.is_file():
-                continue
-            resolved = transcript_file.resolve()
-            start_offset = baseline_offsets.get(str(resolved), 0)
-            with resolved.open("rb") as handle:
-                if start_offset > 0:
-                    handle.seek(start_offset)
-                raw = handle.read(MAX_ROLLBACK_SNAPSHOT_BYTES)
-            if raw:
-                chunks.append(raw.decode("utf-8", errors="ignore"))
-    return "\n".join(chunks)
-
-
-def has_running_target_workers(workflow: SidecarWatchdogWorkflow | None) -> bool:
-    """Return `True` when an attached parent session currently has running worker agents or leased units."""
-    parent = workflow.attached_parent if workflow is not None else None
-    if parent is None:
-        return False
-    if any(
-        member.state == AgentState.RUNNING
-        for member in tuple(parent.agent_scheduler.active_agents)
-        if not isinstance(member, BaseCoordinatorAgent)
-    ):
-        return True
-    experiment_subflow = getattr(parent, "experiments", None)
-    return bool(
-        experiment_subflow is not None
-        and any(entry.leased_units for entry in experiment_subflow.entries.values())
-    )
-
-
-def parent_current_steering_revision(workflow: SidecarWatchdogWorkflow | None) -> int:
-    """Return `attached_parent.checkpoint.steering_revision` when attached, else `0`."""
-    parent = workflow.attached_parent if workflow is not None else None
-    if parent is None:
-        return 0
-    checkpoint = getattr(parent, "checkpoint", None)
-    return int(getattr(checkpoint, "steering_revision", 0) or 0)
-
-
-def current_target_pool_signature(
-    workflow: SidecarWatchdogWorkflow | None,
-) -> tuple[tuple[object, ...], ...]:
-    """Capture node statuses and measurement counts on `attached_parent` to detect concurrent settlements."""
-    parent = workflow.attached_parent if workflow is not None else None
-    if parent is None:
-        return ()
-    return tuple(
-        (item.exploration_id, item.status, len(item.measurements))
-        for item in parent.exploration_pool.list()
-    )
-
-
-def target_knowledge_was_modified(modified_paths: list[str], target_kb: Path) -> bool:
-    """Return `True` when any entry in `modified_paths` touches `target_kb`."""
-    resolved_kb = target_kb.resolve()
+def target_knowledge_was_modified(
+    modified_paths: list[str],
+    target_knowledge_base: Path,
+) -> bool:
+    """Return `True` when any entry in `modified_paths` touches `target_knowledge_base`."""
+    resolved_knowledge_base = target_knowledge_base.resolve()
     for raw_path in modified_paths:
         candidate = Path(raw_path).expanduser().resolve()
-        if candidate == resolved_kb or candidate.is_relative_to(resolved_kb):
+        if candidate == resolved_knowledge_base or candidate.is_relative_to(
+            resolved_knowledge_base
+        ):
             return True
     return False
 
 
-def validate_clean_session_knowledge_tree(kb_dir: Path) -> None:
-    """Validate `kb_dir` schema (`validate_knowledge_tree`) and reject `**` bold or banned buzzwords."""
-    resolved_kb = kb_dir.expanduser().resolve()
-    if not resolved_kb.is_dir():
-        raise ToolError(f"`knowledge_base/` directory does not exist: {resolved_kb}")
+def validate_clean_session_knowledge_tree(knowledge_base_directory: Path) -> None:
+    """Validate `knowledge_base_directory` schema and reject `**` bold or banned buzzwords."""
+    resolved_knowledge_base = knowledge_base_directory.expanduser().resolve()
+    if not resolved_knowledge_base.is_dir():
+        raise ToolError(f"`knowledge_base/` directory does not exist: {resolved_knowledge_base}")
     try:
-        validate_knowledge_tree(resolved_kb, source="session")
+        validate_knowledge_tree(resolved_knowledge_base, source="session")
     except ValueError as error:
         raise ToolError(
-            f"`knowledge_base/` validation failed at `{resolved_kb}`: {error}"
+            f"`knowledge_base/` validation failed at `{resolved_knowledge_base}`: {error}"
         ) from error
-    for md_file in sorted(resolved_kb.rglob("*.md")):
-        if not md_file.is_file():
+    for markdown_file in sorted(resolved_knowledge_base.rglob("*.md")):
+        if not markdown_file.is_file():
             continue
-        rel_kb_path = md_file.relative_to(resolved_kb).as_posix()
+        relative_article_path = markdown_file.relative_to(resolved_knowledge_base).as_posix()
         in_fence = False
-        for lineno, raw_line in enumerate(
-            md_file.read_text(encoding="utf-8", errors="replace").splitlines(),
+        for line_number, raw_line in enumerate(
+            markdown_file.read_text(encoding="utf-8", errors="replace").splitlines(),
             1,
         ):
             if raw_line.lstrip().startswith("```"):
@@ -1114,12 +844,12 @@ def validate_clean_session_knowledge_tree(kb_dir: Path) -> None:
             stripped_spans = INLINE_CODE_SPAN_RE.sub("", raw_line)
             if "**" in stripped_spans:
                 raise ToolError(
-                    f"Knowledge article `{rel_kb_path}:{lineno}` uses `**` bold emphasis; "
+                    f"Knowledge article `{relative_article_path}:{line_number}` uses `**` bold emphasis; "
                     "keep `knowledge_base/` entries clean and bold-free."
                 )
             if matched := BANNED_DOC_BUZZWORD_RE.search(stripped_spans):
                 raise ToolError(
-                    f"Knowledge article `{rel_kb_path}:{lineno}` uses banned buzzword "
+                    f"Knowledge article `{relative_article_path}:{line_number}` uses banned buzzword "
                     f"`{matched.group(0)}`; write plain everyday prose (`实验` instead of `实测`)."
                 )
 

@@ -1311,7 +1311,16 @@ class AgentRuntime(ABC):
         extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
-        _ = (executable, prompt, cwd, model, effort, timeout_seconds, full_filesystem_access, extra_directories)
+        _ = (
+            executable,
+            prompt,
+            cwd,
+            model,
+            effort,
+            timeout_seconds,
+            full_filesystem_access,
+            extra_directories,
+        )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )

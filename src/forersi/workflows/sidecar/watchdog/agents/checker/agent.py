@@ -56,10 +56,6 @@ class CheckerAgent(BaseAgent):
             ]
         )
 
-    def extra_accessible_directories(self) -> tuple[Path, ...]:
-        """Expose `<target_session>` and external target workspaces to `Checker` via `--add-dir`."""
-        return self.workflow.target_accessible_directories()
-
     async def review_intervention(
         self,
         *,
@@ -71,7 +67,6 @@ class CheckerAgent(BaseAgent):
         target_context: dict[str, object],
     ) -> InterventionCheckDecision:
         """Run a fresh-context blind audit on `decision` (`action='intervene'`)."""
-        self.sync_accessible_directories()
         await self.agent_runtime.reset_conversation()
         kb_modified = (
             target_kb_dir is not None

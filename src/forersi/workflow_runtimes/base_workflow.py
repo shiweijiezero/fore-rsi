@@ -258,6 +258,25 @@ class BaseWorkflow(ABC):
         _ = agent
         return ()
 
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
+        from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
+
+        pool = getattr(self, "exploration_pool", None)
+        candidates: list[Path] = [
+            *collect_target_accessible_directories(self.session_directory, pool=pool),
+        ]
+        for cache_root in (self.cache_directory, self.cache_directory.parent):
+            resolved_cache = cache_root.expanduser().resolve()
+            if resolved_cache.is_dir() and resolved_cache not in candidates:
+                candidates.append(resolved_cache)
+                break
+        for reference in self.reference_sessions:
+            for ref_dir in collect_target_accessible_directories(reference.directory):
+                if ref_dir not in candidates:
+                    candidates.append(ref_dir)
+        return tuple(candidates)
+
     def team_graph_metadata(self) -> dict[str, object]:
         """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.
 

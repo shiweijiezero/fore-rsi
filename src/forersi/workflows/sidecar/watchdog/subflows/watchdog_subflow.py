@@ -23,17 +23,22 @@ from forersi.workflow_runtimes.base_agent import (
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME, KnowledgeBase
 from forersi.workflow_runtimes.knowledge_trees import mirror_knowledge_tree
-from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
+from forersi.workflow_runtimes.session_monitor import (
+    capture_session_snapshot,
+    clear_watchdog_audit_active_marker,
+    write_watchdog_audit_active_marker,
+)
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
-from ..agents.auditor.tools import (
+from ..agents.auditor.baseline_snapshot import (
     rollback_unapproved_watchdog_edits,
-    target_knowledge_was_modified,
+    rollback_uncommitted_watchdog_mutations,
 )
+from ..agents.auditor.tools import target_knowledge_was_modified
 from ..agents.checker import CheckerAgent, InterventionCheckDecision
 
 if TYPE_CHECKING:
@@ -139,9 +144,15 @@ async def run_watchdog_sidecar_subflow(
             if hasattr(parent, "watchdog_audit_in_progress"):
                 parent.__dict__["watchdog_audit_in_progress"] = True
             parent.save_checkpoint()
+        write_watchdog_audit_active_marker(
+            target_dir,
+            sidecar_session_dir=workflow.session_directory,
+        )
         cycle_completed = False
+        active_auditor: AuditorAgent | None = None
         try:
             auditor = await workflow.ensure_auditor_member(workspace_id)
+            active_auditor = auditor
             decision, draft_report_path, target_context = await auditor.run_audit_turn(
                 revision,
                 target_session_dir=target_dir,
@@ -221,14 +232,23 @@ async def run_watchdog_sidecar_subflow(
             workflow.report_outcome = workflow.stop_reason
             return
         finally:
-            if not cycle_completed and feedback:
-                workflow.checkpoint.pending_feedback = (
-                    "\n\n".join(
-                        part for part in (feedback, workflow.checkpoint.pending_feedback) if part
-                    )
-                    or None
+            if not cycle_completed:
+                rollback_uncommitted_watchdog_mutations(
+                    workflow,
+                    target_dir,
+                    auditor=active_auditor,
                 )
-                workflow.save_checkpoint()
+                if feedback:
+                    workflow.checkpoint.pending_feedback = (
+                        "\n\n".join(
+                            part
+                            for part in (feedback, workflow.checkpoint.pending_feedback)
+                            if part
+                        )
+                        or None
+                    )
+                    workflow.save_checkpoint()
+            clear_watchdog_audit_active_marker(target_dir)
             if parent is not None and hasattr(parent, "watchdog_audit_in_progress"):
                 parent.__dict__["watchdog_audit_in_progress"] = False
 
@@ -309,13 +329,9 @@ async def execute_watchdog_decision(
             target_dir,
         )
         auditor.clear_turn_mutable_snapshot()
-        unrolled_paths = [path for path in decision.modified_paths if path not in set(rolled_back)]
-        rollback_notes: list[str] = []
-        if rolled_back:
-            rollback_notes.append(f"rolled back unapproved target-session edits ({rolled_back})")
-        if unrolled_paths:
-            rollback_notes.append(f"revise or revert workspace edits ({unrolled_paths})")
-        modified_hint = f" ({'; '.join(rollback_notes)})" if rollback_notes else ""
+        modified_hint = (
+            f" (rolled back unapproved edits on disk: {rolled_back})" if rolled_back else ""
+        )
         workflow.checkpoint.pending_feedback = (
             f"Checker rejected intervention review #{auditor.review_number}{modified_hint}:\n"
             f"{verdict.summary}\n"

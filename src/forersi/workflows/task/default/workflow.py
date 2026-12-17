@@ -1410,9 +1410,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     async def watch_workflow_switches(self) -> None:
         """Watch `<session>/runtime/.workflow-switch` for live workflow directory switches."""
+        from forersi.workflow_runtimes.session_monitor import has_live_watchdog_audit_marker
+
         request_file = self.workflow_switch_request_path(self.session_directory)
         while not self.shutting_down:
-            if request_file.is_file() and not self.watchdog_audit_in_progress:
+            if (
+                request_file.is_file()
+                and not self.watchdog_audit_in_progress
+                and not has_live_watchdog_audit_marker(self.session_directory)
+            ):
                 raw_target = ""
                 try:
                     raw_target = request_file.read_text(encoding="utf-8", errors="replace").strip()

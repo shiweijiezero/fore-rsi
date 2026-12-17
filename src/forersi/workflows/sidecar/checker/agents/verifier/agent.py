@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,7 +16,10 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    is_populated_checkout_directory,
+)
 
 from .tools import VerificationProbeDecision, validate_verification_probe
 
@@ -24,6 +28,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "VerifierAgent",
+    "describe_workspace_verification",
     "resolve_parent_workspaces",
 ]
 
@@ -59,10 +64,6 @@ class VerifierAgent(BaseAgent):
         self.active_candidate_id: str | None = None
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.refresh_system_prompt()
-
-    def extra_accessible_directories(self) -> tuple[Path, ...]:
-        """Expose `<target_session>`, `--reference` sessions, and external checkouts via `--add-dir`."""
-        return self.workflow.target_accessible_directories()
 
     def refresh_system_prompt(self) -> None:
         """Render or refresh `Verifier` system instructions against active prompt directories."""
@@ -105,6 +106,9 @@ class VerifierAgent(BaseAgent):
             record_path = (item_dir / candidate.exploration_record_path).resolve()
             artifacts_dir = (item_dir / "artifacts").resolve()
             parent_workspaces = resolve_parent_workspaces(target_pool, candidate)
+            workspace_verification = await asyncio.to_thread(
+                describe_workspace_verification, candidate
+            )
             target_shared = (target_session_dir / "shared").resolve()
             target_profile = target_shared / "target_profile.md"
             runbook_path = target_shared / "experiment_runbook.md"
@@ -115,6 +119,7 @@ class VerifierAgent(BaseAgent):
                 "exploration_database": target_pool.database_path.resolve(),
                 "candidate": candidate,
                 "parent_workspaces": parent_workspaces,
+                "workspace_verification": workspace_verification,
                 "verification_workspace": (
                     verification_workspace.resolve() if verification_workspace is not None else None
                 ),
@@ -154,6 +159,35 @@ class VerifierAgent(BaseAgent):
             )
         finally:
             self.active_candidate_id = None
+
+
+def describe_workspace_verification(item: ExplorationItem) -> dict[str, object] | None:
+    """Compare `item`'s live checkout fingerprint against its submitted and measured fingerprints."""
+    submitted_fp = item.submitted_workspace_fingerprint
+    verified_fp = item.verified_workspace_fingerprint
+    if submitted_fp is None and verified_fp is None:
+        return None
+    current_fp = (
+        compute_workspace_fingerprint(Path(item.code_workspace_path))
+        if item.code_workspace_path
+        else None
+    )
+    return {
+        "submitted": submitted_fp,
+        "verified": verified_fp,
+        "current": current_fp,
+        "matches_verified": (
+            current_fp == verified_fp
+            if current_fp is not None and verified_fp is not None
+            else None
+        ),
+        "matches_submitted": (
+            current_fp == submitted_fp
+            if current_fp is not None and submitted_fp is not None
+            else None
+        ),
+        "drift_during_measurement": item.drifted_during_measurement(),
+    }
 
 
 def resolve_parent_workspaces(
