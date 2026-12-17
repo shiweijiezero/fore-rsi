@@ -18,6 +18,7 @@ from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
+    validate_deliverable_workspace_fingerprint,
 )
 
 __all__ = [
@@ -209,48 +210,23 @@ def validate_publication_check(
             and verdict.approved
             and not spec.is_baseline
             and (spec.publish or spec.is_finish)
-            and item.code_workspace_path
         ):
-            if (
-                item.verified_workspace_fingerprint is None
-                and item.submitted_workspace_fingerprint is not None
-                and any(m.status in ("valid", "reference") for m in item.measurements)
-            ):
-                raise ToolError(
-                    f"Cannot approve exploration #{cid}: deliverable checkout "
-                    f"`{item.code_workspace_path}` lacks a verified measurement fingerprint "
-                    "because the workspace drifted during evaluation. Reject so the author "
-                    "re-measures on the clean checkout."
-                )
-            expected_fp = (
-                item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
+            checkout_path = Path(item.code_workspace_path) if item.code_workspace_path else None
+            has_expected_fp = (
+                item.verified_workspace_fingerprint is not None
+                or item.submitted_workspace_fingerprint is not None
             )
-            if expected_fp is not None:
-                checkout_path = Path(item.code_workspace_path)
-                if not checkout_path.is_dir():
-                    if item.verified_workspace_fingerprint is not None:
-                        raise ToolError(
-                            f"Cannot approve exploration #{cid}: deliverable checkout "
-                            f"`{item.code_workspace_path}` is missing after verified measurement "
-                            f"(`{item.verified_workspace_fingerprint}`). Reject so the author restores or re-measures."
-                        )
-                else:
-                    current_fp = (
-                        current_fingerprints[cid]
-                        if current_fingerprints is not None and cid in current_fingerprints
-                        else compute_workspace_fingerprint(checkout_path)
-                    )
-                    if current_fp is not None and current_fp != expected_fp:
-                        fp_kind = (
-                            "verified measurement"
-                            if item.verified_workspace_fingerprint is not None
-                            else "submitted"
-                        )
-                        raise ToolError(
-                            f"Cannot approve exploration #{cid}: deliverable checkout "
-                            f"`{item.code_workspace_path}` (`{current_fp}`) drifted from its {fp_kind} "
-                            f"fingerprint (`{expected_fp}`). Reject so the author restores or re-measures."
-                        )
+            current_fp: str | None = None
+            if has_expected_fp and checkout_path is not None and checkout_path.is_dir():
+                current_fp = (
+                    current_fingerprints[cid]
+                    if current_fingerprints is not None and cid in current_fingerprints
+                    else compute_workspace_fingerprint(checkout_path)
+                )
+            try:
+                validate_deliverable_workspace_fingerprint(item, checkout_path, current_fp)
+            except ValueError as error:
+                raise ToolError(f"Cannot approve exploration #{cid}: {error}") from error
 
         if validate_conclusion_fn is not None:
             try:

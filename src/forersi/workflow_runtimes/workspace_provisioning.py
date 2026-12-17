@@ -14,12 +14,14 @@ import threading
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import remove_directory_tree
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 
 __all__ = [
     "acquire_git_worktree_lock",
@@ -41,6 +43,7 @@ __all__ = [
     "resolve_git_head",
     "safe_regular_checkout_file",
     "same_directory",
+    "validate_deliverable_workspace_fingerprint",
 ]
 
 IGNORED_OVERLAY_PARTS = frozenset(
@@ -459,6 +462,41 @@ def compute_workspace_fingerprint(checkout: Path) -> str | None:
     return compute_tree_workspace_fingerprint(resolved)
 
 
+def validate_deliverable_workspace_fingerprint(
+    item: ExplorationItem,
+    checkout: Path | None,
+    current_fp: str | None,
+) -> None:
+    """Reject publication when `checkout` drifted during measurement, vanished, or diverged."""
+    if item.drifted_during_measurement():
+        raise ValueError(
+            f"Deliverable checkout `{checkout or '(none)'}` lacks a verified measurement "
+            "fingerprint because the workspace drifted during evaluation. Re-measure on the "
+            "clean checkout before publishing."
+        )
+    expected_fp = item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
+    if expected_fp is None:
+        return
+    fp_kind = (
+        "verified measurement" if item.verified_workspace_fingerprint is not None else "submitted"
+    )
+    if checkout is None or not checkout.is_dir():
+        raise ValueError(
+            f"Deliverable checkout `{checkout or '(none)'}` is missing after {fp_kind} "
+            f"(`{expected_fp}`). Restore the expected tree or re-measure before publishing."
+        )
+    if current_fp is None:
+        raise ValueError(
+            f"Deliverable checkout `{checkout}` could not be fingerprinted against its {fp_kind} "
+            f"fingerprint (`{expected_fp}`). Restore a valid checkout or re-measure before publishing."
+        )
+    if current_fp != expected_fp:
+        raise ValueError(
+            f"Deliverable checkout `{checkout}` (`{current_fp}`) drifted from its {fp_kind} "
+            f"fingerprint (`{expected_fp}`). Restore the expected tree or re-measure before publishing."
+        )
+
+
 # ------------------------------------------------------------------
 # Git worktree overlay, CoW cloning, fingerprinting, and path helpers
 # ------------------------------------------------------------------
@@ -770,13 +808,14 @@ def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | No
         if len(entry) < 4:
             continue
         xy = entry[:2].decode("ascii", errors="replace")
+        is_untracked = xy == "??"
         rel_posix = Path(entry[3:].decode("utf-8", errors="surrogateescape")).as_posix()
-        if not is_ignored_fingerprint_rel_path(rel_posix):
+        if not is_ignored_fingerprint_rel_path(rel_posix, untracked=is_untracked):
             dirty_paths.add(rel_posix)
         if ("R" in xy or "C" in xy) and idx < len(tokens):
             orig_posix = Path(tokens[idx].decode("utf-8", errors="surrogateescape")).as_posix()
             idx += 1
-            if not is_ignored_fingerprint_rel_path(orig_posix):
+            if not is_ignored_fingerprint_rel_path(orig_posix, untracked=False):
                 dirty_paths.add(orig_posix)
 
     if not dirty_paths:
@@ -863,14 +902,17 @@ def hash_workspace_entry(hasher: BytesHasher, root: Path, rel_posix: str) -> Non
         hasher.update(b"E\x00")
 
 
-def is_ignored_fingerprint_rel_path(rel_str: str) -> bool:
-    """Return True if `rel_str` is empty, unsafe, or a build/runtime artifact excluded from fingerprinting."""
-    if not rel_str or rel_str.lower().endswith(FINGERPRINT_IGNORED_SUFFIXES):
+def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
+    """Return True if `rel_str` is unsafe, or (when `untracked`) an ignored build/runtime artifact."""
+    if not rel_str:
         return True
     parts = rel_str.split("/")
+    if any(part in ("", ".", "..", ".git") for part in parts):
+        return True
+    if not untracked:
+        return False
+    if rel_str.lower().endswith(FINGERPRINT_IGNORED_SUFFIXES):
+        return True
     return any(
-        part in ("", ".", "..")
-        or part in FINGERPRINT_SKIPPED_DIRS
-        or part.lower().endswith(".egg-info")
-        for part in parts
+        part in FINGERPRINT_SKIPPED_DIRS or part.lower().endswith(".egg-info") for part in parts
     )

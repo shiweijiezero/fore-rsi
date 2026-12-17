@@ -185,11 +185,7 @@ def describe_workspace_verification(item: ExplorationItem) -> dict[str, object] 
             if current_fp is not None and submitted_fp is not None
             else None
         ),
-        "drift_during_measurement": (
-            submitted_fp != verified_fp
-            if submitted_fp is not None and verified_fp is not None
-            else False
-        ),
+        "drift_during_measurement": item.drifted_during_measurement(),
     }
 
 

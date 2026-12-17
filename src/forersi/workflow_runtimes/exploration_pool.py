@@ -87,6 +87,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "description",
         "status",
         "parent_exploration_ids",
+        "required_parent_exploration_id",
         "provisioned_from_parent_id",
         "code_workspace_path",
         "submitted_workspace_fingerprint",
@@ -124,6 +125,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
     }
 )
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "required_parent_exploration_id": "TEXT",
     "provisioned_from_parent_id": "TEXT",
     "explorer_model": "TEXT",
     "checker_model": "TEXT",
@@ -144,6 +146,7 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     evaluation_step=:evaluation_step,
     prior_stage_evaluations=:prior_stage_evaluations,
     task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
+    required_parent_exploration_id=:required_parent_exploration_id,
     provisioned_from_parent_id=:provisioned_from_parent_id,
     code_workspace_path=:code_workspace_path,
     submitted_workspace_fingerprint=:submitted_workspace_fingerprint,
@@ -277,6 +280,10 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Source `<session> #<id>` when adopted from a `--reference` session.",
     )
+    required_parent_exploration_id: SingleLineText | None = Field(
+        default=None,
+        description="Assigned continuation parent ID that must remain in `parent_exploration_ids` across updates and retries.",
+    )
     provisioned_from_parent_id: SingleLineText | None = Field(
         default=None,
         description="Actual parent or ancestor exploration ID whose checkout materialized this node's starting workspace.",
@@ -355,6 +362,15 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
     )
+
+    def drifted_during_measurement(self) -> bool:
+        """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
+        return (
+            self.verified_workspace_fingerprint is None
+            and self.submitted_workspace_fingerprint is not None
+            and not self.cleanup_pending
+            and any(m.status in ("valid", "reference") for m in self.measurements)
+        )
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -602,7 +618,8 @@ class ExplorationPool:
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, reused_from, started_at_seconds, measured_at_seconds,
                     completed_at_seconds, evaluation_step, prior_stage_evaluations,
-                    parent_exploration_ids, provisioned_from_parent_id, code_workspace_path,
+                    parent_exploration_ids, required_parent_exploration_id,
+                    provisioned_from_parent_id, code_workspace_path,
                     submitted_workspace_fingerprint, verified_workspace_fingerprint,
                     experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
@@ -614,7 +631,8 @@ class ExplorationPool:
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
-                           :parent_exploration_ids, :provisioned_from_parent_id, :code_workspace_path,
+                           :parent_exploration_ids, :required_parent_exploration_id,
+                           :provisioned_from_parent_id, :code_workspace_path,
                            :submitted_workspace_fingerprint, :verified_workspace_fingerprint,
                            :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
@@ -1721,6 +1739,7 @@ class ExplorationPool:
                 description TEXT NOT NULL,
                 status TEXT NOT NULL,
                 parent_exploration_ids TEXT NOT NULL,
+                required_parent_exploration_id TEXT,
                 provisioned_from_parent_id TEXT,
                 code_workspace_path TEXT,
                 submitted_workspace_fingerprint TEXT,
@@ -1893,14 +1912,10 @@ def progress_markdown(item: ExplorationItem) -> str:
     checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
     fp_line = ""
     if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
-        if (
-            item.verified_workspace_fingerprint
-            and item.submitted_workspace_fingerprint
-            and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
-        ):
+        if item.drifted_during_measurement():
             fp_line = (
-                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}`, "
-                f"measured `{item.verified_workspace_fingerprint}` (drifted during measurement)\n"
+                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}` "
+                "(drifted during measurement; re-measure required)\n"
             )
         elif item.verified_workspace_fingerprint:
             fp_line = f"- Workspace fingerprint: verified `{item.verified_workspace_fingerprint}`\n"
@@ -2010,6 +2025,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             ensure_ascii=False,
         ),
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
+        "required_parent_exploration_id": item.required_parent_exploration_id,
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
         "code_workspace_path": item.code_workspace_path,
         "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,

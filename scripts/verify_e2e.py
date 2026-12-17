@@ -4823,7 +4823,7 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             )
             raise AssertionError("Expected `submit_next_action` to block post-measurement drift.")
         except ToolError as err:
-            if "no longer matches the verified measurement fingerprint" not in str(err):
+            if "drifted from its verified measurement fingerprint" not in str(err):
                 raise AssertionError(f"Expected fingerprint drift error, got: {err}") from err
 
         drifted_spec = (
@@ -4876,9 +4876,36 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             raise AssertionError(
                 "Expected un-fingerprinted #0 to skip workspace verification payload."
             )
+        # Emptying a verified checkout with `publish=True, adopted_conditions=[]` must NOT clear
+        # `code_workspace_path` or bypass fingerprint checks, and `current_fp=None` must also fail.
         moved_ws = scratch / "moved-merge-ws"
         merge_ws.rename(moved_ws)
         try:
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="conclude_exploration", tools=frozenset({"submit_next_action"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_next_action(
+                    exploration_id=merge_id,
+                    action="start_new_round",
+                    analysis_summary="Missing checkout must not clear workspace.",
+                    adopted_conditions=[],
+                    publish=True,
+                    explorer=explorer,
+                )
+                raise AssertionError(
+                    "Expected `submit_next_action` to block missing verified checkout even with adopted_conditions=[]."
+                )
+            except ToolError as err:
+                if "is missing after verified measurement" not in str(err):
+                    raise AssertionError(f"Expected missing checkout error, got: {err}") from err
+            if wf.exploration_pool.get(merge_id).code_workspace_path is None:
+                raise AssertionError(
+                    "Missing verified checkout must not clear `code_workspace_path` in SQLite."
+                )
             try:
                 validate_publication_check(
                     target_pool=wf.exploration_pool,
@@ -4894,6 +4921,18 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                     raise AssertionError(f"Expected missing checkout error, got: {err}") from err
         finally:
             moved_ws.rename(merge_ws)
+        try:
+            validate_publication_check(
+                target_pool=wf.exploration_pool,
+                target_revision=revision,
+                active_specs=drifted_spec,
+                submission=drifted_check,
+                current_fingerprints={merge_id: None},
+            )
+            raise AssertionError("Expected `current_fp=None` with recorded fingerprint to fail.")
+        except ToolError as err:
+            if "could not be fingerprinted" not in str(err):
+                raise AssertionError(f"Expected un-fingerprintable error, got: {err}") from err
 
         # 5. Restore verified tree -> publish + Checker approval pass, and frontier_brief keeps dropped #2 unmerged.
         write_private_text(merge_ws / "engine.py", "BASE = 1\nPREFILL = True\nDECODE = True\n")
@@ -5102,6 +5141,11 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
         )
         cont_id = cont_reg["exploration_id"]
         cont_ws = Path(cont_reg["code_workspace_path"])
+        # Simulate restart / `propose_direction` finally reset: in-memory attribute is cleared,
+        # yet persisted `ExplorationItem.required_parent_exploration_id` must still enforce retention.
+        explorer.required_parent_exploration_id = None
+        if wf.exploration_pool.get(cont_id).required_parent_exploration_id != retired_r_id:
+            raise AssertionError("Expected `required_parent_exploration_id` to persist on item.")
         write_private_text(cont_ws / "engine.py", "VERSION = 1\n")
         write_private_text(draft_rec, "Update continuation parents.\n")
         write_private_text(draft_spec, "Run reference screen.\n")
@@ -5258,6 +5302,104 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                 raise AssertionError(
                     f"Expected Checker missing verified fingerprint error, got: {err}"
                 ) from err
+
+        # Verifier payload and `progress.md` must both surface mid-run drift accurately even after revert.
+        cont_after_revert = wf.exploration_pool.get(cont_id)
+        cont_verif = describe_workspace_verification(cont_after_revert)
+        cont_progress = wf.exploration_pool.item_file(
+            cont_id, "progress.md", name="Continuation Merge"
+        ).read_text(encoding="utf-8")
+        if (
+            cont_verif is None
+            or cont_verif.get("drift_during_measurement") is not True
+            or "drifted during measurement" not in cont_progress
+        ):
+            raise AssertionError(
+                f"Expected mid-run drift flag in Verifier and progress.md: {cont_verif!r}\n{cont_progress}"
+            )
+
+        # Tracked Git modifications under `src/dist/` and tracked `.ptx` must NOT be skipped by
+        # untracked build-artifact filters; and `repair_relocated_git_workspaces` must refresh `git:`
+        # fingerprints when materializing dangling linked worktrees during `forersi import`.
+        from forersi.workflow_runtimes.session_portability import (
+            repair_relocated_git_workspaces,
+        )
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            validate_deliverable_workspace_fingerprint,
+        )
+
+        write_private_text(base_ws / "src" / "dist" / "helper.py", "X = 1\n")
+        write_private_text(base_ws / "kernel.ptx", "// ptx v1\n")
+        subprocess.run(["git", "-C", str(base_ws), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-C",
+                str(base_ws),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "track dist and ptx",
+            ],
+            check=True,
+        )
+        fp_tracked_clean = compute_workspace_fingerprint(base_ws)
+        write_private_text(base_ws / "src" / "dist" / "helper.py", "X = 2\n")
+        fp_tracked_dist = compute_workspace_fingerprint(base_ws)
+        write_private_text(base_ws / "src" / "dist" / "helper.py", "X = 1\n")
+        write_private_text(base_ws / "kernel.ptx", "// ptx v2\n")
+        fp_tracked_ptx = compute_workspace_fingerprint(base_ws)
+        if (
+            fp_tracked_clean is None
+            or fp_tracked_dist == fp_tracked_clean
+            or fp_tracked_ptx == fp_tracked_clean
+        ):
+            raise AssertionError(
+                f"Expected tracked src/dist and .ptx edits to change git fingerprint: "
+                f"clean={fp_tracked_clean!r}, dist={fp_tracked_dist!r}, ptx={fp_tracked_ptx!r}"
+            )
+
+        reloc_session = scratch / "reloc-session"
+        reloc_wf = forersi.TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default"),
+            reloc_session,
+            cache_directory=scratch / "cache",
+        )
+        reloc_rev = reloc_wf.task.publish_task(task_sub)
+        reloc_ws = reloc_session / "workspaces" / "1-relocated"
+        write_private_text(reloc_ws / "engine.py", "RELOC = 1\n")
+        write_private_text(reloc_ws / ".git", "gitdir: /nonexistent/source/host/.git/worktrees/1\n")
+        reloc_id = reloc_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Relocated Node",
+                description="Imported dangling Git worktree",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(reloc_ws),
+                submitted_workspace_fingerprint="git:deadbeef1234",
+                verified_workspace_fingerprint="git:deadbeef1234",
+            ),
+            task_revision_number=reloc_rev.revision_number,
+        )
+        repair_relocated_git_workspaces(reloc_session, cache_dir=scratch / "cache")
+        reloc_item = reloc_wf.exploration_pool.get(reloc_id)
+        reloc_live_fp = compute_workspace_fingerprint(reloc_ws)
+        if (
+            reloc_live_fp is None
+            or not reloc_live_fp.startswith("git:")
+            or reloc_item.verified_workspace_fingerprint != reloc_live_fp
+            or reloc_item.submitted_workspace_fingerprint != reloc_live_fp
+        ):
+            raise AssertionError(
+                f"Expected relocated worktree fingerprints to rebase to {reloc_live_fp!r}, "
+                f"got {reloc_item!r}"
+            )
+        validate_deliverable_workspace_fingerprint(reloc_item, reloc_ws, reloc_live_fp)
 
         # Large-file (>16 MiB) fingerprint must be content-based (mtime-invariant, sensitive to tail edits).
         big_ws = scratch / "large-file-ws"

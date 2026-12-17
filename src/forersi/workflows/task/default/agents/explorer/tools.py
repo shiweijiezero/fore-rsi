@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     is_populated_checkout_directory,
     same_directory,
+    validate_deliverable_workspace_fingerprint,
 )
 
 from ...checkpoint import EvaluationMode
@@ -179,6 +180,7 @@ async def submit_exploration_item(
 
     # Stage 1: Validate parent lineage and workspace exclusivity (baseline `#0` vs candidate branch).
     reused_parent_id: str | None = None
+    persisted_required_parent_id: str | None = None
     if exploration_pool.is_empty():
         if checkout is None:
             raise ToolError("Supply an absolute code_workspace_path for baseline #0.")
@@ -202,6 +204,8 @@ async def submit_exploration_item(
             items_by_id=items_by_id,
             required_parent_id=required_parent_id,
         )
+        if required_parent_id is not None and required_parent_id in item.parent_exploration_ids:
+            persisted_required_parent_id = required_parent_id
         if checkout is not None:
             check_workspace_claim(
                 checkout, existing_items, required_parent_id, explorer.workspaces_directory
@@ -253,6 +257,7 @@ async def submit_exploration_item(
         item.model_dump()
         | {
             "code_workspace_path": str(checkout) if checkout is not None else None,
+            "required_parent_exploration_id": persisted_required_parent_id,
             "provisioned_from_parent_id": reused_parent_id,
             "workgroup_name": explorer.workgroup.workgroup_name,
             "explorer_name": explorer.agent_name,
@@ -476,8 +481,8 @@ async def submit_exploration_update(
                 if existing_item.exploration_id is not None
             }
             required_parent_id = (
-                explorer.required_parent_exploration_id
-                if explorer.required_parent_exploration_id
+                exploration_item.required_parent_exploration_id
+                if exploration_item.required_parent_exploration_id
                 in exploration_item.parent_exploration_ids
                 else None
             )
@@ -513,7 +518,11 @@ async def submit_exploration_update(
                 updated_submission,
                 f"{prior_record}\n{record_text}".strip() if prior_record else record_text,
             )
-        submitted_fingerprint = await asyncio.to_thread(compute_workspace_fingerprint, checkout)
+        submitted_fingerprint = (
+            await asyncio.to_thread(compute_workspace_fingerprint, checkout)
+            if is_populated_checkout_directory(checkout)
+            else None
+        )
 
         effective_item = (
             exploration_item.model_copy(update={"parent_exploration_ids": effective_parents})
@@ -874,7 +883,15 @@ async def submit_next_action(
                 raise ValueError(
                     f"Workspace {checkout} is empty; populate the candidate source checkout before adopting conditions ({adopted_conditions})."
                 )
-            if not has_populated_checkout and item.code_workspace_path:
+            has_recorded_fingerprint = (
+                item.verified_workspace_fingerprint is not None
+                or item.submitted_workspace_fingerprint is not None
+            )
+            if (
+                not has_populated_checkout
+                and item.code_workspace_path
+                and not has_recorded_fingerprint
+            ):
                 release_empty_checkout(item.code_workspace_path, explorer.workspaces_directory)
                 clear_empty_workspace = True
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
@@ -888,9 +905,13 @@ async def submit_next_action(
             if item.code_workspace_path and not clear_empty_workspace
             else None
         )
-        if item_id != BASELINE_ID and (publish or action == "finish") and checkout_path is not None:
-            current_fp = await asyncio.to_thread(compute_workspace_fingerprint, checkout_path)
-            verify_deliverable_workspace_fingerprint(item, checkout_path, current_fp)
+        if item_id != BASELINE_ID and (publish or action == "finish"):
+            current_fp = (
+                await asyncio.to_thread(compute_workspace_fingerprint, checkout_path)
+                if checkout_path is not None and checkout_path.is_dir()
+                else None
+            )
+            validate_deliverable_workspace_fingerprint(item, checkout_path, current_fp)
         explorer.workflow.validate_conclusion_submission(
             item,
             action=action,
@@ -924,47 +945,8 @@ async def submit_next_action(
 
 
 # ------------------------------------------------------------------
-# Deliverable workspace-fingerprint, Markdown draft, and resource-unit helpers
+# Markdown draft and resource-unit validation helpers
 # ------------------------------------------------------------------
-
-
-def verify_deliverable_workspace_fingerprint(
-    item: ExplorationItem,
-    checkout: Path,
-    current_fp: str | None,
-) -> None:
-    """Reject `publish`/`finish` when `checkout` vanished or drifted from its verified or submitted tree."""
-    if not checkout.is_dir():
-        if item.verified_workspace_fingerprint is not None:
-            raise ValueError(
-                f"Deliverable checkout `{checkout}` is missing after verified measurement "
-                f"(`{item.verified_workspace_fingerprint}`). Restore the verified tree or "
-                "re-run evaluation before publishing."
-            )
-        return
-    if current_fp is None:
-        return
-    if item.verified_workspace_fingerprint is not None:
-        if current_fp != item.verified_workspace_fingerprint:
-            raise ValueError(
-                f"Deliverable checkout `{checkout}` (`{current_fp}`) no longer matches the verified "
-                f"measurement fingerprint (`{item.verified_workspace_fingerprint}`). Restore the "
-                "verified tree or re-run evaluation via `retry_experiment` / `advance_experiment` "
-                "before publishing."
-            )
-    elif item.submitted_workspace_fingerprint is not None:
-        if any(m.status in ("valid", "reference") for m in item.measurements):
-            raise ValueError(
-                f"Deliverable checkout `{checkout}` lacks a verified measurement fingerprint "
-                "because the workspace drifted during evaluation. Re-run evaluation via "
-                "`retry_experiment` / `advance_experiment` on the clean checkout before publishing."
-            )
-        if current_fp != item.submitted_workspace_fingerprint:
-            raise ValueError(
-                f"Deliverable checkout `{checkout}` (`{current_fp}`) drifted from its submitted "
-                f"fingerprint (`{item.submitted_workspace_fingerprint}`). Re-submit or restore the "
-                "submitted tree before publishing."
-            )
 
 
 def read_markdown_draft(path: Path | None, *, required: bool, label: str) -> str | None:

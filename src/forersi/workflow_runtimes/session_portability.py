@@ -33,6 +33,9 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+)
 
 __all__ = [
     "export_session_archive",
@@ -911,6 +914,7 @@ def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> N
         tier = 0 if (parent_dir is None or status_value == "mature") else 1
         return (depth, tier, candidate.name)
 
+    materialized_workspaces: set[Path] = set()
     for workspace_dir in sorted(dangling_workspaces, key=workspace_priority):
         status_value, parent_dir = topology.get(workspace_dir, ("", None))
         materialize_standalone_git_workspace(
@@ -922,6 +926,71 @@ def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> N
                 or workspace_dir in referenced_parents
             ),
         )
+        materialized_workspaces.add(workspace_dir)
+    if materialized_workspaces:
+        rebase_materialized_workspace_fingerprints(session_root, materialized_workspaces)
+
+
+def rebase_materialized_workspace_fingerprints(
+    session_root: Path,
+    materialized_workspaces: set[Path],
+) -> None:
+    """Refresh stored `git:` fingerprints after relinking/materializing relocated Git worktrees."""
+    database_path = session_root / "explorations" / "lineage.sqlite3"
+    if not database_path.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
+            columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
+            }
+            if (
+                "submitted_workspace_fingerprint" not in columns
+                or "verified_workspace_fingerprint" not in columns
+            ):
+                return
+            rows = connection.execute(
+                "SELECT exploration_id, code_workspace_path, "
+                "submitted_workspace_fingerprint, verified_workspace_fingerprint "
+                "FROM explorations "
+                "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+            ).fetchall()
+            updates: list[tuple[str | None, str | None, str]] = []
+            for raw_id, raw_workspace, raw_submitted, raw_verified in rows:
+                workspace_path = Path(str(raw_workspace)).resolve()
+                if workspace_path not in materialized_workspaces or not workspace_path.is_dir():
+                    continue
+                submitted_fp = str(raw_submitted) if isinstance(raw_submitted, str) else None
+                verified_fp = str(raw_verified) if isinstance(raw_verified, str) else None
+                if not (
+                    (submitted_fp and submitted_fp.startswith("git:"))
+                    or (verified_fp and verified_fp.startswith("git:"))
+                ):
+                    continue
+                new_fp = compute_workspace_fingerprint(workspace_path)
+                if new_fp is None or not new_fp.startswith("git:"):
+                    continue
+                next_submitted = submitted_fp
+                next_verified = verified_fp
+                if verified_fp and verified_fp.startswith("git:"):
+                    next_verified = new_fp
+                    if submitted_fp == verified_fp:
+                        next_submitted = new_fp
+                elif verified_fp is None and submitted_fp and submitted_fp.startswith("git:"):
+                    next_submitted = new_fp
+                if next_submitted != submitted_fp or next_verified != verified_fp:
+                    updates.append((next_submitted, next_verified, str(raw_id)))
+            if updates:
+                connection.executemany(
+                    "UPDATE explorations "
+                    "SET submitted_workspace_fingerprint = ?, verified_workspace_fingerprint = ? "
+                    "WHERE exploration_id = ?",
+                    updates,
+                )
+                connection.commit()
+    except sqlite3.Error as error:
+        logger.debug("Skipping SQLite fingerprint rebase for {}: {}", database_path, error)
 
 
 def materialize_standalone_git_workspace(
