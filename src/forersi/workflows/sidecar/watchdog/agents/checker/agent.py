@@ -63,15 +63,15 @@ class CheckerAgent(BaseAgent):
         target_session_dir: Path,
         draft_report_path: Path,
         decision: WatchdogAuditDecision,
-        target_kb_dir: Path | None,
+        target_knowledge_base_dir: Path | None,
         target_context: dict[str, object],
     ) -> InterventionCheckDecision:
         """Run a fresh-context blind audit on `decision` (`action='intervene'`)."""
         await self.agent_runtime.reset_conversation()
-        kb_modified = (
-            target_kb_dir is not None
-            and target_kb_dir.is_dir()
-            and target_knowledge_was_modified(decision.modified_paths, target_kb_dir)
+        knowledge_base_modified = (
+            target_knowledge_base_dir is not None
+            and target_knowledge_base_dir.is_dir()
+            and target_knowledge_was_modified(decision.modified_paths, target_knowledge_base_dir)
         )
         context = {
             "revision": revision.revision_number,
@@ -80,7 +80,11 @@ class CheckerAgent(BaseAgent):
             "draft_report_path": draft_report_path.resolve(),
             "decision": decision.model_dump(mode="json", exclude_none=True),
             "modified_paths": list(decision.modified_paths),
-            "target_kb_dir": target_kb_dir.resolve() if target_kb_dir is not None else None,
+            "target_knowledge_base_dir": (
+                target_knowledge_base_dir.resolve()
+                if target_knowledge_base_dir is not None
+                else None
+            ),
             "target_context": target_context,
             "tool": InterventionCheckDecision.tool_name,
         }
@@ -107,7 +111,9 @@ class CheckerAgent(BaseAgent):
             InterventionCheckDecision,
             step="check_watchdog_intervention",
             validate=lambda item: validate_intervention_check(
-                target_kb_dir=target_kb_dir if kb_modified else None,
+                target_knowledge_base_dir=(
+                    target_knowledge_base_dir if knowledge_base_modified else None
+                ),
                 decision=item,
                 target_dir=target_session_dir,
                 require_primary_inspection=has_primary_records,

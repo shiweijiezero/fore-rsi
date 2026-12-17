@@ -33,7 +33,6 @@ __all__ = [
     "capture_auditor_transcript_offsets",
     "collect_auditor_write_tool_payloads",
     "discover_saved_auditor_transcript_files",
-    "is_potentially_mutating_shell_command",
     "path_referenced_in_write_payloads",
 ]
 
@@ -248,21 +247,6 @@ def path_referenced_in_write_payloads(
     return False
 
 
-def is_potentially_mutating_shell_command(command_text: str) -> bool:
-    """Return `False` only for single unchained read-only commands without mutating flags or redirections."""
-    stripped = command_text.strip()
-    if not stripped:
-        return False
-    if SHELL_CONTROL_OR_REDIRECT_RE.search(stripped):
-        return True
-    if not READ_ONLY_SHELL_PREFIX_RE.match(stripped):
-        return True
-    first_token = stripped.split(None, 1)[0]
-    if first_token == "find" and FIND_MUTATION_FLAG_RE.search(stripped):
-        return True
-    return bool(first_token == "git" and GIT_OUTPUT_FLAG_RE.search(stripped))
-
-
 def collect_boundary_ancestor_tokens(
     relative_posix: str,
     *,
@@ -390,6 +374,21 @@ def extract_shell_command_text(node: dict[str, object]) -> str:
             if nested:
                 return nested
     return ""
+
+
+def is_potentially_mutating_shell_command(command_text: str) -> bool:
+    """Return `False` only for single unchained read-only commands without mutating flags or redirections."""
+    stripped = command_text.strip()
+    if not stripped:
+        return False
+    if SHELL_CONTROL_OR_REDIRECT_RE.search(stripped):
+        return True
+    if not READ_ONLY_SHELL_PREFIX_RE.match(stripped):
+        return True
+    first_token = stripped.split(None, 1)[0]
+    if first_token == "find" and FIND_MUTATION_FLAG_RE.search(stripped):
+        return True
+    return bool(first_token == "git" and GIT_OUTPUT_FLAG_RE.search(stripped))
 
 
 def normalize_slashes_for_path_match(text: str) -> str:

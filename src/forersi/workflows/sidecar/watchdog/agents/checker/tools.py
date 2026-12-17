@@ -54,7 +54,7 @@ class InterventionCheckDecision(BaseModel):
 
 def validate_intervention_check(
     *,
-    target_kb_dir: Path | None = None,
+    target_knowledge_base_dir: Path | None = None,
     decision: InterventionCheckDecision,
     target_dir: Path | None = None,
     require_primary_inspection: bool = False,
@@ -67,8 +67,11 @@ def validate_intervention_check(
             continue
         candidate_path = Path(cleaned).expanduser()
         if not candidate_path.is_absolute():
-            if target_kb_dir is not None and (target_kb_dir / candidate_path).exists():
-                candidate_path = target_kb_dir / candidate_path
+            if (
+                target_knowledge_base_dir is not None
+                and (target_knowledge_base_dir / candidate_path).exists()
+            ):
+                candidate_path = target_knowledge_base_dir / candidate_path
             elif target_dir is not None and (target_dir / candidate_path).exists():
                 candidate_path = target_dir / candidate_path
         if candidate_path.exists():
@@ -88,11 +91,11 @@ def validate_intervention_check(
                 "`artifacts/`, `shared/` harnesses, candidate workspaces, or `knowledge_base/` files directly."
             )
 
-    if decision.approved and target_kb_dir is not None:
-        if not target_kb_dir.is_dir():
-            raise ToolError(f"`knowledge_base/` directory is missing: {target_kb_dir}")
-        if any(target_kb_dir.iterdir()):
-            validate_clean_session_knowledge_tree(target_kb_dir)
+    if decision.approved and target_knowledge_base_dir is not None:
+        if not target_knowledge_base_dir.is_dir():
+            raise ToolError(f"`knowledge_base/` directory is missing: {target_knowledge_base_dir}")
+        if any(target_knowledge_base_dir.iterdir()):
+            validate_clean_session_knowledge_tree(target_knowledge_base_dir)
 
     return decision.model_copy(
         update={

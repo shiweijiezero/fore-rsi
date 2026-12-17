@@ -410,7 +410,10 @@ def collect_codex_virtual_entries(
     for workflow_root in workflow_roots:
         codex_directory = workflow_root / "runtime" / "harnesses" / "codex"
         workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
-        owns_native_storage = remote_workflow_owns_native_storage(workflow_root)
+        owns_native_storage = not is_remote_relocated_session_directory(
+            workflow_root,
+            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+        )
         matched_member_threads: dict[str, list[str]] = {}
         matched_subagent_threads: dict[str, list[str]] = {}
         owned_indexed_threads: set[str] = set()
@@ -554,23 +557,6 @@ def collect_codex_virtual_entries(
                 virtual_posix = f"{relative_codex_posix}/sessions/{rollout_file.name}"
                 rollout_entries[virtual_posix] = rollout_file
     return rollout_entries, history_entries
-
-
-def remote_workflow_owns_native_storage(workflow_root: Path) -> bool:
-    """Return `False` when `workflow_root` is an unrebased same-host copy whose record names another path."""
-    record = read_json_dictionary(workflow_root / "runtime" / "workflow.json")
-    if not record:
-        return True
-    resolved_root = workflow_root.resolve()
-    saved_name = str(record.get("session_name") or "").strip()
-    if saved_name and saved_name != resolved_root.name:
-        return False
-    saved_storage_root = str(record.get("storage_root") or "").strip()
-    if saved_storage_root:
-        with suppress(OSError):
-            if Path(saved_storage_root).expanduser().resolve() != resolved_root.parent:
-                return False
-    return True
 
 
 def read_remote_codex_index() -> tuple[

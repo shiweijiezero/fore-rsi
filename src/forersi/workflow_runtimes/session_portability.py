@@ -851,9 +851,9 @@ def rebase_workflow_archive_history(
             if rebased_archived != archived_raw:
                 entry["archived_workflow_dir"] = rebased_archived
                 changed = True
-            prev_spec = str(entry.get("previous_workflow_spec") or "").strip()
-            if prev_spec and Path(rebased_archived).is_dir():
-                register_workflow_source_alias(workflow_source_map, prev_spec, rebased_archived)
+            previous_spec = str(entry.get("previous_workflow_spec") or "").strip()
+            if previous_spec and Path(rebased_archived).is_dir():
+                register_workflow_source_alias(workflow_source_map, previous_spec, rebased_archived)
         next_raw = str(entry.get("next_workflow_dir") or "").strip()
         if next_raw:
             rebased_next = rebase_session_internal_path(next_raw, session_root)
@@ -963,14 +963,14 @@ def rebase_workflow_checkpoint_file(
     raw_candidate_inner = payload.get("candidate_inner_sessions")
     if isinstance(raw_candidate_inner, dict):
         rebased_candidate_map: dict[str, object] = {}
-        for cand_id, raw_list in raw_candidate_inner.items():
+        for candidate_id, raw_list in raw_candidate_inner.items():
             if isinstance(raw_list, list):
-                rebased_candidate_map[str(cand_id)] = [
+                rebased_candidate_map[str(candidate_id)] = [
                     rebase_external_session_ref(item) if isinstance(item, str) else item
                     for item in raw_list
                 ]
             else:
-                rebased_candidate_map[str(cand_id)] = raw_list
+                rebased_candidate_map[str(candidate_id)] = raw_list
         if rebased_candidate_map != raw_candidate_inner:
             payload["candidate_inner_sessions"] = rebased_candidate_map
             changed = True

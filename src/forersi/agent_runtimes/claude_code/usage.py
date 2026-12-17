@@ -101,9 +101,9 @@ def collect_single_claude_member(
         with suppress(OSError, ValueError):
             for raw_line in history_entry.read_text(encoding="utf-8").splitlines():
                 if raw_line.strip():
-                    parsed_hist = json.loads(raw_line)
-                    if isinstance(parsed_hist, dict):
-                        bindings.append(parsed_hist)
+                    parsed_history = json.loads(raw_line)
+                    if isinstance(parsed_history, dict):
+                        bindings.append(parsed_history)
     if entry.is_file():
         with suppress(OSError, ValueError):
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
@@ -150,22 +150,25 @@ def collect_single_claude_member(
     if not root_transcripts:
         return None
 
-    seen_sub_paths: set[Path] = set()
-    seen_sub_logical_keys: set[tuple[str, str]] = set()
+    seen_subagent_paths: set[Path] = set()
+    seen_subagent_logical_keys: set[tuple[str, str]] = set()
     subagent_transcripts: list[Path] = []
-    for sub_dir in (*live_subagent_dirs, *portable_subagent_dirs):
-        if not sub_dir.is_dir():
+    for subagents_directory in (*live_subagent_dirs, *portable_subagent_dirs):
+        if not subagents_directory.is_dir():
             continue
-        logical_conv = sub_dir.parent.name
-        for sub_file in sorted(sub_dir.glob("*.jsonl")):
-            if not sub_file.is_file():
+        logical_conversation = subagents_directory.parent.name
+        for subagent_file in sorted(subagents_directory.glob("*.jsonl")):
+            if not subagent_file.is_file():
                 continue
-            resolved_sub = sub_file.resolve()
-            logical_key = (logical_conv, sub_file.name)
-            if resolved_sub not in seen_sub_paths and logical_key not in seen_sub_logical_keys:
-                seen_sub_paths.add(resolved_sub)
-                seen_sub_logical_keys.add(logical_key)
-                subagent_transcripts.append(sub_file)
+            resolved_subagent = subagent_file.resolve()
+            logical_key = (logical_conversation, subagent_file.name)
+            if (
+                resolved_subagent not in seen_subagent_paths
+                and logical_key not in seen_subagent_logical_keys
+            ):
+                seen_subagent_paths.add(resolved_subagent)
+                seen_subagent_logical_keys.add(logical_key)
+                subagent_transcripts.append(subagent_file)
 
     role = infer_role_name(agent, role_lookup)
     cache_key = (

@@ -746,9 +746,9 @@ class CodexAgentRuntime(AgentRuntime):
                     if member_name and thread_id:
                         stem = str(member_name).split(".", 1)[0]
                         home_path = Path(str(home_raw)) if home_raw else codex_home
-                        clean_tid = str(thread_id)
-                        owned_indexed_ids.add(clean_tid)
-                        member_threads.setdefault(stem, []).append((clean_tid, home_path))
+                        clean_thread_id = str(thread_id)
+                        owned_indexed_ids.add(clean_thread_id)
+                        member_threads.setdefault(stem, []).append((clean_thread_id, home_path))
             for member_name, thread_id, home_raw in index.execute(
                 "SELECT member, thread_id, codex_home FROM codex_subagent_threads "
                 "WHERE workflow = ? ORDER BY rowid ASC",
@@ -757,9 +757,9 @@ class CodexAgentRuntime(AgentRuntime):
                 if member_name and thread_id:
                     stem = str(member_name).split(".", 1)[0]
                     home_path = Path(str(home_raw)) if home_raw else codex_home
-                    clean_tid = str(thread_id)
-                    owned_indexed_ids.add(clean_tid)
-                    subagent_threads.setdefault(stem, []).append((clean_tid, home_path))
+                    clean_thread_id = str(thread_id)
+                    owned_indexed_ids.add(clean_thread_id)
+                    subagent_threads.setdefault(stem, []).append((clean_thread_id, home_path))
 
         if codex_directory.is_dir():
             for history_file in sorted(codex_directory.glob("*.history-ids")):

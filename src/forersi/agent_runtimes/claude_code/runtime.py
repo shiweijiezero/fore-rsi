@@ -1129,31 +1129,31 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     cleaned_lines.append(stripped_line)
                     continue
                 if isinstance(parsed_entry, dict) and "transcript_link" in parsed_entry:
-                    raw_hist_link = str(parsed_entry.get("transcript_link") or "").strip()
-                    hist_id = str(parsed_entry.get("id") or "").strip()
-                    keep_hist_link = False
-                    if raw_hist_link:
-                        hist_candidate = Path(raw_hist_link)
-                        expected_hist_owned = (
+                    raw_history_link = str(parsed_entry.get("transcript_link") or "").strip()
+                    history_id = str(parsed_entry.get("id") or "").strip()
+                    keep_history_link = False
+                    if raw_history_link:
+                        history_candidate = Path(raw_history_link)
+                        expected_history_owned = (
                             claude_directory
                             / "projects"
                             / "agents"
                             / member_stem
-                            / f"{hist_id}.jsonl"
-                            if hist_id
+                            / f"{history_id}.jsonl"
+                            if history_id
                             else None
                         )
                         with suppress(OSError):
-                            if hist_candidate.is_absolute():
-                                if hist_candidate.is_symlink():
-                                    keep_hist_link = hist_candidate.resolve().is_relative_to(
+                            if history_candidate.is_absolute():
+                                if history_candidate.is_symlink():
+                                    keep_history_link = history_candidate.resolve().is_relative_to(
                                         resolved_workflow
                                     )
-                                elif expected_hist_owned is not None:
-                                    keep_hist_link = is_bound_claude_transcript(
-                                        hist_candidate, expected_hist_owned
+                                elif expected_history_owned is not None:
+                                    keep_history_link = is_bound_claude_transcript(
+                                        history_candidate, expected_history_owned
                                     )
-                    if not keep_hist_link:
+                    if not keep_history_link:
                         parsed_entry.pop("transcript_link", None)
                         parsed_entry.pop("native_profile", None)
                         mutated_history = True
@@ -1202,11 +1202,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 continue
                             existing_lines.append(stripped_line)
                             with suppress(ValueError):
-                                parsed_hist = json.loads(stripped_line)
-                                if isinstance(parsed_hist, dict) and isinstance(
-                                    parsed_hist.get("id"), str
+                                parsed_history = json.loads(stripped_line)
+                                if isinstance(parsed_history, dict) and isinstance(
+                                    parsed_history.get("id"), str
                                 ):
-                                    existing_ids.add(parsed_hist["id"])
+                                    existing_ids.add(parsed_history["id"])
                 if conversation_id not in existing_ids:
                     existing_lines.append(json.dumps({"id": conversation_id}, ensure_ascii=False))
                 with suppress(OSError):

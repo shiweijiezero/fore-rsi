@@ -32,7 +32,9 @@ from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_f
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
 from ..agents.auditor.baseline_snapshot import (
+    clear_pending_watchdog_baseline,
     clear_watchdog_audit_active_marker,
+    detect_changed_target_mutable_files,
     normalize_rollback_path,
     reconcile_watchdog_audit_marker,
     rollback_orphaned_watchdog_baseline,
@@ -253,7 +255,7 @@ async def execute_watchdog_decision(
         return ()
 
     # High-impact `action == "intervene"` (including direct file modifications) MUST pass blind `Checker`.
-    target_kb_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
+    target_knowledge_base_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
     try:
         checker, verdict = await workflow.run_resilient_checker_turn(
             workspace_id,
@@ -262,18 +264,26 @@ async def execute_watchdog_decision(
                 target_session_dir=target_dir,
                 draft_report_path=draft_report_path,
                 decision=decision,
-                target_kb_dir=target_kb_dir,
+                target_knowledge_base_dir=target_knowledge_base_dir,
                 target_context=target_context,
             ),
             retry_delay_seconds=15.0,
         )
     except BaseException:
         if decision.modified_paths:
+            attributed_changes = detect_changed_target_mutable_files(
+                auditor.pre_turn_mutable_snapshot,
+                target_dir,
+                workflow=workflow,
+                auditor=auditor,
+            )
             rolled_back = rollback_unapproved_watchdog_edits(
                 auditor.pre_turn_mutable_snapshot,
-                decision.modified_paths,
+                (*attributed_changes, *decision.modified_paths),
                 target_dir,
+                allowed_concurrent_paths=attributed_changes,
             )
+            clear_pending_watchdog_baseline(workflow.session_directory)
             auditor.clear_turn_mutable_snapshot()
             if rolled_back:
                 notice = (
@@ -291,11 +301,19 @@ async def execute_watchdog_decision(
         raise
     assert isinstance(verdict, InterventionCheckDecision)
     if not verdict.approved:
+        attributed_changes = detect_changed_target_mutable_files(
+            auditor.pre_turn_mutable_snapshot,
+            target_dir,
+            workflow=workflow,
+            auditor=auditor,
+        )
         rolled_back = rollback_unapproved_watchdog_edits(
             auditor.pre_turn_mutable_snapshot,
-            decision.modified_paths,
+            (*attributed_changes, *decision.modified_paths),
             target_dir,
+            allowed_concurrent_paths=attributed_changes,
         )
+        clear_pending_watchdog_baseline(workflow.session_directory)
         auditor.clear_turn_mutable_snapshot()
         modified_hint = (
             f" (rolled back unapproved edits on disk: {rolled_back})" if rolled_back else ""
@@ -318,7 +336,7 @@ async def execute_watchdog_decision(
         target_dir=target_dir,
         draft_report_path=draft_report_path,
         decision=decision,
-        target_kb_dir=target_kb_dir,
+        target_knowledge_base_dir=target_knowledge_base_dir,
     )
     return ()
 
@@ -333,7 +351,7 @@ async def apply_verified_intervention(
     target_dir: Path,
     draft_report_path: Path,
     decision: WatchdogAuditDecision,
-    target_kb_dir: Path,
+    target_knowledge_base_dir: Path,
 ) -> None:
     """Atomically finalize a `Checker`-approved intervention onto `<target_session>` and `attached_parent`."""
     published_report, published_sequence = publish_target_watchdog_report(
@@ -344,20 +362,23 @@ async def apply_verified_intervention(
         checker_note=f"\n\n---\nVerified by `{checker.agent_name}`: {verdict.summary}\n",
     )
 
-    kb_modified = target_knowledge_was_modified(decision.modified_paths, target_kb_dir)
+    knowledge_base_modified = target_knowledge_was_modified(
+        decision.modified_paths,
+        target_knowledge_base_dir,
+    )
     if (
-        kb_modified
-        and target_kb_dir.is_dir()
-        and any(target_kb_dir.iterdir())
+        knowledge_base_modified
+        and target_knowledge_base_dir.is_dir()
+        and any(target_knowledge_base_dir.iterdir())
         and workflow.session_directory.resolve() != target_dir.resolve()
     ):
         with suppress(OSError, ValueError):
             mirror_knowledge_tree(
-                target_kb_dir,
+                target_knowledge_base_dir,
                 workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
             )
 
-    target_report_dirty = bool(kb_modified or decision.modified_paths)
+    target_report_dirty = bool(knowledge_base_modified or decision.modified_paths)
     parent = workflow.attached_parent
     if parent is not None:
         target_pool = parent.exploration_pool

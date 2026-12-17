@@ -312,7 +312,7 @@ def resolve_archived_workflow_source(session_directory: Path, raw_source: str) -
                     entry = json.loads(raw_line)
                     if not isinstance(entry, dict):
                         continue
-                    prev_spec = (
+                    previous_spec = (
                         str(entry.get("previous_workflow_spec") or "")
                         .replace("\\", "/")
                         .rstrip("/")
@@ -324,9 +324,9 @@ def resolve_archived_workflow_source(session_directory: Path, raw_source: str) -
                     resolved_archived = resolve_local_workflow_spec_dir(rebased_archived)
                     if resolved_archived is None:
                         continue
-                    if prev_spec == normalized_target or (
-                        prev_spec.endswith("/workflow.py")
-                        and prev_spec[: -len("/workflow.py")] == normalized_target
+                    if previous_spec == normalized_target or (
+                        previous_spec.endswith("/workflow.py")
+                        and previous_spec[: -len("/workflow.py")] == normalized_target
                     ):
                         return resolved_archived
     archive_root = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive"

@@ -572,8 +572,10 @@ def session_crash_progress_signature(session_directory: Path) -> list[list[int |
         EXPLORATIONS_DIR_NAME,
     )
 
+    lineage_database = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     tracked_files = [
-        session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME,
+        lineage_database,
+        Path(f"{lineage_database}-wal"),
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json",
     ]
     task_directory = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task"

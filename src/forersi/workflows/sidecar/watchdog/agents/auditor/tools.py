@@ -537,13 +537,13 @@ def commit_watchdog_audit(
             "observational reviews and peer `nudges`."
         )
 
-    target_kb = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
+    target_knowledge_base_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
     if (
-        target_knowledge_was_modified(cleaned_modified_paths, target_kb)
-        and target_kb.is_dir()
-        and any(target_kb.iterdir())
+        target_knowledge_was_modified(cleaned_modified_paths, target_knowledge_base_dir)
+        and target_knowledge_base_dir.is_dir()
+        and any(target_knowledge_base_dir.iterdir())
     ):
-        validate_clean_session_knowledge_tree(target_kb)
+        validate_clean_session_knowledge_tree(target_knowledge_base_dir)
 
     parent = workflow.attached_parent
     target_pool = (
