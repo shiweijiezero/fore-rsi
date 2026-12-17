@@ -55,6 +55,7 @@ __all__ = [
     "spawn_detached_host_guardian",
     "spawn_detached_quota_resume_watcher",
     "spawn_detached_session_resume",
+    "stop_detached_recovery_helpers",
     "toggle_quota_auto_resume",
 ]
 
@@ -512,6 +513,10 @@ def should_recover_unexpected_host_death(
         return False
     if WorkflowRunner.stop_request_path(session_directory).is_file():
         return False
+    if (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}"
+    ).is_file():
+        return False
     if read_task_stop(session_directory) is not None:
         return False
     record_path = (
@@ -809,6 +814,32 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
                     lock_path.unlink(missing_ok=True)
 
 
+def stop_detached_recovery_helpers(session_directory: Path) -> None:
+    """Terminate any active detached host guardian or quota-reset watcher for `session_directory`."""
+    runtime_directory = session_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME
+    for lock_name in (HOST_GUARDIAN_LOCK_NAME, QUOTA_AUTO_RESUME_LOCK_NAME):
+        lock_path = runtime_directory / lock_name
+        if not lock_path.is_file():
+            continue
+        payload: dict[str, object] | None = None
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                payload = parsed
+        if payload is not None and is_background_helper_alive(payload):
+            raw_pid = payload.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid != os.getpid():
+                with suppress(psutil.Error, OSError):
+                    helper_process = psutil.Process(raw_pid)
+                    helper_process.terminate()
+                    with suppress(psutil.TimeoutExpired):
+                        helper_process.wait(timeout=2.0)
+                    if helper_process.is_running():
+                        helper_process.kill()
+        with suppress(OSError):
+            lock_path.unlink(missing_ok=True)
+
+
 def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, object]:
     """Build a background helper lock payload recording `(pid, process_created_at)` plus `extra_fields`."""
     payload: dict[str, object] = {"pid": pid}
@@ -824,14 +855,14 @@ def is_background_helper_alive(lock_payload: dict[str, object]) -> bool:
     if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
         return False
     try:
-        proc = psutil.Process(raw_pid)
-        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+        process = psutil.Process(raw_pid)
+        if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
             return False
         recorded_created = lock_payload.get("process_created_at")
         return not (
             isinstance(recorded_created, int | float)
             and not isinstance(recorded_created, bool)
-            and abs(process_create_time(proc) - float(recorded_created)) > 1.0
+            and abs(process_create_time(process) - float(recorded_created)) > 1.0
         )
     except (psutil.Error, OSError):
         return False

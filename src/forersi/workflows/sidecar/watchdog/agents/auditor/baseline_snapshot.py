@@ -236,11 +236,20 @@ def advance_baseline_before_settlement(
     steering_unchanged = (
         fresh.parent_steering_revision == baseline_snapshot.parent_steering_revision
     )
+    reclaimed_non_git_roots = collect_reclaimed_retired_workspace_roots(
+        resolved_target,
+        workflow=workflow,
+        non_git_workspaces=baseline_snapshot.non_git_workspaces,
+    )
     settled_workspace_roots = tuple(
         Path(raw_root).resolve()
         for raw_root in (
             *baseline_snapshot.git_workspaces,
-            *baseline_snapshot.non_git_workspaces,
+            *(
+                raw_non_git
+                for raw_non_git in baseline_snapshot.non_git_workspaces
+                if Path(raw_non_git).resolve() not in reclaimed_non_git_roots
+            ),
         )
     )
 
@@ -272,6 +281,11 @@ def advance_baseline_before_settlement(
         for path in fresh.deleted_git_paths
         if not any(Path(path).is_relative_to(git_root) for git_root in existing_git_roots)
     )
+    surviving_non_git_workspaces = tuple(
+        raw_non_git
+        for raw_non_git in baseline_snapshot.non_git_workspaces
+        if Path(raw_non_git).resolve() not in reclaimed_non_git_roots
+    )
     advanced = TargetMutableSnapshot(
         target_directory=str(resolved_target),
         review_number=baseline_snapshot.review_number,
@@ -279,7 +293,7 @@ def advance_baseline_before_settlement(
         digests=merged_digests,
         git_workspaces={**fresh.git_workspaces, **baseline_snapshot.git_workspaces},
         non_git_workspaces=tuple(
-            dict.fromkeys((*baseline_snapshot.non_git_workspaces, *fresh.non_git_workspaces))
+            dict.fromkeys((*surviving_non_git_workspaces, *fresh.non_git_workspaces))
         ),
         deleted_git_paths=tuple(
             dict.fromkeys((*baseline_snapshot.deleted_git_paths, *new_workspace_deleted_git_paths))
@@ -337,17 +351,23 @@ def detect_changed_target_mutable_files(
             and backup_path.parent.parent.parent.name == WorkflowConfig.RUNTIME_DIR_NAME
         ):
             effective_sidecar_dir = backup_path.parent.parent.parent.parent
+    reclaimed_non_git_roots = collect_reclaimed_retired_workspace_roots(
+        resolved_target,
+        workflow=workflow,
+        non_git_workspaces=baseline_snapshot.non_git_workspaces,
+    )
     current_digests = collect_current_session_digests(
         resolved_target,
         non_git_workspaces=baseline_snapshot.non_git_workspaces,
     )
+    excluded_digest_roots = (
+        *(Path(git_root).resolve() for git_root in baseline_snapshot.git_workspaces),
+        *reclaimed_non_git_roots,
+    )
     baseline_session_keys = {
         key
         for key in baseline_snapshot.digests
-        if not any(
-            Path(key).is_relative_to(Path(git_root))
-            for git_root in baseline_snapshot.git_workspaces
-        )
+        if not any(Path(key).is_relative_to(excluded_root) for excluded_root in excluded_digest_roots)
     }
     raw_candidates: set[str] = {
         path
@@ -1121,18 +1141,58 @@ def collect_active_item_ids(
     return pool, active_item_ids
 
 
+def collect_reclaimed_retired_workspace_roots(
+    target_dir: Path,
+    *,
+    workflow: SidecarWatchdogWorkflow | None = None,
+    non_git_workspaces: Sequence[str] = (),
+) -> set[Path]:
+    """Return missing `non_git_workspaces` whose `ExplorationItem` is `retired` or `rejected` (reclaimed by runtime)."""
+    missing_roots = [
+        Path(raw_workspace).resolve()
+        for raw_workspace in non_git_workspaces
+        if not Path(raw_workspace).is_dir()
+    ]
+    if not missing_roots:
+        return set()
+    pool, _ = collect_active_item_ids(target_dir, workflow=workflow)
+    if pool is None:
+        return set()
+    retired_ids: set[str] = set()
+    retired_paths: set[Path] = set()
+    with suppress(OSError, ValueError):
+        for item in pool.list():
+            if item.status not in ("retired", "rejected"):
+                continue
+            if item.exploration_id is not None:
+                retired_ids.add(str(item.exploration_id))
+            if item.code_workspace_path:
+                retired_paths.add(Path(item.code_workspace_path).expanduser().resolve())
+    reclaimed: set[Path] = set()
+    for workspace_root in missing_roots:
+        prefix = workspace_root.name.split("-", 1)[0]
+        if workspace_root in retired_paths or prefix in retired_ids:
+            reclaimed.add(workspace_root)
+    return reclaimed
+
+
 def collect_unleased_target_workspaces(
     target_dir: Path,
     *,
     workflow: SidecarWatchdogWorkflow | None = None,
 ) -> tuple[Path, ...]:
-    """Return settled/unleased `#0` and candidate workspace directories eligible for Watchdog repair/rollback."""
+    """Return settled/unleased `#0` and live candidate workspace directories eligible for Watchdog repair/rollback."""
     pool, active_item_ids = collect_active_item_ids(target_dir, workflow=workflow)
+    excluded_item_ids = set(active_item_ids)
     workspaces: list[Path] = []
     if pool is not None:
         with suppress(OSError, ValueError):
             for item in pool.list():
-                if not item.code_workspace_path or item.exploration_id in active_item_ids:
+                if item.status in ("retired", "rejected"):
+                    if item.exploration_id is not None:
+                        excluded_item_ids.add(str(item.exploration_id))
+                    continue
+                if not item.code_workspace_path or item.exploration_id in excluded_item_ids:
                     continue
                 resolved_workspace = Path(item.code_workspace_path).expanduser().resolve()
                 if resolved_workspace.is_dir() and resolved_workspace not in workspaces:
@@ -1144,7 +1204,7 @@ def collect_unleased_target_workspaces(
                 if child.is_dir() and not child.is_symlink():
                     resolved_child = child.resolve()
                     prefix = resolved_child.name.split("-", 1)[0]
-                    if prefix not in active_item_ids and resolved_child not in workspaces:
+                    if prefix not in excluded_item_ids and resolved_child not in workspaces:
                         workspaces.append(resolved_child)
     return tuple(workspaces)
 

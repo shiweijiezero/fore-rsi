@@ -106,7 +106,9 @@ class WorkflowRunner:
                     f"Session {self.session_name!r} already exists; use 'forersi resume' or choose a new session name."
                 )
             self.reference_sessions = self.resolve_reference_sessions(
-                workflow_config.references, output_dir
+                workflow_config.references,
+                output_dir,
+                cache_dir=resolved_cache,
             )
         else:
             if not self.record_path.is_file():
@@ -648,7 +650,11 @@ class WorkflowRunner:
                         suffix_index += 1
                     unique_label = f"{ref_label}-{suffix_index}"
             seen_names.add(unique_label)
-            rebase_relocated_session_directory(ref_dir, output_dir=ref_dir.parent)
+            rebase_relocated_session_directory(
+                ref_dir,
+                output_dir=ref_dir.parent,
+                cache_dir=cache_dir,
+            )
             try:
                 WorkflowRunner.validate_reference_session_directory(ref_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
@@ -672,7 +678,10 @@ class WorkflowRunner:
         Returns `(observed_state, workflow_spec, merged_workflow_config, resolved_cache_dir)`.
         """
         session_root = record_path.parent.parent.resolve()
-        rebase_relocated_session_directory(record_path.parent.parent)
+        rebase_relocated_session_directory(
+            record_path.parent.parent,
+            cache_dir=default_cache_dir,
+        )
         record = json.loads(record_path.read_text(encoding="utf-8"))
         state = WorkflowRunner.observe_workflow_state(
             WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
@@ -844,6 +853,10 @@ class WorkflowRunner:
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
             return settled_state
 
+        from forersi.workflow_runtimes.quota_recovery import stop_detached_recovery_helpers
+
+        stop_detached_recovery_helpers(session_dir)
+
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         has_standby = WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at)
@@ -864,6 +877,16 @@ class WorkflowRunner:
                 raise ValueError(f"Workflow session {session_name!r} has no valid host identity.")
             return None if state == WorkflowState.UNKNOWN else state
 
+        if any(pid == os.getpid() for pid, _ in targets):
+            raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
+
+        stop_markers: list[Path] = []
+        for pid, _ in targets:
+            stop_marker = record_path.with_name(f".stop-{pid}")
+            with suppress(OSError):
+                write_private_text(stop_marker, "stop\n")
+                stop_markers.append(stop_marker)
+
         for pid, created_at in targets:
             try:
                 process = WorkflowRunner.matching_workflow_process(pid, created_at)
@@ -873,11 +896,7 @@ class WorkflowRunner:
                 ) from error
             if process is None:
                 continue
-            if pid == os.getpid():
-                raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
-            if os.name == "nt":
-                write_private_text(record_path.with_name(f".stop-{pid}"), "stop\n")
-            else:
+            if os.name != "nt":
                 try:
                     process.terminate()
                 except psutil.NoSuchProcess:
@@ -923,7 +942,27 @@ class WorkflowRunner:
                 await asyncio.sleep(poll_interval)
                 poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
 
+        stop_detached_recovery_helpers(session_dir)
+
         if best_effort:
+            with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                if record_path.is_file():
+                    settled_record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if isinstance(settled_record, dict) and (
+                        settled_record.get("state") == WorkflowState.RUNNING.value
+                        or "pid" in settled_record
+                        or "standby_pid" in settled_record
+                    ):
+                        if settled_record.get("state") == WorkflowState.RUNNING.value:
+                            settled_record["state"] = WorkflowState.STOPPED.value
+                        for field_name in (
+                            "pid",
+                            "process_created_at",
+                            "standby_pid",
+                            "standby_created_at",
+                        ):
+                            settled_record.pop(field_name, None)
+                        write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
             return WorkflowState.STOPPED
 
         final_record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -944,6 +983,9 @@ class WorkflowRunner:
             for field_name in ("standby_pid", "standby_created_at"):
                 final_record.pop(field_name, None)
             write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
+        for stop_marker in stop_markers:
+            with suppress(OSError):
+                stop_marker.unlink(missing_ok=True)
         return final_state
 
     @staticmethod

@@ -12461,6 +12461,112 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected `HEAD`-only empty commit to be detected and reset: detected={head_only_detected!r}, rolled={head_only_rolled!r}, head={head_after_reset!r} vs {head_only_baseline_sha!r}"
             )
 
+        # Concurrent reclamation of retired non-Git workspaces during a Watchdog review must
+        # never produce false `Auditor` attribution or resurrect reclaimed workspaces, while
+        # genuine `Auditor` deletion of a live `mature` non-Git workspace must still roll back.
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            advance_baseline_before_settlement,
+        )
+
+        ws_reclaimable = cq_wf.session_directory / "workspaces" / "91-reclaimable"
+        ws_already_retired = cq_wf.session_directory / "workspaces" / "92-already-retired"
+        ws_live_mature = cq_wf.session_directory / "workspaces" / "93-live-mature"
+        write_private_text(ws_reclaimable / "artifact.py", "RECLAIMABLE = 1\n")
+        write_private_text(ws_already_retired / "stale.py", "STALE = 1\n")
+        write_private_text(ws_live_mature / "keep.py", "MATURE_KEEP = 1\n")
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="91",
+                name="Reclaimable Branch",
+                description="Will be retired and reclaimed mid-review",
+                code_workspace_path=str(ws_reclaimable.resolve()),
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="92",
+                name="Already Retired Branch",
+                description="Retired before Watchdog baseline",
+                code_workspace_path=str(ws_already_retired.resolve()),
+                status="retired",
+            ),
+            task_revision_number=1,
+        )
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="93",
+                name="Live Mature Branch",
+                description="Must remain protected against Auditor deletion",
+                code_workspace_path=str(ws_live_mature.resolve()),
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        reclaim_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=109,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        cq_wf.exploration_pool.update("91", status="retired")
+        shutil.rmtree(ws_reclaimable)
+        shutil.rmtree(ws_already_retired)
+        reclaim_detected = detect_wd_changes(
+            reclaim_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        reclaim_advanced = advance_baseline_before_settlement(
+            reclaim_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        if (
+            reclaim_detected
+            or str(ws_reclaimable.resolve()) in reclaim_advanced.non_git_workspaces
+            or any(
+                Path(digest_key).is_relative_to(ws_reclaimable.resolve())
+                for digest_key in reclaim_advanced.digests
+            )
+            or ws_reclaimable.exists()
+        ):
+            raise AssertionError(
+                f"Expected concurrently reclaimed retired non-Git workspaces to be ignored without false Auditor attribution: detected={reclaim_detected!r}, non_git={reclaim_advanced.non_git_workspaces!r}"
+            )
+        shutil.rmtree(ws_live_mature)
+        mature_deleted_detected = detect_wd_changes(
+            reclaim_advanced,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        mature_deleted_rolled = rollback_unapproved_watchdog_edits(
+            reclaim_advanced,
+            mature_deleted_detected,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            str((ws_live_mature / "keep.py").resolve()) not in mature_deleted_detected
+            or not (ws_live_mature / "keep.py").is_file()
+            or (ws_live_mature / "keep.py").read_text(encoding="utf-8") != "MATURE_KEEP = 1\n"
+            or not mature_deleted_rolled
+        ):
+            raise AssertionError(
+                f"Expected Auditor deletion of a live mature non-Git workspace to still be detected and rolled back: detected={mature_deleted_detected!r}, rolled={mature_deleted_rolled!r}"
+            )
+        shutil.rmtree(ws_live_mature, ignore_errors=True)
+        for cleanup_id in ("91", "92", "93"):
+            with sqlite3.connect(cq_wf.session_directory / "explorations" / "lineage.sqlite3") as cleanup_conn:
+                cleanup_conn.execute(
+                    "DELETE FROM explorations WHERE exploration_id = ?",
+                    (cleanup_id,),
+                )
+
         from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
@@ -25123,6 +25229,306 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 f"remote_responder.py must stay Python 3.8+ compatible; found Python 3.9+ attributes: {py39_hits!r}"
                             )
+
+                        # Live un-relocated pre-marker remote sessions using DevContainer
+                        # `/workspaces/<repo>/task.md`, `/shared/task.md`, or Layer-2 outer RSI
+                        # `/outer-rsi/workspaces/1-evolved` workflow specs must NOT false-positive
+                        # as relocated.
+                        devcontainer_task = port_root / "workspaces" / "my-repo" / "task.md"
+                        shared_task = port_root / "home-user" / "shared" / "task.md"
+                        outer_rsi_wf_dir = port_root / "outer-rsi" / "workspaces" / "1-evolved"
+                        write_private_text(devcontainer_task, "# DevContainer Task\n")
+                        write_private_text(shared_task, "# Shared Task\n")
+                        write_private_text(
+                            outer_rsi_wf_dir / "workflow.py",
+                            "from forersi import TaskDefaultWorkflow\n\n"
+                            "class OuterRsiEvolved(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'outer-rsi-evolved'\n",
+                        )
+                        live_outer_ref_sess = machine_a_outputs / "live-outer-ref-sess"
+                        live_outer_record = {
+                            "session_name": "live-outer-ref-sess",
+                            "workflow_name": "task-default",
+                            "workflow_spec": str((outer_rsi_wf_dir / "workflow.py").resolve()),
+                            "task": str(devcontainer_task.resolve()),
+                            "working_directory": str(port_root.resolve()),
+                            "state": "running",
+                            "pid": os.getpid(),
+                        }
+                        write_private_text(
+                            live_outer_ref_sess / "runtime" / "workflow.json",
+                            json.dumps(live_outer_record) + "\n",
+                        )
+                        write_private_text(
+                            live_outer_ref_sess / "runtime" / "active_workflow.json",
+                            json.dumps(
+                                {
+                                    "status": "active",
+                                    "workflow_dir": str(outer_rsi_wf_dir.resolve()),
+                                    "host_workflow_spec": str(
+                                        (outer_rsi_wf_dir / "workflow.py").resolve()
+                                    ),
+                                }
+                            )
+                            + "\n",
+                        )
+                        _, live_outer_state, _ = reconcile_remote_workflow_record(
+                            live_outer_record,
+                            session_directory=live_outer_ref_sess,
+                        )
+                        live_shared_task_record = dict(
+                            live_outer_record, task=str(shared_task.resolve())
+                        )
+                        if (
+                            is_remote_relocated_session_directory(
+                                live_outer_ref_sess, live_outer_record
+                            )
+                            or is_remote_relocated_session_directory(
+                                live_outer_ref_sess, live_shared_task_record
+                            )
+                            or live_outer_state != "running"
+                        ):
+                            raise AssertionError(
+                                f"Expected live remote sessions using DevContainer `/workspaces/`, `/shared/`, or outer RSI workspace specs to remain non-relocated (`running`), got state={live_outer_state!r}"
+                            )
+
+                        # In-session `<session>/workspaces/<leaf>` workflow specs and overlays must
+                        # rebase cleanly on both same-host copy+rename and cross-machine move+rename
+                        # instead of staying pinned to the source session or unlinking active_workflow.json.
+                        in_sess_a = machine_a_outputs / "in-sess-wf-a"
+                        in_sess_a_wf = in_sess_a / "workspaces" / "2-evolved"
+                        write_private_text(
+                            in_sess_a_wf / "workflow.py",
+                            "from forersi import TaskDefaultWorkflow\n\n"
+                            "class InSessionEvolvedWorkflow(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'in-session-evolved'\n",
+                        )
+                        write_private_text(
+                            in_sess_a / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "in-sess-wf-a",
+                                    "workflow_name": "in-session-evolved",
+                                    "workflow_spec": str((in_sess_a_wf / "workflow.py").resolve()),
+                                    "working_directory": str(port_root.resolve()),
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            in_sess_a / "runtime" / "active_workflow.json",
+                            json.dumps(
+                                {
+                                    "status": "active",
+                                    "workflow_dir": str(in_sess_a_wf.resolve()),
+                                    "host_workflow_spec": str(
+                                        (in_sess_a_wf / "workflow.py").resolve()
+                                    ),
+                                }
+                            )
+                            + "\n",
+                        )
+                        in_sess_b = machine_c_outputs / "in-sess-wf-b"
+                        shutil.copytree(in_sess_a, in_sess_b)
+                        rebase_relocated_session_directory(
+                            in_sess_b,
+                            output_dir=machine_c_outputs,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        in_sess_b_record = json.loads(
+                            (in_sess_b / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        in_sess_b_active = json.loads(
+                            (in_sess_b / "runtime" / "active_workflow.json").read_text(
+                                encoding="utf-8"
+                            )
+                        )
+                        expected_b_dir = (in_sess_b / "workspaces" / "2-evolved").resolve()
+                        if (
+                            in_sess_b_record.get("workflow_spec")
+                            != str((expected_b_dir / "workflow.py").resolve())
+                            or in_sess_b_active.get("workflow_dir") != str(expected_b_dir)
+                        ):
+                            raise AssertionError(
+                                f"Expected same-host copy+rename to rebase in-session workspace workflow/overlay away from source session: record={in_sess_b_record!r}, active={in_sess_b_active!r}"
+                            )
+                        in_sess_c = machine_c_outputs / "in-sess-wf-c"
+                        shutil.copytree(in_sess_a, in_sess_c)
+                        shutil.rmtree(in_sess_a)
+                        rebase_relocated_session_directory(
+                            in_sess_c,
+                            output_dir=machine_c_outputs,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        in_sess_c_active_path = in_sess_c / "runtime" / "active_workflow.json"
+                        in_sess_c_record = json.loads(
+                            (in_sess_c / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        expected_c_dir = (in_sess_c / "workspaces" / "2-evolved").resolve()
+                        if (
+                            not in_sess_c_active_path.is_file()
+                            or json.loads(in_sess_c_active_path.read_text(encoding="utf-8")).get(
+                                "workflow_dir"
+                            )
+                            != str(expected_c_dir)
+                            or in_sess_c_record.get("workflow_spec")
+                            != str((expected_c_dir / "workflow.py").resolve())
+                        ):
+                            raise AssertionError(
+                                f"Expected cross-machine move+rename to preserve and rebase in-session workspace workflow/overlay: record={in_sess_c_record!r}, active_exists={in_sess_c_active_path.is_file()}"
+                            )
+
+                        # Re-relocating an already-bound `--reference` session or calling
+                        # `resolve_saved_config` with explicit `cache_dir` must preserve that
+                        # explicit `cache_dir` instead of overwriting it with `output_root.parent/cache`.
+                        explicit_ref_cache = (port_root / "explicit-ref-cache").resolve()
+                        explicit_ref_cache.mkdir(parents=True, exist_ok=True)
+                        bound_ref_parent = port_root / "tmp-ref-root"
+                        bound_ref_dir = bound_ref_parent / "bound-ref-cache-sess"
+                        write_private_text(
+                            bound_ref_dir / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "bound-ref-cache-sess",
+                                    "workflow_name": "task-default",
+                                    "cache_dir": "/foreign/nonexistent/cache",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        bind_session_storage("bound-ref-cache-sess", bound_ref_parent)
+                        try:
+                            WorkflowRunner.resolve_reference_sessions(
+                                ("bound-ref-cache-sess",),
+                                machine_c_outputs,
+                                cache_dir=explicit_ref_cache,
+                            )
+                            rebased_ref_record = json.loads(
+                                (bound_ref_dir / "runtime" / "workflow.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            if rebased_ref_record.get("cache_dir") != str(explicit_ref_cache):
+                                raise AssertionError(
+                                    f"Expected re-relocated bound `--reference` session to adopt explicit cache_dir {explicit_ref_cache}, got {rebased_ref_record.get('cache_dir')!r}"
+                                )
+                            explicit_saved_cache = (port_root / "explicit-saved-cache").resolve()
+                            explicit_saved_cache.mkdir(parents=True, exist_ok=True)
+                            write_private_text(
+                                bound_ref_dir / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "bound-ref-cache-sess",
+                                        "workflow_name": "task-default",
+                                        "cache_dir": "/foreign/nonexistent/cache-2",
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            (bound_ref_dir / "runtime" / ".host-location.json").unlink(
+                                missing_ok=True
+                            )
+                            WorkflowRunner.resolve_saved_config(
+                                bound_ref_dir / "runtime" / "workflow.json",
+                                WorkflowConfig(workflow_name="task-default"),
+                                default_cache_dir=explicit_saved_cache,
+                            )
+                            rebased_saved_record = json.loads(
+                                (bound_ref_dir / "runtime" / "workflow.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            if rebased_saved_record.get("cache_dir") != str(explicit_saved_cache):
+                                raise AssertionError(
+                                    f"Expected `resolve_saved_config` to forward `default_cache_dir` into relocation rebase: got {rebased_saved_record.get('cache_dir')!r}"
+                                )
+                        finally:
+                            unbind_session_storage("bound-ref-cache-sess", bound_ref_parent)
+
+                        # Stopping or deleting a session with an active detached host guardian must
+                        # terminate the guardian, settle `workflow.json`, and block unexpected-death
+                        # recovery so `forersi delete` / force-killed `forersi stop` cannot race-revive.
+                        from forersi.utils.process import process_create_time
+                        from forersi.workflow_runtimes.quota_recovery import (
+                            HOST_GUARDIAN_LOCK_NAME,
+                            build_helper_lock_payload,
+                            should_recover_unexpected_host_death,
+                        )
+
+                        guardian_sess = machine_c_outputs / "guardian-stop-race-sess"
+                        dead_host_process = subprocess.Popen(
+                            [sys.executable, "-c", "pass"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        dead_host_created = process_create_time(
+                            psutil.Process(dead_host_process.pid)
+                        )
+                        dead_host_process.wait(timeout=10)
+                        dummy_guardian = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(60)"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            write_private_text(
+                                guardian_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "guardian-stop-race-sess",
+                                        "workflow_name": "task-default",
+                                        "auto_resume_on_quota_reset": True,
+                                        "state": "running",
+                                        "pid": dead_host_process.pid,
+                                        "process_created_at": dead_host_created,
+                                    }
+                                )
+                                + "\n",
+                            )
+                            write_private_text(
+                                guardian_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME,
+                                json.dumps(
+                                    build_helper_lock_payload(
+                                        dummy_guardian.pid,
+                                        host_identity=[dead_host_process.pid, dead_host_created],
+                                    )
+                                )
+                                + "\n",
+                            )
+                            await WorkflowRunner.stop_workflow_session(
+                                "guardian-stop-race-sess",
+                                machine_c_outputs,
+                                best_effort=True,
+                            )
+                            dummy_guardian.wait(timeout=5)
+                            settled_guardian_record = json.loads(
+                                (guardian_sess / "runtime" / "workflow.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            if (
+                                dummy_guardian.poll() is None
+                                or (guardian_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME).exists()
+                                or settled_guardian_record.get("state") != "stopped"
+                                or "pid" in settled_guardian_record
+                                or should_recover_unexpected_host_death(
+                                    guardian_sess,
+                                    expected_pid=dead_host_process.pid,
+                                    expected_created_at=dead_host_created,
+                                )
+                            ):
+                                raise AssertionError(
+                                    f"Expected `stop_workflow_session(best_effort=True)` to terminate detached guardian, settle `workflow.json`, and block guardian revival: poll={dummy_guardian.poll()!r}, record={settled_guardian_record!r}"
+                                )
+                        finally:
+                            if dummy_guardian.poll() is None:
+                                dummy_guardian.kill()
+                                dummy_guardian.wait(timeout=5)
                     finally:
                         with open_thread_index() as iso_idx:
                             iso_idx.execute(

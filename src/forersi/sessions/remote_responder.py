@@ -1134,7 +1134,7 @@ def detect_remote_unmarked_relocation(
         if active_dir and (
             not Path(active_dir).expanduser().is_dir()
             or (
-                remote_path_has_session_internal_marker(active_dir)
+                remote_path_has_session_internal_marker(active_dir, session_root)
                 and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
             )
         ):
@@ -1161,17 +1161,17 @@ def detect_remote_unmarked_relocation(
         task_candidate = Path(saved_task).expanduser()
         if not task_candidate.is_file():
             return True
-        if remote_path_has_session_internal_marker(saved_task) and not remote_path_is_inside(
-            task_candidate, session_root
-        ):
+        if remote_path_has_session_internal_marker(
+            saved_task, session_root
+        ) and not remote_path_is_inside(task_candidate, session_root):
             return True
 
     saved_spec = str(record.get("workflow_spec") or "").strip()
     if saved_spec:
         spec_path_text = strip_remote_workflow_spec_class_suffix(saved_spec)
-        if remote_path_has_session_internal_marker(spec_path_text) and not remote_path_is_inside(
-            Path(spec_path_text).expanduser(), session_root
-        ):
+        if remote_path_has_session_internal_marker(
+            spec_path_text, session_root
+        ) and not remote_path_is_inside(Path(spec_path_text).expanduser(), session_root):
             return True
         looks_like_local_spec = (
             "/" in spec_path_text
@@ -1206,13 +1206,25 @@ def remote_is_foreign_os_path(raw_path: str) -> bool:
     return raw_path.startswith("/") and not raw_path.startswith("//")
 
 
-def remote_path_has_session_internal_marker(raw_path: str) -> bool:
-    """Return whether `raw_path` references an internal ForeRSI session subtree."""
+def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -> bool:
+    """Return whether `raw_path` targets a ForeRSI-internal subtree matching `rebase_session_internal_path`."""
     normalized = raw_path.replace("\\", "/")
-    return any(
-        marker in normalized
-        for marker in ("/runtime/", "/workspaces/", "/explorations/", "/shared/", "/subworkflows/")
-    )
+    if session_root.parent.name != "subworkflows" and "/subworkflows/" in normalized:
+        return bool(normalized.rsplit("/subworkflows/", 1)[1])
+    for marker in (
+        "/runtime/harnesses/",
+        "/runtime/workflow_archive/",
+        "/runtime/task/",
+        "/watchdog/",
+        "/explorations/",
+    ):
+        if marker in normalized and normalized.rsplit(marker, 1)[1]:
+            return True
+    for portable_dir in ("portable_active_workflow", "portable_workflow"):
+        exact_marker = f"/runtime/{portable_dir}"
+        if normalized.endswith(exact_marker) or f"{exact_marker}/" in normalized:
+            return True
+    return False
 
 
 def remote_is_usable_cache_dir(raw_cache: str) -> bool:

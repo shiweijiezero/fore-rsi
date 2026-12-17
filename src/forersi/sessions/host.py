@@ -84,7 +84,11 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                 f"Session {name!r} already exists; use 'forersi resume' or choose a new session name."
             )
         validate_workflow_spec(config.workflow.workflow_name)
-        WorkflowRunner.resolve_reference_sessions(config.workflow.references, config.output_dir)
+        WorkflowRunner.resolve_reference_sessions(
+            config.workflow.references,
+            config.output_dir,
+            cache_dir=config.cache_dir,
+        )
         snapshot = await ensure_unused_terminal_session(name)
 
         # Stage 2: verify CLI installation when the workflow declares agent roles.

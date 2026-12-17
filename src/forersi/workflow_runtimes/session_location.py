@@ -40,6 +40,7 @@ __all__ = [
     "rebase_workspace_path_string",
     "resolve_archived_workflow_source",
     "resolve_local_workflow_spec_dir",
+    "resolve_session_workspace_subpath",
     "split_workflow_spec_class_suffix",
 ]
 
@@ -364,6 +365,49 @@ def rebase_task_file_path(
     return None
 
 
+def resolve_session_workspace_subpath(
+    raw_path_text: str,
+    *,
+    session_root: Path,
+    output_root: Path,
+    prior_session_name: str | None = None,
+    require_own_session: bool = False,
+) -> Path | None:
+    """Resolve `<owner>/workspaces/<leaf>[/<tail>]` to `<session_root>/workspaces/...` or a sibling session."""
+    normalized = raw_path_text.replace("\\", "/")
+    path_parts = [part for part in normalized.split("/") if part]
+    if "workspaces" not in path_parts:
+        return None
+    workspaces_index = len(path_parts) - 1 - path_parts[::-1].index("workspaces")
+    if workspaces_index < 1 or workspaces_index + 1 >= len(path_parts):
+        return None
+    owner_session = path_parts[workspaces_index - 1]
+    candidate_leaf = path_parts[workspaces_index + 1]
+    trailing_parts = path_parts[workspaces_index + 2 :]
+    own_session_names = {session_root.name}
+    if prior_session_name:
+        own_session_names.add(prior_session_name)
+
+    in_session_base = session_root / WorkflowConfig.WORKSPACES_DIR_NAME / candidate_leaf
+    in_session_target = (
+        in_session_base.joinpath(*trailing_parts) if trailing_parts else in_session_base
+    )
+    if owner_session in own_session_names and in_session_target.exists():
+        return in_session_target.resolve()
+    if require_own_session:
+        return None
+
+    sibling_base = (
+        output_root / owner_session / WorkflowConfig.WORKSPACES_DIR_NAME / candidate_leaf
+    )
+    sibling_target = sibling_base.joinpath(*trailing_parts) if trailing_parts else sibling_base
+    if sibling_target.exists():
+        return sibling_target.resolve()
+    if in_session_target.exists():
+        return in_session_target.resolve()
+    return None
+
+
 def rebase_workflow_spec(
     raw_spec: str,
     *,
@@ -371,6 +415,7 @@ def rebase_workflow_spec(
     session_root: Path,
     output_root: Path,
     prefer_portable: bool = False,
+    prior_session_name: str | None = None,
 ) -> str:
     """Rebase a relocated directory/file `workflow_spec` or fall back cleanly to portable/built-in specs."""
     cleaned_spec = raw_spec.strip()
@@ -401,38 +446,45 @@ def rebase_workflow_spec(
         return cleaned_spec
 
     portable_directory = session_root / WorkflowConfig.RUNTIME_DIR_NAME / PORTABLE_WORKFLOW_DIR_NAME
-    if (
-        prefer_portable
-        and (portable_directory / "workflow.py").is_file()
-        and not is_inside(Path(spec_path_text).expanduser(), session_root)
-    ):
-        return f"{(portable_directory / 'workflow.py').resolve()}{class_suffix}"
+    if prefer_portable and not is_inside(Path(spec_path_text).expanduser(), session_root):
+        in_session_workspace = resolve_session_workspace_subpath(
+            spec_path_text,
+            session_root=session_root,
+            output_root=output_root,
+            prior_session_name=prior_session_name,
+            require_own_session=True,
+        )
+        if in_session_workspace is not None:
+            if (
+                in_session_workspace.is_dir()
+                and class_suffix
+                and (in_session_workspace / "workflow.py").is_file()
+            ):
+                return f"{(in_session_workspace / 'workflow.py').resolve()}{class_suffix}"
+            return f"{in_session_workspace}{class_suffix}"
+        if (portable_directory / "workflow.py").is_file():
+            return f"{(portable_directory / 'workflow.py').resolve()}{class_suffix}"
 
     if resolve_local_workflow_spec_dir(spec_path_text) is not None:
         return cleaned_spec
     if spec_path_text.endswith(".py") and Path(spec_path_text).expanduser().is_file():
         return cleaned_spec
 
-    normalized_spec = spec_path_text.replace("\\", "/")
-    path_parts = [part for part in normalized_spec.split("/") if part]
-    if "workspaces" in path_parts:
-        workspaces_index = len(path_parts) - 1 - path_parts[::-1].index("workspaces")
-        if workspaces_index >= 1 and workspaces_index + 1 < len(path_parts):
-            owner_session = path_parts[workspaces_index - 1]
-            candidate_leaf = path_parts[workspaces_index + 1]
-            trailing_parts = path_parts[workspaces_index + 2 :]
-            sibling_base = output_root / owner_session / "workspaces" / candidate_leaf
-            sibling_target = (
-                sibling_base.joinpath(*trailing_parts) if trailing_parts else sibling_base
-            )
-            if sibling_target.exists():
-                if (
-                    sibling_target.is_dir()
-                    and class_suffix
-                    and (sibling_target / "workflow.py").is_file()
-                ):
-                    return f"{(sibling_target / 'workflow.py').resolve()}{class_suffix}"
-                return f"{sibling_target.resolve()}{class_suffix}"
+    workspace_target = resolve_session_workspace_subpath(
+        spec_path_text,
+        session_root=session_root,
+        output_root=output_root,
+        prior_session_name=prior_session_name,
+        require_own_session=False,
+    )
+    if workspace_target is not None:
+        if (
+            workspace_target.is_dir()
+            and class_suffix
+            and (workspace_target / "workflow.py").is_file()
+        ):
+            return f"{(workspace_target / 'workflow.py').resolve()}{class_suffix}"
+        return f"{workspace_target}{class_suffix}"
 
     if (portable_directory / "workflow.py").is_file():
         return f"{(portable_directory / 'workflow.py').resolve()}{class_suffix}"
