@@ -1011,9 +1011,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if not stripped_line:
                         continue
                     with suppress(ValueError):
-                        parsed_hist = json.loads(stripped_line)
-                        if isinstance(parsed_hist, dict):
-                            bindings_by_stem.append((member_stem, parsed_hist))
+                        parsed_history = json.loads(stripped_line)
+                        if isinstance(parsed_history, dict):
+                            bindings_by_stem.append((member_stem, parsed_history))
 
         for member_stem, binding in bindings_by_stem:
             conversation_id = str(binding.get("id") or "").strip()
@@ -1033,8 +1033,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     for candidate in sorted(projects_root.glob(f"*/{conversation_id}.jsonl")):
                         if candidate not in native_candidates:
                             native_candidates.append(candidate)
-                    for sub_root in sorted(projects_root.glob(f"*/{conversation_id}")):
-                        synthetic_root = sub_root.parent / f"{conversation_id}.jsonl"
+                    for subagent_root in sorted(projects_root.glob(f"*/{conversation_id}")):
+                        synthetic_root = subagent_root.parent / f"{conversation_id}.jsonl"
                         if synthetic_root not in native_candidates:
                             native_candidates.append(synthetic_root)
 
@@ -1062,21 +1062,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     continue
                 owned_subagents = owned_dir / conversation_id / "subagents"
                 with suppress(OSError):
-                    for sub_file in sorted(native_subagents.glob("*.jsonl")):
-                        if not sub_file.is_file() or sub_file.is_symlink():
+                    for subagent_file in sorted(native_subagents.glob("*.jsonl")):
+                        if not subagent_file.is_file() or subagent_file.is_symlink():
                             continue
-                        target_sub = owned_subagents / sub_file.name
-                        if target_sub.is_file() and target_sub.resolve() == sub_file.resolve():
-                            continue
-                        sub_stat = sub_file.stat()
+                        target_subagent = owned_subagents / subagent_file.name
                         if (
-                            target_sub.is_file()
-                            and target_sub.stat().st_size == sub_stat.st_size
-                            and target_sub.stat().st_mtime_ns >= sub_stat.st_mtime_ns
+                            target_subagent.is_file()
+                            and target_subagent.resolve() == subagent_file.resolve()
+                        ):
+                            continue
+                        subagent_stat = subagent_file.stat()
+                        if (
+                            target_subagent.is_file()
+                            and target_subagent.stat().st_size == subagent_stat.st_size
+                            and target_subagent.stat().st_mtime_ns >= subagent_stat.st_mtime_ns
                         ):
                             continue
                         owned_subagents.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        shutil.copy2(sub_file, target_sub)
+                        shutil.copy2(subagent_file, target_subagent)
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:

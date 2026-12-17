@@ -203,6 +203,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.cost_by_conversation: dict[str, float] | None = None
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
+        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.config_restart_pending = False
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
@@ -379,10 +381,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Build the replayable command launching native `agy` inside this member's terminal pane."""
         self.prepare_member_customizations(system_prompt=system_prompt)
         launcher = stage_agy_script("agy_launch.py")
+        accessible_dirs = self.accessible_directories()
+        self.launched_directories = accessible_dirs
+        self.config_restart_pending = False
         add_dir_args: list[str] = []
-        for directory in dict.fromkeys(
-            (*self.accessible_directories(), self.member_workspace.resolve())
-        ):
+        for directory in dict.fromkeys((*accessible_dirs, self.member_workspace.resolve())):
             add_dir_args.extend(["--add-dir", str(directory)])
         command = [
             sys.executable,
@@ -996,6 +999,13 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return whether the native `agy` terminal pane, headless runner, or dormant state is healthy."""
         if self.dormant or self.headless_active:
             return await super().is_healthy()
+        if (
+            self.config_restart_pending
+            and not self.active_turn
+            and not self.workflow_turn_active
+            and not self.queue
+        ):
+            return False
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
     def native_session_id(self) -> str | None:
@@ -1289,8 +1299,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
         if checkpoint_path.is_file():
             with suppress(OSError, ValueError):
-                raw_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                retired = raw_ckpt.get("retired_records") if isinstance(raw_ckpt, dict) else None
+                raw_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                retired = (
+                    raw_checkpoint.get("retired_records")
+                    if isinstance(raw_checkpoint, dict)
+                    else None
+                )
                 if isinstance(retired, dict):
                     for paths in retired.values():
                         if not isinstance(paths, list):
@@ -1312,14 +1326,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         for id_entry in sorted(agy_directory.glob("member-*.id")):
             with suppress(OSError, ValueError):
                 seed_roots.append(str(UUID(id_entry.read_text(encoding="utf-8").strip())))
-        for hist_entry in sorted(agy_directory.glob("member-*.history-ids")):
+        for history_entry in sorted(agy_directory.glob("member-*.history-ids")):
             with suppress(OSError):
-                for raw_line in hist_entry.read_text(encoding="utf-8").splitlines():
+                for raw_line in history_entry.read_text(encoding="utf-8").splitlines():
                     with suppress(ValueError):
                         seed_roots.append(str(UUID(raw_line.strip())))
-        for sub_id in discover_agy_descendant_ids(seed_roots, agy_dir=agy_directory):
+        for subagent_id in discover_agy_descendant_ids(seed_roots, agy_dir=agy_directory):
             with suppress(ValueError):
-                mark_if_foreign_live_brain(str(UUID(sub_id)))
+                mark_if_foreign_live_brain(str(UUID(subagent_id)))
 
         if foreign_ids:
             with suppress(OSError):
@@ -1905,7 +1919,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         write_private_text(self.settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/rules/forersi-role.md` when `max_subagents` changes mid-session."""
+        """Update `.agents/rules/forersi-role.md` and schedule pane restart when accessible directories change."""
+        if self.launched_directories != self.accessible_directories():
+            self.config_restart_pending = True
         agents_root = self.member_workspace / ".agents"
         if not agents_root.is_dir():
             return

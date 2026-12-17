@@ -123,11 +123,12 @@ async def main(args: Sequence[str] | None = None) -> None:
         return
 
     try:
-        name, config.output_dir = await asyncio.to_thread(
-            materialize_cli_session_target,
-            inspected_target,
-            cache_dir=config.cache_dir,
-        )
+        with session_startup(inspected_target.session_name):
+            name, config.output_dir = await asyncio.to_thread(
+                materialize_cli_session_target,
+                inspected_target,
+                cache_dir=config.cache_dir,
+            )
         if not inspected_target.saved_record_exists and config.workflow.references:
             resolved_references = await asyncio.to_thread(
                 WorkflowRunner.resolve_reference_sessions,

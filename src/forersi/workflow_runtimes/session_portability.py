@@ -1335,21 +1335,12 @@ def repair_relocated_git_workspaces(
         rebase_materialized_workspace_fingerprints(session_root, set(materialized_dirs))
 
 
-def copy_portable_directory_atomic(
-    source_directory: Path,
-    target_directory: Path,
-    *,
-    session_root: Path,
-    replace_existing: bool,
-    mark_git_pointer: bool,
-) -> Path | None:
-    """Atomically snapshot `source_directory` into `target_directory`, honoring `.gitignore` and excluding ForeRSI `outputs/`/`cache/`."""
-    resolved_source = source_directory.expanduser().resolve()
+def collect_portable_excluded_roots(resolved_source: Path, session_root: Path) -> list[Path]:
+    """Return ForeRSI session/output/cache roots that sit strictly inside `resolved_source`."""
     resolved_session = session_root.resolve()
-    excluded_roots: list[Path] = [resolved_session]
+    candidates: list[Path] = [resolved_session]
     output_root = resolved_session.parent.resolve()
-    if output_root != resolved_source:
-        excluded_roots.append(output_root)
+    candidates.append(output_root)
 
     record_file = (
         resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -1360,14 +1351,33 @@ def copy_portable_directory_atomic(
             if isinstance(raw_record, dict):
                 saved_cache = raw_record.get("cache_dir")
                 if isinstance(saved_cache, str) and saved_cache.strip():
-                    resolved_cache = Path(saved_cache).expanduser().resolve()
-                    if resolved_cache != resolved_source:
-                        excluded_roots.append(resolved_cache)
+                    candidates.append(Path(saved_cache).expanduser().resolve())
     sibling_cache = (output_root.parent / "cache").resolve()
-    if sibling_cache != resolved_source and any(
-        (sibling_cache / subdir).exists() for subdir in ("repos", "workflows", "build", "envs")
-    ):
-        excluded_roots.append(sibling_cache)
+    if any((sibling_cache / subdir).exists() for subdir in ("repos", "workflows", "build", "envs")):
+        candidates.append(sibling_cache)
+
+    excluded_roots: list[Path] = []
+    for candidate_root in candidates:
+        if (
+            candidate_root != resolved_source
+            and is_inside(candidate_root, resolved_source)
+            and candidate_root not in excluded_roots
+        ):
+            excluded_roots.append(candidate_root)
+    return excluded_roots
+
+
+def copy_portable_directory_atomic(
+    source_directory: Path,
+    target_directory: Path,
+    *,
+    session_root: Path,
+    replace_existing: bool,
+    mark_git_pointer: bool,
+) -> Path | None:
+    """Atomically snapshot `source_directory` into `target_directory`, honoring `.gitignore` and excluding nested ForeRSI `outputs/`/`cache/`."""
+    resolved_source = source_directory.expanduser().resolve()
+    excluded_roots = collect_portable_excluded_roots(resolved_source, session_root)
 
     ignored_names = frozenset(PORTABLE_WORKFLOW_IGNORE)
     relative_files = enumerate_portable_relative_files(
@@ -2033,10 +2043,7 @@ def compute_portable_source_signature(
     session_root: Path,
 ) -> list[int]:
     """Compute `[file_count, total_bytes, xor_digest]` across portable `#0` files during baseline setup."""
-    output_root = session_root.parent.resolve()
-    excluded_roots = [session_root]
-    if output_root != resolved_source:
-        excluded_roots.append(output_root)
+    excluded_roots = collect_portable_excluded_roots(resolved_source, session_root)
     relative_files = enumerate_portable_relative_files(
         resolved_source,
         excluded_roots=excluded_roots,

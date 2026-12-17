@@ -3774,6 +3774,13 @@ async def verify_submit_and_failure_reporting() -> None:
                     raise AssertionError(
                         f"Expected Antigravity Watchdog command to include `--add-dir <target_session>`, got {agy_cmd!r}"
                     )
+                extra_agy_dir = wf.session_directory / "agy-extra-root"
+                extra_agy_dir.mkdir(parents=True, exist_ok=True)
+                rt.set_extra_directories([*rt.extra_directories, extra_agy_dir])
+                if not getattr(rt, "config_restart_pending", False):
+                    raise AssertionError(
+                        "Expected `AntigravityAgentRuntime` to flag `config_restart_pending` when `set_extra_directories` changes."
+                    )
 
         wd_auditor.pre_turn_mutable_snapshot = snapshot_target_mutable_files(wf.session_directory)
         target_kb_path = wf.session_directory / "knowledge_base"
@@ -11868,12 +11875,15 @@ async def verify_directory_workflow_and_live_switching() -> None:
             cq_wf.session_directory / "shared" / "teammate_probe_log.txt",
             "Explorer concurrent run output.\n",
         )
-        # Reading or citing a teammate-updated file in read-only tools must NOT falsely attribute it to `Auditor`.
+        # Reading or citing a teammate-updated file in read-only tools (including Antigravity
+        # JSON-quoted `CommandLine` and Codex `local_shell_call` argv arrays) must NOT falsely
+        # attribute it to `Auditor`, and same-basename sibling files (`index.md`) must stay isolated.
         write_private_text(
             auditor_record_path,
             '{"role":"assistant","content":"Step 1-4 audit"}\n'
             '{"type":"tool_use","name":"read_file","input":{"path":"shared/teammate_probe_log.txt"}}\n'
-            '{"type":"tool_use","name":"bash","input":{"command":"cat shared/teammate_probe_log.txt"}}\n',
+            '{"type":"tool_use","name":"run_command","input":{"CommandLine":"\\"cat shared/teammate_probe_log.txt\\""}}\n'
+            '{"type":"local_shell_call","action":{"command":["bash","-lc","cat shared/teammate_probe_log.txt"]}}\n',
         )
         concurrent_observe = commit_watchdog_audit(
             wd_auditor,
@@ -11886,6 +11896,119 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if concurrent_observe.modified_paths:
             raise AssertionError(
                 f"Expected concurrent teammate `shared/` writes not to pollute `Auditor` `observe`: {concurrent_observe.modified_paths!r}"
+            )
+
+        # Verify rollback never deletes files or directories inside unsnapshotted active workspaces.
+        active_explorer_ws = cq_wf.session_directory / "workspaces" / "9-active-explorer"
+        active_explorer_file = active_explorer_ws / "keep_me.py"
+        write_private_text(active_explorer_file, "ALIVE = True\n")
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Active Unsnapshotted Explorer",
+                description="Must never be wiped by Watchdog rollback",
+                status="exploring",
+                code_workspace_path=str(active_explorer_ws),
+            ),
+            task_revision_number=ev_rev.revision_number,
+        )
+        rollback_unapproved_watchdog_edits(
+            wd_auditor.pre_turn_mutable_snapshot,
+            [str(active_explorer_file), str(active_explorer_ws)],
+            cq_wf.session_directory,
+        )
+        if (
+            not active_explorer_file.is_file()
+            or active_explorer_file.read_text(encoding="utf-8") != "ALIVE = True\n"
+        ):
+            raise AssertionError(
+                "Expected Watchdog rollback to leave unsnapshotted active workspaces completely untouched."
+            )
+
+        # Verify same-basename concurrent isolation (`knowledge/index.md` vs `meta-knowledge/index.md`).
+        kb_meta_index = direct_kb_root / "meta-knowledge" / "index.md"
+        write_private_text(kb_meta_index, "# Meta Knowledge\n\n- Teammate concurrent update.\n")
+        write_private_text(
+            direct_kb_root / "knowledge" / "index.md",
+            "# Domain Knowledge\n\n## Architecture\n\n"
+            "- [Fast Warm Probe Harness Invariants](architecture/warm-probe.md): Updated by Auditor.\n",
+        )
+        write_private_text(
+            auditor_record_path,
+            '{"role":"assistant","content":"Step 1-4 audit"}\n'
+            '{"type":"tool_use","name":"write_file","input":{"path":"knowledge_base/knowledge/index.md"}}\n',
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            detect_changed_target_mutable_files as detect_wd_changes,
+        )
+
+        same_name_detected = detect_wd_changes(
+            wd_auditor.pre_turn_mutable_snapshot,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        if (
+            str((direct_kb_root / "knowledge" / "index.md").resolve()) not in same_name_detected
+            or str(kb_meta_index.resolve()) in same_name_detected
+        ):
+            raise AssertionError(
+                f"Expected same-basename isolation between `knowledge/index.md` and `meta-knowledge/index.md`, got {same_name_detected!r}"
+            )
+        kb_meta_index.unlink(missing_ok=True)
+        rollback_unapproved_watchdog_edits(
+            wd_auditor.pre_turn_mutable_snapshot,
+            [str((direct_kb_root / "knowledge" / "index.md").resolve())],
+            cq_wf.session_directory,
+        )
+
+        # Verify portable snapshots preserve files when source workflow or `#0` lives inside `outputs/` or `cache/repos/`.
+        from forersi.workflow_runtimes.session_portability import (
+            compute_portable_source_signature,
+            snapshot_external_baseline_workspace,
+            snapshot_portable_session_assets,
+        )
+
+        nested_evolved_wf = ev_outputs / "outer-rsi" / "workspaces" / "1-nested-wf"
+        write_private_text(nested_evolved_wf / "workflow.py", "WORKFLOW_READY = True\n")
+        nested_cache_repo = ev_outputs.parent / "cache" / "repos" / "nested-base-repo"
+        write_private_text(nested_cache_repo / "main.py", "BASELINE_READY = True\n")
+        nested_inner_session = ev_outputs / "nested-inner-check"
+        nested_inner_pool = ExplorationPool(nested_inner_session)
+        nested_inner_pool.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Cache-hosted baseline",
+                status="mature",
+                code_workspace_path=str(nested_cache_repo),
+            ),
+            task_revision_number=1,
+        )
+        write_private_text(
+            nested_inner_session / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "nested-inner-check",
+                    "state": "stopped",
+                    "cache_dir": str((ev_outputs.parent / "cache").resolve()),
+                }
+            )
+            + "\n",
+        )
+        snapshot_portable_session_assets(
+            nested_inner_session,
+            workflow_spec=str(nested_evolved_wf),
+        )
+        snapshot_external_baseline_workspace(nested_inner_session)
+        nested_sig = compute_portable_source_signature(
+            nested_cache_repo, session_root=nested_inner_session
+        )
+        if (
+            not (nested_inner_session / "runtime" / "portable_workflow" / "workflow.py").is_file()
+            or not (nested_inner_session / "workspaces" / "0-portable" / "main.py").is_file()
+            or nested_sig[0] < 1
+        ):
+            raise AssertionError(
+                f"Expected nested `outputs/` workflow and `cache/repos/` baseline snapshots to stay non-empty, sig={nested_sig!r}"
             )
         sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
         write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")

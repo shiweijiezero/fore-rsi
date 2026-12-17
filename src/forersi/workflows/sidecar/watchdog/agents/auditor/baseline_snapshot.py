@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -47,7 +48,10 @@ from forersi.utils.paths import (
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.knowledge_base import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     KNOWLEDGE_BASE_DIR_NAME,
@@ -74,9 +78,6 @@ __all__ = [
 PENDING_BASELINE_DIR_NAME = "pending_audit_baseline"
 BASELINE_MANIFEST_FILENAME = "manifest.json"
 BASELINE_BACKUPS_DIR_NAME = "backups"
-ACTIVE_EXPLORATION_STATUSES: frozenset[str] = frozenset(
-    {"exploring", "queued_for_experiment", "experimenting"}
-)
 WRITE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "write_file",
@@ -407,8 +408,6 @@ def detect_changed_target_mutable_files(
     current_digests = collect_current_session_digests(
         resolved_target,
         non_git_workspaces=baseline_snapshot.non_git_workspaces,
-        git_workspaces=tuple(baseline_snapshot.git_workspaces),
-        workflow=workflow,
     )
     baseline_session_keys = {
         key
@@ -525,7 +524,6 @@ def rollback_unapproved_watchdog_edits(
                 shared_root=shared_root,
                 excluded_messages_dir=excluded_messages_dir,
                 excluded_workgroups_dir=excluded_workgroups_dir,
-                workspaces_root=workspaces_root,
                 git_roots=git_roots,
                 non_git_roots=non_git_roots,
             ):
@@ -610,7 +608,6 @@ def rollback_unapproved_watchdog_edits(
                 and not resolved.is_relative_to(excluded_messages_dir)
                 and not resolved.is_relative_to(excluded_workgroups_dir)
             )
-            or (resolved != workspaces_root and resolved.is_relative_to(workspaces_root))
             or matching_non_git_root is not None
         )
         if not in_session_scope:
@@ -977,10 +974,8 @@ def collect_current_session_digests(
     resolved_target: Path,
     *,
     non_git_workspaces: Sequence[str] = (),
-    git_workspaces: Sequence[str] = (),
-    workflow: SidecarWatchdogWorkflow | None = None,
 ) -> dict[str, str]:
-    """Compute live SHA-256 digests across `<resolved_target>/{knowledge_base,shared,.workflow-switch}` and non-Git workspaces."""
+    """Compute live SHA-256 digests across `<resolved_target>/{knowledge_base,shared,.workflow-switch}` and snapshotted `non_git_workspaces`."""
     digests: dict[str, str] = {}
     excluded_messages_dir = (resolved_target / "shared" / "messages").resolve()
     excluded_workgroups_dir = (resolved_target / "shared" / "workgroups").resolve()
@@ -1010,28 +1005,8 @@ def collect_current_session_digests(
         if digest is not None:
             digests[str(switch_file)] = digest
 
-    git_root_set = {Path(raw_git).resolve() for raw_git in git_workspaces}
-    _, active_item_ids = collect_active_item_ids(resolved_target, workflow=workflow)
-    non_git_candidates: list[Path] = [
-        Path(raw_workspace).resolve() for raw_workspace in non_git_workspaces
-    ]
-    workspaces_root = (resolved_target / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
-    if workspaces_root.is_dir():
-        with suppress(OSError):
-            for child in sorted(workspaces_root.iterdir()):
-                if not child.is_dir() or child.is_symlink():
-                    continue
-                resolved_child = child.resolve()
-                prefix = resolved_child.name.split("-", 1)[0]
-                if (
-                    prefix not in active_item_ids
-                    and resolved_child not in git_root_set
-                    and resolved_child not in non_git_candidates
-                    and not (resolved_child / ".git").exists()
-                ):
-                    non_git_candidates.append(resolved_child)
-
-    for workspace_dir in non_git_candidates:
+    for raw_workspace in non_git_workspaces:
+        workspace_dir = Path(raw_workspace).resolve()
         if not workspace_dir.is_dir():
             continue
         for entry in sorted(workspace_dir.rglob("*")):
@@ -1190,11 +1165,10 @@ def is_rollback_directory_in_scope(
     shared_root: Path,
     excluded_messages_dir: Path,
     excluded_workgroups_dir: Path,
-    workspaces_root: Path,
     git_roots: dict[Path, str],
     non_git_roots: tuple[Path, ...],
 ) -> bool:
-    """Return `True` when `resolved_dir` sits inside an eligible Watchdog-rollback subtree."""
+    """Return `True` when `resolved_dir` sits inside an eligible snapshotted Watchdog-rollback subtree."""
     return (
         resolved_dir.is_relative_to(knowledge_base_root)
         or (
@@ -1202,7 +1176,6 @@ def is_rollback_directory_in_scope(
             and not resolved_dir.is_relative_to(excluded_messages_dir)
             and not resolved_dir.is_relative_to(excluded_workgroups_dir)
         )
-        or resolved_dir.is_relative_to(workspaces_root)
         or any(resolved_dir.is_relative_to(git_root) for git_root in git_roots)
         or any(resolved_dir.is_relative_to(workspace_root) for workspace_root in non_git_roots)
     )
@@ -1365,23 +1338,60 @@ def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:
             extract_write_payloads_from_json(child_value, payloads)
 
 
+def unwrap_json_quoted_command(raw_value: str) -> str:
+    """Unwrap Antigravity JSON-encoded string literals such as `\"cat shared/profile.md\"`."""
+    current = raw_value.strip()
+    for _ in range(2):
+        if len(current) >= 2 and current[0] == '"' and current[-1] == '"':
+            try:
+                decoded = json.loads(current)
+            except ValueError:
+                break
+            if isinstance(decoded, str):
+                current = decoded.strip()
+                continue
+        break
+    return current
+
+
+def normalize_shell_command_value(raw_value: object) -> str:
+    """Normalize string or argv-list shell commands (including `bash -lc <cmd>`) into plain command text."""
+    if isinstance(raw_value, str):
+        return unwrap_json_quoted_command(raw_value)
+    if isinstance(raw_value, list):
+        tokens = [str(token) for token in raw_value if isinstance(token, str) and token]
+        if not tokens:
+            return ""
+        shell_basename = Path(tokens[0]).name.lower()
+        if shell_basename in {"sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe"}:
+            for index, token in enumerate(tokens[1:], 1):
+                if token in {"-c", "-lc", "-cl", "/c", "/C"} and index + 1 < len(tokens):
+                    return unwrap_json_quoted_command(tokens[index + 1])
+        return shlex.join(tokens)
+    return ""
+
+
 def extract_shell_command_text(node: dict[str, object]) -> str:
     """Extract command text from common shell tool call JSON shapes across all 4 harnesses."""
     for direct_key in ("command", "cmd", "CommandLine", "script"):
-        direct_value = node.get(direct_key)
-        if isinstance(direct_value, str) and direct_value.strip():
-            return direct_value.strip()
-    for container_key in ("input", "arguments", "args", "parameters"):
+        normalized = normalize_shell_command_value(node.get(direct_key))
+        if normalized:
+            return normalized
+    for container_key in ("action", "input", "arguments", "args", "parameters"):
         container = node.get(container_key)
         if isinstance(container, str) and container.strip():
             try:
                 decoded = json.loads(container)
             except ValueError:
-                return container.strip()
+                return unwrap_json_quoted_command(container)
             if isinstance(decoded, dict):
                 nested = extract_shell_command_text(decoded)
                 if nested:
                     return nested
+            elif isinstance(decoded, (str, list)):
+                normalized = normalize_shell_command_value(decoded)
+                if normalized:
+                    return normalized
         elif isinstance(container, dict):
             nested = extract_shell_command_text(container)
             if nested:
@@ -1409,11 +1419,15 @@ def path_referenced_in_write_payloads(
         return False
     resolved_path = Path(path_str)
     tokens: list[str] = [path_str]
+    relative_posix = ""
     with suppress(ValueError):
         relative_posix = resolved_path.relative_to(resolved_target).as_posix()
         if relative_posix:
             tokens.append(relative_posix)
-    filename = resolved_path.name
-    if filename:
-        tokens.append(filename)
+    if relative_posix and "/" in relative_posix:
+        parent_suffix = f"{resolved_path.parent.name}/{resolved_path.name}"
+        if parent_suffix not in tokens:
+            tokens.append(parent_suffix)
+    elif resolved_path.name and resolved_path.name not in tokens:
+        tokens.append(resolved_path.name)
     return any(any(token in payload for token in tokens) for payload in write_payloads)

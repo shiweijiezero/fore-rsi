@@ -67,6 +67,7 @@ from .i18n import (
     compact_metric_unit,
 )
 from .resource_status import read_inner_experiment_pulse
+from .subworkflow_sessions import file_stat_signature
 
 if TYPE_CHECKING:
     from .app import WorkProgressApp
@@ -308,7 +309,7 @@ class ProgressChartsView(Static):
                 force=force,
             )
             self.last_overlay_payload = payload
-            self.last_overlay_stat = read_overlay_file_stat(overlay_path) if payload else None
+            self.last_overlay_stat = file_stat_signature(overlay_path) if payload else None
 
     async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
         """Ensure the requested `milestones` or `search` PNG exists on disk and open it externally."""
@@ -670,7 +671,7 @@ class ProgressChartsView(Static):
             "charts": clamped_charts,
         }
         serialized = json.dumps(data, ensure_ascii=False)
-        current_stat = read_overlay_file_stat(overlay_path)
+        current_stat = file_stat_signature(overlay_path)
         if (
             serialized == self.last_overlay_payload
             and current_stat is not None
@@ -680,7 +681,7 @@ class ProgressChartsView(Static):
         try:
             write_private_text(overlay_path, serialized + "\n")
             self.last_overlay_payload = serialized
-            self.last_overlay_stat = read_overlay_file_stat(overlay_path)
+            self.last_overlay_stat = file_stat_signature(overlay_path)
         except OSError:
             pass
 
@@ -1098,15 +1099,6 @@ def prune_chart_cache_directory(
     for _, stale_file in entries[max_files:]:
         with suppress(OSError):
             stale_file.unlink(missing_ok=True)
-
-
-def read_overlay_file_stat(overlay_path: Path) -> tuple[int, int] | None:
-    """Return `(st_mtime_ns, st_size)` for `overlay_path`, or `None` when absent."""
-    try:
-        stat_result = overlay_path.stat()
-    except OSError:
-        return None
-    return (stat_result.st_mtime_ns, stat_result.st_size)
 
 
 def open_file_in_system_viewer(path: Path) -> None:

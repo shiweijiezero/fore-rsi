@@ -190,17 +190,21 @@ async def provision_verification_workspace(
     """Clone `candidate.code_workspace_path` into `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
     if not candidate.code_workspace_path:
         return None
-    src = Path(candidate.code_workspace_path).expanduser()
-    if not src.is_dir() or src.is_symlink():
+    source_workspace = Path(candidate.code_workspace_path).expanduser()
+    if not source_workspace.is_dir() or source_workspace.is_symlink():
         return None
     workflow.checkpoint.verification_count += 1
-    seq = workflow.checkpoint.verification_count
-    cid = candidate.exploration_id or "node"
-    dest = (workflow.workspaces_directory / f"{seq}-verify-node-{cid}").resolve()
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    await asyncio.to_thread(provision_workspace_checkout, src.resolve(), dest)
-    return dest
+    verification_index = workflow.checkpoint.verification_count
+    candidate_id = candidate.exploration_id or "node"
+    destination_workspace = (
+        workflow.workspaces_directory / f"{verification_index}-verify-node-{candidate_id}"
+    ).resolve()
+    if destination_workspace.exists():
+        shutil.rmtree(destination_workspace, ignore_errors=True)
+    await asyncio.to_thread(
+        provision_workspace_checkout, source_workspace.resolve(), destination_workspace
+    )
+    return destination_workspace
 
 
 async def run_standalone_verifier_turn(
