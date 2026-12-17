@@ -271,13 +271,7 @@ def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:
     raw_value = workflow_spec.strip()
     if not raw_value:
         return None
-    path_portion = raw_value
-    if ":" in raw_value and not (
-        len(raw_value) >= 2 and raw_value[1] == ":" and ":" not in raw_value[2:]
-    ):
-        prefix, _, _ = raw_value.rpartition(":")
-        if prefix:
-            path_portion = prefix
+    path_portion = strip_workflow_spec_class_suffix(raw_value)
     candidate_path = Path(path_portion).expanduser()
     if candidate_path.is_file() and candidate_path.name == "workflow.py":
         return candidate_path.parent.resolve()
@@ -383,16 +377,19 @@ def rebase_workflow_spec(
         return fallback_workflow_name
     rebased_internal = rebase_session_internal_path(cleaned_spec, session_root)
     if rebased_internal != cleaned_spec:
-        rebased_internal_path = Path(rebased_internal)
-        if rebased_internal.endswith(".py") and rebased_internal_path.is_file():
-            return str(rebased_internal_path.resolve())
+        rebased_internal_path_text = strip_workflow_spec_class_suffix(rebased_internal)
+        rebased_internal_path = Path(rebased_internal_path_text)
+        if rebased_internal_path_text.endswith(".py") and rebased_internal_path.is_file():
+            suffix_tail = rebased_internal[len(rebased_internal_path_text) :]
+            return f"{rebased_internal_path.resolve()}{suffix_tail}"
         resolved_internal_dir = resolve_local_workflow_spec_dir(rebased_internal)
         if resolved_internal_dir is not None:
             return str(resolved_internal_dir)
+    cleaned_spec_path_text = strip_workflow_spec_class_suffix(cleaned_spec)
     looks_like_path = (
         "/" in cleaned_spec
         or "\\" in cleaned_spec
-        or cleaned_spec.endswith(".py")
+        or cleaned_spec_path_text.endswith(".py")
         or (len(cleaned_spec) >= 2 and cleaned_spec[1] == ":")
     )
     if not looks_like_path:
@@ -402,7 +399,7 @@ def rebase_workflow_spec(
     if (
         prefer_portable
         and (portable_directory / "workflow.py").is_file()
-        and not is_inside(Path(cleaned_spec).expanduser(), session_root)
+        and not is_inside(Path(cleaned_spec_path_text).expanduser(), session_root)
     ):
         return str((portable_directory / "workflow.py").resolve())
 
@@ -603,10 +600,11 @@ def detect_unmarked_session_relocation(
         ):
             return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
+    spec_path_text = strip_workflow_spec_class_suffix(saved_spec)
     if (
         saved_spec
         and rebase_session_internal_path(saved_spec, session_root) != saved_spec
-        and not is_inside(Path(saved_spec.split(":", 1)[0]).expanduser(), session_root)
+        and not is_inside(Path(spec_path_text).expanduser(), session_root)
     ):
         return True
     return bool(
@@ -614,12 +612,31 @@ def detect_unmarked_session_relocation(
         and (
             "/" in saved_spec
             or "\\" in saved_spec
-            or saved_spec.endswith(".py")
+            or spec_path_text.endswith(".py")
             or (len(saved_spec) >= 2 and saved_spec[1] == ":")
         )
         and resolve_local_workflow_spec_dir(saved_spec) is None
-        and not Path(saved_spec.split(":", 1)[0]).expanduser().exists()
+        and not Path(spec_path_text).expanduser().exists()
     )
+
+
+def strip_workflow_spec_class_suffix(workflow_spec: str) -> str:
+    """Strip a trailing `:ClassName` suffix while preserving Windows drive-letter colons."""
+    cleaned = workflow_spec.strip()
+    if not cleaned or ":" not in cleaned:
+        return cleaned
+    prefix, _, suffix = cleaned.rpartition(":")
+    if (
+        prefix
+        and suffix
+        and "/" not in suffix
+        and "\\" not in suffix
+        and not (
+            len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":" and len(prefix) == 1
+        )
+    ):
+        return prefix
+    return cleaned
 
 
 def read_session_workflow_record(session_root: Path) -> dict[str, object] | None:

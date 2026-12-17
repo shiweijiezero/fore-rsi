@@ -1630,6 +1630,41 @@ def expand_rollback_targets(
                         and ".git" not in sub_entry.parts
                     ):
                         empty_directories_to_prune.append(sub_entry.resolve())
+        elif (
+            not resolved.exists()
+            and not resolved.is_symlink()
+            and resolved_key not in baseline_snapshot.digests
+            and resolved_key not in deleted_git_set
+            and is_rollback_directory_in_scope(
+                resolved,
+                knowledge_base_root=knowledge_base_root,
+                shared_root=shared_root,
+                excluded_messages_dir=excluded_messages_dir,
+                excluded_workgroups_dir=excluded_workgroups_dir,
+                git_roots=git_roots,
+                non_git_roots=non_git_roots,
+            )
+        ):
+            in_git_workspace = any(
+                resolved == git_root or resolved.is_relative_to(git_root) for git_root in git_roots
+            )
+            matched_deleted_descendants = False
+            if in_git_workspace:
+                if git_changed_paths is None:
+                    git_changed_paths = detect_git_workspace_changes(baseline_snapshot)
+                for changed_key in sorted(git_changed_paths):
+                    changed_path = Path(changed_key)
+                    if changed_path != resolved and changed_path.is_relative_to(resolved):
+                        expanded_paths.append(changed_path)
+                        matched_deleted_descendants = True
+            else:
+                for existing_key in baseline_snapshot.digests:
+                    existing_path = Path(existing_key)
+                    if existing_path != resolved and existing_path.is_relative_to(resolved):
+                        expanded_paths.append(existing_path)
+                        matched_deleted_descendants = True
+            if not matched_deleted_descendants:
+                expanded_paths.append(resolved)
         else:
             expanded_paths.append(resolved)
     return expanded_paths, empty_directories_to_prune

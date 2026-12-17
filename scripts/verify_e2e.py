@@ -12318,6 +12318,46 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
         teammate_concurrent_tool.unlink(missing_ok=True)
 
+        # Deleted directories passed in `modified_paths` (both `shared/` subtrees and Git workspace
+        # subtrees containing a mix of clean tracked and pre-dirty files) must restore every
+        # deleted baseline file cleanly even when `allowed_concurrent_paths` is empty.
+        probes_dir = cq_wf.session_directory / "shared" / "probes"
+        probes_fast_file = probes_dir / "fast.py"
+        write_private_text(probes_fast_file, "FAST_PROBE = 1\n")
+        write_private_text(edited_tracked_file, "PRE_DIRTY_BASELINE = 42\n")
+        deleted_dir_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=107,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        shutil.rmtree(probes_dir)
+        shutil.rmtree(tracked_src_dir)
+        deleted_dir_rolled = rollback_unapproved_watchdog_edits(
+            deleted_dir_snap,
+            [str(probes_dir), str(tracked_src_dir)],
+            cq_wf.session_directory,
+            allowed_concurrent_paths=[],
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            not deleted_dir_rolled
+            or not probes_fast_file.is_file()
+            or probes_fast_file.read_text(encoding="utf-8") != "FAST_PROBE = 1\n"
+            or not clean_tracked_file.is_file()
+            or clean_tracked_file.read_text(encoding="utf-8") != "CLEAN = True\n"
+            or not edited_tracked_file.is_file()
+            or edited_tracked_file.read_text(encoding="utf-8") != "PRE_DIRTY_BASELINE = 42\n"
+        ):
+            raise AssertionError(
+                f"Expected deleted-directory Watchdog rollback to restore `shared/probes/fast.py`, clean Git-tracked `src/clean.py`, and pre-dirty `src/edited.py`: rolled={deleted_dir_rolled!r}"
+            )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "src/edited.py"],
+            check=True,
+        )
+        shutil.rmtree(probes_dir, ignore_errors=True)
+
         # `HEAD`-only Git mutation (`git commit --allow-empty`) must be detected and reset back to
         # `baseline_head`, and write-attribution transcript offsets must survive cross-machine
         # path changes (filename/UUID fallback) and transcript truncation (`start_offset > size`).
@@ -24508,10 +24548,38 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
 
                         # Pre-marker same-host Claude copy (no `.host-location.json`, symlinked
-                        # native link pointing into original session) must be detected as relocated.
+                        # native link pointing into original session) must be detected as relocated,
+                        # and Windows/POSIX `<file.py>:<Class>` specs must not truncate on `:`.
                         from forersi.workflow_runtimes.session_location import (
+                            detect_unmarked_session_relocation,
                             is_relocated_session_directory,
+                            rebase_workflow_spec,
                         )
+
+                        local_custom_wf_py = port_root / "standalone_custom_wf.py"
+                        write_private_text(local_custom_wf_py, "# standalone workflow\n")
+                        spec_check_sess = machine_a_outputs / "spec-check-sess"
+                        portable_custom_wf = (
+                            spec_check_sess / "runtime" / "portable_workflow" / "workflow.py"
+                        )
+                        write_private_text(portable_custom_wf, "# portable workflow\n")
+                        rebased_class_spec = rebase_workflow_spec(
+                            r"C:\machine_a\outputs\spec-check-sess\runtime\portable_workflow\workflow.py:CustomWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                        )
+                        if (
+                            detect_unmarked_session_relocation(
+                                spec_check_sess,
+                                {"workflow_spec": f"{local_custom_wf_py.resolve()}:CustomWorkflow"},
+                            )
+                            or rebased_class_spec
+                            != f"{portable_custom_wf.resolve()}:CustomWorkflow"
+                        ):
+                            raise AssertionError(
+                                f"Expected Windows/POSIX `<file.py>:<Class>` workflow specs to preserve drive letters and class suffixes: rebased={rebased_class_spec!r}"
+                            )
 
                         pre_marker_orig = machine_a_outputs / "claude-premarker-orig"
                         pre_marker_copy = machine_c_outputs / "claude-premarker-orig"
@@ -24646,9 +24714,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
 
                     # Same-host copied Codex session must NEVER overwrite its local rollout snapshot
-                    # or stream the original live session's `$CODEX_HOME` rollout via SSH responder.
+                    # or stream the original live session's `$CODEX_HOME` rollout via SSH responder
+                    # (including pre-marker copies without `.host-location.json` whose `working_directory`
+                    # still exists on the remote host).
                     from forersi.sessions.remote_responder import (
                         collect_codex_virtual_entries,
+                        is_remote_relocated_session_directory,
+                        reconcile_remote_workflow_record,
                         should_sync_relative_path,
                     )
 
@@ -24835,6 +24907,91 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 raise AssertionError(
                                     f"Expected SSH responder to exclude non-UI snapshot dir {excluded_dir!r}."
                                 )
+
+                        # Pre-marker same-host remote copy (no `.host-location.json`, same folder
+                        # name, existing `working_directory`, `lineage.sqlite3` pointing to source
+                        # workspace): remote responder must classify as relocated (`stopped`) and
+                        # isolate Codex rollouts away from `$CODEX_HOME`.
+                        unmarked_orig = machine_a_outputs / "unmarked-ssh-sess"
+                        unmarked_copy = machine_c_outputs / "unmarked-ssh-sess"
+                        unmarked_tid = "01999999-3333-7444-8555-666666666609"
+                        unmarked_rollout_name = f"rollout-2026-01-01T00-00-08-{unmarked_tid}.jsonl"
+                        ExplorationPool(unmarked_orig).add(
+                            ExplorationItem(
+                                exploration_id="1",
+                                name="Branch 1",
+                                description="Branch workspace",
+                                code_workspace_path=str(
+                                    (unmarked_orig / "workspaces" / "1-branch").resolve()
+                                ),
+                                status="mature",
+                            ),
+                            task_revision_number=1,
+                        )
+                        (unmarked_orig / "workspaces" / "1-branch").mkdir(
+                            parents=True, exist_ok=True
+                        )
+                        unmarked_record = {
+                            "session_name": "unmarked-ssh-sess",
+                            "workflow_name": "task-default",
+                            "working_directory": str(port_root.resolve()),
+                            "state": "running",
+                            "pid": os.getpid(),
+                        }
+                        write_private_text(
+                            unmarked_orig / "runtime" / "workflow.json",
+                            json.dumps(unmarked_record) + "\n",
+                        )
+                        write_private_text(
+                            CodexAgentRuntime.member_file_path(
+                                unmarked_orig, "explorers", "explorer-1", ".id"
+                            ),
+                            f"{unmarked_tid}\n",
+                        )
+                        write_private_text(
+                            unmarked_orig
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / unmarked_rollout_name,
+                            codex_orig_rollout_v1,
+                        )
+                        write_private_text(
+                            codex_iso_home / "sessions" / unmarked_rollout_name,
+                            codex_orig_rollout_v2,
+                        )
+                        shutil.copytree(unmarked_orig, unmarked_copy)
+                        unmarked_reconciled, unmarked_state, _ = reconcile_remote_workflow_record(
+                            unmarked_record,
+                            session_directory=unmarked_copy,
+                        )
+                        unmarked_remote_rollouts, _ = collect_codex_virtual_entries(
+                            unmarked_copy, {}
+                        )
+                        expected_unmarked_local = (
+                            unmarked_copy
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / unmarked_rollout_name
+                        )
+                        if (
+                            is_remote_relocated_session_directory(unmarked_orig, unmarked_record)
+                            or not is_remote_relocated_session_directory(
+                                unmarked_copy, unmarked_record
+                            )
+                            or unmarked_state != "stopped"
+                            or unmarked_reconciled.get("state") != "stopped"
+                            or unmarked_remote_rollouts.get(
+                                f"runtime/harnesses/codex/sessions/{unmarked_rollout_name}"
+                            )
+                            != expected_unmarked_local
+                        ):
+                            raise AssertionError(
+                                f"Expected pre-marker remote copy to be detected as relocated (`stopped`) and stay isolated from `$CODEX_HOME`: state={unmarked_state!r}, rollouts={unmarked_remote_rollouts!r}"
+                            )
                     finally:
                         with open_thread_index() as iso_idx:
                             iso_idx.execute(

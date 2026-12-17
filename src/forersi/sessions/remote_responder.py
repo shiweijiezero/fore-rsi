@@ -1006,12 +1006,238 @@ def is_remote_relocated_session_directory(
         return True
     if has_root_marker:
         return False
-    working_dir = root_record.get("working_directory") or raw_record.get("working_directory")
-    return bool(
+    if detect_remote_unmarked_relocation(root_session, root_record):
+        return True
+    if is_subworkflow:
+        return detect_remote_unmarked_relocation(resolved, raw_record)
+    return False
+
+
+def detect_remote_unmarked_relocation(
+    session_root: Path,
+    record: Mapping[str, object],
+) -> bool:
+    """Infer cross-directory or cross-host relocation on the remote host when `.host-location.json` is absent."""
+    runtime_dir = session_root / "runtime"
+    subworkflows_payload = read_json_dictionary(runtime_dir / "subworkflows.json")
+    raw_subworkflows = (
+        subworkflows_payload.get("subworkflows") if isinstance(subworkflows_payload, dict) else None
+    )
+    if isinstance(raw_subworkflows, list):
+        for entry in raw_subworkflows:
+            if not isinstance(entry, dict):
+                continue
+            raw_subworkflow_dir = str(entry.get("directory") or "").strip()
+            if raw_subworkflow_dir and not remote_path_is_inside(
+                Path(raw_subworkflow_dir).expanduser(), session_root
+            ):
+                return True
+
+    database_path = session_root / "explorations" / "lineage.sqlite3"
+    if database_path.is_file():
+        rows: list[tuple[object, object]] = []
+        with suppress(Exception):
+            connection = sqlite3.connect(read_only_sqlite_uri(database_path), uri=True)
+            try:
+                rows = connection.execute(
+                    "SELECT exploration_id, code_workspace_path FROM explorations "
+                    "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+                ).fetchall()
+            finally:
+                connection.close()
+        for exploration_id, raw_workspace_path in rows:
+            workspace_path_text = str(raw_workspace_path).strip()
+            if not workspace_path_text:
+                continue
+            normalized_workspace = workspace_path_text.replace("\\", "/").rstrip("/")
+            if "/workspaces/" in normalized_workspace:
+                workspace_leaf = normalized_workspace.rsplit("/workspaces/", 1)[1]
+                if (
+                    workspace_leaf
+                    and "/" not in workspace_leaf
+                    and not remote_path_is_inside(
+                        Path(workspace_path_text).expanduser(), session_root
+                    )
+                    and (
+                        str(exploration_id) != "0"
+                        or not Path(workspace_path_text).expanduser().exists()
+                        or (session_root / "workspaces" / workspace_leaf).exists()
+                    )
+                ):
+                    return True
+            elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
+                return True
+
+    harnesses_dir = runtime_dir / "harnesses"
+    claude_dir = harnesses_dir / "claude"
+    if claude_dir.is_dir():
+        claude_marker = "/runtime/harnesses/claude/"
+        with suppress(OSError):
+            for session_file in claude_dir.glob("member-*.session"):
+                parsed_session = read_json_dictionary(session_file)
+                if not isinstance(parsed_session, dict):
+                    continue
+                raw_link = str(parsed_session.get("transcript_link") or "").strip()
+                if not raw_link:
+                    continue
+                if remote_is_foreign_os_path(raw_link):
+                    return True
+                link_path = Path(raw_link).expanduser()
+                if link_path.is_symlink():
+                    resolved_target = link_path.resolve()
+                    normalized_target = str(resolved_target).replace("\\", "/")
+                    if claude_marker in normalized_target and not remote_path_is_inside(
+                        resolved_target, session_root
+                    ):
+                        return True
+                elif link_path.is_file():
+                    conversation_id = str(parsed_session.get("id") or "").strip()
+                    member_stem = session_file.name.split(".scope-", 1)[0].removesuffix(".session")
+                    expected_owned = (
+                        claude_dir
+                        / "projects"
+                        / "agents"
+                        / member_stem
+                        / f"{conversation_id}.jsonl"
+                    )
+                    if (
+                        conversation_id
+                        and expected_owned.is_file()
+                        and link_path.stat().st_nlink > 1
+                        and not os.path.samefile(link_path, expected_owned)
+                    ):
+                        return True
+
+    agy_dir = harnesses_dir / "agy"
+    if agy_dir.is_dir():
+        agy_marker = "/runtime/harnesses/agy/"
+        expected_agy_prefix = str(agy_dir.resolve()).replace("\\", "/")
+        with suppress(OSError):
+            for settings_file in agy_dir.glob("member-*.settings.json"):
+                with suppress(OSError, UnicodeError):
+                    raw_settings = settings_file.read_text(encoding="utf-8", errors="ignore")
+                    normalized_settings = raw_settings.replace("\\\\", "/").replace("\\", "/")
+                    if (
+                        agy_marker in normalized_settings
+                        and expected_agy_prefix not in normalized_settings
+                    ):
+                        return True
+
+    active_payload = read_json_dictionary(runtime_dir / "active_workflow.json")
+    if isinstance(active_payload, dict):
+        active_dir = str(active_payload.get("workflow_dir") or "").strip()
+        if active_dir and (
+            not Path(active_dir).expanduser().is_dir()
+            or (
+                remote_path_has_session_internal_marker(active_dir)
+                and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
+            )
+        ):
+            return True
+
+    working_dir = record.get("working_directory")
+    if (
         isinstance(working_dir, str)
         and working_dir.strip()
         and not Path(working_dir).expanduser().is_dir()
+    ):
+        return True
+
+    cache_dir = record.get("cache_dir")
+    if (
+        isinstance(cache_dir, str)
+        and cache_dir.strip()
+        and not remote_is_usable_cache_dir(cache_dir)
+    ):
+        return True
+
+    saved_task = record.get("task")
+    if isinstance(saved_task, str) and saved_task.strip():
+        task_candidate = Path(saved_task).expanduser()
+        if not task_candidate.is_file():
+            return True
+        if remote_path_has_session_internal_marker(saved_task) and not remote_path_is_inside(
+            task_candidate, session_root
+        ):
+            return True
+
+    saved_spec = str(record.get("workflow_spec") or "").strip()
+    if saved_spec:
+        spec_path_text = strip_remote_workflow_spec_class_suffix(saved_spec)
+        if remote_path_has_session_internal_marker(saved_spec) and not remote_path_is_inside(
+            Path(spec_path_text).expanduser(), session_root
+        ):
+            return True
+        looks_like_local_spec = (
+            "/" in saved_spec
+            or "\\" in saved_spec
+            or spec_path_text.endswith(".py")
+            or (len(saved_spec) >= 2 and saved_spec[1] == ":")
+        )
+        if looks_like_local_spec and not Path(spec_path_text).expanduser().exists():
+            return True
+    return False
+
+
+def remote_path_is_inside(candidate: Path, root: Path) -> bool:
+    """Return whether `candidate` resolves within `root` without crashing on invalid foreign paths."""
+    try:
+        return candidate.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def remote_is_foreign_os_path(raw_path: str) -> bool:
+    """Return whether `raw_path` uses another OS family's path syntax."""
+    if os.name != "nt":
+        return "\\" in raw_path or (
+            len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"
+        )
+    return raw_path.startswith("/") and not raw_path.startswith("//")
+
+
+def remote_path_has_session_internal_marker(raw_path: str) -> bool:
+    """Return whether `raw_path` references an internal ForeRSI session subtree."""
+    normalized = raw_path.replace("\\", "/")
+    return any(
+        marker in normalized
+        for marker in ("/runtime/", "/workspaces/", "/explorations/", "/shared/", "/subworkflows/")
     )
+
+
+def remote_is_usable_cache_dir(raw_cache: str) -> bool:
+    """Return whether `raw_cache` is a native-OS path whose nearest existing ancestor is writable."""
+    cleaned = raw_cache.strip()
+    if not cleaned or remote_is_foreign_os_path(cleaned):
+        return False
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        return False
+    probe = candidate
+    while not probe.exists():
+        if probe.parent == probe:
+            return False
+        probe = probe.parent
+    return probe.is_dir() and os.access(probe, os.W_OK)
+
+
+def strip_remote_workflow_spec_class_suffix(workflow_spec: str) -> str:
+    """Strip a trailing `:ClassName` suffix while preserving Windows drive-letter colons."""
+    cleaned = workflow_spec.strip()
+    if not cleaned or ":" not in cleaned:
+        return cleaned
+    prefix, _, suffix = cleaned.rpartition(":")
+    if (
+        prefix
+        and suffix
+        and "/" not in suffix
+        and "\\" not in suffix
+        and not (
+            len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":" and len(prefix) == 1
+        )
+    ):
+        return prefix
+    return cleaned
 
 
 def reconcile_remote_workflow_record(
