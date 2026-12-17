@@ -40,6 +40,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
+from forersi.agent_runtimes.saved_transcript import (
+    discover_saved_members,
+    list_saved_member_transcript_files,
+)
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
     remove_directory_tree,
@@ -61,6 +65,8 @@ from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.workspace_provisioning import is_ignored_fingerprint_rel_path
 
+from ...checkpoint import AUDITORS_WORKGROUP_NAME
+
 if TYPE_CHECKING:
     from ...workflow import SidecarWatchdogWorkflow
     from .agent import AuditorAgent
@@ -80,6 +86,7 @@ __all__ = [
 PENDING_BASELINE_DIR_NAME = "pending_audit_baseline"
 BASELINE_MANIFEST_FILENAME = "manifest.json"
 BASELINE_BACKUPS_DIR_NAME = "backups"
+SYMLINK_DIGEST_PREFIX = "symlink:"
 WRITE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "write_file",
@@ -201,12 +208,26 @@ def advance_baseline_before_settlement(
     workflow: SidecarWatchdogWorkflow,
     auditor: AuditorAgent,
 ) -> TargetMutableSnapshot:
-    """Fold concurrent non-`Auditor` teammate writes from Steps 1-4 once, then lock `settlement_entered`."""
+    """Fold concurrent non-`Auditor` teammate writes from Steps 1-4 once, then lock `settlement_entered`.
+
+    Settlement lock flow:
+        already `settlement_entered` --> return unchanged
+        no concurrent worker activity --> register new transcript paths at offset 0 -> lock & save
+        concurrent workers active
+            --> fresh snapshot + `collect_auditor_write_tool_payloads`
+            --> keep baseline digest for `Auditor`-owned paths (`.workflow-switch`, settled
+                workspaces, unchanged-steering `operator_intent.md`, write-tool matches)
+            --> fold non-`Auditor` teammate changes into `merged_digests`
+            --> register newly created `Auditor` transcripts at offset 0 -> save `manifest.json`
+    """
     if baseline_snapshot.settlement_entered:
         return baseline_snapshot
 
     resolved_target = target_dir.expanduser().resolve()
     baseline_root = pending_baseline_directory(workflow.session_directory)
+    updated_offsets = dict(baseline_snapshot.auditor_transcript_offsets)
+    for transcript_path in capture_auditor_transcript_offsets(auditor):
+        updated_offsets.setdefault(transcript_path, 0)
     concurrent_activity = (
         baseline_snapshot.workers_active_at_snapshot
         or has_running_target_workers(workflow, resolved_target)
@@ -227,7 +248,7 @@ def advance_baseline_before_settlement(
             parent_steering_revision=baseline_snapshot.parent_steering_revision,
             workers_active_at_snapshot=baseline_snapshot.workers_active_at_snapshot,
             pool_signature=baseline_snapshot.pool_signature,
-            auditor_transcript_offsets=dict(baseline_snapshot.auditor_transcript_offsets),
+            auditor_transcript_offsets=updated_offsets,
         )
         save_persisted_baseline(baseline_root, locked)
         return locked
@@ -244,14 +265,17 @@ def advance_baseline_before_settlement(
         review_number=baseline_snapshot.review_number,
         backup_directory=backups_dir,
     )
-    write_payloads = collect_auditor_write_tool_payloads(
+    write_payloads, _ = collect_auditor_write_tool_payloads(
         auditor,
-        baseline_snapshot.auditor_transcript_offsets,
+        updated_offsets,
+        sidecar_session_dir=workflow.session_directory,
     )
     switch_path = str(
-        (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
+        normalize_rollback_path(
+            resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+        )
     )
-    intent_path = str((resolved_target / "shared" / "operator_intent.md").resolve())
+    intent_path = str(normalize_rollback_path(resolved_target / "shared" / "operator_intent.md"))
     steering_unchanged = (
         fresh.parent_steering_revision == baseline_snapshot.parent_steering_revision
     )
@@ -300,7 +324,7 @@ def advance_baseline_before_settlement(
         parent_steering_revision=fresh.parent_steering_revision,
         workers_active_at_snapshot=True,
         pool_signature=fresh.pool_signature,
-        auditor_transcript_offsets=dict(baseline_snapshot.auditor_transcript_offsets),
+        auditor_transcript_offsets=updated_offsets,
     )
     save_persisted_baseline(baseline_root, advanced)
     return advanced
@@ -337,9 +361,9 @@ def snapshot_target_mutable_files(
         if not subtree.is_dir():
             continue
         for entry in sorted(subtree.rglob("*")):
-            if not entry.is_file() or entry.is_symlink():
+            if not (entry.is_symlink() or entry.is_file()):
                 continue
-            resolved_entry = entry.resolve()
+            resolved_entry = normalize_rollback_path(entry)
             if (
                 resolved_entry.is_relative_to(excluded_messages_dir)
                 or resolved_entry.is_relative_to(excluded_workgroups_dir)
@@ -347,12 +371,21 @@ def snapshot_target_mutable_files(
                 or resolved_entry.name.endswith(".pyc")
             ):
                 continue
-            digest = backup_file_blob(resolved_entry, effective_backups)
+            if resolved_entry.is_symlink():
+                digest = compute_entry_digest(resolved_entry)
+            else:
+                digest = backup_file_blob(resolved_entry, effective_backups)
             if digest is not None:
                 digests[str(resolved_entry)] = digest
 
-    switch_file = (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
-    if switch_file.is_file() and not switch_file.is_symlink():
+    switch_file = normalize_rollback_path(
+        resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+    )
+    if switch_file.is_symlink():
+        digest = compute_entry_digest(switch_file)
+        if digest is not None:
+            digests[str(switch_file)] = digest
+    elif switch_file.is_file():
         digest = backup_file_blob(switch_file, effective_backups)
         if digest is not None:
             digests[str(switch_file)] = digest
@@ -401,11 +434,38 @@ def detect_changed_target_mutable_files(
     *,
     workflow: SidecarWatchdogWorkflow | None = None,
     auditor: AuditorAgent | None = None,
+    sidecar_session_dir: Path | None = None,
 ) -> list[str]:
-    """Return sorted `Auditor`-attributable file changes across `<target_dir>` and unleased workspaces."""
+    """Return sorted `Auditor`-attributable file changes across `<target_dir>` and unleased workspaces.
+
+    Attribution flow:
+        diff session digests + Git workspace dirty/HEAD deltas --> `raw_candidates`
+            +-- empty --> return `[]`
+            +-- no concurrent workers --> attribute every candidate
+            +-- concurrent workers active
+                --> scan live, offset-recorded, and saved `<sidecar>` `auditors/*` transcripts
+                +-- orphan recovery (`auditor=None`) with zero readable transcripts --> fail closed
+                +-- readable transcript(s) present
+                    --> attribute `.workflow-switch`, settled workspaces, unchanged-steering
+                        `operator_intent.md`, and write/edit/mutating-shell payload matches
+    """
     if baseline_snapshot is None:
         return []
     resolved_target = target_dir.expanduser().resolve()
+    effective_sidecar_dir = (
+        sidecar_session_dir.expanduser().resolve()
+        if sidecar_session_dir is not None
+        else (workflow.session_directory.resolve() if workflow is not None else None)
+    )
+    if effective_sidecar_dir is None and baseline_snapshot.backup_directory:
+        backup_path = Path(baseline_snapshot.backup_directory).expanduser().resolve()
+        if (
+            backup_path.name == BASELINE_BACKUPS_DIR_NAME
+            and backup_path.parent.name == PENDING_BASELINE_DIR_NAME
+            and backup_path.parent.parent.name == WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            and backup_path.parent.parent.parent.name == WorkflowConfig.RUNTIME_DIR_NAME
+        ):
+            effective_sidecar_dir = backup_path.parent.parent.parent.parent
     current_digests = collect_current_session_digests(
         resolved_target,
         non_git_workspaces=baseline_snapshot.non_git_workspaces,
@@ -428,7 +488,14 @@ def detect_changed_target_mutable_files(
         return []
 
     current_offsets = capture_auditor_transcript_offsets(auditor)
-    has_live_transcript = bool(current_offsets or baseline_snapshot.auditor_transcript_offsets)
+    saved_transcripts = (
+        discover_saved_auditor_transcript_files(effective_sidecar_dir)
+        if effective_sidecar_dir is not None
+        else ()
+    )
+    has_live_transcript = bool(
+        current_offsets or baseline_snapshot.auditor_transcript_offsets or saved_transcripts
+    )
     current_pool = current_target_pool_signature(workflow, resolved_target)
     pool_advanced = (
         baseline_snapshot.has_workflow_context
@@ -444,15 +511,23 @@ def detect_changed_target_mutable_files(
         not baseline_snapshot.has_workflow_context
         or parent_current_steering_revision(workflow) == baseline_snapshot.parent_steering_revision
     )
-    write_payloads = (
-        collect_auditor_write_tool_payloads(auditor, baseline_snapshot.auditor_transcript_offsets)
-        if concurrent_workers_active
-        else ()
+    write_payloads: tuple[str, ...] = ()
+    has_readable_transcript = False
+    if concurrent_workers_active:
+        write_payloads, has_readable_transcript = collect_auditor_write_tool_payloads(
+            auditor,
+            baseline_snapshot.auditor_transcript_offsets,
+            sidecar_session_dir=effective_sidecar_dir,
+        )
+    fail_closed_orphan = (
+        auditor is None and concurrent_workers_active and not has_readable_transcript
     )
     switch_path = str(
-        (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
+        normalize_rollback_path(
+            resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+        )
     )
-    intent_path = str((resolved_target / "shared" / "operator_intent.md").resolve())
+    intent_path = str(normalize_rollback_path(resolved_target / "shared" / "operator_intent.md"))
     settled_workspace_roots = tuple(
         Path(raw_root).resolve()
         for raw_root in (
@@ -471,6 +546,7 @@ def detect_changed_target_mutable_files(
             or (path == intent_path and steering_unchanged)
             or in_settled_workspace
             or not concurrent_workers_active
+            or fail_closed_orphan
             or path_referenced_in_write_payloads(path, resolved_target, write_payloads)
         ):
             attributed.append(path)
@@ -482,7 +558,18 @@ def rollback_unapproved_watchdog_edits(
     modified_paths: Sequence[str],
     target_dir: Path,
 ) -> list[str]:
-    """Restore unapproved `modified_paths` (files or directories) across `knowledge_base/`, `shared/`, `.workflow-switch`, and `workspaces/`."""
+    """Restore unapproved `modified_paths` (files, symlinks, or directories) across allowed Watchdog scopes.
+
+    Rollback flow:
+        normalize paths without dereferencing leaf symlinks --> expand in-scope directories
+            --> reset Git `HEAD` drift or path-scoped `.git/index` entries
+            --> per path:
+                +-- inside snapshotted Git workspace --> restore blob/symlink or `git checkout` / unlink
+                +-- inside `knowledge_base/`, `shared/`, `.workflow-switch`, or non-Git workspace
+                    +-- in baseline digests --> restore symlink target or atomic `backups/<sha256>`
+                    +-- newly created       --> unlink file/symlink itself & prune empty new dirs
+            --> remove newly created empty directories deepest-first
+    """
     if baseline_snapshot is None or not modified_paths:
         return []
     resolved_target = target_dir.expanduser().resolve()
@@ -496,7 +583,9 @@ def rollback_unapproved_watchdog_edits(
     workspaces_root = (resolved_target / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
     excluded_messages_dir = (shared_root / "messages").resolve()
     excluded_workgroups_dir = (shared_root / "workgroups").resolve()
-    switch_file = (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
+    switch_file = normalize_rollback_path(
+        resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+    )
     git_roots = {
         Path(raw_root).resolve(): head_commit
         for raw_root, head_commit in baseline_snapshot.git_workspaces.items()
@@ -515,8 +604,8 @@ def rollback_unapproved_watchdog_edits(
         candidate = Path(cleaned).expanduser()
         if not candidate.is_absolute():
             candidate = resolved_target / candidate
-        resolved = candidate.resolve()
-        if resolved.is_dir():
+        resolved = normalize_rollback_path(candidate)
+        if resolved.is_dir() and not resolved.is_symlink():
             if not is_rollback_directory_in_scope(
                 resolved,
                 knowledge_base_root=knowledge_base_root,
@@ -534,8 +623,8 @@ def rollback_unapproved_watchdog_edits(
                     had_baseline_entries = True
                     expanded_paths.append(existing_path)
             for child in sorted(resolved.rglob("*")):
-                if child.is_file() or child.is_symlink():
-                    expanded_paths.append(child.resolve())
+                if child.is_symlink() or child.is_file():
+                    expanded_paths.append(normalize_rollback_path(child))
             if not had_baseline_entries and resolved not in {
                 knowledge_base_root,
                 shared_root,
@@ -618,12 +707,16 @@ def rollback_unapproved_watchdog_edits(
             continue
 
         if key in baseline_snapshot.digests:
-            if backups_dir is not None and restore_backed_up_blob(
-                backups_dir / baseline_snapshot.digests[key],
+            baseline_digest = baseline_snapshot.digests[key]
+            if baseline_digest.startswith(SYMLINK_DIGEST_PREFIX):
+                if restore_symlink_entry(resolved, baseline_digest):
+                    rolled_back.append(key)
+            elif backups_dir is not None and restore_backed_up_blob(
+                backups_dir / baseline_digest,
                 resolved,
             ):
                 rolled_back.append(key)
-        elif resolved.is_file() or resolved.is_symlink():
+        elif resolved.is_symlink() or resolved.is_file():
             with suppress(OSError):
                 resolved.unlink(missing_ok=True)
                 rolled_back.append(key)
@@ -651,7 +744,7 @@ def rollback_unapproved_watchdog_edits(
     for created_dir in sorted(
         new_directories_to_remove, key=lambda path: len(path.parts), reverse=True
     ):
-        if created_dir.is_dir():
+        if created_dir.is_dir() and not created_dir.is_symlink():
             remove_directory_tree(created_dir, ignore_errors=True)
             dir_key = str(created_dir)
             if dir_key not in rolled_back:
@@ -676,6 +769,7 @@ def rollback_uncommitted_watchdog_mutations(
         target_dir,
         workflow=workflow,
         auditor=auditor,
+        sidecar_session_dir=workflow.session_directory,
     )
     rolled_back = rollback_unapproved_watchdog_edits(baseline, changed_paths, target_dir)
     clear_pending_watchdog_baseline(workflow.session_directory)
@@ -688,7 +782,14 @@ def rollback_orphaned_watchdog_baseline(
     sidecar_session_dir: Path,
     target_dir: Path | None = None,
 ) -> list[str]:
-    """Roll back any crash-orphaned `pending_audit_baseline` left on disk by an interrupted Watchdog."""
+    """Roll back any crash-orphaned `pending_audit_baseline` left on disk by an interrupted Watchdog.
+
+    Crash-recovery flow:
+        load `<sidecar>/runtime/workflow/pending_audit_baseline/manifest.json`
+            +-- missing or target absent --> clear baseline dir -> return `[]`
+            +-- present --> `detect_changed_target_mutable_files(..., sidecar_session_dir=<sidecar>)`
+                            --> `rollback_unapproved_watchdog_edits` -> clear baseline dir
+    """
     resolved_sidecar = sidecar_session_dir.expanduser().resolve()
     baseline = load_persisted_baseline(pending_baseline_directory(resolved_sidecar))
     if baseline is None:
@@ -704,6 +805,7 @@ def rollback_orphaned_watchdog_baseline(
     changed_paths = detect_changed_target_mutable_files(
         baseline,
         resolved_target,
+        sidecar_session_dir=resolved_sidecar,
     )
     rolled_back = rollback_unapproved_watchdog_edits(baseline, changed_paths, resolved_target)
     clear_pending_watchdog_baseline(resolved_sidecar)
@@ -795,6 +897,39 @@ def save_persisted_baseline(baseline_root: Path, snapshot: TargetMutableSnapshot
         write_private_text(manifest_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
+def normalize_rollback_path(path: Path) -> Path:
+    """Resolve ancestor symlinks of `path` while preserving the leaf entry when `path` is a symlink."""
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        return expanded.parent.resolve() / expanded.name
+    return expanded.resolve()
+
+
+def compute_entry_digest(entry: Path) -> str | None:
+    """Return `"symlink:<target>"` for symlinks or streaming SHA-256 for regular files."""
+    if entry.is_symlink():
+        with suppress(OSError):
+            return f"{SYMLINK_DIGEST_PREFIX}{os.readlink(entry)}"
+        return None
+    if entry.is_file():
+        return stream_file_sha256(entry)
+    return None
+
+
+def restore_symlink_entry(destination: Path, symlink_digest: str) -> bool:
+    """Restore a backed-up symlink recorded as `"symlink:<target>"` at `destination`."""
+    link_target = symlink_digest.removeprefix(SYMLINK_DIGEST_PREFIX)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with suppress(OSError):
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink(missing_ok=True)
+        elif destination.is_dir():
+            remove_directory_tree(destination, ignore_errors=True)
+        os.symlink(link_target, destination)
+        return True
+    return False
+
+
 def stream_file_sha256(file_path: Path) -> str | None:
     """Compute SHA-256 of `file_path` in streaming chunks without loading large files into RAM."""
     try:
@@ -838,6 +973,8 @@ def restore_backed_up_blob(blob_path: Path, destination: Path) -> bool:
         with NamedTemporaryFile(mode="wb", dir=destination.parent, delete=False) as temporary:
             temporary_path = Path(temporary.name)
         shutil.copy2(blob_path, temporary_path)
+        if destination.is_symlink():
+            destination.unlink(missing_ok=True)
         replace_path(temporary_path, destination)
         return True
     except OSError:
@@ -917,13 +1054,17 @@ def snapshot_git_workspace_dirty_files(
         return None
     try:
         for relative_posix, status_code in list_git_status_entries(workspace_dir):
-            full_path = (workspace_dir / relative_posix).resolve()
+            full_path = normalize_rollback_path(workspace_dir / relative_posix)
             if not full_path.is_relative_to(workspace_dir):
                 continue
-            if "D" in status_code and not full_path.exists():
+            if "D" in status_code and not full_path.exists() and not full_path.is_symlink():
                 deleted_git_paths.add(str(full_path))
                 continue
-            if full_path.is_file() and not full_path.is_symlink():
+            if full_path.is_symlink():
+                digest = compute_entry_digest(full_path)
+                if digest is not None:
+                    digests[str(full_path)] = digest
+            elif full_path.is_file():
                 digest = backup_file_blob(full_path, backup_directory)
                 if digest is not None:
                     digests[str(full_path)] = digest
@@ -999,15 +1140,18 @@ def snapshot_non_git_workspace_files(
     backup_directory: Path,
     digests: dict[str, str],
 ) -> None:
-    """Hash and backup files inside a non-Git workspace directory."""
+    """Hash and backup files and symlinks inside a non-Git workspace directory."""
     for entry in sorted(workspace_dir.rglob("*")):
-        if not entry.is_file() or entry.is_symlink():
+        if not (entry.is_symlink() or entry.is_file()):
             continue
         relative_posix = entry.relative_to(workspace_dir).as_posix()
         if is_ignored_fingerprint_rel_path(relative_posix, untracked=True):
             continue
-        resolved_entry = entry.resolve()
-        digest = backup_file_blob(resolved_entry, backup_directory)
+        resolved_entry = normalize_rollback_path(entry)
+        if resolved_entry.is_symlink():
+            digest = compute_entry_digest(resolved_entry)
+        else:
+            digest = backup_file_blob(resolved_entry, backup_directory)
         if digest is not None:
             digests[str(resolved_entry)] = digest
 
@@ -1017,7 +1161,7 @@ def collect_current_session_digests(
     *,
     non_git_workspaces: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Compute live SHA-256 digests across `<resolved_target>/{knowledge_base,shared,.workflow-switch}` and snapshotted `non_git_workspaces`."""
+    """Compute live digests across `<resolved_target>/{knowledge_base,shared,.workflow-switch}` and snapshotted `non_git_workspaces`."""
     digests: dict[str, str] = {}
     excluded_messages_dir = (resolved_target / "shared" / "messages").resolve()
     excluded_workgroups_dir = (resolved_target / "shared" / "workgroups").resolve()
@@ -1027,9 +1171,9 @@ def collect_current_session_digests(
         if not subtree.is_dir():
             continue
         for entry in sorted(subtree.rglob("*")):
-            if not entry.is_file() or entry.is_symlink():
+            if not (entry.is_symlink() or entry.is_file()):
                 continue
-            resolved_entry = entry.resolve()
+            resolved_entry = normalize_rollback_path(entry)
             if (
                 resolved_entry.is_relative_to(excluded_messages_dir)
                 or resolved_entry.is_relative_to(excluded_workgroups_dir)
@@ -1037,13 +1181,15 @@ def collect_current_session_digests(
                 or resolved_entry.name.endswith(".pyc")
             ):
                 continue
-            digest = stream_file_sha256(resolved_entry)
+            digest = compute_entry_digest(resolved_entry)
             if digest is not None:
                 digests[str(resolved_entry)] = digest
 
-    switch_file = (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
-    if switch_file.is_file() and not switch_file.is_symlink():
-        digest = stream_file_sha256(switch_file)
+    switch_file = normalize_rollback_path(
+        resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+    )
+    if switch_file.is_symlink() or switch_file.is_file():
+        digest = compute_entry_digest(switch_file)
         if digest is not None:
             digests[str(switch_file)] = digest
 
@@ -1052,13 +1198,13 @@ def collect_current_session_digests(
         if not workspace_dir.is_dir():
             continue
         for entry in sorted(workspace_dir.rglob("*")):
-            if not entry.is_file() or entry.is_symlink():
+            if not (entry.is_symlink() or entry.is_file()):
                 continue
             relative_posix = entry.relative_to(workspace_dir).as_posix()
             if is_ignored_fingerprint_rel_path(relative_posix, untracked=True):
                 continue
-            resolved_entry = entry.resolve()
-            digest = stream_file_sha256(resolved_entry)
+            resolved_entry = normalize_rollback_path(entry)
+            digest = compute_entry_digest(resolved_entry)
             if digest is not None:
                 digests[str(resolved_entry)] = digest
     return digests
@@ -1101,26 +1247,26 @@ def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> se
                         ).as_posix()
                         if is_ignored_fingerprint_rel_path(relative_posix, untracked=False):
                             continue
-                        changed.add(str((workspace_dir / relative_posix).resolve()))
+                        changed.add(str(normalize_rollback_path(workspace_dir / relative_posix)))
         try:
             current_dirty = list_git_status_entries(workspace_dir)
         except (OSError, subprocess.SubprocessError):
             continue
         seen_dirty_keys: set[str] = set()
         for relative_posix, status_code in current_dirty:
-            full_path = (workspace_dir / relative_posix).resolve()
+            full_path = normalize_rollback_path(workspace_dir / relative_posix)
             key = str(full_path)
             seen_dirty_keys.add(key)
-            if "D" in status_code and not full_path.exists():
+            if "D" in status_code and not full_path.exists() and not full_path.is_symlink():
                 if key not in pre_deleted:
                     changed.add(key)
                 continue
-            current_digest = stream_file_sha256(full_path) if full_path.is_file() else None
+            current_digest = compute_entry_digest(full_path)
             if baseline_snapshot.digests.get(key) != current_digest:
                 changed.add(key)
         for prior_key in baseline_snapshot.digests:
             if Path(prior_key).is_relative_to(workspace_dir) and prior_key not in seen_dirty_keys:
-                current_digest = stream_file_sha256(Path(prior_key))
+                current_digest = compute_entry_digest(Path(prior_key))
                 if current_digest != baseline_snapshot.digests[prior_key]:
                     changed.add(prior_key)
     return changed
@@ -1176,11 +1322,14 @@ def rollback_git_workspace_path(
     backups_dir: Path | None,
     was_pre_deleted: bool,
 ) -> bool:
-    """Restore one modified, deleted, renamed, or newly created file inside a Git `workspace_root`."""
+    """Restore one modified, deleted, renamed, symlinked, or newly created entry inside a Git `workspace_root`."""
     key = str(resolved_path)
     if key in baseline_snapshot.digests:
+        baseline_digest = baseline_snapshot.digests[key]
+        if baseline_digest.startswith(SYMLINK_DIGEST_PREFIX):
+            return restore_symlink_entry(resolved_path, baseline_digest)
         return backups_dir is not None and restore_backed_up_blob(
-            backups_dir / baseline_snapshot.digests[key],
+            backups_dir / baseline_digest,
             resolved_path,
         )
     if was_pre_deleted:
@@ -1207,6 +1356,8 @@ def rollback_git_workspace_path(
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         if cat_check.returncode == 0:
+            if resolved_path.is_symlink():
+                resolved_path.unlink(missing_ok=True)
             checkout_process = subprocess.run(
                 [
                     "git",
@@ -1236,7 +1387,7 @@ def rollback_git_workspace_path(
             )
             write_private_bytes(resolved_path, show_process.stdout)
             return True
-    if resolved_path.is_file() or resolved_path.is_symlink():
+    if resolved_path.is_symlink() or resolved_path.is_file():
         with suppress(OSError):
             resolved_path.unlink(missing_ok=True)
             prune_empty_ancestor_directories(resolved_path.parent, stop_root=workspace_root)
@@ -1363,11 +1514,40 @@ def capture_auditor_transcript_offsets(auditor: AuditorAgent | None) -> dict[str
     return offsets
 
 
+def discover_saved_auditor_transcript_files(sidecar_session_dir: Path) -> tuple[Path, ...]:
+    """Return saved conversation JSONL files owned by `auditors/*` under `sidecar_session_dir`."""
+    resolved_sidecar = sidecar_session_dir.expanduser().resolve()
+    if not resolved_sidecar.is_dir():
+        return ()
+    auditor_members: list[tuple[str, str]] = [
+        pair
+        for pair in sorted(discover_saved_members(resolved_sidecar))
+        if pair[0] == AUDITORS_WORKGROUP_NAME
+    ]
+    if (AUDITORS_WORKGROUP_NAME, "auditor-1") not in auditor_members:
+        auditor_members.append((AUDITORS_WORKGROUP_NAME, "auditor-1"))
+    discovered: list[Path] = []
+    for workgroup_name, agent_name in auditor_members:
+        with suppress(OSError, ValueError):
+            for transcript_file in list_saved_member_transcript_files(
+                resolved_sidecar,
+                workgroup_name,
+                agent_name,
+            ):
+                if transcript_file.is_file():
+                    resolved_file = transcript_file.resolve()
+                    if resolved_file not in discovered:
+                        discovered.append(resolved_file)
+    return tuple(discovered)
+
+
 def collect_auditor_write_tool_payloads(
     auditor: AuditorAgent | None,
     baseline_offsets: dict[str, int],
-) -> tuple[str, ...]:
-    """Stream `auditor`'s full appended transcript(s) to EOF and extract only write/edit/shell-mutation tool payloads."""
+    *,
+    sidecar_session_dir: Path | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Stream `auditor`'s appended transcripts to EOF and return `(write_payloads, has_readable_transcript)`."""
     candidate_files: list[Path] = []
     if auditor is not None:
         with suppress(OSError):
@@ -1382,12 +1562,18 @@ def collect_auditor_write_tool_payloads(
             resolved = candidate.resolve()
             if resolved not in candidate_files:
                 candidate_files.append(resolved)
+    if sidecar_session_dir is not None:
+        for saved_file in discover_saved_auditor_transcript_files(sidecar_session_dir):
+            if saved_file not in candidate_files:
+                candidate_files.append(saved_file)
 
     payloads: list[str] = []
-    with suppress(OSError):
-        for resolved in candidate_files:
-            start_offset = baseline_offsets.get(str(resolved), 0)
+    readable_count = 0
+    for resolved in candidate_files:
+        start_offset = baseline_offsets.get(str(resolved), 0)
+        try:
             with resolved.open("rb") as handle:
+                readable_count += 1
                 if start_offset > 0:
                     handle.seek(start_offset)
                 for raw_line in handle:
@@ -1399,7 +1585,9 @@ def collect_auditor_write_tool_payloads(
                     except ValueError:
                         continue
                     extract_write_payloads_from_json(parsed, payloads)
-    return tuple(payloads)
+        except OSError:
+            continue
+    return tuple(payloads), readable_count > 0
 
 
 def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:

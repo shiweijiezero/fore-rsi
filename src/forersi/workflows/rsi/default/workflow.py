@@ -35,6 +35,7 @@ from forersi.agent_runtimes.usage import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -155,7 +156,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 for inner_dir in collect_target_accessible_directories(inner_directory):
                     if inner_dir not in base_dirs:
                         base_dirs.append(inner_dir)
-        return tuple(base_dirs)
+        return prune_covered_directories(base_dirs)
 
     async def after_lead_subflow(self) -> None:
         """Stop still-running detached inner sessions when the outer RSI session stops or concludes.

@@ -12,7 +12,6 @@ by `forersi.agent_runtimes.usage`.
 from __future__ import annotations
 
 import json
-import os
 import re
 import threading
 from collections import OrderedDict, defaultdict
@@ -28,6 +27,7 @@ from forersi.agent_runtimes.pricing import (
     int_field,
 )
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 type JsonRecordSlimmer = Callable[[dict[str, object]], dict[str, object] | None]
 
@@ -42,7 +42,6 @@ __all__ = [
     "decode_member_entry",
     "encode_member_stem",
     "infer_role_name",
-    "is_unrebased_session_copy",
     "iter_jsonl_dicts",
     "lookup_cached_member",
     "merge_codex_rollout_files",
@@ -479,46 +478,11 @@ def sort_usage_map(mapping: Mapping[str, TokenUsage]) -> dict[str, TokenUsage]:
     return dict(sorted(mapping.items(), key=lambda pair: (-pair[1].total_tokens, pair[0])))
 
 
-def is_unrebased_session_copy(session_directory: Path) -> bool:
-    """Return whether `session_directory` is an un-rebased filesystem copy of another session directory."""
-    resolved = session_directory.resolve()
-    current_hostname = (
-        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
-    )
-    probe_roots = (
-        (resolved, resolved.parent.parent)
-        if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        else (resolved,)
-    )
-    for root in probe_roots:
-        expected_location = f"{current_hostname}:{root}"
-        marker_path = root / WorkflowConfig.RUNTIME_DIR_NAME / ".host-location.json"
-        if marker_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                marker = json.loads(marker_path.read_text(encoding="utf-8"))
-                if isinstance(marker, dict):
-                    saved_location = str(marker.get("host_location") or "").strip()
-                    if saved_location and saved_location != expected_location:
-                        return True
-        if root.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-            record_path = (
-                root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-            )
-            if record_path.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    record = json.loads(record_path.read_text(encoding="utf-8"))
-                    if isinstance(record, dict):
-                        saved_name = str(record.get("session_name") or "").strip()
-                        if saved_name and saved_name != root.name:
-                            return True
-    return False
-
-
 def can_use_claude_transcript_link(link_path: Path, *, claude_dir: Path) -> bool:
     """Return whether `link_path` belongs to `claude_dir` rather than a foreign copied session."""
     resolved_claude_dir = claude_dir.resolve()
     session_root = resolved_claude_dir.parent.parent.parent
-    if is_unrebased_session_copy(session_root):
+    if not owns_native_harness_storage(session_root):
         return False
     try:
         if link_path.is_symlink() or link_path.exists():

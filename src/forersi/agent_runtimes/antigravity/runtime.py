@@ -53,6 +53,7 @@ from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 from .acp import check_auth_method
 from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
@@ -1075,10 +1076,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
-        # Break import cycle with `usage_store` -> `agent_runtimes`.
-        from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
-
-        if is_unrebased_session_copy(workflow_directory):
+        if not owns_native_harness_storage(workflow_directory):
             return
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"

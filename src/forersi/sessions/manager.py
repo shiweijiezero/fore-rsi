@@ -21,6 +21,10 @@ from forersi.config import Config, session_index_path
 from forersi.utils.paths import resolve_project_path
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    is_relocated_session_directory,
+    is_valid_terminal_session_name,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
@@ -109,13 +113,11 @@ async def stop_session(
     Shutdown order:
         stop workflow host (wait for agent & report cleanup) --> stop terminal server --> retain storage
     """
-    from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
-
     bound_output_dir = read_session_bindings().get(name)
     if honor_binding:
         output_dir = resolve_session_storage(name, output_dir)
     session_dir = WorkflowRunner.session_directory(output_dir, name)
-    owns_terminal = not is_unrebased_session_copy(session_dir) and (
+    owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding
         or bound_output_dir is None
         or resolve_project_path(bound_output_dir).resolve()
@@ -193,8 +195,6 @@ async def delete_session(
     Shared caches under `--cache-dir` are preserved; if stopping or terminal deletion fails, the
     session output directory and binding remain intact.
     """
-    from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
-
     bound_output_dir = read_session_bindings().get(name)
     if honor_binding and bound_output_dir is not None:
         output_dir = bound_output_dir
@@ -204,7 +204,7 @@ async def delete_session(
         and resolve_project_path(bound_output_dir).resolve()
         == resolve_project_path(output_dir).resolve()
     )
-    owns_terminal = not is_unrebased_session_copy(session_dir) and (
+    owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding or bound_output_dir is None or matches_binding
     )
     session = await find_terminal_session(name) if owns_terminal else None
@@ -234,8 +234,6 @@ def session_startup(name: str) -> Generator[None]:
     output directory or terminal server. Uses an OS file lock on a persistent
     per-session lockfile so concurrent commands never lock different inodes.
     """
-    from forersi.workflow_runtimes.session_portability import is_valid_terminal_session_name
-
     WorkflowRunner.session_directory(Path(), name)
     lock_stem = (
         name
@@ -366,8 +364,6 @@ def open_session_index() -> Generator[sqlite3.Connection]:
 
 async def find_terminal_session(name: str) -> dict[str, object] | None:
     """Look up `name` in `forersi-terminal session list --json`; return `None` if absent."""
-    from forersi.workflow_runtimes.session_portability import is_valid_terminal_session_name
-
     if not is_valid_terminal_session_name(name):
         return None
     result = await run_terminal(["session", "list", "--json"], capture_output=True)

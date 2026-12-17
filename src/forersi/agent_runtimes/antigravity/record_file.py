@@ -11,8 +11,8 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
-from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
 from forersi.utils.paths import remove_directory_tree
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "AGY_BRAIN_STORES",
@@ -258,7 +258,7 @@ def can_use_native_agy_brain(
             return False
         return resolved_target.is_relative_to(resolved_agy_dir)
     session_root = resolved_agy_dir.parent.parent.parent
-    return not is_unrebased_session_copy(session_root)
+    return owns_native_harness_storage(session_root)
 
 
 def is_link_or_junction(path: Path) -> bool:

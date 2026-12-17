@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import ClassVar, cast
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
@@ -102,7 +103,7 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
             target_root = sync_path if sync_path.is_dir() else sync_path.parent
             if target_root.is_dir() and target_root not in base_dirs:
                 base_dirs.append(target_root)
-        return tuple(base_dirs)
+        return prune_covered_directories(base_dirs)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:

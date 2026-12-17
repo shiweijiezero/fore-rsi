@@ -43,7 +43,7 @@ from forersi.config import (
 )
 from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import ensure_terminal_pane
-from forersi.workflow_runtimes.session_portability import rebase_session_internal_path
+from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 
 __all__ = [
     "collect_mirrored_codex_thread_ids",

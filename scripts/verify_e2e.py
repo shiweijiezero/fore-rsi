@@ -3774,12 +3774,41 @@ async def verify_submit_and_failure_reporting() -> None:
                     raise AssertionError(
                         f"Expected Antigravity Watchdog command to include `--add-dir <target_session>`, got {agy_cmd!r}"
                     )
-                extra_agy_dir = wf.session_directory / "agy-extra-root"
+                extra_agy_dir = wf.session_directory / "workspaces" / "99-internal-child"
                 extra_agy_dir.mkdir(parents=True, exist_ok=True)
+                wf_before_dirs = wd_wf.workflow_accessible_directories()
                 rt.set_extra_directories([*rt.extra_directories, extra_agy_dir])
+                if (
+                    getattr(rt, "config_restart_pending", False)
+                    or extra_agy_dir.resolve() in rt.accessible_directories()
+                ):
+                    raise AssertionError(
+                        "Expected internal `<session>/workspaces/*` subdir not to mutate `accessible_directories()` or flip `config_restart_pending`."
+                    )
+                fresh_cache_wf = forersi.TaskDefaultWorkflow(
+                    WorkflowConfig(workflow_name="task-default"),
+                    wf.session_directory,
+                    cache_directory=wf.session_directory.parent / "uncreated-cache-dir",
+                )
+                cache_accessible = fresh_cache_wf.workflow_accessible_directories()
+                if (
+                    wf.session_directory.parent.resolve() in cache_accessible
+                    or (wf.session_directory.parent / "uncreated-cache-dir").resolve()
+                    not in cache_accessible
+                ):
+                    raise AssertionError(
+                        f"Expected `workflow_accessible_directories()` to expose `cache_directory` itself rather than `cache_directory.parent`: {cache_accessible!r}"
+                    )
+                if wf_before_dirs != wd_wf.workflow_accessible_directories():
+                    raise AssertionError(
+                        "Expected `workflow_accessible_directories()` to remain stable across internal workspace creation."
+                    )
+                external_agy_dir = wf.session_directory.parent / "agy-external-root"
+                external_agy_dir.mkdir(parents=True, exist_ok=True)
+                rt.set_extra_directories([*rt.extra_directories, external_agy_dir])
                 if not getattr(rt, "config_restart_pending", False):
                     raise AssertionError(
-                        "Expected `AntigravityAgentRuntime` to flag `config_restart_pending` when `set_extra_directories` changes."
+                        "Expected `AntigravityAgentRuntime` to flag `config_restart_pending` when a truly external directory is added."
                     )
 
         wd_auditor.pre_turn_mutable_snapshot = snapshot_target_mutable_files(wf.session_directory)
@@ -5706,7 +5735,7 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
         # Tracked Git modifications under `src/dist/` and tracked `.ptx` must NOT be skipped by
         # untracked build-artifact filters; and `repair_relocated_git_workspaces` must refresh `git:`
         # fingerprints when materializing dangling linked worktrees on relocated session directories.
-        from forersi.workflow_runtimes.session_portability import (
+        from forersi.workflow_runtimes.session_git_repair import (
             repair_relocated_git_workspaces,
         )
         from forersi.workflow_runtimes.workspace_provisioning import (
@@ -12163,6 +12192,136 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 f"Expected relocated crash-orphaned Watchdog baseline to roll back cleanly: {relocated_rolled_back!r}"
             )
+
+        # Review #1 crash with active workers (`workers_active_at_snapshot=True`,
+        # `auditor_transcript_offsets={}`) must discover saved `auditors/auditor-1` transcripts
+        # under `sidecar_session_dir`, roll back Auditor's edits, preserve teammate edits,
+        # and fail closed when zero auditor transcript exists on disk.
+        r1_crash_target = ev_outputs / "r1-crash-active-target"
+        r1_shared = r1_crash_target / "shared" / "probe.py"
+        r1_kb_note = r1_crash_target / "knowledge_base" / "knowledge" / "draft.md"
+        write_private_text(r1_shared, "PROBE_V1 = True\n")
+        write_private_text(r1_kb_note, "# Baseline Note\n")
+        write_private_text(
+            r1_crash_target / "runtime" / "workflow.json",
+            json.dumps({"session_name": "r1-crash-active-target", "state": "running"}) + "\n",
+        )
+        r1_sidecar_dir = r1_crash_target / "subworkflows" / "sidecar-watchdog"
+        write_private_text(
+            r1_sidecar_dir / "runtime" / "workflow.json",
+            json.dumps({"session_name": "sidecar-watchdog", "state": "running"}) + "\n",
+        )
+        r1_wd_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            r1_sidecar_dir,
+        )
+        r1_baseline_manifest = (
+            r1_sidecar_dir / "runtime" / "workflow" / "pending_audit_baseline" / "manifest.json"
+        )
+        ensure_pending_watchdog_baseline(
+            r1_crash_target,
+            review_number=1,
+            workflow=r1_wd_wf,
+        )
+        # Simulate Review #1 active-workers state with empty initial `auditor_transcript_offsets`.
+        r1_manifest_data = json.loads(r1_baseline_manifest.read_text(encoding="utf-8"))
+        r1_manifest_data["workers_active_at_snapshot"] = True
+        r1_manifest_data["auditor_transcript_offsets"] = {}
+        write_private_text(r1_baseline_manifest, json.dumps(r1_manifest_data) + "\n")
+        r1_teammate_file = r1_crash_target / "shared" / "teammate_concurrent.py"
+        write_private_text(r1_shared, "AUDITOR_UNAPPROVED_R1 = True\n")
+        write_private_text(r1_kb_note, "# Auditor Unapproved KB Edit\n")
+        write_private_text(r1_teammate_file, "TEAMMATE_WORK = True\n")
+        from forersi.agent_runtimes.pi.runtime import PiAgentRuntime
+
+        r1_auditor_transcript_dir = PiAgentRuntime.member_file_path(
+            r1_sidecar_dir, "auditors", "auditor-1"
+        )
+        write_private_text(
+            r1_auditor_transcript_dir / "session-r1.jsonl",
+            '{"type":"tool_use","name":"write_file","input":{"path":"shared/probe.py"}}\n'
+            '{"type":"tool_use","name":"write_file","input":{"path":"knowledge_base/knowledge/draft.md"}}\n',
+        )
+        r1_rolled = rollback_orphaned_watchdog_baseline(r1_sidecar_dir, r1_crash_target)
+        if (
+            not r1_rolled
+            or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n"
+            or r1_kb_note.read_text(encoding="utf-8") != "# Baseline Note\n"
+            or not r1_teammate_file.is_file()
+            or r1_teammate_file.read_text(encoding="utf-8") != "TEAMMATE_WORK = True\n"
+        ):
+            raise AssertionError(
+                f"Expected Review #1 active-worker crash recovery to roll back Auditor edits while preserving teammate files: {r1_rolled!r}"
+            )
+
+        # Fail-closed check: orphan crash with `workers_active_at_snapshot=True` and zero saved transcript
+        # must still roll back unapproved edits instead of silently clearing the baseline.
+        shutil.rmtree(r1_auditor_transcript_dir, ignore_errors=True)
+        ensure_pending_watchdog_baseline(
+            r1_crash_target,
+            review_number=2,
+            workflow=r1_wd_wf,
+        )
+        r2_manifest_data = json.loads(r1_baseline_manifest.read_text(encoding="utf-8"))
+        r2_manifest_data["workers_active_at_snapshot"] = True
+        r2_manifest_data["auditor_transcript_offsets"] = {}
+        write_private_text(r1_baseline_manifest, json.dumps(r2_manifest_data) + "\n")
+        write_private_text(r1_shared, "UNFLUSHED_CRASH_EDIT = True\n")
+        r2_rolled = rollback_orphaned_watchdog_baseline(r1_sidecar_dir, r1_crash_target)
+        if not r2_rolled or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n":
+            raise AssertionError(
+                f"Expected fail-closed orphan rollback when no auditor transcript is readable: {r2_rolled!r}"
+            )
+
+        # Symlink rollback must unlink newly created symlinks without dereferencing or deleting targets.
+        if os.name != "nt":
+            sym_target_existing = r1_crash_target / "shared" / "important_target.py"
+            sym_target_new = r1_crash_target / "shared" / "teammate_untracked.py"
+            write_private_text(sym_target_existing, "KEEP_EXISTING = True\n")
+            sym_snap = ensure_pending_watchdog_baseline(
+                r1_crash_target,
+                review_number=3,
+                workflow=r1_wd_wf,
+            )
+            write_private_text(sym_target_new, "KEEP_NEW_TARGET = True\n")
+            evil_existing_link = r1_crash_target / "shared" / "evil_existing_link.py"
+            evil_new_link = r1_crash_target / "shared" / "evil_new_link.py"
+            evil_broken_link = r1_crash_target / "shared" / "evil_broken_link.py"
+            os.symlink(sym_target_existing, evil_existing_link)
+            os.symlink(sym_target_new, evil_new_link)
+            os.symlink(r1_crash_target / "nonexistent_missing_target.py", evil_broken_link)
+            sym_detected = detect_wd_changes(sym_snap, r1_crash_target)
+            if (
+                str(evil_existing_link.parent.resolve() / evil_existing_link.name)
+                not in sym_detected
+                or str(evil_new_link.parent.resolve() / evil_new_link.name) not in sym_detected
+                or str(evil_broken_link.parent.resolve() / evil_broken_link.name)
+                not in sym_detected
+            ):
+                raise AssertionError(
+                    f"Expected `detect_changed_target_mutable_files` to detect newly created symlinks: {sym_detected!r}"
+                )
+            rollback_unapproved_watchdog_edits(
+                sym_snap,
+                [
+                    str(evil_existing_link),
+                    str(evil_new_link),
+                    str(evil_broken_link),
+                ],
+                r1_crash_target,
+            )
+            if (
+                evil_existing_link.is_symlink()
+                or evil_new_link.is_symlink()
+                or evil_broken_link.is_symlink()
+                or not sym_target_existing.is_file()
+                or sym_target_existing.read_text(encoding="utf-8") != "KEEP_EXISTING = True\n"
+                or not sym_target_new.is_file()
+                or sym_target_new.read_text(encoding="utf-8") != "KEEP_NEW_TARGET = True\n"
+            ):
+                raise AssertionError(
+                    "Expected Watchdog symlink rollback to unlink only the symlinks without touching targets."
+                )
         wd_auditor.pre_turn_mutable_snapshot = saved_concurrent_snap
         sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
         write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")
@@ -17307,10 +17466,7 @@ async def verify_checker_pool_and_subagents() -> None:
             "if args[:1] != ['exec'] or '--ephemeral' not in args or '-s' not in args:\n"
             "    raise SystemExit(2)\n"
             "sandbox_mode = args[args.index('-s') + 1]\n"
-            "if sandbox_mode == 'workspace-write':\n"
-            "    if not any(arg.startswith('sandbox_workspace_write.writable_roots=') for arg in args):\n"
-            "        raise SystemExit(3)\n"
-            "elif sandbox_mode != 'danger-full-access':\n"
+            "if sandbox_mode != 'danger-full-access':\n"
             "    raise SystemExit(3)\n"
             "prompt = sys.stdin.read().strip()\n"
             "model = args[args.index('-m') + 1] if '-m' in args else 'gpt-5.4-mini'\n"
@@ -22695,9 +22851,88 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     #     rebases `record["task"]`, `record["workflow_spec"]`, `active_workflow.json`
                     #     `workflow_dir` & `host_workflow_spec`, and `cache_dir` strictly onto `sess-b`.
                     from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
-                    from forersi.workflow_runtimes.session_portability import (
+                    from forersi.workflow_runtimes.session_location import (
                         is_directory_usable_for_cache,
+                        is_relocated_session_directory,
+                        owns_native_harness_storage,
                     )
+
+                    # Pre-marker legacy session copied under the same leaf name must be detected as
+                    # relocated so `stop`/`delete` and native harness cleanup never touch the original.
+                    legacy_orig = machine_a_outputs / "legacy-same-name"
+                    legacy_ws = legacy_orig / "workspaces" / "0-base"
+                    write_private_text(legacy_ws / "main.py", "LEGACY = True\n")
+                    legacy_pool = ExplorationPool(legacy_orig)
+                    legacy_pool.add(
+                        ExplorationItem(
+                            name="Legacy Baseline",
+                            description="Pre-marker legacy checkout",
+                            status="mature",
+                            code_workspace_path=str(legacy_ws.resolve()),
+                        ),
+                        task_revision_number=1,
+                    )
+                    write_private_text(
+                        legacy_orig / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "legacy-same-name",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    legacy_copy_parent = port_root / "legacy-backup-root"
+                    legacy_copy = legacy_copy_parent / "legacy-same-name"
+                    shutil.copytree(legacy_orig, legacy_copy)
+                    if (
+                        is_relocated_session_directory(legacy_orig)
+                        or not owns_native_harness_storage(legacy_orig)
+                        or not is_relocated_session_directory(legacy_copy)
+                        or owns_native_harness_storage(legacy_copy)
+                    ):
+                        raise AssertionError(
+                            "Expected same-name copy of pre-marker legacy session to be detected as relocated and non-owning."
+                        )
+                    legacy_agy_uuid = "22222222-3333-4444-8555-666666666699"
+                    legacy_native_brain = (
+                        Path.home()
+                        / ".gemini"
+                        / "antigravity-cli"
+                        / "brain"
+                        / legacy_agy_uuid
+                        / "marker.txt"
+                    )
+                    try:
+                        write_private_text(legacy_native_brain, "original-live-brain\n")
+                        write_private_text(
+                            legacy_copy
+                            / "runtime"
+                            / "harnesses"
+                            / "agy"
+                            / "member-676c6f62616c-636f6f7264696e61746f72.id",
+                            f"{legacy_agy_uuid}\n",
+                        )
+                        from forersi.sessions.manager import delete_session
+
+                        await delete_session(
+                            "legacy-same-name",
+                            legacy_copy_parent,
+                            honor_binding=False,
+                        )
+                        if (
+                            legacy_copy.exists()
+                            or not legacy_orig.is_dir()
+                            or not legacy_native_brain.is_file()
+                        ):
+                            raise AssertionError(
+                                "Expected `delete_session` on a same-name legacy copy to delete only the copy while preserving the original session and native store."
+                            )
+                    finally:
+                        shutil.rmtree(legacy_native_brain.parent, ignore_errors=True)
+                        shutil.rmtree(legacy_copy_parent, ignore_errors=True)
 
                     agy_root_uuid = "22222222-3333-4444-8555-666666666601"
                     agy_sub_uuid = "22222222-3333-4444-8555-666666666602"

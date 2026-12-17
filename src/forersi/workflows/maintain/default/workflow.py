@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import ClassVar, cast
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 
@@ -117,7 +118,7 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
             repo_path = Path(raw_repo).expanduser().resolve()
             if repo_path.is_dir() and repo_path not in base_dirs:
                 base_dirs.append(repo_path)
-        return tuple(base_dirs)
+        return prune_covered_directories(base_dirs)
 
     async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:
         """Ensure one live quota-eligible `MaintainerAgent` in `maintainers`."""

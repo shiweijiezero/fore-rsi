@@ -55,7 +55,7 @@ from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     StageEvaluationRecord,
 )
-from forersi.workflow_runtimes.session_portability import rebase_workspace_path_string
+from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [

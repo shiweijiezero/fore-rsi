@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
@@ -131,7 +132,7 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
             self.resolve_target_session_dir(),
             pool=self.effective_target_pool(),
         )
-        return tuple(dict.fromkeys((*super().workflow_accessible_directories(), *target_dirs)))
+        return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the target session being verified."""

@@ -96,7 +96,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
         if config.session is not None:
             # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-            from forersi.workflow_runtimes.session_portability import (
+            from forersi.workflow_runtimes.session_location import (
                 is_valid_terminal_session_name,
             )
 
@@ -116,7 +116,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if config.ssh is None and config.session is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-        from forersi.workflow_runtimes.session_portability import is_valid_terminal_session_name
+        from forersi.workflow_runtimes.session_location import is_valid_terminal_session_name
 
         cleaned_session = config.session.strip()
         if not cleaned_session:

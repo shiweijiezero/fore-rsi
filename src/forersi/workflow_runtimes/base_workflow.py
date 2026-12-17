@@ -29,7 +29,11 @@ from forersi.agent_runtimes.usage import (
     save_session_usage,
 )
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
-from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.paths import (
+    prune_covered_directories,
+    resolve_project_path,
+    write_private_text,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -266,16 +270,14 @@ class BaseWorkflow(ABC):
         candidates: list[Path] = [
             *collect_target_accessible_directories(self.session_directory, pool=pool),
         ]
-        for cache_root in (self.cache_directory, self.cache_directory.parent):
-            resolved_cache = cache_root.expanduser().resolve()
-            if resolved_cache.is_dir() and resolved_cache not in candidates:
-                candidates.append(resolved_cache)
-                break
+        resolved_cache = self.cache_directory.expanduser().resolve()
+        with suppress(OSError):
+            resolved_cache.mkdir(parents=True, exist_ok=True)
+        if resolved_cache.is_dir():
+            candidates.append(resolved_cache)
         for reference in self.reference_sessions:
-            for ref_dir in collect_target_accessible_directories(reference.directory):
-                if ref_dir not in candidates:
-                    candidates.append(ref_dir)
-        return tuple(candidates)
+            candidates.extend(collect_target_accessible_directories(reference.directory))
+        return prune_covered_directories(candidates)
 
     def team_graph_metadata(self) -> dict[str, object]:
         """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.

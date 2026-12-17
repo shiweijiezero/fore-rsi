@@ -47,7 +47,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_portability import rebase_session_internal_path
+from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,

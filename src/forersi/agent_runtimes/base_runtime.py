@@ -28,6 +28,7 @@ from forersi.agent_runtimes.tool_mcp import (
     create_tool_mcp,
 )
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
@@ -873,24 +874,23 @@ class AgentRuntime(ABC):
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
     def accessible_directories(self) -> tuple[Path, ...]:
-        """Return deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
-        candidates = (self.workflow_directory.resolve(), *self.extra_directories)
-        resolved: list[Path] = []
-        for directory in candidates:
-            if directory not in resolved and (
-                directory == self.workflow_directory.resolve() or directory.exists()
-            ):
-                resolved.append(directory)
-        return tuple(resolved)
+        """Return minimal deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
+        resolved_workflow = self.workflow_directory.resolve()
+        candidates = [
+            directory
+            for directory in (resolved_workflow, *self.extra_directories)
+            if directory == resolved_workflow or directory.exists()
+        ]
+        return prune_covered_directories(candidates)
 
     def set_extra_directories(self, directories: Sequence[Path]) -> None:
-        """Update `extra_directories` and notify `refresh_agent_config()` when changed."""
-        normalized = tuple(
-            dict.fromkeys(Path(directory).expanduser().resolve() for directory in directories)
-        )
+        """Update `extra_directories` and notify `refresh_agent_config()` when effective coverage changes."""
+        normalized = prune_covered_directories(directories)
+        previous_accessible = self.accessible_directories()
         if normalized != self.extra_directories:
             self.extra_directories = normalized
-            self.refresh_agent_config()
+            if self.accessible_directories() != previous_accessible:
+                self.refresh_agent_config()
 
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""

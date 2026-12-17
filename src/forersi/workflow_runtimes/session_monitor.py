@@ -33,7 +33,7 @@ from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.utils.process import process_create_time
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -694,9 +694,13 @@ def collect_target_accessible_directories(
                 if not item.code_workspace_path:
                     continue
                 workspace_path = Path(item.code_workspace_path).expanduser().resolve()
-                if workspace_path.is_dir() and workspace_path not in directories:
+                if (
+                    workspace_path.is_dir()
+                    and not workspace_path.is_relative_to(resolved_target)
+                    and workspace_path not in directories
+                ):
                     directories.append(workspace_path)
-    return tuple(directories)
+    return prune_covered_directories(directories)
 
 
 def write_watchdog_audit_active_marker(

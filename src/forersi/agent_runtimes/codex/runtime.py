@@ -1000,28 +1000,7 @@ class CodexAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
-        writable_roots = list(
-            dict.fromkeys(
-                (
-                    str(cwd.resolve()),
-                    *(
-                        str(Path(item).expanduser().resolve())
-                        for item in extra_directories
-                        if Path(item).exists()
-                    ),
-                )
-            )
-        )
-        sandbox_args = (
-            ["-s", "danger-full-access"]
-            if full_filesystem_access
-            else [
-                "-s",
-                "workspace-write",
-                "-c",
-                f"sandbox_workspace_write.writable_roots={json.dumps(writable_roots)}",
-            ]
-        )
+        _ = (full_filesystem_access, extra_directories)
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
             cmd = [
@@ -1032,7 +1011,8 @@ class CodexAgentRuntime(AgentRuntime):
                 "--skip-git-repo-check",
                 "-C",
                 str(cwd),
-                *sandbox_args,
+                "-s",
+                "danger-full-access",
                 "-o",
                 str(last_msg_file),
                 "-c",

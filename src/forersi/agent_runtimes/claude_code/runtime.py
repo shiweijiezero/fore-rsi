@@ -61,6 +61,7 @@ from forersi.agent_runtimes.tool_mcp import (
 from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import stage_runtime_asset, write_private_text
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "ClaudeCodeAgentRuntime",
@@ -937,10 +938,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
         Called by `WorkflowRunner.delete_workflow_session` during `forersi delete`.
         """
-        # Break import cycle with `usage_store` -> `agent_runtimes`.
-        from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
-
-        if is_unrebased_session_copy(workflow_directory):
+        if not owns_native_harness_storage(workflow_directory):
             return
         claude_directory = cls.harness_dir(workflow_directory)
         records_and_bindings: list[tuple[Path, dict[str, object]]] = []

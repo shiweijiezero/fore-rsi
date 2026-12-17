@@ -52,13 +52,15 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    rebase_session_internal_path,
+    resolve_archived_workflow_source,
+)
 from forersi.workflow_runtimes.session_monitor import (
     clear_watchdog_audit_active_marker,
     inspect_watchdog_audit_marker,
 )
 from forersi.workflow_runtimes.session_portability import (
-    rebase_session_internal_path,
-    resolve_archived_workflow_source,
     snapshot_active_workflow_overlay,
 )
 from forersi.workflow_runtimes.task import (

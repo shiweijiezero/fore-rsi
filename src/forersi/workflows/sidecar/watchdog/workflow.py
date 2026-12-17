@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -163,7 +164,7 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             if self.attached_parent is not None
             else None,
         )
-        return tuple(dict.fromkeys((*super().workflow_accessible_directories(), *target_dirs)))
+        return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the monitored target session."""

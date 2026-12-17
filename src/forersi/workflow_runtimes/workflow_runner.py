@@ -37,13 +37,15 @@ from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_portability import (
+from forersi.workflow_runtimes.session_location import (
     is_directory_usable_for_cache,
     is_relocated_session_directory,
-    rebase_relocated_session_directory,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
+)
+from forersi.workflow_runtimes.session_portability import (
+    rebase_relocated_session_directory,
     snapshot_portable_session_assets,
 )
 
