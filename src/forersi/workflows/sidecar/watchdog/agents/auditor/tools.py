@@ -384,12 +384,12 @@ def validate_watchdog_ceiling_benchmark(
 ) -> WatchdogCeilingAndExternalBenchmark:
     """Require Step 2 to record concrete external SOTA/literature checks or analytical ceiling bounds."""
     _ = auditor
-    cleaned_refs = [
+    cleaned_references = [
         entry.strip()
         for entry in ceiling.external_references_or_bounds_checked
         if entry and entry.strip()
     ]
-    if not cleaned_refs:
+    if not cleaned_references:
         raise ToolError(
             "`external_references_or_bounds_checked` is empty: run external literature/open-source SOTA "
             "searches (when permitted) or compute concrete physical/mathematical/design ceiling bounds "
@@ -397,7 +397,7 @@ def validate_watchdog_ceiling_benchmark(
         )
     return ceiling.model_copy(
         update={
-            "external_references_or_bounds_checked": cleaned_refs,
+            "external_references_or_bounds_checked": cleaned_references,
             "high_ceiling_paradigms_to_inject": [
                 item.strip()
                 for item in ceiling.high_ceiling_paradigms_to_inject
@@ -419,9 +419,9 @@ def validate_watchdog_dynamics_diagnosis(
     return diagnosis.model_copy(
         update={
             "unstaffed_or_neglected_objectives": [
-                obj.strip()
-                for obj in diagnosis.unstaffed_or_neglected_objectives
-                if obj and obj.strip()
+                objective.strip()
+                for objective in diagnosis.unstaffed_or_neglected_objectives
+                if objective and objective.strip()
             ],
             "unmerged_leader_ids": normalize_watchdog_node_ids(diagnosis.unmerged_leader_ids),
             "discovered_issues": [
@@ -896,18 +896,18 @@ def normalize_watchdog_modified_paths(
         resolved = normalize_rollback_path(candidate)
         if resolved_draft is not None and resolved == resolved_draft:
             continue
-        resolved_str = str(resolved)
+        resolved_text = str(resolved)
         if (
             not resolved.is_symlink()
             and not resolved.exists()
             and not resolved.parent.exists()
-            and resolved_str not in detected_set
+            and resolved_text not in detected_set
         ):
             raise ToolError(
                 f"Modified path `{cleaned}` (and its parent directory) does not exist on disk."
             )
-        if resolved_str not in normalized:
-            normalized.append(resolved_str)
+        if resolved_text not in normalized:
+            normalized.append(resolved_text)
     return normalized
 
 

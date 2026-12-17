@@ -63,6 +63,7 @@ TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
     {
         ".resume-request",
         ".stop-request",
+        ".watchdog-audit-active",
         ".workflow-switch",
         ".coordinator-prompts.jsonl",
         ".quota-auto-resume.json",
@@ -644,7 +645,7 @@ def rebase_workflow_record_references(
         if not reference_name:
             continue
         sibling_reference_dir = (output_root / reference_name).resolve()
-        is_foreign_ref = (
+        is_foreign_reference = (
             os.name != "nt"
             and (
                 "\\" in reference_dir
@@ -658,18 +659,20 @@ def rebase_workflow_record_references(
             os.name == "nt" and reference_dir.startswith("/") and not reference_dir.startswith("//")
         )
         candidate_reference_dir = (
-            Path(reference_dir).expanduser() if reference_dir and not is_foreign_ref else Path()
+            Path(reference_dir).expanduser()
+            if reference_dir and not is_foreign_reference
+            else Path()
         )
         if (
             relocated_copy
             and sibling_reference_dir.is_dir()
             and sibling_reference_dir != session_root
         ):
-            resolved_sibling_str = str(sibling_reference_dir)
-            rebased_references.append({"name": reference_name, "directory": resolved_sibling_str})
-            if resolved_sibling_str != reference_dir:
+            resolved_sibling_text = str(sibling_reference_dir)
+            rebased_references.append({"name": reference_name, "directory": resolved_sibling_text})
+            if resolved_sibling_text != reference_dir:
                 references_changed = True
-        elif reference_dir and not is_foreign_ref and candidate_reference_dir.is_dir():
+        elif reference_dir and not is_foreign_reference and candidate_reference_dir.is_dir():
             rebased_references.append(
                 {"name": reference_name, "directory": str(candidate_reference_dir.resolve())}
             )
@@ -935,23 +938,23 @@ def rebase_workflow_checkpoint_file(
         return
     changed = False
 
-    def rebase_external_session_ref(raw_ref: str) -> str:
-        cleaned = raw_ref.strip()
+    def rebase_external_session_reference(raw_reference: str) -> str:
+        cleaned = raw_reference.strip()
         if not cleaned:
-            return raw_ref
+            return raw_reference
         normalized = cleaned.replace("\\", "/").rstrip("/")
         leaf_name = normalized.rsplit("/", 1)[-1].strip()
-        is_foreign_ref = (
+        is_foreign_reference = (
             os.name != "nt"
             and (
                 "\\" in cleaned
                 or (len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":")
             )
         ) or (os.name == "nt" and cleaned.startswith("/") and not cleaned.startswith("//"))
-        looks_like_path = is_foreign_ref or "/" in normalized
+        looks_like_path = is_foreign_reference or "/" in normalized
         if leaf_name and leaf_name not in {".", ".."}:
             should_relocate = (
-                relocated_copy or is_foreign_ref or not Path(cleaned).expanduser().is_dir()
+                relocated_copy or is_foreign_reference or not Path(cleaned).expanduser().is_dir()
             )
             sibling = (output_root / leaf_name).resolve()
             if sibling != session_root and sibling.is_dir() and should_relocate:
@@ -964,30 +967,30 @@ def rebase_workflow_checkpoint_file(
                 bound_dir = (bound_root / leaf_name).resolve()
                 if bound_dir != session_root and bound_dir.is_dir() and should_relocate:
                     return str(bound_dir)
-        return raw_ref
+        return raw_reference
 
     raw_target_session = payload.get("target_session")
     if isinstance(raw_target_session, str) and raw_target_session.strip():
-        rebased_target = rebase_external_session_ref(raw_target_session)
+        rebased_target = rebase_external_session_reference(raw_target_session)
         if (
             rebased_target == raw_target_session
             and rebased_references
             and isinstance(rebased_references[0], dict)
         ):
-            first_ref_dir = str(rebased_references[0].get("directory") or "").strip()
+            first_reference_dir = str(rebased_references[0].get("directory") or "").strip()
             if (
-                first_ref_dir
-                and Path(first_ref_dir).is_dir()
+                first_reference_dir
+                and Path(first_reference_dir).is_dir()
                 and (relocated_copy or not Path(raw_target_session).expanduser().is_dir())
             ):
-                rebased_target = str(Path(first_ref_dir).resolve())
+                rebased_target = str(Path(first_reference_dir).resolve())
         if rebased_target != raw_target_session:
             payload["target_session"] = rebased_target
             changed = True
 
     raw_active_inner = payload.get("active_inner_session")
     if isinstance(raw_active_inner, str) and raw_active_inner.strip():
-        rebased_active_inner = rebase_external_session_ref(raw_active_inner)
+        rebased_active_inner = rebase_external_session_reference(raw_active_inner)
         if rebased_active_inner != raw_active_inner:
             payload["active_inner_session"] = rebased_active_inner
             changed = True
@@ -995,7 +998,7 @@ def rebase_workflow_checkpoint_file(
     raw_managed_inner = payload.get("managed_inner_sessions")
     if isinstance(raw_managed_inner, list):
         rebased_managed = [
-            rebase_external_session_ref(item) if isinstance(item, str) else item
+            rebase_external_session_reference(item) if isinstance(item, str) else item
             for item in raw_managed_inner
         ]
         if rebased_managed != raw_managed_inner:
@@ -1008,7 +1011,7 @@ def rebase_workflow_checkpoint_file(
         for candidate_id, raw_list in raw_candidate_inner.items():
             if isinstance(raw_list, list):
                 rebased_candidate_map[str(candidate_id)] = [
-                    rebase_external_session_ref(item) if isinstance(item, str) else item
+                    rebase_external_session_reference(item) if isinstance(item, str) else item
                     for item in raw_list
                 ]
             else:

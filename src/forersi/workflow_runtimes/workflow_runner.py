@@ -536,14 +536,14 @@ class WorkflowRunner:
             if requested_resolved != saved_resolved:
                 conflicts.append("--task")
         if "--reference" in supplied_options:
-            effective_ref_output = (
+            effective_reference_output = (
                 reference_output_dir.resolve()
                 if reference_output_dir is not None
                 else output_root.resolve()
             )
-            saved_refs = tuple(
-                ref.directory.resolve()
-                for ref in parse_saved_reference_sessions(
+            saved_references = tuple(
+                reference.directory.resolve()
+                for reference in parse_saved_reference_sessions(
                     record.get("references"),
                     output_dir=output_root,
                 )
@@ -551,11 +551,11 @@ class WorkflowRunner:
             requested_dirs: list[Path] = []
             seen_requested: set[Path] = set()
             reference_failed = False
-            for ref_name in requested.references:
+            for reference_name in requested.references:
                 try:
-                    inspected_ref = inspect_cli_session_target(
-                        ref_name,
-                        effective_ref_output,
+                    inspected_reference = inspect_cli_session_target(
+                        reference_name,
+                        effective_reference_output,
                         explicit_output_dir=explicit_output_dir,
                         allow_new_directory=False,
                         bind_storage=False,
@@ -563,14 +563,14 @@ class WorkflowRunner:
                 except (OSError, ValueError):
                     reference_failed = True
                     break
-                if not inspected_ref.saved_record_exists:
+                if not inspected_reference.saved_record_exists:
                     reference_failed = True
                     break
-                resolved_ref_dir = inspected_ref.session_directory.resolve()
-                if resolved_ref_dir not in seen_requested:
-                    seen_requested.add(resolved_ref_dir)
-                    requested_dirs.append(resolved_ref_dir)
-            if reference_failed or tuple(requested_dirs) != saved_refs:
+                resolved_reference_dir = inspected_reference.session_directory.resolve()
+                if resolved_reference_dir not in seen_requested:
+                    seen_requested.add(resolved_reference_dir)
+                    requested_dirs.append(resolved_reference_dir)
+            if reference_failed or tuple(requested_dirs) != saved_references:
                 conflicts.append("--reference")
         return conflicts
 
@@ -597,7 +597,7 @@ class WorkflowRunner:
         )
         for name in names:
             try:
-                ref_label, ref_parent = resolve_cli_session_target(
+                reference_label, reference_parent = resolve_cli_session_target(
                     name,
                     resolved_output,
                     cache_dir=cache_dir,
@@ -609,13 +609,15 @@ class WorkflowRunner:
                 raise ValueError(
                     f"Referenced session {name!r} does not exist ({error})."
                 ) from error
-            ref_dir = WorkflowRunner.session_directory(ref_parent, ref_label).resolve()
-            ref_record = (
-                WorkflowRunner.runtime_directory(ref_dir) / WorkflowConfig.SESSION_RECORD_NAME
+            reference_dir = WorkflowRunner.session_directory(
+                reference_parent, reference_label
+            ).resolve()
+            reference_record = (
+                WorkflowRunner.runtime_directory(reference_dir) / WorkflowConfig.SESSION_RECORD_NAME
             )
-            if not ref_record.is_file() and parent_output is not None:
+            if not reference_record.is_file() and parent_output is not None:
                 try:
-                    alt_label, alt_parent = resolve_cli_session_target(
+                    fallback_label, fallback_parent = resolve_cli_session_target(
                         name,
                         parent_output,
                         cache_dir=cache_dir,
@@ -625,44 +627,46 @@ class WorkflowRunner:
                 except (OSError, ValueError, RuntimeError):
                     pass
                 else:
-                    alt_dir = WorkflowRunner.session_directory(alt_parent, alt_label).resolve()
-                    alt_record = (
-                        WorkflowRunner.runtime_directory(alt_dir)
+                    fallback_dir = WorkflowRunner.session_directory(
+                        fallback_parent, fallback_label
+                    ).resolve()
+                    fallback_record = (
+                        WorkflowRunner.runtime_directory(fallback_dir)
                         / WorkflowConfig.SESSION_RECORD_NAME
                     )
-                    if alt_record.is_file():
-                        ref_label = alt_label
-                        ref_dir = alt_dir
-                        ref_record = alt_record
-            if not ref_record.is_file():
+                    if fallback_record.is_file():
+                        reference_label = fallback_label
+                        reference_dir = fallback_dir
+                        reference_record = fallback_record
+            if not reference_record.is_file():
                 raise ValueError(f"Referenced session {name!r} does not exist.")
-            if ref_dir in seen_directories:
+            if reference_dir in seen_directories:
                 continue
-            seen_directories.add(ref_dir)
-            unique_label = ref_label
+            seen_directories.add(reference_dir)
+            unique_label = reference_label
             if unique_label in seen_names:
-                parent_stem = ref_dir.parent.name.strip("._-")
-                if parent_stem and f"{parent_stem}-{ref_label}" not in seen_names:
-                    unique_label = f"{parent_stem}-{ref_label}"
+                parent_stem = reference_dir.parent.name.strip("._-")
+                if parent_stem and f"{parent_stem}-{reference_label}" not in seen_names:
+                    unique_label = f"{parent_stem}-{reference_label}"
                 else:
                     suffix_index = 2
-                    while f"{ref_label}-{suffix_index}" in seen_names:
+                    while f"{reference_label}-{suffix_index}" in seen_names:
                         suffix_index += 1
-                    unique_label = f"{ref_label}-{suffix_index}"
+                    unique_label = f"{reference_label}-{suffix_index}"
             seen_names.add(unique_label)
             rebase_relocated_session_directory(
-                ref_dir,
-                output_dir=ref_dir.parent,
+                reference_dir,
+                output_dir=reference_dir.parent,
                 cache_dir=cache_dir,
             )
             try:
-                WorkflowRunner.validate_reference_session_directory(ref_dir)
+                WorkflowRunner.validate_reference_session_directory(reference_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                 raise ValueError(
                     f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
-                    f"delete it with 'forersi delete --session {ref_label}' or omit '--reference {name}'."
+                    f"delete it with 'forersi delete --session {reference_label}' or omit '--reference {name}'."
                 ) from error
-            resolved.append(ReferenceSession(name=unique_label, directory=ref_dir))
+            resolved.append(ReferenceSession(name=unique_label, directory=reference_dir))
         return tuple(resolved)
 
     @staticmethod

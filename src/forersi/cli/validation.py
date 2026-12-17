@@ -177,16 +177,16 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         except (OSError, ValueError) as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
-        for ref_name in config.workflow.references:
-            cleaned_reference = ref_name.strip()
+        for reference_name in config.workflow.references:
+            cleaned_reference = reference_name.strip()
             if not cleaned_reference or not Path(cleaned_reference).expanduser().resolve().name:
                 print(
-                    f"forersi: Invalid --reference session target {ref_name!r}.",
+                    f"forersi: Invalid --reference session target {reference_name!r}.",
                     file=sys.stderr,
                 )
                 raise SystemExit(2)
             try:
-                ref_inspected = inspect_cli_session_target(
+                inspected_reference = inspect_cli_session_target(
                     cleaned_reference,
                     resolved_output_dir,
                     bindings=bindings,
@@ -197,9 +197,9 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             except (OSError, ValueError) as error:
                 print(f"forersi: {error}", file=sys.stderr)
                 raise SystemExit(2) from None
-            if ref_inspected.session_directory == target_inspected.session_directory:
+            if inspected_reference.session_directory == target_inspected.session_directory:
                 print(
-                    f"forersi: --reference cannot point to the current session {ref_name!r}.",
+                    f"forersi: --reference cannot point to the current session {reference_name!r}.",
                     file=sys.stderr,
                 )
                 raise SystemExit(2)

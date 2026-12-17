@@ -200,15 +200,15 @@ def collect_auditor_write_tool_payloads(
 
 
 def path_referenced_in_write_payloads(
-    path_str: str,
+    path_text: str,
     resolved_target: Path,
     write_payloads: Sequence[str],
 ) -> bool:
-    """Return `True` when `path_str` or a non-bucket ancestor dir is targeted by an `Auditor` write payload."""
+    """Return `True` when `path_text` or a non-bucket ancestor dir is targeted by an `Auditor` write payload."""
     if not write_payloads:
         return False
-    resolved_path = Path(path_str)
-    normalized_full = normalize_slashes_for_path_match(path_str)
+    resolved_path = Path(path_text)
+    normalized_full = normalize_slashes_for_path_match(path_text)
     tokens: list[str] = [normalized_full]
     relative_posix = ""
     with suppress(ValueError):

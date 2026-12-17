@@ -745,22 +745,92 @@ class AntigravityAgentRuntime(AgentRuntime):
             `awaiting_background_tasks` >= 1800s       --> clear readiness & raise timeout `RuntimeError`
             queues empty & `!workflow_turn_active` & `!active_turn` & `idle` --> return
         """
-        while True:
-            if not self.headless_active:
-                self.sync_status_from_disk()
-            async with self.changed:
-                if self.failure is not None:
-                    failure, self.failure = self.failure, None
-                    raise RuntimeError(failure)
-                if self.closed or (not self.headless_active and self.terminal_id is None):
-                    raise RuntimeError("Antigravity member closed before settling its turn.")
-                if self.headless_active:
+        try:
+            while True:
+                if not self.headless_active:
+                    self.sync_status_from_disk()
+                async with self.changed:
+                    if self.failure is not None:
+                        failure, self.failure = self.failure, None
+                        raise RuntimeError(failure)
+                    if self.closed or (not self.headless_active and self.terminal_id is None):
+                        raise RuntimeError("Antigravity member closed before settling its turn.")
+                    if self.headless_active:
+                        if (
+                            not self.steers
+                            and not self.queue
+                            and not self.awaiting_turn_start
+                            and not self.workflow_turn_active
+                            and not self.active_turn
+                        ):
+                            break
+                        if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
+                            remaining = self.awaiting_start_deadline - time.monotonic()
+                            if remaining <= 0:
+                                self.awaiting_turn_start = False
+                                self.awaiting_start_deadline = None
+                                self.workflow_turn_active = False
+                                self.changed.notify_all()
+                                raise RuntimeError(
+                                    "Antigravity did not start the headless workflow turn within "
+                                    f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
+                                )
+                            with suppress(TimeoutError):
+                                await asyncio.wait_for(self.changed.wait(), timeout=remaining)
+                        else:
+                            await self.changed.wait()
+                        continue
+                    if (
+                        self.awaiting_background_tasks
+                        and not self.active_turn
+                        and not self.steers
+                        and self.pending_input_count == 0
+                    ):
+                        if self.step_completed or self.completed_step_cancelled:
+                            self.awaiting_background_tasks = False
+                            self.background_wait_deadline = None
+                            self.workflow_turn_active = False
+                            self.completed_step_cancelled = False
+                            self.changed.notify_all()
+                        else:
+                            if self.background_wait_deadline is not None:
+                                _, _, child_mtime = self.inspect_subagent_state(
+                                    include_child_mtime=True
+                                )
+                                if (
+                                    child_mtime > 0.0
+                                    and child_mtime >= self.background_wait_started_wall - 1.0
+                                ):
+                                    child_mono = self.background_wait_started_mono + max(
+                                        0.0, child_mtime - self.background_wait_started_wall
+                                    )
+                                    self.background_wait_deadline = max(
+                                        self.background_wait_deadline,
+                                        child_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS,
+                                    )
+                            if (
+                                self.background_wait_deadline is not None
+                                and time.monotonic() >= self.background_wait_deadline
+                            ):
+                                self.awaiting_background_tasks = False
+                                self.background_wait_deadline = None
+                                self.workflow_turn_active = False
+                                self.completed_step_cancelled = False
+                                self.status_ready = False
+                                self.mcp_ready = False
+                                self.changed.notify_all()
+                                raise RuntimeError(
+                                    "Antigravity background task did not wake the workflow turn within "
+                                    f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
+                                )
                     if (
                         not self.steers
                         and not self.queue
                         and not self.awaiting_turn_start
                         and not self.workflow_turn_active
                         and not self.active_turn
+                        and self.agent_state in SETTLED_COMPOSER_STATES
+                        and self.pending_input_count == 0
                     ):
                         break
                     if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
@@ -769,93 +839,26 @@ class AntigravityAgentRuntime(AgentRuntime):
                             self.awaiting_turn_start = False
                             self.awaiting_start_deadline = None
                             self.workflow_turn_active = False
-                            self.changed.notify_all()
-                            raise RuntimeError(
-                                "Antigravity did not start the headless workflow turn within "
-                                f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
-                            )
-                        with suppress(TimeoutError):
-                            await asyncio.wait_for(self.changed.wait(), timeout=remaining)
-                    else:
-                        await self.changed.wait()
-                    continue
-                if (
-                    self.awaiting_background_tasks
-                    and not self.active_turn
-                    and not self.steers
-                    and self.pending_input_count == 0
-                ):
-                    if self.step_completed or self.completed_step_cancelled:
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.workflow_turn_active = False
-                        self.completed_step_cancelled = False
-                        self.changed.notify_all()
-                    else:
-                        if self.background_wait_deadline is not None:
-                            _, _, child_mtime = self.inspect_subagent_state(
-                                include_child_mtime=True
-                            )
-                            if (
-                                child_mtime > 0.0
-                                and child_mtime >= self.background_wait_started_wall - 1.0
-                            ):
-                                child_mono = self.background_wait_started_mono + max(
-                                    0.0, child_mtime - self.background_wait_started_wall
-                                )
-                                self.background_wait_deadline = max(
-                                    self.background_wait_deadline,
-                                    child_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS,
-                                )
-                        if (
-                            self.background_wait_deadline is not None
-                            and time.monotonic() >= self.background_wait_deadline
-                        ):
-                            self.awaiting_background_tasks = False
-                            self.background_wait_deadline = None
-                            self.workflow_turn_active = False
-                            self.completed_step_cancelled = False
                             self.status_ready = False
                             self.mcp_ready = False
                             self.changed.notify_all()
                             raise RuntimeError(
-                                "Antigravity background task did not wake the workflow turn within "
-                                f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
+                                "Antigravity did not start the workflow turn within "
+                                f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
                             )
-                if (
-                    not self.steers
-                    and not self.queue
-                    and not self.awaiting_turn_start
-                    and not self.workflow_turn_active
-                    and not self.active_turn
-                    and self.agent_state in SETTLED_COMPOSER_STATES
-                    and self.pending_input_count == 0
-                ):
-                    break
-                if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
-                    remaining = self.awaiting_start_deadline - time.monotonic()
-                    if remaining <= 0:
-                        self.awaiting_turn_start = False
-                        self.awaiting_start_deadline = None
-                        self.workflow_turn_active = False
-                        self.status_ready = False
-                        self.mcp_ready = False
-                        self.changed.notify_all()
-                        raise RuntimeError(
-                            "Antigravity did not start the workflow turn within "
-                            f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
-                        )
-                    timeout = min(0.5, remaining)
-                elif self.awaiting_background_tasks and self.background_wait_deadline is not None:
-                    remaining = max(0.0, self.background_wait_deadline - time.monotonic())
-                    timeout = min(0.5, remaining)
-                elif self.idle_since is not None or self.error_since is not None:
-                    timeout = 0.25
-                else:
-                    timeout = 1.0
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.changed.wait(), timeout=timeout)
-        self.snapshot_portable_storage(self.workflow_directory)
+                        timeout = min(0.5, remaining)
+                    elif self.awaiting_background_tasks and self.background_wait_deadline is not None:
+                        remaining = max(0.0, self.background_wait_deadline - time.monotonic())
+                        timeout = min(0.5, remaining)
+                    elif self.idle_since is not None or self.error_since is not None:
+                        timeout = 0.25
+                    else:
+                        timeout = 1.0
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.changed.wait(), timeout=timeout)
+        finally:
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_portable_storage, self.workflow_directory)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""

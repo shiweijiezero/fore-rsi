@@ -191,7 +191,7 @@ forersi stop --ssh user@gpu-server --session sglang-throughput
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 入口 Agent 的推理强度档位 |
 | `--max-attempts INT` | `3` | 单步工具提交、方向提议、实现审查与工作组结项审查的最大尝试次数（最小 `1`） |
 | `--elastic-slots` | `false` | 允许成员在被动等待下游执行时将角色槽位弹性扩展至 `2 * quota`（也可在任务声明中按团队设置 `agent_team.elastic_slots` 或按单角色设置 `AgentAllocation.elastic_slots`） |
-| `--auto-resume-on-quota-reset` | `false` | 模型达到额度上限暂停后，按服务商实际重置窗口（跨小时、跨多天或月度账期重置）在到期时自动从断点恢复运行，并在启用期间对宿主机意外进程强杀（`SIGKILL` / OOM）执行带防死循环保护的自动拉起恢复（默认关闭，避免后台自动消耗新重置额度；也可在 `账号与预算` 弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关） |
+| `--auto-resume-on-quota-reset` | `false` | 模型达到额度上限暂停后，按服务商实际重置窗口（跨小时、跨多天或月度账期重置）在到期时自动从断点恢复运行，并在启用期间对宿主机意外进程强杀（`SIGKILL` / OOM）执行带防死循环保护的自动拉起恢复（默认关闭，`--no-auto-resume-on-quota-reset` 可显式保持关闭以避免后台自动消耗新重置额度；也可在 `账号与预算` 弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关） |
 
 ### 日志参数
 

@@ -135,7 +135,9 @@ async def main(args: Sequence[str] | None = None) -> None:
                 cache_dir=config.cache_dir,
                 explicit_output_dir=explicit_output_dir,
             )
-            config.workflow.references = tuple(str(ref.directory) for ref in resolved_references)
+            config.workflow.references = tuple(
+                str(reference.directory) for reference in resolved_references
+            )
     except (OSError, ValueError, RuntimeError) as error:
         usage_error(str(error))
     config.session = name

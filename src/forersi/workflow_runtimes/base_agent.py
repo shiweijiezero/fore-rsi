@@ -247,78 +247,6 @@ StepModelT = TypeVar("StepModelT", bound=BaseModel)
 type StepModelValidator[T: BaseModel] = Callable[[T], T | Awaitable[T | None] | None]
 
 
-def step_model_tool_name(model_cls: type[BaseModel]) -> str:
-    """Resolve the MCP tool name declared on `model_cls.tool_name` (or snake_case fallback)."""
-    declared = getattr(model_cls, "tool_name", None)
-    if isinstance(declared, str) and declared.strip():
-        return declared.strip()
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", model_cls.__name__).lower()
-
-
-def build_step_submission_tool(agent: "BaseAgent", model_cls: type[BaseModel]) -> AgentTool:
-    """Build an MCP `AgentTool` directly from a Pydantic `BaseModel` schema for `BaseAgent.ask`."""
-    tool_name = step_model_tool_name(model_cls)
-    parameters: list[inspect.Parameter] = []
-    annotations: dict[str, Any] = {}
-    factory_fields: set[str] = set()
-    for field_name, field_info in model_cls.model_fields.items():
-        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
-        if field_info.is_required():
-            default = inspect.Parameter.empty
-        elif field_info.default_factory is not None:
-            factory_fields.add(field_name)
-            default = None
-            annotation = annotation | None
-        else:
-            default = None if field_info.default is PydanticUndefined else field_info.default
-        parameters.append(
-            inspect.Parameter(
-                field_name,
-                inspect.Parameter.KEYWORD_ONLY,
-                default=default,
-                annotation=annotation,
-            )
-        )
-        annotations[field_name] = annotation
-    annotations["return"] = dict[str, object]
-
-    async def submit_step_model(**kwargs: Any) -> dict[str, object]:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        agent.require_tool_submission(tool_name)
-        payload = {
-            key: value
-            for key, value in kwargs.items()
-            if not (key in factory_fields and value is None)
-        }
-        try:
-            parsed = model_cls.model_validate(payload)
-        except ValidationError as error:
-            raise ToolError(str(error)) from error
-        validator = agent.active_step_validators.get(model_cls)
-        if validator is not None:
-            try:
-                outcome = validator(parsed)
-                if inspect.isawaitable(outcome):
-                    outcome = await outcome
-            except ToolError:
-                raise
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-            if isinstance(outcome, model_cls):
-                parsed = outcome
-        agent.active_step_result = parsed
-        return {"ok": True}
-
-    tool_fn: Any = submit_step_model
-    tool_fn.__name__ = tool_name
-    tool_fn.__qualname__ = tool_name
-    tool_fn.__doc__ = inspect.getdoc(model_cls) or f"Submit `{model_cls.__name__}`."
-    tool_fn.__annotations__ = annotations
-    tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
-    return submit_step_model
-
-
 class BaseAgent:
     """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
 
@@ -1451,3 +1379,75 @@ async def send_team_message(
         )
     except ValueError as error:
         raise ToolError(str(error)) from error
+
+
+def step_model_tool_name(model_cls: type[BaseModel]) -> str:
+    """Resolve the MCP tool name declared on `model_cls.tool_name` (or snake_case fallback)."""
+    declared = getattr(model_cls, "tool_name", None)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", model_cls.__name__).lower()
+
+
+def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> AgentTool:
+    """Build an MCP `AgentTool` directly from a Pydantic `BaseModel` schema for `BaseAgent.ask`."""
+    tool_name = step_model_tool_name(model_cls)
+    parameters: list[inspect.Parameter] = []
+    annotations: dict[str, Any] = {}
+    factory_fields: set[str] = set()
+    for field_name, field_info in model_cls.model_fields.items():
+        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
+        if field_info.is_required():
+            default = inspect.Parameter.empty
+        elif field_info.default_factory is not None:
+            factory_fields.add(field_name)
+            default = None
+            annotation = annotation | None
+        else:
+            default = None if field_info.default is PydanticUndefined else field_info.default
+        parameters.append(
+            inspect.Parameter(
+                field_name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=default,
+                annotation=annotation,
+            )
+        )
+        annotations[field_name] = annotation
+    annotations["return"] = dict[str, object]
+
+    async def submit_step_model(**kwargs: Any) -> dict[str, object]:
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        agent.require_tool_submission(tool_name)
+        payload = {
+            key: value
+            for key, value in kwargs.items()
+            if not (key in factory_fields and value is None)
+        }
+        try:
+            parsed = model_cls.model_validate(payload)
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+        validator = agent.active_step_validators.get(model_cls)
+        if validator is not None:
+            try:
+                outcome = validator(parsed)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+            except ToolError:
+                raise
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            if isinstance(outcome, model_cls):
+                parsed = outcome
+        agent.active_step_result = parsed
+        return {"ok": True}
+
+    tool_fn: Any = submit_step_model
+    tool_fn.__name__ = tool_name
+    tool_fn.__qualname__ = tool_name
+    tool_fn.__doc__ = inspect.getdoc(model_cls) or f"Submit `{model_cls.__name__}`."
+    tool_fn.__annotations__ = annotations
+    tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
+    return submit_step_model

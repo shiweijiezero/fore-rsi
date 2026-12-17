@@ -31,9 +31,9 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
@@ -184,9 +184,7 @@ def advance_baseline_before_settlement(
     updated_offsets = dict(baseline_snapshot.auditor_transcript_offsets)
     for transcript_path in capture_auditor_transcript_offsets(auditor):
         updated_offsets.setdefault(transcript_path, 0)
-    current_intent_revision = read_target_operator_intent_revision(
-        resolved_target, workflow=workflow
-    )
+    current_intent_revision = read_operator_intent_revision(resolved_target)
     concurrent_activity = (
         baseline_snapshot.workers_active_at_snapshot
         or has_running_target_workers(workflow, resolved_target)
@@ -195,19 +193,11 @@ def advance_baseline_before_settlement(
         or current_intent_revision != baseline_snapshot.parent_steering_revision
     )
     if not concurrent_activity:
-        locked = TargetMutableSnapshot(
-            target_directory=baseline_snapshot.target_directory,
-            review_number=baseline_snapshot.review_number,
-            backup_directory=baseline_snapshot.backup_directory,
+        locked = replace(
+            baseline_snapshot,
             digests=dict(baseline_snapshot.digests),
             git_workspaces=dict(baseline_snapshot.git_workspaces),
-            non_git_workspaces=baseline_snapshot.non_git_workspaces,
-            deleted_git_paths=baseline_snapshot.deleted_git_paths,
-            has_workflow_context=baseline_snapshot.has_workflow_context,
             settlement_entered=True,
-            parent_steering_revision=baseline_snapshot.parent_steering_revision,
-            workers_active_at_snapshot=baseline_snapshot.workers_active_at_snapshot,
-            pool_signature=baseline_snapshot.pool_signature,
             auditor_transcript_offsets=updated_offsets,
         )
         save_persisted_baseline(
@@ -408,9 +398,7 @@ def detect_changed_target_mutable_files(
             or pool_advanced
         )
     )
-    current_intent_revision = read_target_operator_intent_revision(
-        resolved_target, workflow=workflow
-    )
+    current_intent_revision = read_operator_intent_revision(resolved_target)
     steering_changed = current_intent_revision != baseline_snapshot.parent_steering_revision
     write_payloads: tuple[str, ...] = ()
     has_readable_transcript = False
@@ -862,9 +850,7 @@ def snapshot_target_mutable_files(
         deleted_git_paths=tuple(sorted(deleted_git_paths)),
         has_workflow_context=workflow is not None,
         settlement_entered=False,
-        parent_steering_revision=read_target_operator_intent_revision(
-            resolved_target, workflow=workflow
-        ),
+        parent_steering_revision=read_operator_intent_revision(resolved_target),
         workers_active_at_snapshot=has_running_target_workers(workflow, resolved_target),
         pool_signature=current_target_pool_signature(workflow, resolved_target),
         auditor_transcript_offsets=capture_auditor_transcript_offsets(auditor),
@@ -1616,7 +1602,14 @@ def expand_rollback_targets(
     protected_roots: set[Path],
     allowed_concurrent_paths: Sequence[str] | None = None,
 ) -> tuple[list[Path], list[Path]]:
-    """Expand `modified_paths` into changed leaf rollback targets and candidate empty directories."""
+    """Expand `modified_paths` into changed leaf rollback targets and candidate empty directories.
+
+    Expansion flow:
+        each raw path --> resolve without dereferencing leaf symlink
+            +-- existing in-scope directory --> `expand_existing_rollback_directory`
+            +-- missing in-scope directory  --> `expand_deleted_rollback_directory`
+            +-- explicit file or symlink    --> append directly
+    """
     expanded_paths: list[Path] = []
     empty_directories_to_prune: list[Path] = []
     allowed_file_set = (
@@ -1624,7 +1617,12 @@ def expand_rollback_targets(
         if allowed_concurrent_paths is not None
         else None
     )
-    git_changed_paths: set[str] | None = None
+    git_changed_cache: list[set[str] | None] = [None]
+
+    def resolve_git_changed_paths() -> set[str]:
+        if git_changed_cache[0] is None:
+            git_changed_cache[0] = detect_git_workspace_changes(baseline_snapshot)
+        return git_changed_cache[0]
 
     for raw_path in modified_paths:
         cleaned = raw_path.strip()
@@ -1635,12 +1633,10 @@ def expand_rollback_targets(
             candidate = resolved_target / candidate
         resolved = normalize_rollback_path(candidate)
         resolved_key = str(resolved)
-        if (
-            resolved.is_dir()
-            and not resolved.is_symlink()
-            and resolved_key not in baseline_snapshot.digests
-            and resolved_key not in deleted_git_set
-        ):
+        is_tracked_leaf = (
+            resolved_key in baseline_snapshot.digests or resolved_key in deleted_git_set
+        )
+        if resolved.is_dir() and not resolved.is_symlink() and not is_tracked_leaf:
             if not is_rollback_directory_in_scope(
                 resolved,
                 knowledge_base_root=knowledge_base_root,
@@ -1651,83 +1647,23 @@ def expand_rollback_targets(
                 non_git_roots=non_git_roots,
             ):
                 continue
-            in_git_workspace = any(
-                resolved == git_root or resolved.is_relative_to(git_root) for git_root in git_roots
+            expand_existing_rollback_directory(
+                resolved,
+                baseline_snapshot=baseline_snapshot,
+                excluded_messages_dir=excluded_messages_dir,
+                excluded_workgroups_dir=excluded_workgroups_dir,
+                git_roots=git_roots,
+                non_git_roots=non_git_roots,
+                protected_roots=protected_roots,
+                allowed_file_set=allowed_file_set,
+                resolve_git_changed_paths=resolve_git_changed_paths,
+                expanded_paths=expanded_paths,
+                empty_directories_to_prune=empty_directories_to_prune,
             )
-            if in_git_workspace:
-                if git_changed_paths is None:
-                    git_changed_paths = detect_git_workspace_changes(baseline_snapshot)
-                for changed_key in sorted(git_changed_paths):
-                    changed_path = Path(changed_key)
-                    if changed_path.is_relative_to(resolved) and (
-                        allowed_file_set is None or changed_key in allowed_file_set
-                    ):
-                        expanded_paths.append(changed_path)
-            else:
-                matching_non_git_root = next(
-                    (
-                        workspace_root
-                        for workspace_root in non_git_roots
-                        if resolved == workspace_root or resolved.is_relative_to(workspace_root)
-                    ),
-                    None,
-                )
-                for existing_key, baseline_digest in baseline_snapshot.digests.items():
-                    existing_path = Path(existing_key)
-                    if (
-                        existing_path.is_relative_to(resolved)
-                        and compute_entry_digest(existing_path) != baseline_digest
-                        and (allowed_file_set is None or existing_key in allowed_file_set)
-                    ):
-                        expanded_paths.append(existing_path)
-                for child in sorted(resolved.rglob("*")):
-                    if not (child.is_symlink() or child.is_file()):
-                        continue
-                    resolved_child = normalize_rollback_path(child)
-                    child_key = str(resolved_child)
-                    if child_key in baseline_snapshot.digests:
-                        continue
-                    if (
-                        resolved_child.is_relative_to(excluded_messages_dir)
-                        or resolved_child.is_relative_to(excluded_workgroups_dir)
-                        or (
-                            matching_non_git_root is None
-                            and (
-                                any(
-                                    part in IGNORED_KNOWLEDGE_ASSET_NAMES
-                                    for part in resolved_child.parts
-                                )
-                                or resolved_child.name.endswith(".pyc")
-                            )
-                        )
-                        or (
-                            matching_non_git_root is not None
-                            and is_ignored_fingerprint_rel_path(
-                                resolved_child.relative_to(matching_non_git_root).as_posix(),
-                                untracked=True,
-                            )
-                        )
-                    ):
-                        continue
-                    if allowed_file_set is not None and child_key not in allowed_file_set:
-                        continue
-                    expanded_paths.append(resolved_child)
-            if resolved not in protected_roots:
-                empty_directories_to_prune.append(resolved)
-                for sub_entry in sorted(resolved.rglob("*")):
-                    if (
-                        sub_entry.is_dir()
-                        and not sub_entry.is_symlink()
-                        and sub_entry not in protected_roots
-                        and sub_entry.name != ".git"
-                        and ".git" not in sub_entry.parts
-                    ):
-                        empty_directories_to_prune.append(sub_entry.resolve())
         elif (
             not resolved.exists()
             and not resolved.is_symlink()
-            and resolved_key not in baseline_snapshot.digests
-            and resolved_key not in deleted_git_set
+            and not is_tracked_leaf
             and is_rollback_directory_in_scope(
                 resolved,
                 knowledge_base_root=knowledge_base_root,
@@ -1738,31 +1674,138 @@ def expand_rollback_targets(
                 non_git_roots=non_git_roots,
             )
         ):
-            in_git_workspace = any(
-                resolved == git_root or resolved.is_relative_to(git_root) for git_root in git_roots
+            expand_deleted_rollback_directory(
+                resolved,
+                baseline_snapshot=baseline_snapshot,
+                git_roots=git_roots,
+                allowed_file_set=allowed_file_set,
+                resolve_git_changed_paths=resolve_git_changed_paths,
+                expanded_paths=expanded_paths,
             )
-            has_any_deleted_descendant = False
-            if in_git_workspace:
-                if git_changed_paths is None:
-                    git_changed_paths = detect_git_workspace_changes(baseline_snapshot)
-                for changed_key in sorted(git_changed_paths):
-                    changed_path = Path(changed_key)
-                    if changed_path != resolved and changed_path.is_relative_to(resolved):
-                        has_any_deleted_descendant = True
-                        if allowed_file_set is None or changed_key in allowed_file_set:
-                            expanded_paths.append(changed_path)
-            else:
-                for existing_key in baseline_snapshot.digests:
-                    existing_path = Path(existing_key)
-                    if existing_path != resolved and existing_path.is_relative_to(resolved):
-                        has_any_deleted_descendant = True
-                        if allowed_file_set is None or existing_key in allowed_file_set:
-                            expanded_paths.append(existing_path)
-            if not has_any_deleted_descendant:
-                expanded_paths.append(resolved)
         else:
             expanded_paths.append(resolved)
     return expanded_paths, empty_directories_to_prune
+
+
+def expand_existing_rollback_directory(
+    resolved: Path,
+    *,
+    baseline_snapshot: TargetMutableSnapshot,
+    excluded_messages_dir: Path,
+    excluded_workgroups_dir: Path,
+    git_roots: dict[Path, str],
+    non_git_roots: tuple[Path, ...],
+    protected_roots: set[Path],
+    allowed_file_set: set[str] | None,
+    resolve_git_changed_paths: Callable[[], set[str]],
+    expanded_paths: list[Path],
+    empty_directories_to_prune: list[Path],
+) -> None:
+    """Collect changed leaf entries and prunable empty subdirectories inside an existing directory."""
+    in_git_workspace = any(
+        resolved == git_root or resolved.is_relative_to(git_root) for git_root in git_roots
+    )
+    if in_git_workspace:
+        git_changed_paths = resolve_git_changed_paths()
+        for changed_key in sorted(git_changed_paths):
+            changed_path = Path(changed_key)
+            if changed_path.is_relative_to(resolved) and (
+                allowed_file_set is None or changed_key in allowed_file_set
+            ):
+                expanded_paths.append(changed_path)
+    else:
+        matching_non_git_root = next(
+            (
+                workspace_root
+                for workspace_root in non_git_roots
+                if resolved == workspace_root or resolved.is_relative_to(workspace_root)
+            ),
+            None,
+        )
+        for existing_key, baseline_digest in baseline_snapshot.digests.items():
+            existing_path = Path(existing_key)
+            if (
+                existing_path.is_relative_to(resolved)
+                and compute_entry_digest(existing_path) != baseline_digest
+                and (allowed_file_set is None or existing_key in allowed_file_set)
+            ):
+                expanded_paths.append(existing_path)
+        for child in sorted(resolved.rglob("*")):
+            if not (child.is_symlink() or child.is_file()):
+                continue
+            resolved_child = normalize_rollback_path(child)
+            child_key = str(resolved_child)
+            if child_key in baseline_snapshot.digests:
+                continue
+            if (
+                resolved_child.is_relative_to(excluded_messages_dir)
+                or resolved_child.is_relative_to(excluded_workgroups_dir)
+                or (
+                    matching_non_git_root is None
+                    and (
+                        any(
+                            part in IGNORED_KNOWLEDGE_ASSET_NAMES
+                            for part in resolved_child.parts
+                        )
+                        or resolved_child.name.endswith(".pyc")
+                    )
+                )
+                or (
+                    matching_non_git_root is not None
+                    and is_ignored_fingerprint_rel_path(
+                        resolved_child.relative_to(matching_non_git_root).as_posix(),
+                        untracked=True,
+                    )
+                )
+            ):
+                continue
+            if allowed_file_set is not None and child_key not in allowed_file_set:
+                continue
+            expanded_paths.append(resolved_child)
+    if resolved not in protected_roots:
+        empty_directories_to_prune.append(resolved)
+        for nested_entry in sorted(resolved.rglob("*")):
+            if (
+                nested_entry.is_dir()
+                and not nested_entry.is_symlink()
+                and nested_entry not in protected_roots
+                and nested_entry.name != ".git"
+                and ".git" not in nested_entry.parts
+            ):
+                empty_directories_to_prune.append(nested_entry.resolve())
+
+
+def expand_deleted_rollback_directory(
+    resolved: Path,
+    *,
+    baseline_snapshot: TargetMutableSnapshot,
+    git_roots: dict[Path, str],
+    allowed_file_set: set[str] | None,
+    resolve_git_changed_paths: Callable[[], set[str]],
+    expanded_paths: list[Path],
+) -> None:
+    """Collect deleted baseline descendants for a missing directory, preserving explicit deleted leaves."""
+    in_git_workspace = any(
+        resolved == git_root or resolved.is_relative_to(git_root) for git_root in git_roots
+    )
+    has_any_deleted_descendant = False
+    if in_git_workspace:
+        git_changed_paths = resolve_git_changed_paths()
+        for changed_key in sorted(git_changed_paths):
+            changed_path = Path(changed_key)
+            if changed_path != resolved and changed_path.is_relative_to(resolved):
+                has_any_deleted_descendant = True
+                if allowed_file_set is None or changed_key in allowed_file_set:
+                    expanded_paths.append(changed_path)
+    else:
+        for existing_key in baseline_snapshot.digests:
+            existing_path = Path(existing_key)
+            if existing_path != resolved and existing_path.is_relative_to(resolved):
+                has_any_deleted_descendant = True
+                if allowed_file_set is None or existing_key in allowed_file_set:
+                    expanded_paths.append(existing_path)
+    if not has_any_deleted_descendant:
+        expanded_paths.append(resolved)
 
 
 def reset_affected_git_workspaces(
@@ -1938,21 +1981,6 @@ def has_running_target_workers(
         or snapshot.live_running_agents > 0
         or snapshot.experimenting_items > 0
     )
-
-
-def read_target_operator_intent_revision(
-    target_dir: Path,
-    *,
-    workflow: SidecarWatchdogWorkflow | None = None,
-) -> int:
-    """Return the persisted runtime `operator_intent.md` revision (and attached steering revision when higher)."""
-    persisted_revision = read_operator_intent_revision(target_dir)
-    parent = workflow.attached_parent if workflow is not None else None
-    if parent is None:
-        return persisted_revision
-    checkpoint = getattr(parent, "checkpoint", None)
-    checkpoint_revision = int(getattr(checkpoint, "steering_revision", 0) or 0)
-    return max(persisted_revision, checkpoint_revision)
 
 
 def current_target_pool_signature(

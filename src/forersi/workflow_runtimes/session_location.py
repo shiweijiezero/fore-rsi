@@ -509,122 +509,22 @@ def detect_unmarked_session_relocation(
     session_root: Path,
     record: Mapping[str, object],
 ) -> bool:
-    """Infer cross-directory or cross-host relocation causally when `.host-location.json` is absent."""
+    """Infer cross-directory or cross-host relocation causally when `.host-location.json` is absent.
+
+    Probe flow:
+        `runtime/subworkflows.json` --> outside `session_root`? -> True
+        `explorations/lineage.sqlite3` --> `detect_unmarked_lineage_relocation` -> True
+        `runtime/harnesses/{claude,agy}` --> `detect_unmarked_harness_relocation` -> True
+        `runtime/active_workflow.json` & `workflow.json` (`working_directory`/`cache_dir`/`task`/`workflow_spec`)
+            --> missing local path or foreign session-internal path -> True
+    """
     runtime_dir = session_root / WorkflowConfig.RUNTIME_DIR_NAME
-
-    subworkflows_record = runtime_dir / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
-    if subworkflows_record.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            subworkflows_payload = json.loads(subworkflows_record.read_text(encoding="utf-8"))
-            if isinstance(subworkflows_payload, dict) and isinstance(
-                subworkflows_payload.get("subworkflows"), list
-            ):
-                for entry in subworkflows_payload["subworkflows"]:
-                    if not isinstance(entry, dict):
-                        continue
-                    raw_subworkflow_dir = str(entry.get("directory") or "").strip()
-                    if raw_subworkflow_dir and not is_inside(
-                        Path(raw_subworkflow_dir).expanduser(), session_root
-                    ):
-                        return True
-
-    database_path = session_root / "explorations" / "lineage.sqlite3"
-    if database_path.is_file():
-        rows: list[tuple[object, object]] = []
-        with (
-            suppress(sqlite3.Error),
-            closing(sqlite3.connect(database_path, timeout=5.0)) as connection,
-        ):
-            rows = connection.execute(
-                "SELECT exploration_id, code_workspace_path FROM explorations "
-                "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-            ).fetchall()
-        for exploration_id, raw_workspace_path in rows:
-            workspace_path_text = str(raw_workspace_path).strip()
-            if not workspace_path_text:
-                continue
-            if (
-                segment_match := WORKSPACES_SEGMENT_RE.search(workspace_path_text.rstrip("/\\"))
-            ) is not None:
-                if not is_inside(Path(workspace_path_text).expanduser(), session_root) and (
-                    str(exploration_id) != "0"
-                    or not Path(workspace_path_text).expanduser().exists()
-                    or (
-                        session_root / WorkflowConfig.WORKSPACES_DIR_NAME / segment_match.group(1)
-                    ).exists()
-                ):
-                    return True
-            elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
-                return True
-
-    harnesses_dir = runtime_dir / WorkflowConfig.HARNESSES_DIR_NAME
-    claude_dir = harnesses_dir / "claude"
-    if claude_dir.is_dir():
-        claude_marker = (
-            f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/claude/"
-        )
-        with suppress(OSError):
-            for session_file in claude_dir.glob("member-*.session"):
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    parsed_session = json.loads(session_file.read_text(encoding="utf-8"))
-                    if not isinstance(parsed_session, dict):
-                        continue
-                    raw_link = str(parsed_session.get("transcript_link") or "").strip()
-                    if not raw_link:
-                        continue
-                    is_foreign_os_link = (
-                        os.name != "nt"
-                        and (
-                            "\\" in raw_link
-                            or (len(raw_link) >= 2 and raw_link[0].isalpha() and raw_link[1] == ":")
-                        )
-                    ) or (
-                        os.name == "nt"
-                        and raw_link.startswith("/")
-                        and not raw_link.startswith("//")
-                    )
-                    if is_foreign_os_link:
-                        return True
-                    link_path = Path(raw_link).expanduser()
-                    if link_path.is_symlink():
-                        resolved_target = link_path.resolve()
-                        normalized_target = str(resolved_target).replace("\\", "/")
-                        if claude_marker in normalized_target and not is_inside(
-                            resolved_target, session_root
-                        ):
-                            return True
-                    elif link_path.is_file():
-                        conversation_id = str(parsed_session.get("id") or "").strip()
-                        member_stem = session_file.name.split(".scope-", 1)[0].removesuffix(
-                            ".session"
-                        )
-                        expected_owned = (
-                            claude_dir
-                            / "projects"
-                            / "agents"
-                            / member_stem
-                            / f"{conversation_id}.jsonl"
-                        )
-                        if (
-                            conversation_id
-                            and expected_owned.is_file()
-                            and link_path.stat().st_nlink > 1
-                            and not os.path.samefile(link_path, expected_owned)
-                        ):
-                            return True
-
-    agy_dir = harnesses_dir / "agy"
-    if agy_dir.is_dir():
-        agy_marker = f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/agy/"
-        with suppress(OSError):
-            for settings_file in agy_dir.glob("member-*.settings.json"):
-                with suppress(OSError, UnicodeError):
-                    raw_settings = settings_file.read_text(encoding="utf-8", errors="ignore")
-                    normalized_settings = raw_settings.replace("\\\\", "/").replace("\\", "/")
-                    if agy_marker in normalized_settings:
-                        expected_prefix = str(agy_dir.resolve()).replace("\\", "/")
-                        if expected_prefix not in normalized_settings:
-                            return True
+    if detect_unmarked_subworkflows_relocation(runtime_dir, session_root):
+        return True
+    if detect_unmarked_lineage_relocation(session_root):
+        return True
+    if detect_unmarked_harness_relocation(runtime_dir, session_root):
+        return True
 
     active_path = runtime_dir / "active_workflow.json"
     if active_path.is_file():
@@ -734,3 +634,131 @@ def is_remote_ssh_mirror_directory(
     )
     raw_target = effective_record.get("remote_ssh_target")
     return isinstance(raw_target, str) and bool(raw_target.strip())
+
+
+def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bool:
+    """Return `True` when `runtime/subworkflows.json` points to directories outside `session_root`."""
+    subworkflows_record = runtime_dir / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
+    if not subworkflows_record.is_file():
+        return False
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        subworkflows_payload = json.loads(subworkflows_record.read_text(encoding="utf-8"))
+        if isinstance(subworkflows_payload, dict) and isinstance(
+            subworkflows_payload.get("subworkflows"), list
+        ):
+            for entry in subworkflows_payload["subworkflows"]:
+                if not isinstance(entry, dict):
+                    continue
+                raw_subworkflow_dir = str(entry.get("directory") or "").strip()
+                if raw_subworkflow_dir and not is_inside(
+                    Path(raw_subworkflow_dir).expanduser(), session_root
+                ):
+                    return True
+    return False
+
+
+def detect_unmarked_lineage_relocation(session_root: Path) -> bool:
+    """Return `True` when `explorations/lineage.sqlite3` records workspaces outside `session_root`."""
+    database_path = session_root / "explorations" / "lineage.sqlite3"
+    if not database_path.is_file():
+        return False
+    rows: list[tuple[object, object]] = []
+    with (
+        suppress(sqlite3.Error),
+        closing(sqlite3.connect(database_path, timeout=5.0)) as connection,
+    ):
+        rows = connection.execute(
+            "SELECT exploration_id, code_workspace_path FROM explorations "
+            "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+        ).fetchall()
+    for exploration_id, raw_workspace_path in rows:
+        workspace_path_text = str(raw_workspace_path).strip()
+        if not workspace_path_text:
+            continue
+        if (
+            segment_match := WORKSPACES_SEGMENT_RE.search(workspace_path_text.rstrip("/\\"))
+        ) is not None:
+            if not is_inside(Path(workspace_path_text).expanduser(), session_root) and (
+                str(exploration_id) != "0"
+                or not Path(workspace_path_text).expanduser().exists()
+                or (
+                    session_root / WorkflowConfig.WORKSPACES_DIR_NAME / segment_match.group(1)
+                ).exists()
+            ):
+                return True
+        elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
+            return True
+    return False
+
+
+def detect_unmarked_harness_relocation(runtime_dir: Path, session_root: Path) -> bool:
+    """Return `True` when `claude` or `agy` member state references another session directory."""
+    harnesses_dir = runtime_dir / WorkflowConfig.HARNESSES_DIR_NAME
+    claude_dir = harnesses_dir / "claude"
+    if claude_dir.is_dir():
+        claude_marker = (
+            f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/claude/"
+        )
+        with suppress(OSError):
+            for session_file in claude_dir.glob("member-*.session"):
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    parsed_session = json.loads(session_file.read_text(encoding="utf-8"))
+                    if not isinstance(parsed_session, dict):
+                        continue
+                    raw_link = str(parsed_session.get("transcript_link") or "").strip()
+                    if not raw_link:
+                        continue
+                    is_foreign_os_link = (
+                        os.name != "nt"
+                        and (
+                            "\\" in raw_link
+                            or (len(raw_link) >= 2 and raw_link[0].isalpha() and raw_link[1] == ":")
+                        )
+                    ) or (
+                        os.name == "nt"
+                        and raw_link.startswith("/")
+                        and not raw_link.startswith("//")
+                    )
+                    if is_foreign_os_link:
+                        return True
+                    link_path = Path(raw_link).expanduser()
+                    if link_path.is_symlink():
+                        resolved_target = link_path.resolve()
+                        normalized_target = str(resolved_target).replace("\\", "/")
+                        if claude_marker in normalized_target and not is_inside(
+                            resolved_target, session_root
+                        ):
+                            return True
+                    elif link_path.is_file():
+                        conversation_id = str(parsed_session.get("id") or "").strip()
+                        member_stem = session_file.name.split(".scope-", 1)[0].removesuffix(
+                            ".session"
+                        )
+                        expected_owned = (
+                            claude_dir
+                            / "projects"
+                            / "agents"
+                            / member_stem
+                            / f"{conversation_id}.jsonl"
+                        )
+                        if (
+                            conversation_id
+                            and expected_owned.is_file()
+                            and link_path.stat().st_nlink > 1
+                            and not os.path.samefile(link_path, expected_owned)
+                        ):
+                            return True
+
+    agy_dir = harnesses_dir / "agy"
+    if agy_dir.is_dir():
+        agy_marker = f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/agy/"
+        with suppress(OSError):
+            for settings_file in agy_dir.glob("member-*.settings.json"):
+                with suppress(OSError, UnicodeError):
+                    raw_settings = settings_file.read_text(encoding="utf-8", errors="ignore")
+                    normalized_settings = raw_settings.replace("\\\\", "/").replace("\\", "/")
+                    if agy_marker in normalized_settings:
+                        expected_prefix = str(agy_dir.resolve()).replace("\\", "/")
+                        if expected_prefix not in normalized_settings:
+                            return True
+    return False

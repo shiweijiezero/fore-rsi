@@ -25469,6 +25469,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
                             + "\n",
                         )
+                        write_private_text(
+                            in_sess_a / "runtime" / ".watchdog-audit-active",
+                            json.dumps(
+                                {
+                                    "pid": 999999,
+                                    "target_session": str(in_sess_a.resolve()),
+                                    "had_workflow_switch": False,
+                                }
+                            )
+                            + "\n",
+                        )
                         in_sess_b = machine_c_outputs / "in-sess-wf-b"
                         shutil.copytree(in_sess_a, in_sess_b)
                         rebase_relocated_session_directory(
@@ -25489,9 +25500,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             in_sess_b_record.get("workflow_spec")
                             != str((expected_b_dir / "workflow.py").resolve())
                             or in_sess_b_active.get("workflow_dir") != str(expected_b_dir)
+                            or (in_sess_b / "runtime" / ".watchdog-audit-active").exists()
                         ):
                             raise AssertionError(
-                                f"Expected same-host copy+rename to rebase in-session workspace workflow/overlay away from source session: record={in_sess_b_record!r}, active={in_sess_b_active!r}"
+                                f"Expected same-host copy+rename to rebase in-session workspace workflow/overlay and strip foreign `.watchdog-audit-active`: record={in_sess_b_record!r}, active={in_sess_b_active!r}"
                             )
                         in_sess_c = machine_c_outputs / "in-sess-wf-c"
                         shutil.copytree(in_sess_a, in_sess_c)
