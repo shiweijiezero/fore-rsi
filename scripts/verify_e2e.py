@@ -5404,9 +5404,11 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             reloc_wt / ".git",
             f"gitdir: /old-host/outputs/reloc-session/workspaces/0-base/.git/worktrees/{reloc_wt.name}\n",
         )
-        # External dangling worktree must exclude untracked build artifacts before snapshot commit.
+        # External dangling worktree must exclude untracked build artifacts before snapshot commit
+        # and handle literal pathspec characters like `[id]` safely via `--literal-pathspecs`.
         reloc_ws = reloc_session / "workspaces" / "1-relocated"
         write_private_text(reloc_ws / "engine.py", "RELOC = 1\n")
+        write_private_text(reloc_ws / "app" / "[id]" / "page.tsx", "export default 1;\n")
         write_private_text(reloc_ws / "__pycache__" / "tmp.pyc", "bytecode")
         write_private_text(reloc_ws / "target" / "cache.bin", "artifact")
         write_private_text(reloc_ws / ".git", "gitdir: /nonexistent/source/host/.git/worktrees/1\n")
@@ -5450,7 +5452,7 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             or not reloc_live_fp.startswith("git:")
             or reloc_item.verified_workspace_fingerprint != reloc_live_fp
             or reloc_item.submitted_workspace_fingerprint != reloc_live_fp
-            or tracked_reloc_files != ["engine.py"]
+            or sorted(tracked_reloc_files) != ["app/[id]/page.tsx", "engine.py"]
             or compute_workspace_fingerprint(reloc_wt) != wt_orig_fp
             or reloc_wt_item.verified_workspace_fingerprint != wt_orig_fp
         ):
@@ -5459,6 +5461,46 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                 f"tracked={tracked_reloc_files!r}, wt_fp={compute_workspace_fingerprint(reloc_wt)!r}"
             )
         validate_deliverable_workspace_fingerprint(reloc_item, reloc_ws, reloc_live_fp)
+
+        # Same-host import isolation: when source session checkouts still exist on disk, importing
+        # under a new session directory must bind in-session worktrees to the imported copy and
+        # materialize worktrees whose external admin dir is still owned by the live source session.
+        imported_session = scratch / "imported-same-host"
+        shutil.copytree(
+            reloc_session / "workspaces" / "0-base", imported_session / "workspaces" / "0-base"
+        )
+        shutil.copytree(
+            reloc_session / "workspaces" / "2-insession-wt",
+            imported_session / "workspaces" / "2-insession-wt",
+        )
+        src_admin_backptr = (
+            reloc_base / ".git" / "worktrees" / reloc_wt.name / "gitdir"
+        ).read_text(encoding="utf-8")
+        # Also simulate an imported worktree pointing at a live external worktree admin dir owned by `reloc_wt`.
+        ext_copy_ws = imported_session / "workspaces" / "3-ext-owned"
+        write_private_text(ext_copy_ws / "engine.py", "EXT = 1\n")
+        live_ext_admin = (reloc_base / ".git" / "worktrees" / reloc_wt.name).resolve()
+        ext_admin_alias = scratch / "external-repo" / ".git" / "worktrees" / "wt-live"
+        shutil.copytree(live_ext_admin, ext_admin_alias)
+        write_private_text(ext_copy_ws / ".git", f"gitdir: {ext_admin_alias}\n")
+        repair_relocated_git_workspaces(imported_session, cache_dir=scratch / "cache")
+        imp_wt_ptr = (imported_session / "workspaces" / "2-insession-wt" / ".git").read_text(
+            encoding="utf-8"
+        )
+        src_admin_backptr_after = (
+            reloc_base / ".git" / "worktrees" / reloc_wt.name / "gitdir"
+        ).read_text(encoding="utf-8")
+        ext_admin_backptr_after = (ext_admin_alias / "gitdir").read_text(encoding="utf-8")
+        if (
+            str(imported_session.resolve()) not in imp_wt_ptr
+            or src_admin_backptr_after != src_admin_backptr
+            or str(reloc_wt.resolve()) not in ext_admin_backptr_after
+            or not (ext_copy_ws / ".git").is_dir()
+        ):
+            raise AssertionError(
+                f"Same-host import mutated source worktree pointers: imp_wt={imp_wt_ptr!r}, "
+                f"src_after={src_admin_backptr_after!r}, ext_after={ext_admin_backptr_after!r}"
+            )
 
         # Empty non-code milestone measured in `ExperimentSubflow` must NOT stamp a verified
         # empty-tree fingerprint, keeping `release_empty_checkout` clean on `publish=True`.

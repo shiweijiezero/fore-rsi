@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     is_ignored_fingerprint_rel_path,
+    same_directory,
 )
 
 __all__ = [
@@ -814,30 +815,8 @@ def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> N
         if not raw_pointer.startswith("gitdir:"):
             continue
         old_target = raw_pointer.removeprefix("gitdir:").strip()
-        target_path = (
-            (workspace_dir / old_target).resolve()
-            if not Path(old_target).is_absolute()
-            else Path(old_target)
-        )
-        if target_path.is_dir():
-            back_pointer = target_path / "gitdir"
-            if back_pointer.is_file():
-                with suppress(OSError):
-                    write_private_text(back_pointer, f"{dot_git.resolve()}\n")
-            continue
-
+        resolved_dot_git = dot_git.resolve()
         normalized_target = old_target.replace("\\", "/")
-        worktree_match = REPOS_WORKTREE_RE.search(normalized_target)
-        if worktree_match is not None:
-            repository_name, worktree_name = worktree_match.group(1), worktree_match.group(2)
-            local_worktree = (
-                cache_dir / "repos" / repository_name / ".git" / "worktrees" / worktree_name
-            ).resolve()
-            if local_worktree.is_dir():
-                with suppress(OSError):
-                    dot_git.write_text(f"gitdir: {local_worktree}\n", encoding="utf-8")
-                    write_private_text(local_worktree / "gitdir", f"{dot_git.resolve()}\n")
-                continue
 
         session_worktree_match = SESSION_WORKTREE_RE.search(normalized_target)
         if session_worktree_match is not None:
@@ -851,7 +830,35 @@ def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> N
             if local_worktree.is_dir():
                 with suppress(OSError):
                     dot_git.write_text(f"gitdir: {local_worktree}\n", encoding="utf-8")
-                    write_private_text(local_worktree / "gitdir", f"{dot_git.resolve()}\n")
+                    write_private_text(local_worktree / "gitdir", f"{resolved_dot_git}\n")
+                continue
+
+        target_path = (
+            (workspace_dir / old_target).resolve()
+            if not Path(old_target).is_absolute()
+            else Path(old_target)
+        )
+        if target_path.is_dir() and not is_worktree_admin_owned_elsewhere(
+            target_path, resolved_dot_git
+        ):
+            back_pointer = target_path / "gitdir"
+            if back_pointer.is_file():
+                with suppress(OSError):
+                    write_private_text(back_pointer, f"{resolved_dot_git}\n")
+            continue
+
+        worktree_match = REPOS_WORKTREE_RE.search(normalized_target)
+        if worktree_match is not None:
+            repository_name, worktree_name = worktree_match.group(1), worktree_match.group(2)
+            local_worktree = (
+                cache_dir / "repos" / repository_name / ".git" / "worktrees" / worktree_name
+            ).resolve()
+            if local_worktree.is_dir() and not is_worktree_admin_owned_elsewhere(
+                local_worktree, resolved_dot_git
+            ):
+                with suppress(OSError):
+                    dot_git.write_text(f"gitdir: {local_worktree}\n", encoding="utf-8")
+                    write_private_text(local_worktree / "gitdir", f"{resolved_dot_git}\n")
                 continue
 
         dangling_workspaces.append(workspace_dir.resolve())
@@ -893,6 +900,25 @@ def repair_relocated_git_workspaces(session_root: Path, *, cache_dir: Path) -> N
         materialized_workspaces.add(workspace_dir)
     if materialized_workspaces:
         rebase_materialized_workspace_fingerprints(session_root, materialized_workspaces)
+
+
+def is_worktree_admin_owned_elsewhere(admin_dir: Path, resolved_dot_git: Path) -> bool:
+    """Return True when `admin_dir / 'gitdir'` still points to a different live checkout `.git` file."""
+    back_pointer = admin_dir / "gitdir"
+    if not back_pointer.is_file():
+        return False
+    try:
+        raw_owner = back_pointer.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not raw_owner:
+        return False
+    owner_path = (
+        (admin_dir / raw_owner).resolve()
+        if not Path(raw_owner).is_absolute()
+        else Path(raw_owner).resolve()
+    )
+    return owner_path.is_file() and not same_directory(owner_path, resolved_dot_git)
 
 
 def read_lineage_workspace_topology(
@@ -1035,6 +1061,7 @@ def materialize_standalone_git_workspace(
                 subprocess.run(
                     [
                         "git",
+                        "--literal-pathspecs",
                         "-C",
                         str(workspace_dir),
                         "add",
