@@ -27,7 +27,7 @@ from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflows.maintain.craft_audit import BANNED_DOC_BUZZWORD_RE, INLINE_CODE_SPAN_RE
 
-from .baseline_snapshot import detect_changed_target_mutable_files
+from .baseline_snapshot import detect_changed_target_mutable_files, normalize_rollback_path
 
 if TYPE_CHECKING:
     from .agent import AuditorAgent
@@ -490,36 +490,7 @@ def commit_watchdog_audit(
     if target_dir is None:
         raise ToolError("Target session directory could not be resolved.")
 
-    valid_workgroups = allowed_nudge_workgroups(auditor, target_dir)
-    clean_nudges: dict[str, str] = {}
-    for raw_target, raw_message in decision.nudges.items():
-        target = raw_target.strip().strip("'\"`").strip()
-        message = raw_message.strip()
-        if not target or not message:
-            continue
-        lowered = target.lower()
-        if (
-            lowered.startswith(FORBIDDEN_NUDGE_PREFIXES)
-            or "/checker-" in lowered
-            or lowered.startswith(("checker-", "auditor-"))
-        ):
-            raise ToolError(
-                f"Watchdog nudges cannot target Coordinator, Checker, or Watchdog (`{target}`); "
-                "address working teammates such as `explorers/explorer-1` or `experimenters/experimenter-1`."
-            )
-        if "/" in target:
-            workgroup_prefix, member_name = target.split("/", 1)
-            if (
-                not workgroup_prefix.strip()
-                or not member_name.strip()
-                or workgroup_prefix.strip() not in valid_workgroups
-            ):
-                raise ToolError(
-                    f"Unknown Watchdog nudge workgroup in `{target}`; use plain `<workgroup>/<agent>` "
-                    f"under {sorted(valid_workgroups)} (for example `explorers/explorer-1`)."
-                )
-        clean_nudges[target] = message
-
+    clean_nudges = normalize_watchdog_nudges(auditor, decision.nudges, target_dir)
     clean_directions = [
         direction.strip()
         for direction in decision.requested_directions
@@ -584,7 +555,160 @@ def commit_watchdog_audit(
             else None
         )
     )
+    normalized_invalidations, normalized_demotions, normalized_cancels = (
+        validate_watchdog_pool_mutations(decision, target_pool)
+    )
+    verify_watchdog_evidence_and_findings(
+        auditor,
+        decision,
+        target_pool=target_pool,
+        has_attached_parent=parent is not None,
+        clean_nudges=clean_nudges,
+        clean_directions=clean_directions,
+        normalized_invalidations=normalized_invalidations,
+        normalized_demotions=normalized_demotions,
+    )
 
+    if parent is None and (decision.cancel_queued_experiments or has_rebalance or clean_directions):
+        raise ToolError(
+            "Standalone `sidecar-watchdog` operates over saved/external session files and supports "
+            "direct file repairs (`modified_paths`), `invalidate_measurements`, `demote_mature_nodes`, "
+            "and `nudges`; live queue cancellation, quota rebalancing, and `requested_directions` "
+            "require companion mode."
+        )
+
+    if parent is not None and has_rebalance:
+        validator = getattr(parent, "validate_watchdog_rebalance_inputs", None)
+        if callable(validator):
+            try:
+                validator(
+                    role_quotas=decision.role_quotas,
+                    role_allocations=decision.role_allocations,
+                    experiment_resource_units=decision.experiment_resource_units,
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+
+    draft_path = auditor.current_draft_report_path
+    if draft_path is not None and (not draft_path.is_file() or draft_path.stat().st_size == 0):
+        draft_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(
+            draft_path,
+            f"# Watchdog Review #{auditor.review_number}\n\n{decision.summary}\n",
+        )
+
+    return decision.model_copy(
+        update={
+            "nudges": clean_nudges,
+            "modified_paths": cleaned_modified_paths,
+            "invalidate_measurements": normalized_invalidations,
+            "demote_mature_nodes": normalized_demotions,
+            "cancel_queued_experiments": normalized_cancels,
+            "requested_directions": clean_directions,
+        }
+    )
+
+
+def target_knowledge_was_modified(
+    modified_paths: list[str],
+    target_knowledge_base: Path,
+) -> bool:
+    """Return `True` when any entry in `modified_paths` touches `target_knowledge_base`."""
+    resolved_knowledge_base = target_knowledge_base.resolve()
+    for raw_path in modified_paths:
+        candidate = normalize_rollback_path(Path(raw_path))
+        if candidate == resolved_knowledge_base or candidate.is_relative_to(
+            resolved_knowledge_base
+        ):
+            return True
+    return False
+
+
+def validate_clean_session_knowledge_tree(knowledge_base_directory: Path) -> None:
+    """Validate `knowledge_base_directory` schema and reject `**` bold or banned buzzwords."""
+    resolved_knowledge_base = knowledge_base_directory.expanduser().resolve()
+    if not resolved_knowledge_base.is_dir():
+        raise ToolError(f"`knowledge_base/` directory does not exist: {resolved_knowledge_base}")
+    try:
+        validate_knowledge_tree(resolved_knowledge_base, source="session")
+    except ValueError as error:
+        raise ToolError(
+            f"`knowledge_base/` validation failed at `{resolved_knowledge_base}`: {error}"
+        ) from error
+    for markdown_file in sorted(resolved_knowledge_base.rglob("*.md")):
+        if not markdown_file.is_file():
+            continue
+        relative_article_path = markdown_file.relative_to(resolved_knowledge_base).as_posix()
+        in_fence = False
+        for line_number, raw_line in enumerate(
+            markdown_file.read_text(encoding="utf-8", errors="replace").splitlines(),
+            1,
+        ):
+            if raw_line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            stripped_spans = INLINE_CODE_SPAN_RE.sub("", raw_line)
+            if "**" in stripped_spans:
+                raise ToolError(
+                    f"Knowledge article `{relative_article_path}:{line_number}` uses `**` bold emphasis; "
+                    "keep `knowledge_base/` entries clean and bold-free."
+                )
+            if matched := BANNED_DOC_BUZZWORD_RE.search(stripped_spans):
+                raise ToolError(
+                    f"Knowledge article `{relative_article_path}:{line_number}` uses banned buzzword "
+                    f"`{matched.group(0)}`; write plain everyday prose (`实验` instead of `实测`)."
+                )
+
+
+def normalize_watchdog_nudges(
+    auditor: AuditorAgent,
+    raw_nudges: dict[str, str],
+    target_dir: Path,
+) -> dict[str, str]:
+    """Validate and normalize `<workgroup>/<agent>` peer nudge recipients."""
+    valid_workgroups = allowed_nudge_workgroups(auditor, target_dir)
+    clean_nudges: dict[str, str] = {}
+    for raw_target, raw_message in raw_nudges.items():
+        target = raw_target.strip().strip("'\"`").strip()
+        message = raw_message.strip()
+        if not target or not message:
+            continue
+        lowered = target.lower()
+        if (
+            lowered.startswith(FORBIDDEN_NUDGE_PREFIXES)
+            or "/checker-" in lowered
+            or lowered.startswith(("checker-", "auditor-"))
+        ):
+            raise ToolError(
+                f"Watchdog nudges cannot target Coordinator, Checker, or Watchdog (`{target}`); "
+                "address working teammates such as `explorers/explorer-1` or `experimenters/experimenter-1`."
+            )
+        if "/" in target:
+            workgroup_prefix, member_name = target.split("/", 1)
+            if (
+                not workgroup_prefix.strip()
+                or not member_name.strip()
+                or workgroup_prefix.strip() not in valid_workgroups
+            ):
+                raise ToolError(
+                    f"Unknown Watchdog nudge workgroup in `{target}`; use plain `<workgroup>/<agent>` "
+                    f"under {sorted(valid_workgroups)} (for example `explorers/explorer-1`)."
+                )
+        clean_nudges[target] = message
+    return clean_nudges
+
+
+def validate_watchdog_pool_mutations(
+    decision: WatchdogAuditDecision,
+    target_pool: ExplorationPool | None,
+) -> tuple[
+    list[MeasurementInvalidationSpec],
+    list[MatureNodeDemotionSpec],
+    list[QueuedExperimentCancellationSpec],
+]:
+    """Validate and normalize measurement invalidations, mature demotions, and queue cancellations."""
     normalized_invalidations: list[MeasurementInvalidationSpec] = []
     for invalidation in decision.invalidate_measurements:
         item_id = invalidation.exploration_item_id.strip().lstrip("#").strip()
@@ -621,6 +745,39 @@ def commit_watchdog_audit(
                 )
         normalized_demotions.append(demotion.model_copy(update={"exploration_item_id": item_id}))
 
+    normalized_cancels: list[QueuedExperimentCancellationSpec] = []
+    for cancel in decision.cancel_queued_experiments:
+        item_id = cancel.exploration_item_id.strip().lstrip("#").strip()
+        if not item_id or item_id == BASELINE_ID:
+            raise ToolError("Cannot cancel baseline `#0` from the experiment queue.")
+        if target_pool is not None:
+            try:
+                item = target_pool.get(item_id)
+            except FileNotFoundError as error:
+                raise ToolError(
+                    f"Exploration #{item_id} does not exist in ExplorationPool."
+                ) from error
+            if item.status != "queued_for_experiment":
+                raise ToolError(
+                    f"Exploration #{item_id} has status {item.status!r}; only unstarted `'queued_for_experiment'` items can be cancelled."
+                )
+        normalized_cancels.append(cancel.model_copy(update={"exploration_item_id": item_id}))
+
+    return normalized_invalidations, normalized_demotions, normalized_cancels
+
+
+def verify_watchdog_evidence_and_findings(
+    auditor: AuditorAgent,
+    decision: WatchdogAuditDecision,
+    *,
+    target_pool: ExplorationPool | None,
+    has_attached_parent: bool,
+    clean_nudges: dict[str, str],
+    clean_directions: list[str],
+    normalized_invalidations: list[MeasurementInvalidationSpec],
+    normalized_demotions: list[MatureNodeDemotionSpec],
+) -> None:
+    """Enforce that Step 1-4 inaccuracies, tainted promotions, and diagnosed findings are addressed."""
     demoted_ids = {demotion.exploration_item_id for demotion in normalized_demotions}
     invalidated_ids = {
         invalidation.exploration_item_id for invalidation in normalized_invalidations
@@ -679,7 +836,7 @@ def commit_watchdog_audit(
             )
 
     if (
-        parent is not None
+        has_attached_parent
         and decision.action == "observe"
         and not clean_nudges
         and not clean_directions
@@ -713,116 +870,6 @@ def commit_watchdog_audit(
                 "`nudges` / `requested_directions` or submit `action='intervene'`."
             )
 
-    if parent is None and (decision.cancel_queued_experiments or has_rebalance or clean_directions):
-        raise ToolError(
-            "Standalone `sidecar-watchdog` operates over saved/external session files and supports "
-            "direct file repairs (`modified_paths`), `invalidate_measurements`, `demote_mature_nodes`, "
-            "and `nudges`; live queue cancellation, quota rebalancing, and `requested_directions` "
-            "require companion mode."
-        )
-
-    normalized_cancels: list[QueuedExperimentCancellationSpec] = []
-    for cancel in decision.cancel_queued_experiments:
-        item_id = cancel.exploration_item_id.strip().lstrip("#").strip()
-        if not item_id or item_id == BASELINE_ID:
-            raise ToolError("Cannot cancel baseline `#0` from the experiment queue.")
-        if target_pool is not None:
-            try:
-                item = target_pool.get(item_id)
-            except FileNotFoundError as error:
-                raise ToolError(
-                    f"Exploration #{item_id} does not exist in ExplorationPool."
-                ) from error
-            if item.status != "queued_for_experiment":
-                raise ToolError(
-                    f"Exploration #{item_id} has status {item.status!r}; only unstarted `'queued_for_experiment'` items can be cancelled."
-                )
-        normalized_cancels.append(cancel.model_copy(update={"exploration_item_id": item_id}))
-
-    if parent is not None and has_rebalance:
-        validator = getattr(parent, "validate_watchdog_rebalance_inputs", None)
-        if callable(validator):
-            try:
-                validator(
-                    role_quotas=decision.role_quotas,
-                    role_allocations=decision.role_allocations,
-                    experiment_resource_units=decision.experiment_resource_units,
-                )
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-
-    draft_path = auditor.current_draft_report_path
-    if draft_path is not None and (not draft_path.is_file() or draft_path.stat().st_size == 0):
-        draft_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(
-            draft_path,
-            f"# Watchdog Review #{auditor.review_number}\n\n{decision.summary}\n",
-        )
-
-    return decision.model_copy(
-        update={
-            "nudges": clean_nudges,
-            "modified_paths": cleaned_modified_paths,
-            "invalidate_measurements": normalized_invalidations,
-            "demote_mature_nodes": normalized_demotions,
-            "cancel_queued_experiments": normalized_cancels,
-            "requested_directions": clean_directions,
-        }
-    )
-
-
-def target_knowledge_was_modified(
-    modified_paths: list[str],
-    target_knowledge_base: Path,
-) -> bool:
-    """Return `True` when any entry in `modified_paths` touches `target_knowledge_base`."""
-    resolved_knowledge_base = target_knowledge_base.resolve()
-    for raw_path in modified_paths:
-        candidate = Path(raw_path).expanduser().resolve()
-        if candidate == resolved_knowledge_base or candidate.is_relative_to(
-            resolved_knowledge_base
-        ):
-            return True
-    return False
-
-
-def validate_clean_session_knowledge_tree(knowledge_base_directory: Path) -> None:
-    """Validate `knowledge_base_directory` schema and reject `**` bold or banned buzzwords."""
-    resolved_knowledge_base = knowledge_base_directory.expanduser().resolve()
-    if not resolved_knowledge_base.is_dir():
-        raise ToolError(f"`knowledge_base/` directory does not exist: {resolved_knowledge_base}")
-    try:
-        validate_knowledge_tree(resolved_knowledge_base, source="session")
-    except ValueError as error:
-        raise ToolError(
-            f"`knowledge_base/` validation failed at `{resolved_knowledge_base}`: {error}"
-        ) from error
-    for markdown_file in sorted(resolved_knowledge_base.rglob("*.md")):
-        if not markdown_file.is_file():
-            continue
-        relative_article_path = markdown_file.relative_to(resolved_knowledge_base).as_posix()
-        in_fence = False
-        for line_number, raw_line in enumerate(
-            markdown_file.read_text(encoding="utf-8", errors="replace").splitlines(),
-            1,
-        ):
-            if raw_line.lstrip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            stripped_spans = INLINE_CODE_SPAN_RE.sub("", raw_line)
-            if "**" in stripped_spans:
-                raise ToolError(
-                    f"Knowledge article `{relative_article_path}:{line_number}` uses `**` bold emphasis; "
-                    "keep `knowledge_base/` entries clean and bold-free."
-                )
-            if matched := BANNED_DOC_BUZZWORD_RE.search(stripped_spans):
-                raise ToolError(
-                    f"Knowledge article `{relative_article_path}:{line_number}` uses banned buzzword "
-                    f"`{matched.group(0)}`; write plain everyday prose (`实验` instead of `实测`)."
-                )
-
 
 def normalize_watchdog_modified_paths(
     raw_paths: list[str],
@@ -831,8 +878,13 @@ def normalize_watchdog_modified_paths(
     detected_paths: list[str],
     excluded_draft_path: Path | None = None,
 ) -> list[str]:
-    """Resolve `raw_paths` (including deleted file paths whose parent exists) and merge `detected_paths`."""
+    """Normalize `raw_paths` (preserving leaf symlinks and deleted subtrees) and merge `detected_paths`."""
     resolved_draft = excluded_draft_path.resolve() if excluded_draft_path is not None else None
+    detected_set = {
+        str(normalize_rollback_path(Path(raw_detected)))
+        for raw_detected in detected_paths
+        if raw_detected.strip()
+    }
     normalized: list[str] = []
     for raw_path in (*raw_paths, *detected_paths):
         cleaned = raw_path.strip()
@@ -841,14 +893,19 @@ def normalize_watchdog_modified_paths(
         candidate = Path(cleaned).expanduser()
         if not candidate.is_absolute():
             candidate = target_dir / candidate
-        resolved = candidate.resolve()
+        resolved = normalize_rollback_path(candidate)
         if resolved_draft is not None and resolved == resolved_draft:
             continue
-        if not resolved.exists() and not resolved.parent.exists():
+        resolved_str = str(resolved)
+        if (
+            not resolved.is_symlink()
+            and not resolved.exists()
+            and not resolved.parent.exists()
+            and resolved_str not in detected_set
+        ):
             raise ToolError(
                 f"Modified path `{cleaned}` (and its parent directory) does not exist on disk."
             )
-        resolved_str = str(resolved)
         if resolved_str not in normalized:
             normalized.append(resolved_str)
     return normalized

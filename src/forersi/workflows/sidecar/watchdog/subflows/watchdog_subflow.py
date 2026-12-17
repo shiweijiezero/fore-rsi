@@ -26,6 +26,7 @@ from forersi.workflow_runtimes.knowledge_trees import mirror_knowledge_tree
 from forersi.workflow_runtimes.session_monitor import (
     capture_session_snapshot,
     clear_watchdog_audit_active_marker,
+    inspect_watchdog_audit_marker,
     write_watchdog_audit_active_marker,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
@@ -36,6 +37,7 @@ from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_f
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
 from ..agents.auditor.baseline_snapshot import (
+    normalize_rollback_path,
     rollback_orphaned_watchdog_baseline,
     rollback_unapproved_watchdog_edits,
     rollback_uncommitted_watchdog_mutations,
@@ -45,12 +47,11 @@ from ..agents.checker import CheckerAgent, InterventionCheckDecision
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
     from ..workflow import SidecarWatchdogWorkflow
 
 __all__ = [
-    "apply_verified_intervention",
-    "execute_watchdog_decision",
     "run_watchdog_sidecar_subflow",
 ]
 
@@ -79,39 +80,7 @@ async def run_watchdog_sidecar_subflow(
     transient_failures = 0
     immediate_reasons: tuple[str, ...] = ()
     last_review_monotonic: float | None = None
-    initial_parent = workflow.attached_parent
-    startup_target = workflow.resolve_target_session_dir()
-    if startup_target is not None:
-        orphan_rolled_back = rollback_orphaned_watchdog_baseline(
-            workflow.session_directory,
-            startup_target,
-        )
-        clear_watchdog_audit_active_marker(startup_target)
-        if orphan_rolled_back:
-            orphan_notice = (
-                "A prior Watchdog audit crashed before blind Checker settlement and its "
-                f"uncommitted disk edits were rolled back on startup ({orphan_rolled_back}); "
-                "re-apply verified repairs in Step 5 if still needed."
-            )
-            workflow.checkpoint.pending_feedback = (
-                "\n\n".join(
-                    part for part in (orphan_notice, workflow.checkpoint.pending_feedback) if part
-                )
-                or None
-            )
-            workflow.save_checkpoint()
-    last_audited_signature: tuple[tuple[object, ...], ...] | None = None
-    if initial_parent is not None:
-        if getattr(initial_parent, "watchdog_audit_in_progress", False):
-            request_review_hook = getattr(initial_parent, "request_watchdog_review", None)
-            if callable(request_review_hook):
-                request_review_hook("resuming interrupted watchdog review")
-        if getattr(initial_parent, "watchdog_last_review_elapsed_seconds", None) is None:
-            initial_parent.__dict__["watchdog_last_review_elapsed_seconds"] = (
-                initial_parent.task.elapsed_seconds
-            )
-            initial_parent.save_checkpoint()
-        last_audited_signature = target_pool_audit_signature(initial_parent.exploration_pool)
+    last_audited_signature = prepare_watchdog_subflow_startup(workflow)
 
     while not workflow.shutting_down and not workflow.task.should_stop:
         parent = workflow.attached_parent
@@ -153,19 +122,7 @@ async def run_watchdog_sidecar_subflow(
         workflow.operator_interrupt.clear()
 
         target_snapshot = capture_session_snapshot(target_dir.parent, target_dir.name)
-        if parent is not None:
-            if hasattr(parent, "watchdog_next_interval_seconds"):
-                parent.__dict__["watchdog_next_interval_seconds"] = None
-            if hasattr(parent, "watchdog_wake_settled_target"):
-                parent.__dict__["watchdog_wake_settled_target"] = None
-            exploration_subflow = getattr(parent, "exploration", None)
-            if exploration_subflow is not None and hasattr(
-                exploration_subflow, "settled_since_watchdog"
-            ):
-                exploration_subflow.settled_since_watchdog = 0
-            if hasattr(parent, "watchdog_audit_in_progress"):
-                parent.__dict__["watchdog_audit_in_progress"] = True
-            parent.save_checkpoint()
+        mark_parent_watchdog_audit_started(parent)
         write_watchdog_audit_active_marker(
             target_dir,
             sidecar_session_dir=workflow.session_directory,
@@ -206,19 +163,7 @@ async def run_watchdog_sidecar_subflow(
             cycle_completed = True
             last_review_monotonic = monotonic()
             if parent is not None:
-                last_audited_signature = target_pool_audit_signature(parent.exploration_pool)
-                if hasattr(parent, "watchdog_foundation_audited"):
-                    parent.__dict__["watchdog_foundation_audited"] = True
-                if hasattr(parent, "watchdog_last_review_elapsed_seconds"):
-                    parent.__dict__["watchdog_last_review_elapsed_seconds"] = (
-                        parent.task.elapsed_seconds
-                    )
-                configure_wakeup = getattr(parent, "configure_watchdog_wakeup", None)
-                if callable(configure_wakeup):
-                    configure_wakeup(
-                        next_review_after_seconds=decision.next_review_after_seconds,
-                        wake_after_settled_nodes=decision.wake_after_settled_nodes,
-                    )
+                last_audited_signature = record_parent_watchdog_audit_completed(parent, decision)
         except AgentTransientTurnError as transient_error:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
@@ -254,41 +199,14 @@ async def run_watchdog_sidecar_subflow(
             workflow.report_outcome = workflow.stop_reason
             return
         finally:
-            if not cycle_completed:
-                rolled_back = rollback_uncommitted_watchdog_mutations(
-                    workflow,
-                    target_dir,
-                    auditor=active_auditor,
-                )
-                review_label = (
-                    active_auditor.review_number
-                    if active_auditor is not None
-                    else workflow.checkpoint.review_number + 1
-                )
-                rollback_notice = (
-                    f"Previous Watchdog review #{review_label} was interrupted before settlement "
-                    f"and its uncommitted disk edits were rolled back ({rolled_back}); re-apply "
-                    "verified repairs in Step 5 if still needed."
-                    if rolled_back
-                    else None
-                )
-                if feedback or rollback_notice:
-                    workflow.checkpoint.pending_feedback = (
-                        "\n\n".join(
-                            part
-                            for part in (
-                                feedback,
-                                rollback_notice,
-                                workflow.checkpoint.pending_feedback,
-                            )
-                            if part
-                        )
-                        or None
-                    )
-                    workflow.save_checkpoint()
-            clear_watchdog_audit_active_marker(target_dir)
-            if parent is not None and hasattr(parent, "watchdog_audit_in_progress"):
-                parent.__dict__["watchdog_audit_in_progress"] = False
+            finalize_watchdog_cycle_cleanup(
+                workflow,
+                target_dir=target_dir,
+                active_auditor=active_auditor,
+                cycle_completed=cycle_completed,
+                feedback=feedback,
+                parent=parent,
+            )
 
         workflow.save_checkpoint()
         workflow.request_report_refresh()
@@ -603,30 +521,11 @@ async def wait_for_next_watchdog_trigger(
         if parent.shutting_down or parent.task.should_stop or workflow.shutting_down:
             return ()
 
-        effective_interval_hook = getattr(parent, "effective_watchdog_interval_seconds", None)
-        parent_revision = parent.task.current_task
-        base_interval = (
-            float(
-                effective_interval_hook(
-                    parent_revision.task_submission.agent_team.watchdog_interval_seconds,
-                    time_budget=parent_revision.task_submission.constraints.time_budget,
-                )
-            )
-            if callable(effective_interval_hook) and parent_revision is not None
-            else float(workflow.checkpoint.next_review_after_seconds)
+        base_interval, scheduled_wait = compute_companion_watchdog_wait_seconds(
+            workflow,
+            parent=parent,
+            last_review_monotonic=last_review_monotonic,
         )
-        override_wait = getattr(parent, "watchdog_next_interval_seconds", None)
-        scheduled_wait = float(override_wait if override_wait is not None else base_interval)
-        if override_wait is None and scheduled_wait > 0:
-            settled_non_baseline = sum(
-                1
-                for item in parent.exploration_pool.list()
-                if item.exploration_id != "0" and item.status in ("mature", "retired")
-            )
-            if last_review_monotonic is None:
-                scheduled_wait = min(scheduled_wait, INITIAL_WAVE_WATCHDOG_SECONDS)
-            elif settled_non_baseline < 2:
-                scheduled_wait = min(scheduled_wait, WAVE_ONE_WATCHDOG_SECONDS)
         if scheduled_wait <= 0:
             await workflow.wait_for_first_signal(
                 parent.stop_requested.wait(),
@@ -670,16 +569,14 @@ async def wait_for_next_watchdog_trigger(
 
         sleep_started_at = monotonic()
         sleep_seconds = max(0.005, scheduled_wait)
-        task_changed = parent.task.changed
-        quota_changed = parent.agent_scheduler.quota_changed
         waitables = [
             asyncio.sleep(sleep_seconds),
             parent.stop_requested.wait(),
             parent.task.wait_for_stop(),
             workflow.operator_interrupt.wait(),
             workflow.stop_requested.wait(),
-            task_changed.wait(),
-            quota_changed.wait(),
+            parent.task.changed.wait(),
+            parent.agent_scheduler.quota_changed.wait(),
         ]
         if isinstance(parent_wake, asyncio.Event):
             waitables.append(parent_wake.wait())
@@ -703,49 +600,226 @@ async def wait_for_next_watchdog_trigger(
         # Timer tick with no explicit anomaly/milestone event: skip LLM invocation when zero
         # exploration nodes changed status or measurements unless active workers or leased units
         # have gone unchanged past `stall_horizon`.
-        current_signature = target_pool_audit_signature(parent.exploration_pool)
-        if current_signature != baseline_signature:
+        if target_pool_audit_signature(parent.exploration_pool) != baseline_signature:
             return (f"scheduled_interval_{int(scheduled_wait)}s",)
 
-        elapsed_now = (
-            parent.task.elapsed_seconds
-            if parent.task.active_since is not None
-            else fallback_base_elapsed + max(0.0, monotonic() - fallback_started_at)
+        stall_reason = check_companion_watchdog_stall_wakeup(
+            parent,
+            base_interval=base_interval,
+            fallback_started_at=fallback_started_at,
+            fallback_base_elapsed=fallback_base_elapsed,
         )
-        raw_last_elapsed = getattr(parent, "watchdog_last_review_elapsed_seconds", None)
-        last_actual_elapsed = elapsed_now if raw_last_elapsed is None else float(raw_last_elapsed)
-        elapsed_since_actual_review = max(0.0, elapsed_now - last_actual_elapsed)
-        experiment_subflow = getattr(parent, "experiments", None)
-        has_leased_units = experiment_subflow is not None and any(
-            entry.leased_units for entry in experiment_subflow.entries.values()
-        )
-        has_running_workers = any(
-            member.state == AgentState.RUNNING
-            for member in tuple(parent.agent_scheduler.active_agents)
-            if not isinstance(member, BaseCoordinatorAgent)
-        )
-        stall_horizon = max(1800.0, base_interval * 2.0)
-        if (
-            has_running_workers
-            and not has_leased_units
-            and elapsed_since_actual_review >= IDLE_SLOT_STARVATION_SECONDS
-        ):
-            return (
-                "Execution slots remained idle while active Explorers ran with zero exploration-pool state changes: "
-                "inspect live worker transcripts to verify whether Explorers are making genuine deep "
-                "algorithmic/mathematical progress (protect deep work without rushing) or stalled on "
-                "environment friction, missing sub-objective coverage, or duplicate collisions.",
-            )
-        if (
-            has_leased_units or has_running_workers
-        ) and elapsed_since_actual_review >= stall_horizon:
-            return (
-                "Long stall horizon elapsed while workers or leased experiments remained active "
-                "with zero exploration-pool state changes: inspect live worker transcripts and "
-                "host processes for silent script hangs or stalls.",
-            )
+        if stall_reason is not None:
+            return (stall_reason,)
 
     return ()
+
+
+def prepare_watchdog_subflow_startup(
+    workflow: SidecarWatchdogWorkflow,
+) -> tuple[tuple[object, ...], ...] | None:
+    """Roll back crash-orphaned edits on startup and capture the initial parent pool signature."""
+    initial_parent = workflow.attached_parent
+    startup_target = workflow.resolve_target_session_dir()
+    if startup_target is not None:
+        orphan_rolled_back = rollback_orphaned_watchdog_baseline(
+            workflow.session_directory,
+            startup_target,
+        )
+        audit_live, marker_sidecar_dir = inspect_watchdog_audit_marker(startup_target)
+        if not audit_live or marker_sidecar_dir == workflow.session_directory.resolve():
+            clear_watchdog_audit_active_marker(startup_target)
+        if orphan_rolled_back:
+            orphan_notice = (
+                "A prior Watchdog audit crashed before blind Checker settlement and its "
+                f"uncommitted disk edits were rolled back on startup ({orphan_rolled_back}); "
+                "re-apply verified repairs in Step 5 if still needed."
+            )
+            workflow.checkpoint.pending_feedback = (
+                "\n\n".join(
+                    part for part in (orphan_notice, workflow.checkpoint.pending_feedback) if part
+                )
+                or None
+            )
+            workflow.save_checkpoint()
+    if initial_parent is None:
+        return None
+    if getattr(initial_parent, "watchdog_audit_in_progress", False):
+        request_review_hook = getattr(initial_parent, "request_watchdog_review", None)
+        if callable(request_review_hook):
+            request_review_hook("resuming interrupted watchdog review")
+    if getattr(initial_parent, "watchdog_last_review_elapsed_seconds", None) is None:
+        initial_parent.__dict__["watchdog_last_review_elapsed_seconds"] = (
+            initial_parent.task.elapsed_seconds
+        )
+        initial_parent.save_checkpoint()
+    return target_pool_audit_signature(initial_parent.exploration_pool)
+
+
+def mark_parent_watchdog_audit_started(parent: TaskPoolWorkflow | None) -> None:
+    """Clear pending parent wakeup counters and mark `watchdog_audit_in_progress=True`."""
+    if parent is None:
+        return
+    if hasattr(parent, "watchdog_next_interval_seconds"):
+        parent.__dict__["watchdog_next_interval_seconds"] = None
+    if hasattr(parent, "watchdog_wake_settled_target"):
+        parent.__dict__["watchdog_wake_settled_target"] = None
+    exploration_subflow = getattr(parent, "exploration", None)
+    if exploration_subflow is not None and hasattr(exploration_subflow, "settled_since_watchdog"):
+        exploration_subflow.settled_since_watchdog = 0
+    if hasattr(parent, "watchdog_audit_in_progress"):
+        parent.__dict__["watchdog_audit_in_progress"] = True
+    save_hook = getattr(parent, "save_checkpoint", None)
+    if callable(save_hook):
+        save_hook()
+
+
+def record_parent_watchdog_audit_completed(
+    parent: TaskPoolWorkflow,
+    decision: WatchdogAuditDecision,
+) -> tuple[tuple[object, ...], ...]:
+    """Update parent Watchdog audit timestamps and wakeup overrides after a settled cycle."""
+    last_audited_signature = target_pool_audit_signature(parent.exploration_pool)
+    if hasattr(parent, "watchdog_foundation_audited"):
+        parent.__dict__["watchdog_foundation_audited"] = True
+    if hasattr(parent, "watchdog_last_review_elapsed_seconds"):
+        parent.__dict__["watchdog_last_review_elapsed_seconds"] = parent.task.elapsed_seconds
+    configure_wakeup = getattr(parent, "configure_watchdog_wakeup", None)
+    if callable(configure_wakeup):
+        configure_wakeup(
+            next_review_after_seconds=decision.next_review_after_seconds,
+            wake_after_settled_nodes=decision.wake_after_settled_nodes,
+        )
+    return last_audited_signature
+
+
+def finalize_watchdog_cycle_cleanup(
+    workflow: SidecarWatchdogWorkflow,
+    *,
+    target_dir: Path,
+    active_auditor: AuditorAgent | None,
+    cycle_completed: bool,
+    feedback: str | None,
+    parent: TaskPoolWorkflow | None,
+) -> None:
+    """Roll back uncommitted edits after an interrupted cycle and release owned audit markers."""
+    if not cycle_completed:
+        rolled_back = rollback_uncommitted_watchdog_mutations(
+            workflow,
+            target_dir,
+            auditor=active_auditor,
+        )
+        review_label = (
+            active_auditor.review_number
+            if active_auditor is not None
+            else workflow.checkpoint.review_number + 1
+        )
+        rollback_notice = (
+            f"Previous Watchdog review #{review_label} was interrupted before settlement "
+            f"and its uncommitted disk edits were rolled back ({rolled_back}); re-apply "
+            "verified repairs in Step 5 if still needed."
+            if rolled_back
+            else None
+        )
+        if feedback or rollback_notice:
+            workflow.checkpoint.pending_feedback = (
+                "\n\n".join(
+                    part
+                    for part in (
+                        feedback,
+                        rollback_notice,
+                        workflow.checkpoint.pending_feedback,
+                    )
+                    if part
+                )
+                or None
+            )
+            workflow.save_checkpoint()
+    audit_live, marker_sidecar_dir = inspect_watchdog_audit_marker(target_dir)
+    if not audit_live or marker_sidecar_dir == workflow.session_directory.resolve():
+        clear_watchdog_audit_active_marker(target_dir)
+    if parent is not None and hasattr(parent, "watchdog_audit_in_progress"):
+        parent.__dict__["watchdog_audit_in_progress"] = False
+
+
+def compute_companion_watchdog_wait_seconds(
+    workflow: SidecarWatchdogWorkflow,
+    *,
+    parent: TaskPoolWorkflow,
+    last_review_monotonic: float | None,
+) -> tuple[float, float]:
+    """Compute `(base_interval, scheduled_wait)` for the next companion Watchdog tick."""
+    effective_interval_hook = getattr(parent, "effective_watchdog_interval_seconds", None)
+    parent_revision = parent.task.current_task
+    base_interval = (
+        float(
+            effective_interval_hook(
+                parent_revision.task_submission.agent_team.watchdog_interval_seconds,
+                time_budget=parent_revision.task_submission.constraints.time_budget,
+            )
+        )
+        if callable(effective_interval_hook) and parent_revision is not None
+        else float(workflow.checkpoint.next_review_after_seconds)
+    )
+    override_wait = getattr(parent, "watchdog_next_interval_seconds", None)
+    scheduled_wait = float(override_wait if override_wait is not None else base_interval)
+    if override_wait is None and scheduled_wait > 0:
+        settled_non_baseline = sum(
+            1
+            for item in parent.exploration_pool.list()
+            if item.exploration_id != "0" and item.status in ("mature", "retired")
+        )
+        if last_review_monotonic is None:
+            scheduled_wait = min(scheduled_wait, INITIAL_WAVE_WATCHDOG_SECONDS)
+        elif settled_non_baseline < 2:
+            scheduled_wait = min(scheduled_wait, WAVE_ONE_WATCHDOG_SECONDS)
+    return base_interval, scheduled_wait
+
+
+def check_companion_watchdog_stall_wakeup(
+    parent: TaskPoolWorkflow,
+    *,
+    base_interval: float,
+    fallback_started_at: float,
+    fallback_base_elapsed: float,
+) -> str | None:
+    """Return a stall wakeup reason when active workers or leased units make zero pool progress."""
+    elapsed_now = (
+        parent.task.elapsed_seconds
+        if parent.task.active_since is not None
+        else fallback_base_elapsed + max(0.0, monotonic() - fallback_started_at)
+    )
+    raw_last_elapsed = getattr(parent, "watchdog_last_review_elapsed_seconds", None)
+    last_actual_elapsed = elapsed_now if raw_last_elapsed is None else float(raw_last_elapsed)
+    elapsed_since_actual_review = max(0.0, elapsed_now - last_actual_elapsed)
+    experiment_subflow = getattr(parent, "experiments", None)
+    has_leased_units = experiment_subflow is not None and any(
+        entry.leased_units for entry in experiment_subflow.entries.values()
+    )
+    has_running_workers = any(
+        member.state == AgentState.RUNNING
+        for member in tuple(parent.agent_scheduler.active_agents)
+        if not isinstance(member, BaseCoordinatorAgent)
+    )
+    stall_horizon = max(1800.0, base_interval * 2.0)
+    if (
+        has_running_workers
+        and not has_leased_units
+        and elapsed_since_actual_review >= IDLE_SLOT_STARVATION_SECONDS
+    ):
+        return (
+            "Execution slots remained idle while active Explorers ran with zero exploration-pool state changes: "
+            "inspect live worker transcripts to verify whether Explorers are making genuine deep "
+            "algorithmic/mathematical progress (protect deep work without rushing) or stalled on "
+            "environment friction, missing sub-objective coverage, or duplicate collisions."
+        )
+    if (has_leased_units or has_running_workers) and elapsed_since_actual_review >= stall_horizon:
+        return (
+            "Long stall horizon elapsed while workers or leased experiments remained active "
+            "with zero exploration-pool state changes: inspect live worker transcripts and "
+            "host processes for silent script hangs or stalls."
+        )
+    return None
 
 
 def deliver_requested_directions_to_target(
@@ -843,7 +917,7 @@ def reconcile_verified_workspace_fingerprints(
 ) -> list[str]:
     """Refresh stored deliverable fingerprints on un-invalidated nodes repaired by `Checker`-approved edits."""
     resolved_modified = [
-        Path(raw_path).expanduser().resolve() for raw_path in modified_paths if raw_path.strip()
+        normalize_rollback_path(Path(raw_path)) for raw_path in modified_paths if raw_path.strip()
     ]
     if not resolved_modified:
         return []

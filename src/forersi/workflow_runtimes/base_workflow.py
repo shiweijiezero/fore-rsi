@@ -1208,7 +1208,7 @@ class BaseWorkflow(ABC):
         with suppress(OSError):
             save_session_usage(self.session_directory, summary)
             self.last_usage_written_at = time.monotonic()
-            from forersi.workflow_runtimes.session_portability import (
+            from forersi.workflow_runtimes.session_snapshots import (
                 snapshot_portable_harness_storage,
             )
 
@@ -1228,7 +1228,7 @@ class BaseWorkflow(ABC):
         if self.storage_abandoned:
             return SessionUsageSummary()
         with suppress(OSError):
-            from forersi.workflow_runtimes.session_portability import (
+            from forersi.workflow_runtimes.session_snapshots import (
                 snapshot_portable_harness_storage,
             )
 

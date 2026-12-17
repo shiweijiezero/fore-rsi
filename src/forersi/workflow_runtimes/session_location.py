@@ -443,34 +443,6 @@ def rebase_workflow_spec(
     return fallback_workflow_name
 
 
-def read_session_workflow_record(session_root: Path) -> dict[str, object] | None:
-    """Read `<session_root>/runtime/workflow.json` as a dictionary when present and valid."""
-    record_path = (
-        session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    if not record_path.is_file():
-        return None
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        parsed = json.loads(record_path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    return None
-
-
-def is_remote_ssh_mirror_directory(
-    session_directory: Path,
-    record: Mapping[str, object] | None = None,
-) -> bool:
-    """Return whether `session_directory` is a local `--ssh` mirror record (`remote_ssh_target` set)."""
-    effective_record = (
-        record
-        if record is not None
-        else (read_session_workflow_record(session_directory.expanduser().resolve()) or {})
-    )
-    raw_target = effective_record.get("remote_ssh_target")
-    return isinstance(raw_target, str) and bool(raw_target.strip())
-
-
 def detect_unmarked_session_relocation(
     session_root: Path,
     record: Mapping[str, object],
@@ -613,3 +585,31 @@ def detect_unmarked_session_relocation(
         and resolve_local_workflow_spec_dir(saved_spec) is None
         and not Path(saved_spec.split(":", 1)[0]).expanduser().exists()
     )
+
+
+def read_session_workflow_record(session_root: Path) -> dict[str, object] | None:
+    """Read `<session_root>/runtime/workflow.json` as a dictionary when present and valid."""
+    record_path = (
+        session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if not record_path.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        parsed = json.loads(record_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def is_remote_ssh_mirror_directory(
+    session_directory: Path,
+    record: Mapping[str, object] | None = None,
+) -> bool:
+    """Return whether `session_directory` is a local `--ssh` mirror record (`remote_ssh_target` set)."""
+    effective_record = (
+        record
+        if record is not None
+        else (read_session_workflow_record(session_directory.expanduser().resolve()) or {})
+    )
+    raw_target = effective_record.get("remote_ssh_target")
+    return isinstance(raw_target, str) and bool(raw_target.strip())

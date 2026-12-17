@@ -11238,7 +11238,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
         from forersi.workflow_runtimes.session_monitor import (
             clear_watchdog_audit_active_marker,
-            has_live_watchdog_audit_marker,
+            inspect_watchdog_audit_marker,
             write_watchdog_audit_active_marker,
         )
         from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
@@ -11648,10 +11648,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
             cq_wf.session_directory,
             sidecar_session_dir=wd_wf.session_directory,
         )
-        if not has_live_watchdog_audit_marker(cq_wf.session_directory):
+        if not inspect_watchdog_audit_marker(cq_wf.session_directory)[0]:
             raise AssertionError("Expected live `.watchdog-audit-active` PID marker to hold.")
         clear_watchdog_audit_active_marker(cq_wf.session_directory)
-        if has_live_watchdog_audit_marker(cq_wf.session_directory):
+        if inspect_watchdog_audit_marker(cq_wf.session_directory)[0]:
             raise AssertionError("Expected cleared `.watchdog-audit-active` marker to release.")
 
         ws_git_probe = cq_wf.session_directory / "workspaces" / "1-git-rollback"
@@ -11991,7 +11991,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
 
         # Verify portable snapshots preserve files when source workflow or `#0` lives inside `outputs/` or `cache/repos/`.
-        from forersi.workflow_runtimes.session_portability import (
+        from forersi.workflow_runtimes.session_snapshots import (
             compute_portable_source_signature,
             snapshot_external_baseline_workspace,
             snapshot_portable_session_assets,
@@ -12044,11 +12044,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
         # pruning, Windows JSON-escaped backslash attribution, dead `.watchdog-audit-active`
         # `.workflow-switch` cleanup, and relocated crash-orphaned `pending_audit_baseline` recovery.
         saved_concurrent_snap = wd_auditor.pre_turn_mutable_snapshot
-        from forersi.workflow_runtimes.session_monitor import inspect_watchdog_audit_marker
         from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
         from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
-            path_referenced_in_write_payloads,
             rollback_orphaned_watchdog_baseline,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.write_attribution import (
+            path_referenced_in_write_payloads,
         )
 
         exec_script = ws_git_probe / "bench.sh"
@@ -12322,6 +12323,169 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 raise AssertionError(
                     "Expected Watchdog symlink rollback to unlink only the symlinks without touching targets."
                 )
+
+            # `normalize_watchdog_modified_paths` & `target_knowledge_was_modified` must preserve
+            # leaf symlinks (including dangling/outside links) and allow deleting non-empty subdirs;
+            # `rebase_pending_audit_baseline` must preserve symlink keys in `digests` on relocation.
+            from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+                normalize_watchdog_modified_paths,
+                target_knowledge_was_modified,
+            )
+
+            outside_file = ev_outputs / "outside_symlink_target.txt"
+            write_private_text(outside_file, "OUTSIDE = True\n")
+            kb_outside_link = r1_crash_target / "knowledge_base" / "knowledge" / "ext_link.md"
+            kb_outside_link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(outside_file, kb_outside_link)
+            dangling_shared_link = r1_crash_target / "shared" / "dangling_norm_link.py"
+            os.symlink(r1_crash_target / "no_such_dir" / "missing.py", dangling_shared_link)
+            norm_sym_paths = normalize_watchdog_modified_paths(
+                [str(kb_outside_link), str(dangling_shared_link)],
+                target_dir=r1_crash_target,
+                detected_paths=[],
+            )
+            expected_kb_link = str(kb_outside_link.parent.resolve() / kb_outside_link.name)
+            expected_dangling = str(
+                dangling_shared_link.parent.resolve() / dangling_shared_link.name
+            )
+            if (
+                expected_kb_link not in norm_sym_paths
+                or expected_dangling not in norm_sym_paths
+                or str(outside_file.resolve()) in norm_sym_paths
+                or not target_knowledge_was_modified(
+                    norm_sym_paths, r1_crash_target / "knowledge_base"
+                )
+            ):
+                raise AssertionError(
+                    f"Expected Watchdog path normalization to preserve leaf symlinks without dereferencing: {norm_sym_paths!r}"
+                )
+
+            # Relocation of `pending_audit_baseline` must not dereference symlink digest keys.
+            reloc_sym_snap = ensure_pending_watchdog_baseline(
+                r1_crash_target,
+                review_number=4,
+                workflow=r1_wd_wf,
+            )
+            _ = reloc_sym_snap
+            relocated_sym_dir = ev_outputs / "r1-sym-relocated"
+            shutil.copytree(r1_crash_target, relocated_sym_dir, symlinks=True)
+            rebase_relocated_session_directory(
+                relocated_sym_dir,
+                output_dir=ev_outputs,
+                force=True,
+            )
+            reloc_manifest = json.loads(
+                (
+                    relocated_sym_dir
+                    / "subworkflows"
+                    / "sidecar-watchdog"
+                    / "runtime"
+                    / "workflow"
+                    / "pending_audit_baseline"
+                    / "manifest.json"
+                ).read_text(encoding="utf-8")
+            )
+            expected_reloc_kb_link = str(
+                (relocated_sym_dir / "knowledge_base" / "knowledge").resolve() / "ext_link.md"
+            )
+            if (
+                expected_reloc_kb_link not in reloc_manifest["digests"]
+                or str(outside_file.resolve()) in reloc_manifest["digests"]
+            ):
+                raise AssertionError(
+                    f"Expected `rebase_pending_audit_baseline` to keep symlink key intact: {list(reloc_manifest['digests'])!r}"
+                )
+            kb_outside_link.unlink(missing_ok=True)
+            dangling_shared_link.unlink(missing_ok=True)
+
+            # Deleting a non-empty subdirectory and replacing a regular file with a directory must
+            # both normalize cleanly and roll back cleanly to the original files.
+            del_subdir_file = r1_crash_target / "shared" / "legacy_helpers" / "helper.py"
+            write_private_text(del_subdir_file, "HELPER = 1\n")
+            dir_replace_snap = ensure_pending_watchdog_baseline(
+                r1_crash_target,
+                review_number=5,
+                workflow=r1_wd_wf,
+            )
+            shutil.rmtree(del_subdir_file.parent)
+            r1_shared.unlink()
+            (r1_shared / "nested_collision.txt").parent.mkdir(parents=True, exist_ok=True)
+            write_private_text(r1_shared / "nested_collision.txt", "COLLIDE\n")
+            dir_replace_detected = detect_wd_changes(dir_replace_snap, r1_crash_target)
+            dir_replace_norm = normalize_watchdog_modified_paths(
+                [str(del_subdir_file), str(r1_shared)],
+                target_dir=r1_crash_target,
+                detected_paths=dir_replace_detected,
+            )
+            rollback_unapproved_watchdog_edits(
+                dir_replace_snap,
+                dir_replace_norm,
+                r1_crash_target,
+            )
+            if (
+                not del_subdir_file.is_file()
+                or del_subdir_file.read_text(encoding="utf-8") != "HELPER = 1\n"
+                or not r1_shared.is_file()
+                or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n"
+            ):
+                raise AssertionError(
+                    "Expected deleted subdirectory and file-replaced-by-directory to roll back cleanly."
+                )
+
+        # `finalize_paused_session_stop` must preserve a LIVE standalone Watchdog's active marker
+        # and `pending_audit_baseline` without rolling it back mid-audit.
+        live_standalone_wd = ev_outputs / "live-standalone-watchdog"
+        live_standalone_target = ev_outputs / "paused-target-live-wd"
+        write_private_text(live_standalone_target / "shared" / "tuned.py", "BASE = 1\n")
+        from forersi.workflow_runtimes.task import Task
+
+        live_target_task = Task(live_standalone_target, auto_start_clock=False)
+        live_target_task.publish_task(ev_rev.task_submission)
+        live_target_pool = ExplorationPool(live_standalone_target)
+        live_target_pool.add(
+            ExplorationItem(name="Base", description="Base", status="mature"),
+            task_revision_number=1,
+        )
+        write_private_text(
+            live_standalone_target / "runtime" / "workflow.json",
+            json.dumps({"session_name": "paused-target-live-wd", "state": "stopped"}) + "\n",
+        )
+        live_sa_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            live_standalone_wd,
+        )
+        ensure_pending_watchdog_baseline(
+            live_standalone_target,
+            review_number=1,
+            workflow=live_sa_wf,
+        )
+        write_private_text(live_standalone_target / "shared" / "tuned.py", "IN_FLIGHT = 2\n")
+        write_watchdog_audit_active_marker(
+            live_standalone_target,
+            sidecar_session_dir=live_standalone_wd,
+        )
+        forersi.TaskDefaultWorkflow.finalize_paused_session_stop(
+            live_standalone_target,
+            "paused stop test",
+        )
+        sa_still_live, sa_ref = inspect_watchdog_audit_marker(live_standalone_target)
+        if (
+            not sa_still_live
+            or sa_ref != live_standalone_wd.resolve()
+            or (live_standalone_target / "shared" / "tuned.py").read_text(encoding="utf-8")
+            != "IN_FLIGHT = 2\n"
+            or not (
+                live_standalone_wd
+                / "runtime"
+                / "workflow"
+                / "pending_audit_baseline"
+                / "manifest.json"
+            ).is_file()
+        ):
+            raise AssertionError(
+                "Expected `finalize_paused_session_stop` to leave a live standalone Watchdog audit untouched."
+            )
+        clear_watchdog_audit_active_marker(live_standalone_target)
         wd_auditor.pre_turn_mutable_snapshot = saved_concurrent_snap
         sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
         write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")
@@ -21304,6 +21468,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         from forersi.ui.tui.work_progress.overview_tab import render_overview_view
         from forersi.workflow_runtimes.session_portability import (
             resolve_cli_session_target,
+        )
+        from forersi.workflow_runtimes.session_snapshots import (
             snapshot_portable_harness_storage,
             snapshot_portable_session_assets,
         )
@@ -22934,6 +23100,199 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         shutil.rmtree(legacy_native_brain.parent, ignore_errors=True)
                         shutil.rmtree(legacy_copy_parent, ignore_errors=True)
 
+                    # Defect 1 regression: `forersi stop/delete --output-dir <other> --session <bound>`
+                    # must never touch the bound session at `<real>`, and stale bindings must not
+                    # hijack `delete`/`stop` away from a real fallback session directory.
+                    from forersi.main import main as forersi_cli_main
+                    from forersi.sessions.manager import (
+                        bind_session_storage,
+                        read_session_bindings,
+                        unbind_session_storage,
+                    )
+
+                    guard_real_outputs = port_root / "guard-real-outputs"
+                    guard_other_outputs = port_root / "guard-other-outputs"
+                    guard_real_session = guard_real_outputs / "bound-guard-sess"
+                    write_private_text(
+                        guard_real_session / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "bound-guard-sess",
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    bind_session_storage("bound-guard-sess", guard_real_outputs)
+                    try:
+                        for guard_action in ("stop", "delete"):
+                            other_missing_rejected = False
+                            try:
+                                await forersi_cli_main(
+                                    [
+                                        guard_action,
+                                        "--output-dir",
+                                        str(guard_other_outputs),
+                                        "--session",
+                                        "bound-guard-sess",
+                                    ]
+                                )
+                            except SystemExit:
+                                other_missing_rejected = True
+                            if (
+                                not other_missing_rejected
+                                or not guard_real_session.is_dir()
+                                or read_session_bindings().get("bound-guard-sess")
+                                != guard_real_outputs.resolve()
+                            ):
+                                raise AssertionError(
+                                    f"Expected `{guard_action} --output-dir <other>` to leave live bound session intact."
+                                )
+                        guard_other_session = guard_other_outputs / "bound-guard-sess"
+                        write_private_text(
+                            guard_other_session / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "bound-guard-sess",
+                                    "workflow_name": "task-default",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        await forersi_cli_main(
+                            [
+                                "delete",
+                                "--output-dir",
+                                str(guard_other_outputs),
+                                "--session",
+                                "bound-guard-sess",
+                            ]
+                        )
+                        if (
+                            guard_other_session.exists()
+                            or not guard_real_session.is_dir()
+                            or read_session_bindings().get("bound-guard-sess")
+                            != guard_real_outputs.resolve()
+                        ):
+                            raise AssertionError(
+                                "Expected `delete --output-dir <other>` to delete only `<other>/bound-guard-sess` and preserve `<real>`."
+                            )
+                    finally:
+                        unbind_session_storage("bound-guard-sess", guard_real_outputs)
+                        shutil.rmtree(guard_real_outputs, ignore_errors=True)
+                        shutil.rmtree(guard_other_outputs, ignore_errors=True)
+
+                    stale_dead_outputs = port_root / "stale-dead-outputs"
+                    stale_real_outputs = port_root / "stale-real-outputs"
+                    stale_real_session = stale_real_outputs / "stale-fallback-sess"
+                    write_private_text(
+                        stale_real_session / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "stale-fallback-sess",
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    bind_session_storage("stale-fallback-sess", stale_dead_outputs)
+                    cwd_before_stale = Path.cwd()
+                    try:
+                        os.chdir(stale_real_outputs)
+                        await forersi_cli_main(["delete", "--session", "stale-fallback-sess"])
+                        if (
+                            stale_real_session.exists()
+                            or "stale-fallback-sess" in read_session_bindings()
+                        ):
+                            raise AssertionError(
+                                "Expected `delete` with a stale binding to delete the real fallback session and unbind the dead entry."
+                            )
+                    finally:
+                        os.chdir(cwd_before_stale)
+                        unbind_session_storage("stale-fallback-sess", stale_dead_outputs)
+                        shutil.rmtree(stale_real_outputs, ignore_errors=True)
+
+                    # Defect 2 regression: `bind_session_transcript` & `prepare_claude_session`
+                    # must succeed cleanly on already hard-linked `native`/`owned` files.
+                    from forersi.agent_runtimes.claude_code.record_file import (
+                        bind_session_transcript,
+                        prepare_claude_session,
+                    )
+                    from forersi.agent_runtimes.claude_code.record_file import (
+                        session_directory as claude_session_directory,
+                    )
+
+                    hl_claude_root = port_root / "claude-hardlink-check"
+                    hl_profile = hl_claude_root / "profile"
+                    hl_member = hl_claude_root / "claude" / "member-global-coordinator"
+                    hl_cid = "33333333-4444-5555-6666-777777777701"
+                    hl_owned = claude_session_directory(hl_member) / f"{hl_cid}.jsonl"
+                    hl_native = hl_profile / "projects" / "proj-win" / f"{hl_cid}.jsonl"
+                    write_private_text(hl_owned, '{"type":"assistant","text":"ok"}\n')
+                    hl_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.link(hl_owned, hl_native)
+                    write_private_text(
+                        hl_member.with_suffix(".session"),
+                        json.dumps(
+                            {
+                                "id": hl_cid,
+                                "native_profile": str(hl_profile),
+                                "transcript_link": str(hl_native),
+                            }
+                        ),
+                    )
+                    bind_session_transcript(hl_member, hl_native)
+                    hl_args, hl_resolved_cid = prepare_claude_session(hl_member, hl_profile)
+                    if (
+                        hl_args != ["--resume", hl_cid]
+                        or hl_resolved_cid != hl_cid
+                        or hl_owned.read_text(encoding="utf-8")
+                        != '{"type":"assistant","text":"ok"}\n'
+                    ):
+                        raise AssertionError(
+                            f"Expected hard-linked Claude transcript resume to succeed cleanly, got {hl_args!r}"
+                        )
+                    shutil.rmtree(hl_claude_root, ignore_errors=True)
+
+                    # Defect 5 regression: remote responder must classify a copied pre-marker
+                    # legacy session's subworkflow as relocated when root `session_name` differs.
+                    from forersi.sessions.remote_responder import (
+                        is_remote_relocated_session_directory,
+                    )
+
+                    remote_copy_root = port_root / "remote-legacy-copy"
+                    remote_copy_sub = remote_copy_root / "subworkflows" / "sidecar-watchdog"
+                    write_private_text(
+                        remote_copy_root / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "remote-legacy-orig",
+                                "state": "running",
+                                "working_directory": str(port_root),
+                            }
+                        )
+                        + "\n",
+                    )
+                    remote_sub_record = {
+                        "session_name": "sidecar-watchdog",
+                        "state": "running",
+                        "working_directory": str(port_root),
+                    }
+                    write_private_text(
+                        remote_copy_sub / "runtime" / "workflow.json",
+                        json.dumps(remote_sub_record) + "\n",
+                    )
+                    if not is_remote_relocated_session_directory(
+                        remote_copy_sub, remote_sub_record
+                    ):
+                        raise AssertionError(
+                            "Expected `is_remote_relocated_session_directory` to detect copied legacy subworkflow via root `session_name` mismatch."
+                        )
+                    shutil.rmtree(remote_copy_root, ignore_errors=True)
+
                     agy_root_uuid = "22222222-3333-4444-8555-666666666601"
                     agy_sub_uuid = "22222222-3333-4444-8555-666666666602"
                     agy_native_brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
@@ -24051,7 +24410,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     # repository root containing `./outputs/<session>`, `./cache/`, and `.gitignore`
                     # exclusions: zero infinite recursion and zero `outputs/` / `cache/` leakage.
                     from forersi.cli.parser import parse_args
-                    from forersi.workflow_runtimes.session_portability import (
+                    from forersi.workflow_runtimes.session_snapshots import (
                         snapshot_external_baseline_workspace,
                     )
 

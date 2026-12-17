@@ -69,7 +69,7 @@ from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_portability import (
+from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )

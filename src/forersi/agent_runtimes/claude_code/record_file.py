@@ -6,6 +6,7 @@
 import json
 import os
 import shutil
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -78,6 +79,10 @@ def bind_session_transcript(member: Path, native: Path) -> None:
 
     native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if native.exists() and not native.is_symlink():
+        if owned.exists():
+            with suppress(OSError):
+                if os.path.samefile(native, owned):
+                    return
         owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.move(str(native), str(owned))
     try:

@@ -29,8 +29,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
-import shlex
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -40,10 +38,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.saved_transcript import (
-    discover_saved_members,
-    list_saved_member_transcript_files,
-)
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
     remove_directory_tree,
@@ -65,7 +59,12 @@ from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.workspace_provisioning import is_ignored_fingerprint_rel_path
 
-from ...checkpoint import AUDITORS_WORKGROUP_NAME
+from .write_attribution import (
+    capture_auditor_transcript_offsets,
+    collect_auditor_write_tool_payloads,
+    discover_saved_auditor_transcript_files,
+    path_referenced_in_write_payloads,
+)
 
 if TYPE_CHECKING:
     from ...workflow import SidecarWatchdogWorkflow
@@ -77,77 +76,16 @@ __all__ = [
     "clear_pending_watchdog_baseline",
     "detect_changed_target_mutable_files",
     "ensure_pending_watchdog_baseline",
+    "normalize_rollback_path",
     "rollback_orphaned_watchdog_baseline",
     "rollback_unapproved_watchdog_edits",
     "rollback_uncommitted_watchdog_mutations",
-    "snapshot_target_mutable_files",
 ]
 
 PENDING_BASELINE_DIR_NAME = "pending_audit_baseline"
 BASELINE_MANIFEST_FILENAME = "manifest.json"
 BASELINE_BACKUPS_DIR_NAME = "backups"
 SYMLINK_DIGEST_PREFIX = "symlink:"
-WRITE_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "write_file",
-        "write_to_file",
-        "edit_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "apply_patch",
-        "patch_file",
-        "create_file",
-        "delete_file",
-        "str_replace_editor",
-        "str_replace_based_edit_tool",
-        "write",
-        "edit",
-        "multiedit",
-        "notebookedit",
-        "file_change",
-        "filechange",
-    }
-)
-SHELL_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "bash",
-        "run_command",
-        "shell_command",
-        "exec_command",
-        "shell",
-        "command_execution",
-        "commandexecution",
-        "local_shell_call",
-        "terminal",
-    }
-)
-READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "read_file",
-        "view_file",
-        "view_file_outline",
-        "view_code_item",
-        "read",
-        "grep",
-        "grep_search",
-        "glob",
-        "find_by_name",
-        "list_dir",
-        "ls",
-        "read_resource",
-        "list_resources",
-        "search_web",
-        "read_url_content",
-    }
-)
-READ_ONLY_SHELL_PREFIX_RE = re.compile(
-    r"^\s*(?:cat|head|tail|less|more|ls|ll|find|rg|grep|egrep|fgrep|stat|wc|file|du|df|pwd|"
-    r"git\s+(?:status|diff|log|show|rev-parse|branch|ls-files|cat-file))\b"
-)
-SHELL_MUTATION_OPERATOR_RE = re.compile(
-    r"(?:>>?|\|\s*tee\b|\bsed\s+-i\b|\bperl\s+-i\b|\brm\b|\bmv\b|\bcp\b|\btouch\b|\bmkdir\b|"
-    r"\bchmod\b|\bpython3?\b|\bsh\b|\bbash\b|\bgit\s+(?:commit|add|checkout|reset|apply|clean|mv|rm)\b)"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,104 +268,6 @@ def advance_baseline_before_settlement(
     return advanced
 
 
-def snapshot_target_mutable_files(
-    target_dir: Path,
-    *,
-    workflow: SidecarWatchdogWorkflow | None = None,
-    auditor: AuditorAgent | None = None,
-    review_number: int = 0,
-    backup_directory: Path | None = None,
-) -> TargetMutableSnapshot:
-    """Capture digests and full-file disk backups of `<target_dir>` mutable files and unleased workspaces."""
-    resolved_target = target_dir.expanduser().resolve()
-    effective_backups = backup_directory
-    if effective_backups is None:
-        base_runtime = (
-            workflow.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            if workflow is not None
-            else resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
-        )
-        effective_backups = base_runtime / PENDING_BASELINE_DIR_NAME / BASELINE_BACKUPS_DIR_NAME
-    effective_backups.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    digests: dict[str, str] = {}
-    excluded_messages_dir = (resolved_target / "shared" / "messages").resolve()
-    excluded_workgroups_dir = (resolved_target / "shared" / "workgroups").resolve()
-
-    for subtree_name in (KNOWLEDGE_BASE_DIR_NAME, "shared"):
-        subtree = (resolved_target / subtree_name).resolve()
-        if not subtree.is_dir():
-            continue
-        for entry in sorted(subtree.rglob("*")):
-            if not (entry.is_symlink() or entry.is_file()):
-                continue
-            resolved_entry = normalize_rollback_path(entry)
-            if (
-                resolved_entry.is_relative_to(excluded_messages_dir)
-                or resolved_entry.is_relative_to(excluded_workgroups_dir)
-                or any(part in IGNORED_KNOWLEDGE_ASSET_NAMES for part in resolved_entry.parts)
-                or resolved_entry.name.endswith(".pyc")
-            ):
-                continue
-            if resolved_entry.is_symlink():
-                digest = compute_entry_digest(resolved_entry)
-            else:
-                digest = backup_file_blob(resolved_entry, effective_backups)
-            if digest is not None:
-                digests[str(resolved_entry)] = digest
-
-    switch_file = normalize_rollback_path(
-        resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
-    )
-    if switch_file.is_symlink():
-        digest = compute_entry_digest(switch_file)
-        if digest is not None:
-            digests[str(switch_file)] = digest
-    elif switch_file.is_file():
-        digest = backup_file_blob(switch_file, effective_backups)
-        if digest is not None:
-            digests[str(switch_file)] = digest
-
-    git_workspaces: dict[str, str] = {}
-    non_git_workspaces: list[str] = []
-    deleted_git_paths: set[str] = set()
-    for workspace_dir in collect_unleased_target_workspaces(resolved_target, workflow=workflow):
-        if (workspace_dir / ".git").exists():
-            head_commit = snapshot_git_workspace_dirty_files(
-                workspace_dir,
-                backup_directory=effective_backups,
-                digests=digests,
-                deleted_git_paths=deleted_git_paths,
-            )
-            if head_commit is not None:
-                git_workspaces[str(workspace_dir)] = head_commit
-                continue
-        non_git_workspaces.append(str(workspace_dir))
-        snapshot_non_git_workspace_files(
-            workspace_dir,
-            backup_directory=effective_backups,
-            digests=digests,
-        )
-
-    return TargetMutableSnapshot(
-        target_directory=str(resolved_target),
-        review_number=review_number,
-        backup_directory=str(effective_backups.resolve()),
-        digests=digests,
-        git_workspaces=git_workspaces,
-        non_git_workspaces=tuple(non_git_workspaces),
-        deleted_git_paths=tuple(sorted(deleted_git_paths)),
-        has_workflow_context=workflow is not None,
-        settlement_entered=False,
-        parent_steering_revision=parent_current_steering_revision(workflow),
-        workers_active_at_snapshot=has_running_target_workers(workflow, resolved_target),
-        pool_signature=current_target_pool_signature(workflow, resolved_target),
-        auditor_transcript_offsets=capture_auditor_transcript_offsets(auditor),
-    )
-
-
 def detect_changed_target_mutable_files(
     baseline_snapshot: TargetMutableSnapshot | None,
     target_dir: Path,
@@ -561,13 +401,12 @@ def rollback_unapproved_watchdog_edits(
     """Restore unapproved `modified_paths` (files, symlinks, or directories) across allowed Watchdog scopes.
 
     Rollback flow:
-        normalize paths without dereferencing leaf symlinks --> expand in-scope directories
+        expand in-scope files/symlinks/directories without dereferencing leaf symlinks
             --> reset Git `HEAD` drift or path-scoped `.git/index` entries
             --> per path:
-                +-- inside snapshotted Git workspace --> restore blob/symlink or `git checkout` / unlink
+                +-- inside snapshotted Git workspace --> `rollback_git_workspace_path`
                 +-- inside `knowledge_base/`, `shared/`, `.workflow-switch`, or non-Git workspace
-                    +-- in baseline digests --> restore symlink target or atomic `backups/<sha256>`
-                    +-- newly created       --> unlink file/symlink itself & prune empty new dirs
+                    --> `rollback_session_scope_path` (restore blob/symlink or unlink & prune)
             --> remove newly created empty directories deepest-first
     """
     if baseline_snapshot is None or not modified_paths:
@@ -595,66 +434,19 @@ def rollback_unapproved_watchdog_edits(
     )
     deleted_git_set = set(baseline_snapshot.deleted_git_paths)
 
-    expanded_paths: list[Path] = []
-    new_directories_to_remove: list[Path] = []
-    for raw_path in modified_paths:
-        cleaned = raw_path.strip()
-        if not cleaned:
-            continue
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = resolved_target / candidate
-        resolved = normalize_rollback_path(candidate)
-        if resolved.is_dir() and not resolved.is_symlink():
-            if not is_rollback_directory_in_scope(
-                resolved,
-                knowledge_base_root=knowledge_base_root,
-                shared_root=shared_root,
-                excluded_messages_dir=excluded_messages_dir,
-                excluded_workgroups_dir=excluded_workgroups_dir,
-                git_roots=git_roots,
-                non_git_roots=non_git_roots,
-            ):
-                continue
-            had_baseline_entries = False
-            for existing_key in baseline_snapshot.digests:
-                existing_path = Path(existing_key)
-                if existing_path.is_relative_to(resolved):
-                    had_baseline_entries = True
-                    expanded_paths.append(existing_path)
-            for child in sorted(resolved.rglob("*")):
-                if child.is_symlink() or child.is_file():
-                    expanded_paths.append(normalize_rollback_path(child))
-            if not had_baseline_entries and resolved not in {
-                knowledge_base_root,
-                shared_root,
-                workspaces_root,
-                *git_roots,
-                *non_git_roots,
-            }:
-                new_directories_to_remove.append(resolved)
-        else:
-            expanded_paths.append(resolved)
-
-    # Reset committed Git `HEAD` drift or staged `.git/index` mutations before restoring files.
-    relative_paths_by_git_root: dict[Path, list[str]] = {}
-    for resolved in expanded_paths:
-        matching_git_root = next(
-            (
-                git_root
-                for git_root in git_roots
-                if resolved == git_root or resolved.is_relative_to(git_root)
-            ),
-            None,
-        )
-        if matching_git_root is not None:
-            entries = relative_paths_by_git_root.setdefault(matching_git_root, [])
-            if resolved != matching_git_root:
-                relative_posix = resolved.relative_to(matching_git_root).as_posix()
-                if relative_posix not in entries:
-                    entries.append(relative_posix)
-    for git_root, relative_paths in relative_paths_by_git_root.items():
-        reset_git_workspace_index(git_root, git_roots[git_root], relative_paths)
+    expanded_paths, new_directories_to_remove = expand_rollback_targets(
+        modified_paths,
+        resolved_target=resolved_target,
+        baseline_snapshot=baseline_snapshot,
+        knowledge_base_root=knowledge_base_root,
+        shared_root=shared_root,
+        workspaces_root=workspaces_root,
+        excluded_messages_dir=excluded_messages_dir,
+        excluded_workgroups_dir=excluded_workgroups_dir,
+        git_roots=git_roots,
+        non_git_roots=non_git_roots,
+    )
+    reset_affected_git_workspaces(expanded_paths, git_roots)
 
     rolled_back: list[str] = []
     seen_paths: set[str] = set()
@@ -684,62 +476,19 @@ def rollback_unapproved_watchdog_edits(
                 rolled_back.append(key)
             continue
 
-        matching_non_git_root = next(
-            (
-                workspace_root
-                for workspace_root in non_git_roots
-                if resolved != workspace_root and resolved.is_relative_to(workspace_root)
-            ),
-            None,
-        )
-        in_session_scope = (
-            resolved == switch_file
-            or (resolved != knowledge_base_root and resolved.is_relative_to(knowledge_base_root))
-            or (
-                resolved != shared_root
-                and resolved.is_relative_to(shared_root)
-                and not resolved.is_relative_to(excluded_messages_dir)
-                and not resolved.is_relative_to(excluded_workgroups_dir)
-            )
-            or matching_non_git_root is not None
-        )
-        if not in_session_scope:
-            continue
-
-        if key in baseline_snapshot.digests:
-            baseline_digest = baseline_snapshot.digests[key]
-            if baseline_digest.startswith(SYMLINK_DIGEST_PREFIX):
-                if restore_symlink_entry(resolved, baseline_digest):
-                    rolled_back.append(key)
-            elif backups_dir is not None and restore_backed_up_blob(
-                backups_dir / baseline_digest,
-                resolved,
-            ):
-                rolled_back.append(key)
-        elif resolved.is_symlink() or resolved.is_file():
-            with suppress(OSError):
-                resolved.unlink(missing_ok=True)
-                rolled_back.append(key)
-                stop_root = matching_non_git_root or (
-                    knowledge_base_root
-                    if resolved.is_relative_to(knowledge_base_root)
-                    else shared_root
-                    if resolved.is_relative_to(shared_root)
-                    else workspaces_root
-                )
-                protected_dirs = (
-                    (
-                        knowledge_base_root / "knowledge",
-                        knowledge_base_root / "meta-knowledge",
-                    )
-                    if stop_root == knowledge_base_root
-                    else ()
-                )
-                prune_empty_ancestor_directories(
-                    resolved.parent,
-                    stop_root=stop_root,
-                    protected_dirs=protected_dirs,
-                )
+        if rollback_session_scope_path(
+            resolved,
+            baseline_snapshot=baseline_snapshot,
+            backups_dir=backups_dir,
+            switch_file=switch_file,
+            knowledge_base_root=knowledge_base_root,
+            shared_root=shared_root,
+            workspaces_root=workspaces_root,
+            excluded_messages_dir=excluded_messages_dir,
+            excluded_workgroups_dir=excluded_workgroups_dir,
+            non_git_roots=non_git_roots,
+        ):
+            rolled_back.append(key)
 
     for created_dir in sorted(
         new_directories_to_remove, key=lambda path: len(path.parts), reverse=True
@@ -815,6 +564,112 @@ def rollback_orphaned_watchdog_baseline(
 def clear_pending_watchdog_baseline(sidecar_session_dir: Path) -> None:
     """Delete `<sidecar_session>/runtime/workflow/pending_audit_baseline/` once an audit settles."""
     remove_directory_tree(pending_baseline_directory(sidecar_session_dir), ignore_errors=True)
+
+
+def normalize_rollback_path(path: Path) -> Path:
+    """Resolve ancestor symlinks of `path` while preserving the leaf entry when `path` is a symlink."""
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        return expanded.parent.resolve() / expanded.name
+    return expanded.resolve()
+
+
+def snapshot_target_mutable_files(
+    target_dir: Path,
+    *,
+    workflow: SidecarWatchdogWorkflow | None = None,
+    auditor: AuditorAgent | None = None,
+    review_number: int = 0,
+    backup_directory: Path | None = None,
+) -> TargetMutableSnapshot:
+    """Capture digests and full-file disk backups of `<target_dir>` mutable files and unleased workspaces."""
+    resolved_target = target_dir.expanduser().resolve()
+    effective_backups = backup_directory
+    if effective_backups is None:
+        base_runtime = (
+            workflow.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            if workflow is not None
+            else resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+        )
+        effective_backups = base_runtime / PENDING_BASELINE_DIR_NAME / BASELINE_BACKUPS_DIR_NAME
+    effective_backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    digests: dict[str, str] = {}
+    excluded_messages_dir = (resolved_target / "shared" / "messages").resolve()
+    excluded_workgroups_dir = (resolved_target / "shared" / "workgroups").resolve()
+
+    for subtree_name in (KNOWLEDGE_BASE_DIR_NAME, "shared"):
+        subtree = (resolved_target / subtree_name).resolve()
+        if not subtree.is_dir():
+            continue
+        for entry in sorted(subtree.rglob("*")):
+            if not (entry.is_symlink() or entry.is_file()):
+                continue
+            resolved_entry = normalize_rollback_path(entry)
+            if (
+                resolved_entry.is_relative_to(excluded_messages_dir)
+                or resolved_entry.is_relative_to(excluded_workgroups_dir)
+                or any(part in IGNORED_KNOWLEDGE_ASSET_NAMES for part in resolved_entry.parts)
+                or resolved_entry.name.endswith(".pyc")
+            ):
+                continue
+            if resolved_entry.is_symlink():
+                digest = compute_entry_digest(resolved_entry)
+            else:
+                digest = backup_file_blob(resolved_entry, effective_backups)
+            if digest is not None:
+                digests[str(resolved_entry)] = digest
+
+    switch_file = normalize_rollback_path(
+        resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+    )
+    if switch_file.is_symlink():
+        digest = compute_entry_digest(switch_file)
+        if digest is not None:
+            digests[str(switch_file)] = digest
+    elif switch_file.is_file():
+        digest = backup_file_blob(switch_file, effective_backups)
+        if digest is not None:
+            digests[str(switch_file)] = digest
+
+    git_workspaces: dict[str, str] = {}
+    non_git_workspaces: list[str] = []
+    deleted_git_paths: set[str] = set()
+    for workspace_dir in collect_unleased_target_workspaces(resolved_target, workflow=workflow):
+        if (workspace_dir / ".git").exists():
+            head_commit = snapshot_git_workspace_dirty_files(
+                workspace_dir,
+                backup_directory=effective_backups,
+                digests=digests,
+                deleted_git_paths=deleted_git_paths,
+            )
+            if head_commit is not None:
+                git_workspaces[str(workspace_dir)] = head_commit
+                continue
+        non_git_workspaces.append(str(workspace_dir))
+        snapshot_non_git_workspace_files(
+            workspace_dir,
+            backup_directory=effective_backups,
+            digests=digests,
+        )
+
+    return TargetMutableSnapshot(
+        target_directory=str(resolved_target),
+        review_number=review_number,
+        backup_directory=str(effective_backups.resolve()),
+        digests=digests,
+        git_workspaces=git_workspaces,
+        non_git_workspaces=tuple(non_git_workspaces),
+        deleted_git_paths=tuple(sorted(deleted_git_paths)),
+        has_workflow_context=workflow is not None,
+        settlement_entered=False,
+        parent_steering_revision=parent_current_steering_revision(workflow),
+        workers_active_at_snapshot=has_running_target_workers(workflow, resolved_target),
+        pool_signature=current_target_pool_signature(workflow, resolved_target),
+        auditor_transcript_offsets=capture_auditor_transcript_offsets(auditor),
+    )
 
 
 def pending_baseline_directory(sidecar_session_dir: Path) -> Path:
@@ -897,14 +752,6 @@ def save_persisted_baseline(baseline_root: Path, snapshot: TargetMutableSnapshot
         write_private_text(manifest_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
-def normalize_rollback_path(path: Path) -> Path:
-    """Resolve ancestor symlinks of `path` while preserving the leaf entry when `path` is a symlink."""
-    expanded = path.expanduser()
-    if expanded.is_symlink():
-        return expanded.parent.resolve() / expanded.name
-    return expanded.resolve()
-
-
 def compute_entry_digest(entry: Path) -> str | None:
     """Return `"symlink:<target>"` for symlinks or streaming SHA-256 for regular files."""
     if entry.is_symlink():
@@ -975,6 +822,8 @@ def restore_backed_up_blob(blob_path: Path, destination: Path) -> bool:
         shutil.copy2(blob_path, temporary_path)
         if destination.is_symlink():
             destination.unlink(missing_ok=True)
+        elif destination.is_dir():
+            remove_directory_tree(destination, ignore_errors=True)
         replace_path(temporary_path, destination)
         return True
     except OSError:
@@ -1358,6 +1207,8 @@ def rollback_git_workspace_path(
         if cat_check.returncode == 0:
             if resolved_path.is_symlink():
                 resolved_path.unlink(missing_ok=True)
+            elif resolved_path.is_dir():
+                remove_directory_tree(resolved_path, ignore_errors=True)
             checkout_process = subprocess.run(
                 [
                     "git",
@@ -1391,6 +1242,164 @@ def rollback_git_workspace_path(
         with suppress(OSError):
             resolved_path.unlink(missing_ok=True)
             prune_empty_ancestor_directories(resolved_path.parent, stop_root=workspace_root)
+            return True
+    return False
+
+
+def expand_rollback_targets(
+    modified_paths: Sequence[str],
+    *,
+    resolved_target: Path,
+    baseline_snapshot: TargetMutableSnapshot,
+    knowledge_base_root: Path,
+    shared_root: Path,
+    workspaces_root: Path,
+    excluded_messages_dir: Path,
+    excluded_workgroups_dir: Path,
+    git_roots: dict[Path, str],
+    non_git_roots: tuple[Path, ...],
+) -> tuple[list[Path], list[Path]]:
+    """Expand `modified_paths` into leaf rollback targets and newly created empty directories."""
+    expanded_paths: list[Path] = []
+    new_directories_to_remove: list[Path] = []
+    for raw_path in modified_paths:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = resolved_target / candidate
+        resolved = normalize_rollback_path(candidate)
+        if (
+            resolved.is_dir()
+            and not resolved.is_symlink()
+            and str(resolved) not in baseline_snapshot.digests
+        ):
+            if not is_rollback_directory_in_scope(
+                resolved,
+                knowledge_base_root=knowledge_base_root,
+                shared_root=shared_root,
+                excluded_messages_dir=excluded_messages_dir,
+                excluded_workgroups_dir=excluded_workgroups_dir,
+                git_roots=git_roots,
+                non_git_roots=non_git_roots,
+            ):
+                continue
+            had_baseline_entries = False
+            for existing_key in baseline_snapshot.digests:
+                existing_path = Path(existing_key)
+                if existing_path.is_relative_to(resolved):
+                    had_baseline_entries = True
+                    expanded_paths.append(existing_path)
+            for child in sorted(resolved.rglob("*")):
+                if child.is_symlink() or child.is_file():
+                    expanded_paths.append(normalize_rollback_path(child))
+            if not had_baseline_entries and resolved not in {
+                knowledge_base_root,
+                shared_root,
+                workspaces_root,
+                *git_roots,
+                *non_git_roots,
+            }:
+                new_directories_to_remove.append(resolved)
+        else:
+            expanded_paths.append(resolved)
+    return expanded_paths, new_directories_to_remove
+
+
+def reset_affected_git_workspaces(
+    expanded_paths: Sequence[Path],
+    git_roots: dict[Path, str],
+) -> None:
+    """Reset committed Git `HEAD` drift or path-scoped `.git/index` entries for affected workspaces."""
+    relative_paths_by_git_root: dict[Path, list[str]] = {}
+    for resolved in expanded_paths:
+        matching_git_root = next(
+            (
+                git_root
+                for git_root in git_roots
+                if resolved == git_root or resolved.is_relative_to(git_root)
+            ),
+            None,
+        )
+        if matching_git_root is not None:
+            entries = relative_paths_by_git_root.setdefault(matching_git_root, [])
+            if resolved != matching_git_root:
+                relative_posix = resolved.relative_to(matching_git_root).as_posix()
+                if relative_posix not in entries:
+                    entries.append(relative_posix)
+    for git_root, relative_paths in relative_paths_by_git_root.items():
+        reset_git_workspace_index(git_root, git_roots[git_root], relative_paths)
+
+
+def rollback_session_scope_path(
+    resolved: Path,
+    *,
+    baseline_snapshot: TargetMutableSnapshot,
+    backups_dir: Path | None,
+    switch_file: Path,
+    knowledge_base_root: Path,
+    shared_root: Path,
+    workspaces_root: Path,
+    excluded_messages_dir: Path,
+    excluded_workgroups_dir: Path,
+    non_git_roots: tuple[Path, ...],
+) -> bool:
+    """Restore or unlink one in-scope session or non-Git workspace entry."""
+    matching_non_git_root = next(
+        (
+            workspace_root
+            for workspace_root in non_git_roots
+            if resolved != workspace_root and resolved.is_relative_to(workspace_root)
+        ),
+        None,
+    )
+    in_session_scope = (
+        resolved == switch_file
+        or (resolved != knowledge_base_root and resolved.is_relative_to(knowledge_base_root))
+        or (
+            resolved != shared_root
+            and resolved.is_relative_to(shared_root)
+            and not resolved.is_relative_to(excluded_messages_dir)
+            and not resolved.is_relative_to(excluded_workgroups_dir)
+        )
+        or matching_non_git_root is not None
+    )
+    if not in_session_scope:
+        return False
+
+    key = str(resolved)
+    if key in baseline_snapshot.digests:
+        baseline_digest = baseline_snapshot.digests[key]
+        if baseline_digest.startswith(SYMLINK_DIGEST_PREFIX):
+            return restore_symlink_entry(resolved, baseline_digest)
+        return backups_dir is not None and restore_backed_up_blob(
+            backups_dir / baseline_digest,
+            resolved,
+        )
+    if resolved.is_symlink() or resolved.is_file():
+        with suppress(OSError):
+            resolved.unlink(missing_ok=True)
+            stop_root = matching_non_git_root or (
+                knowledge_base_root
+                if resolved.is_relative_to(knowledge_base_root)
+                else shared_root
+                if resolved.is_relative_to(shared_root)
+                else workspaces_root
+            )
+            protected_dirs = (
+                (
+                    knowledge_base_root / "knowledge",
+                    knowledge_base_root / "meta-knowledge",
+                )
+                if stop_root == knowledge_base_root
+                else ()
+            )
+            prune_empty_ancestor_directories(
+                resolved.parent,
+                stop_root=stop_root,
+                protected_dirs=protected_dirs,
+            )
             return True
     return False
 
@@ -1499,242 +1508,3 @@ def current_target_pool_signature(
             (item.exploration_id, item.status, len(item.measurements)) for item in pool.list()
         )
     return ()
-
-
-def capture_auditor_transcript_offsets(auditor: AuditorAgent | None) -> dict[str, int]:
-    """Record byte offsets across `auditor`'s native conversation transcript files."""
-    if auditor is None:
-        return {}
-    offsets: dict[str, int] = {}
-    with suppress(OSError):
-        for transcript_file in auditor.agent_runtime.conversation_files():
-            if transcript_file.is_file():
-                resolved = transcript_file.resolve()
-                offsets[str(resolved)] = resolved.stat().st_size
-    return offsets
-
-
-def discover_saved_auditor_transcript_files(sidecar_session_dir: Path) -> tuple[Path, ...]:
-    """Return saved conversation JSONL files owned by `auditors/*` under `sidecar_session_dir`."""
-    resolved_sidecar = sidecar_session_dir.expanduser().resolve()
-    if not resolved_sidecar.is_dir():
-        return ()
-    auditor_members: list[tuple[str, str]] = [
-        pair
-        for pair in sorted(discover_saved_members(resolved_sidecar))
-        if pair[0] == AUDITORS_WORKGROUP_NAME
-    ]
-    if (AUDITORS_WORKGROUP_NAME, "auditor-1") not in auditor_members:
-        auditor_members.append((AUDITORS_WORKGROUP_NAME, "auditor-1"))
-    discovered: list[Path] = []
-    for workgroup_name, agent_name in auditor_members:
-        with suppress(OSError, ValueError):
-            for transcript_file in list_saved_member_transcript_files(
-                resolved_sidecar,
-                workgroup_name,
-                agent_name,
-            ):
-                if transcript_file.is_file():
-                    resolved_file = transcript_file.resolve()
-                    if resolved_file not in discovered:
-                        discovered.append(resolved_file)
-    return tuple(discovered)
-
-
-def collect_auditor_write_tool_payloads(
-    auditor: AuditorAgent | None,
-    baseline_offsets: dict[str, int],
-    *,
-    sidecar_session_dir: Path | None = None,
-) -> tuple[tuple[str, ...], bool]:
-    """Stream `auditor`'s appended transcripts to EOF and return `(write_payloads, has_readable_transcript)`."""
-    candidate_files: list[Path] = []
-    if auditor is not None:
-        with suppress(OSError):
-            for transcript_file in auditor.agent_runtime.conversation_files():
-                if transcript_file.is_file():
-                    resolved = transcript_file.resolve()
-                    if resolved not in candidate_files:
-                        candidate_files.append(resolved)
-    for raw_transcript_path in baseline_offsets:
-        candidate = Path(raw_transcript_path)
-        if candidate.is_file():
-            resolved = candidate.resolve()
-            if resolved not in candidate_files:
-                candidate_files.append(resolved)
-    if sidecar_session_dir is not None:
-        for saved_file in discover_saved_auditor_transcript_files(sidecar_session_dir):
-            if saved_file not in candidate_files:
-                candidate_files.append(saved_file)
-
-    payloads: list[str] = []
-    readable_count = 0
-    for resolved in candidate_files:
-        start_offset = baseline_offsets.get(str(resolved), 0)
-        try:
-            with resolved.open("rb") as handle:
-                readable_count += 1
-                if start_offset > 0:
-                    handle.seek(start_offset)
-                for raw_line in handle:
-                    decoded_line = raw_line.decode("utf-8", errors="ignore").strip()
-                    if not decoded_line:
-                        continue
-                    try:
-                        parsed = json.loads(decoded_line)
-                    except ValueError:
-                        continue
-                    extract_write_payloads_from_json(parsed, payloads)
-        except OSError:
-            continue
-    return tuple(payloads), readable_count > 0
-
-
-def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:
-    """Recursively collect argument/command strings from mutating tool calls in a JSON transcript record."""
-    if isinstance(node, list):
-        for item in node:
-            extract_write_payloads_from_json(item, payloads)
-        return
-    if not isinstance(node, dict):
-        return
-
-    tool_name = ""
-    for name_key in ("name", "tool_name", "toolName", "type"):
-        raw_name = node.get(name_key)
-        if isinstance(raw_name, str) and raw_name.strip():
-            lowered_name = raw_name.strip().lower()
-            if (
-                lowered_name in WRITE_TOOL_NAMES
-                or lowered_name in SHELL_TOOL_NAMES
-                or lowered_name in READ_ONLY_TOOL_NAMES
-            ):
-                tool_name = lowered_name
-                break
-
-    if tool_name in READ_ONLY_TOOL_NAMES:
-        return
-    if tool_name in WRITE_TOOL_NAMES:
-        payloads.append(json.dumps(node, ensure_ascii=False))
-        return
-    if tool_name in SHELL_TOOL_NAMES:
-        serialized = json.dumps(node, ensure_ascii=False)
-        command_text = extract_shell_command_text(node)
-        if not command_text or is_potentially_mutating_shell_command(command_text):
-            payloads.append(serialized)
-        return
-
-    for child_value in node.values():
-        if isinstance(child_value, (dict, list)):
-            extract_write_payloads_from_json(child_value, payloads)
-
-
-def unwrap_json_quoted_command(raw_value: str) -> str:
-    """Unwrap Antigravity JSON-encoded string literals such as `\"cat shared/profile.md\"`."""
-    current = raw_value.strip()
-    for _ in range(2):
-        if len(current) >= 2 and current[0] == '"' and current[-1] == '"':
-            try:
-                decoded = json.loads(current)
-            except ValueError:
-                break
-            if isinstance(decoded, str):
-                current = decoded.strip()
-                continue
-        break
-    return current
-
-
-def normalize_shell_command_value(raw_value: object) -> str:
-    """Normalize string or argv-list shell commands (including `bash -lc <cmd>`) into plain command text."""
-    if isinstance(raw_value, str):
-        return unwrap_json_quoted_command(raw_value)
-    if isinstance(raw_value, list):
-        tokens = [str(token) for token in raw_value if isinstance(token, str) and token]
-        if not tokens:
-            return ""
-        shell_basename = Path(tokens[0]).name.lower()
-        if shell_basename in {"sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe"}:
-            for index, token in enumerate(tokens[1:], 1):
-                if token in {"-c", "-lc", "-cl", "/c", "/C"} and index + 1 < len(tokens):
-                    return unwrap_json_quoted_command(tokens[index + 1])
-        return shlex.join(tokens)
-    return ""
-
-
-def extract_shell_command_text(node: dict[str, object]) -> str:
-    """Extract command text from common shell tool call JSON shapes across all 4 harnesses."""
-    for direct_key in ("command", "cmd", "CommandLine", "script"):
-        normalized = normalize_shell_command_value(node.get(direct_key))
-        if normalized:
-            return normalized
-    for container_key in ("action", "input", "arguments", "args", "parameters"):
-        container = node.get(container_key)
-        if isinstance(container, str) and container.strip():
-            try:
-                decoded = json.loads(container)
-            except ValueError:
-                return unwrap_json_quoted_command(container)
-            if isinstance(decoded, dict):
-                nested = extract_shell_command_text(decoded)
-                if nested:
-                    return nested
-            elif isinstance(decoded, (str, list)):
-                normalized = normalize_shell_command_value(decoded)
-                if normalized:
-                    return normalized
-        elif isinstance(container, dict):
-            nested = extract_shell_command_text(container)
-            if nested:
-                return nested
-    return ""
-
-
-def is_potentially_mutating_shell_command(command_text: str) -> bool:
-    """Return `False` for unambiguous read-only shell commands (`cat`, `rg`, `git status/diff/log`)."""
-    stripped = command_text.strip()
-    if not stripped:
-        return False
-    if SHELL_MUTATION_OPERATOR_RE.search(stripped):
-        return True
-    return not bool(READ_ONLY_SHELL_PREFIX_RE.match(stripped))
-
-
-def normalize_slashes_for_path_match(text: str) -> str:
-    """Collapse escaped or native backslashes to forward slashes for cross-platform JSON path matching."""
-    return re.sub(r"\\+", "/", text)
-
-
-def path_referenced_in_write_payloads(
-    path_str: str,
-    resolved_target: Path,
-    write_payloads: Sequence[str],
-) -> bool:
-    """Return `True` when `path_str` is targeted by an `Auditor` write/edit/mutating-shell payload."""
-    if not write_payloads:
-        return False
-    resolved_path = Path(path_str)
-    normalized_full = normalize_slashes_for_path_match(path_str)
-    tokens: list[str] = [normalized_full]
-    relative_posix = ""
-    with suppress(ValueError):
-        relative_posix = resolved_path.relative_to(resolved_target).as_posix()
-        if relative_posix and relative_posix not in tokens:
-            tokens.append(relative_posix)
-    if relative_posix and "/" in relative_posix:
-        parent_suffix = f"{resolved_path.parent.name}/{resolved_path.name}"
-        if parent_suffix not in tokens:
-            tokens.append(parent_suffix)
-    elif resolved_path.name and resolved_path.name not in tokens:
-        tokens.append(resolved_path.name)
-
-    case_insensitive = os.name == "nt" or (
-        len(normalized_full) >= 2 and normalized_full[0].isalpha() and normalized_full[1] == ":"
-    )
-    match_tokens = [token.lower() for token in tokens] if case_insensitive else tokens
-    for payload in write_payloads:
-        normalized_payload = normalize_slashes_for_path_match(payload)
-        haystack = normalized_payload.lower() if case_insensitive else normalized_payload
-        if any(token in haystack for token in match_tokens):
-            return True
-    return False

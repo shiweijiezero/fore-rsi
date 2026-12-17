@@ -203,6 +203,7 @@ async def dispatch_local_session_action(
         list_sessions,
         session_startup,
         stop_session,
+        unbind_session_storage,
     )
     from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
 
@@ -221,10 +222,23 @@ async def dispatch_local_session_action(
         name = inspected_action_target.session_name
         config.output_dir = inspected_action_target.output_dir
         config.session = name
-        honor_binding = not inspected_action_target.explicit_directory
+        honor_binding = (
+            not explicit_output_dir
+            and not inspected_action_target.explicit_directory
+            and not (
+                inspected_action_target.saved_record_exists
+                and inspected_action_target.stale_bound_output is not None
+            )
+        )
         with session_startup(name):
             command = stop_session if config.session_action == "stop" else delete_session
             await command(name, config.output_dir, honor_binding=honor_binding)
+            if (
+                config.session_action == "delete"
+                and not explicit_output_dir
+                and inspected_action_target.stale_bound_output is not None
+            ):
+                unbind_session_storage(name, inspected_action_target.stale_bound_output)
     except (OSError, ValueError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 

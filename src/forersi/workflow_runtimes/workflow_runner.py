@@ -46,6 +46,8 @@ from forersi.workflow_runtimes.session_location import (
 )
 from forersi.workflow_runtimes.session_portability import (
     rebase_relocated_session_directory,
+)
+from forersi.workflow_runtimes.session_snapshots import (
     snapshot_portable_session_assets,
 )
 

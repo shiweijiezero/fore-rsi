@@ -117,9 +117,14 @@ async def stop_session(
     if honor_binding:
         output_dir = resolve_session_storage(name, output_dir)
     session_dir = WorkflowRunner.session_directory(output_dir, name)
+    bound_record_exists = (
+        bound_output_dir is not None
+        and WorkflowRunner.session_record_path(bound_output_dir, name).is_file()
+    )
     owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding
         or bound_output_dir is None
+        or not bound_record_exists
         or resolve_project_path(bound_output_dir).resolve()
         == resolve_project_path(output_dir).resolve()
     )
@@ -204,8 +209,12 @@ async def delete_session(
         and resolve_project_path(bound_output_dir).resolve()
         == resolve_project_path(output_dir).resolve()
     )
+    bound_record_exists = (
+        bound_output_dir is not None
+        and WorkflowRunner.session_record_path(bound_output_dir, name).is_file()
+    )
     owns_terminal = not is_relocated_session_directory(session_dir) and (
-        honor_binding or bound_output_dir is None or matches_binding
+        honor_binding or not bound_record_exists or matches_binding
     )
     session = await find_terminal_session(name) if owns_terminal else None
     workflow_state = await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)

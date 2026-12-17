@@ -60,7 +60,7 @@ from forersi.workflow_runtimes.session_monitor import (
     clear_watchdog_audit_active_marker,
     inspect_watchdog_audit_marker,
 )
-from forersi.workflow_runtimes.session_portability import (
+from forersi.workflow_runtimes.session_snapshots import (
     snapshot_active_workflow_overlay,
 )
 from forersi.workflow_runtimes.task import (
@@ -600,10 +600,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             / ATTACHED_WATCHDOG_SIDECAR_NAME
         )
         rollback_orphaned_watchdog_baseline(companion_watchdog_dir, session_directory)
-        _, dead_sidecar_dir = inspect_watchdog_audit_marker(session_directory)
-        if dead_sidecar_dir is not None and dead_sidecar_dir != companion_watchdog_dir.resolve():
-            rollback_orphaned_watchdog_baseline(dead_sidecar_dir, session_directory)
-        clear_watchdog_audit_active_marker(session_directory)
+        audit_live, marker_sidecar_dir = inspect_watchdog_audit_marker(session_directory)
+        resolved_companion = companion_watchdog_dir.resolve()
+        if not audit_live:
+            if marker_sidecar_dir is not None and marker_sidecar_dir != resolved_companion:
+                rollback_orphaned_watchdog_baseline(marker_sidecar_dir, session_directory)
+            clear_watchdog_audit_active_marker(session_directory)
+        elif marker_sidecar_dir == resolved_companion:
+            clear_watchdog_audit_active_marker(session_directory)
         updated_ckpt = checkpoint.model_copy(
             update={
                 "reference_profile_needs_refresh": False,

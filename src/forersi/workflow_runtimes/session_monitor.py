@@ -53,7 +53,6 @@ __all__ = [
     "collect_target_accessible_directories",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
-    "has_live_watchdog_audit_marker",
     "inspect_watchdog_audit_marker",
     "is_derived_summary_report_path",
     "resolve_monitored_session_target",
@@ -617,60 +616,6 @@ def build_monitored_session_context(
     return None
 
 
-def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
-    """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
-    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
-    session_info: dict[str, object] = {}
-    record: dict[str, object] | None = None
-    try:
-        record = WorkflowRunner.read_workflow_session(session_dir)
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
-        if raw_rec_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                parsed = json.loads(raw_rec_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    record = parsed
-    if record is not None:
-        session_info["state"] = record.get("state")
-        session_info["workflow_spec"] = record.get("workflow_spec")
-        if record.get("stop_reason"):
-            session_info["stop_reason"] = record.get("stop_reason")
-
-    active_wf_file = runtime_dir / "active_workflow.json"
-    if active_wf_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
-            if isinstance(parsed_wf, dict):
-                session_info["active_workflow"] = parsed_wf
-
-    live_agents: list[dict[str, object]] = []
-    states_file = runtime_dir / "agent_states.json"
-    if states_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            payload = json.loads(states_file.read_text(encoding="utf-8"))
-            members = payload.get("members") if isinstance(payload, dict) else None
-            if isinstance(members, list):
-                for row in members:
-                    if not isinstance(row, dict):
-                        continue
-                    workgroup = str(row.get("workgroup") or "").strip()
-                    agent = str(row.get("agent") or "").strip()
-                    if workgroup and agent:
-                        live_agents.append(
-                            {
-                                "member": f"{workgroup}/{agent}",
-                                "role": row.get("role"),
-                                "state": row.get("state"),
-                                "step": row.get("step"),
-                                "item_ids": row.get("item_ids") or [],
-                                "model": row.get("model"),
-                                "transcript_path": row.get("transcript_path"),
-                            }
-                        )
-    return session_info, live_agents
-
-
 def collect_target_accessible_directories(
     target_dir: Path | None,
     *,
@@ -783,7 +728,55 @@ def inspect_watchdog_audit_marker(target_dir: Path) -> tuple[bool, Path | None]:
     return False, sidecar_dir
 
 
-def has_live_watchdog_audit_marker(target_dir: Path) -> bool:
-    """Return `True` when a live `sidecar-watchdog` process holds `<target_dir>/runtime/.watchdog-audit-active`."""
-    is_live, _ = inspect_watchdog_audit_marker(target_dir)
-    return is_live
+def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
+    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
+    session_info: dict[str, object] = {}
+    record: dict[str, object] | None = None
+    try:
+        record = WorkflowRunner.read_workflow_session(session_dir)
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if raw_rec_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(raw_rec_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    record = parsed
+    if record is not None:
+        session_info["state"] = record.get("state")
+        session_info["workflow_spec"] = record.get("workflow_spec")
+        if record.get("stop_reason"):
+            session_info["stop_reason"] = record.get("stop_reason")
+
+    active_wf_file = runtime_dir / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_wf, dict):
+                session_info["active_workflow"] = parsed_wf
+
+    live_agents: list[dict[str, object]] = []
+    states_file = runtime_dir / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            members = payload.get("members") if isinstance(payload, dict) else None
+            if isinstance(members, list):
+                for row in members:
+                    if not isinstance(row, dict):
+                        continue
+                    workgroup = str(row.get("workgroup") or "").strip()
+                    agent = str(row.get("agent") or "").strip()
+                    if workgroup and agent:
+                        live_agents.append(
+                            {
+                                "member": f"{workgroup}/{agent}",
+                                "role": row.get("role"),
+                                "state": row.get("state"),
+                                "step": row.get("step"),
+                                "item_ids": row.get("item_ids") or [],
+                                "model": row.get("model"),
+                                "transcript_path": row.get("transcript_path"),
+                            }
+                        )
+    return session_info, live_agents

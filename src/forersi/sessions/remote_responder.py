@@ -933,28 +933,31 @@ def is_remote_relocated_session_directory(
 ) -> bool:
     """Return whether `session_directory` on the remote host is an unrebased copy or relocated folder."""
     resolved = session_directory.resolve()
+    is_subworkflow = resolved.parent.name == "subworkflows"
+    root_session = resolved.parent.parent if is_subworkflow else resolved
     current_hostname = (
         os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
     )
-    probe_roots = (
-        (resolved, resolved.parent.parent)
-        if resolved.parent.name == "subworkflows"
-        else (resolved,)
-    )
-    has_marker = False
+    probe_roots = (resolved, root_session) if is_subworkflow else (resolved,)
+    has_root_marker = False
     for root in probe_roots:
         marker_data = read_json_dictionary(root / "runtime" / ".host-location.json")
         if marker_data and isinstance(marker_data.get("host_location"), str):
-            has_marker = True
+            if root == root_session:
+                has_root_marker = True
             if marker_data["host_location"] != f"{current_hostname}:{root}":
                 return True
-    if resolved.parent.name != "subworkflows":
-        saved_name = raw_record.get("session_name")
-        if isinstance(saved_name, str) and saved_name and saved_name != resolved.name:
-            return True
-    if has_marker:
+    root_record = (
+        read_json_dictionary(root_session / "runtime" / "workflow.json") or {}
+        if is_subworkflow
+        else raw_record
+    )
+    saved_name = root_record.get("session_name")
+    if isinstance(saved_name, str) and saved_name and saved_name != root_session.name:
+        return True
+    if has_root_marker:
         return False
-    working_dir = raw_record.get("working_directory")
+    working_dir = root_record.get("working_directory") or raw_record.get("working_directory")
     return bool(
         isinstance(working_dir, str)
         and working_dir.strip()
