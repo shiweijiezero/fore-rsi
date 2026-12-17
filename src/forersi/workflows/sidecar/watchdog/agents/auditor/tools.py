@@ -228,6 +228,10 @@ class WatchdogAuditDecision(BaseModel):
         default=None,
         description="Optional live `experiment_resources.units` map matching verified execution resources.",
     )
+    explorer_search: dict[str, Literal["freeze", "resume"]] = Field(
+        default_factory=dict,
+        description="Companion intervention by slot name (explorer-1, etc.). Pause or resume new directions, leaving at least one Explorer available.",
+    )
     requested_directions: list[str] = Field(
         default_factory=list,
         description="High-leverage orthogonal or multi-parent synthesis directions to enqueue on stagnation.",
@@ -540,6 +544,7 @@ def commit_watchdog_audit(
         staged_candidate_id
         or decision.invalidate_measurements
         or decision.cancel_queued_experiments
+        or decision.explorer_search
         or has_rebalance
     )
     has_any_intervention = bool(has_destructive_mutation or clean_directions)
@@ -547,7 +552,7 @@ def commit_watchdog_audit(
     if decision.action == "observe" and has_destructive_mutation:
         raise ToolError(
             "State-mutating interventions (`staged_knowledge_candidate_id`, "
-            "`invalidate_measurements`, `cancel_queued_experiments`, or quota/resource "
+            "`invalidate_measurements`, `cancel_queued_experiments`, `explorer_search`, or quota/resource "
             "rebalancing) require `action='intervene'` so independent `Checker` verifies them "
             "before commit. (`nudges` and `requested_directions` may be submitted directly on "
             "`action='observe'`.)"
@@ -587,6 +592,16 @@ def commit_watchdog_audit(
         auditor.last_validated_diff = diff
 
     parent = workflow.attached_parent
+    if changes := decision.explorer_search:
+        slots = getattr(getattr(parent, "exploration", None), "slots", {})
+        if unknown := changes.keys() - slots.keys():
+            raise ToolError(f"Use live companion Explorer slot names. Unknown: {sorted(unknown)}")
+        if not any(
+            changes.get(name, "freeze" if slot.search_frozen else "resume") == "resume"
+            for name, slot in slots.items()
+            if not slot.dormant
+        ):
+            raise ToolError("Leave at least one active Explorer available for new directions.")
     target_pool = (
         parent.exploration_pool
         if parent is not None

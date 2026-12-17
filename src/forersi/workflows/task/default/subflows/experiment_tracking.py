@@ -10,6 +10,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
 import psutil
@@ -78,6 +79,7 @@ class RunningExperiment:
     last_activity_at: float = 0.0
     last_activity_signature: tuple[object, ...] | None = None
     stall_wake_count: int = 0
+    stalled_owner: str | None = None
     early_check_scheduled: bool = False
     early_check_woken: bool = False
     overrun_woken: bool = False
@@ -101,9 +103,7 @@ class RunningExperiment:
     ) -> None:
         """Advance PID exit, report-file readiness, stall state, and estimate-overrun wakeups.
 
-        Called solely by `ExperimentSubflow.watch_running_experiments` and `due_running_ids` so
-        read-only snapshots (`describe_member_runs`, `describe_peer_runs`, `watchdog_snapshot`)
-        never mutate stall backoff or check deadlines as a side effect.
+        Only tracking, dispatch and recovery advance timers. Snapshots are read-only.
         """
         if self.last_activity_at <= 0.0:
             self.last_activity_at = self.started_at
@@ -144,23 +144,27 @@ class RunningExperiment:
             self.wake_reason = "overran_estimate"
             self.next_check_at = min(self.next_check_at, now)
 
-        if self.pid is None or self.pid_exited:
+        if self.pid_exited:
             return
         if (now - self.last_sampled_at) < ACTIVITY_SAMPLE_INTERVAL_SECONDS:
             return
         self.last_sampled_at = now
-        sig = (
-            sample_process_tree_activity(self.pid, self.pid_created_at),
-            sample_directory_activity(artifacts_dir),
+        process = (
+            sample_process_tree_activity(self.pid, self.pid_created_at)
+            if self.pid is not None
+            else None
         )
-        if self.last_activity_signature is None:
-            self.last_activity_signature = sig
-            self.last_activity_at = now
-            return
+        artifacts = sample_directory_activity(artifacts_dir)
+        sig = (process, artifacts)
         if sig != self.last_activity_signature:
+            # A first sample of an empty remote workspace is not a heartbeat.
+            file_count, _, _ = artifacts
+            if self.last_activity_signature is not None or self.pid is not None or file_count:
+                self.last_activity_at = now
             self.last_activity_signature = sig
-            self.last_activity_at = now
-            if self.wake_reason == "stalled_process_tree":
+            self.stall_wake_count = 0
+            self.stalled_owner = None
+            if self.wake_reason in ("stalled_process_tree", "stall_takeover"):
                 self.wake_reason = None
             return
         stall_threshold = min(
@@ -201,6 +205,9 @@ class ExperimentEntry:
     hint: ExperimentQueueHint = field(default_factory=ExperimentQueueHint)
     deferred_by: set[ExperimenterAgent] = field(default_factory=set)
     retry_not_before: float = 0.0
+    cleanup_since: float = 0.0
+    cleanup_escalated: bool = False
+    last_reclaimer: str | None = None
 
     @property
     def is_team_waiting(self) -> bool:
@@ -296,6 +303,8 @@ class ExperimentEntry:
     def hold_for_cleanup(self, locked_units: tuple[str, ...]) -> None:
         """Lock `locked_units` under `phase='cleanup_pending'` until host cleanup is confirmed."""
         self.phase = "cleanup_pending"
+        self.cleanup_since = monotonic()
+        self.last_reclaimer = self.owner.agent_name if self.owner else None
         self.owner = None
         self.leased_units = locked_units
         self.launch_note = ""

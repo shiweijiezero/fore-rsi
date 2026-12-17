@@ -38,6 +38,7 @@ from .tools import (
     submit_next_action,
     submit_reference_adoption,
     switch_primary_parent,
+    wait_for_settlement,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +75,7 @@ class ExplorerAgent(BaseAgent):
         self.current_exploration_item_id: str | None = None
         self.required_parent_exploration_id: str | None = None
         self.reported_no_viable_direction = False
+        self.waiting_for_ids: tuple[str, ...] = ()
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
         self.submitted_evaluation_mode: EvaluationMode | None = None
@@ -84,6 +86,7 @@ class ExplorerAgent(BaseAgent):
             announce_exploration_focus,
             submit_exploration_item,
             report_no_viable_direction,
+            wait_for_settlement,
             switch_primary_parent,
             submit_exploration_update,
             submit_next_action,
@@ -208,11 +211,12 @@ class ExplorerAgent(BaseAgent):
         Called concurrently across workgroups by `ExplorationSubflow.select_direction`:
             prompt `select_direction.j2`
                 +-- writes `<wg>-<agent>-record.md` & calls `submit_exploration_item` --> item ID
-                +-- calls `report_no_viable_direction`                                --> `None`
+                +-- calls `report_no_viable_direction` or `wait_for_settlement`       --> `None`
                 +-- attempts exhausted without tool call                              --> `None`
         """
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
+        self.waiting_for_ids = ()
         self.reported_no_viable_direction = False
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
         selecting_peers = (
@@ -238,6 +242,7 @@ class ExplorerAgent(BaseAgent):
             "select_direction",
             submit_exploration_item,
             report_no_viable_direction,
+            wait_for_settlement,
             record_draft_path=self.drafts_directory / f"{prefix}-record.md",
             exploration_item_id=required_parent_exploration_id,
             feedback=feedback,
@@ -432,7 +437,8 @@ class ExplorerAgent(BaseAgent):
         elif step == "select_direction":
             retry_note = (
                 f"Ensure `{record_draft_path}` is written and call `{name}` with valid arguments, "
-                f"or call `{choices[1]}` if no viable direction remains."
+                "call `wait_for_settlement` with active candidate IDs and a reason for a planned pause "
+                "during unassigned search, or call `report_no_viable_direction` if no viable direction remains."
             )
         else:
             choice_list = ", ".join(f"`{choice}`" for choice in choices)

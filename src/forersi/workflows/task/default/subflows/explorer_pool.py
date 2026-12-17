@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from collections import deque
 from collections.abc import AsyncGenerator
@@ -23,7 +24,11 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
     extract_quota_errors,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from ..agents.explorer import ExplorerAgent
@@ -31,6 +36,7 @@ from ..checkpoint import (
     EXPLORERS_WORKGROUP_NAME,
     ExplorerSlotCheckpoint,
     ExplorerSlotStage,
+    SettlementWait,
     TaskDefaultWorkflowCheckpoint,
 )
 
@@ -52,7 +58,7 @@ __all__ = [
     "explorer_sort_key",
 ]
 
-type SearchState = tuple[int, tuple[tuple[str, str], ...]]
+type SearchState = tuple[str, tuple[tuple[str, str], ...]]
 
 
 @dataclass(frozen=True)
@@ -86,7 +92,7 @@ class InNodeContinuation:
 
 
 type TaskStopped = Literal["task_stopped"]
-type RoundDecision = NewExplorationRound | NoViableDirectionFound | TaskStopped
+type RoundDecision = NewExplorationRound | NoViableDirectionFound | SettlementWait | TaskStopped
 type ImplementationOutcome = ReadyToConclude | RoundDecision
 type ConclusionOutcome = InNodeContinuation | RoundDecision
 
@@ -121,7 +127,8 @@ class ExplorerSlot:
 
     dormant: bool = False
     awaiting_experiment_id: str | None = None
-    idle_search_state: SearchState | None = None
+    search_frozen: bool = False
+    idle_search_state: SearchState | SettlementWait | None = None
     waiting_on_backpressure: bool = False
     proposing_direction: bool = False
     concluding_item: bool = False
@@ -221,6 +228,7 @@ class ExplorerSlot:
 
     def apply_checkpoint(self, cp: ExplorerSlotCheckpoint) -> None:
         """Populate slot fields from a reconciled `ExplorerSlotCheckpoint`."""
+        self.search_frozen = cp.search_frozen
         self.awaiting_experiment_id = cp.awaiting_experiment_id
         self.stage = cp.stage
         self.item_id = cp.item_id
@@ -242,7 +250,13 @@ class ExplorerSlot:
         return ExplorerSlotCheckpoint(
             explorer_name=self.explorer_name,
             dormant=self.dormant,
-            idle_search=self.idle_search_state is not None,
+            search_frozen=self.search_frozen,
+            idle_search=isinstance(self.idle_search_state, tuple),
+            settlement_wait=(
+                self.idle_search_state
+                if isinstance(self.idle_search_state, SettlementWait)
+                else None
+            ),
             awaiting_experiment_id=self.awaiting_experiment_id,
             finish_review_attempts=self.finish_review_attempts,
             rounds_without_progress=self.rounds_without_progress,
@@ -386,6 +400,14 @@ class ExplorerPoolBase:
         """Return total non-dormant Explorer slot ceiling from `AgentScheduler.max_role_slots`."""
         return self.workflow.agent_scheduler.max_role_slots(ExplorerAgent, quota)
 
+    def occupied_slot_count(self) -> int:
+        """Keep a passive freeze from displacing the last searcher after a quota reduction."""
+        return sum(
+            1
+            for slot in self.slots.values()
+            if not slot.dormant and (not slot.search_frozen or slot.is_working_slot())
+        )
+
     async def reconcile_explorer_pool(
         self,
         quota: Quota,
@@ -414,6 +436,8 @@ class ExplorerPoolBase:
             if (
                 not slot.dormant
                 and slot.awaiting_experiment_id is None
+                and not slot.search_frozen
+                and not isinstance(slot.idle_search_state, SettlementWait)
                 and (slot.idle_search_state is not None or slot.waiting_on_backpressure)
                 and (slot.driver_task is None or slot.driver_task.done())
                 and not self.can_reuse_slot(slot)
@@ -425,14 +449,13 @@ class ExplorerPoolBase:
 
         working_slots = [s for s in self.slots.values() if s.is_working_slot()]
         max_total_slots = self.max_elastic_explorer_slots(quota)
-        occupied_slots = sum(1 for s in self.slots.values() if not s.dormant)
+        occupied_slots = self.occupied_slot_count()
         if (quota != "unlimited" and len(working_slots) > quota) or (
             max_total_slots is not None and occupied_slots > max_total_slots
         ):
-            park_order = [
-                *[s for s in reversed(working_slots) if not self.can_reuse_slot(s)],
-                *[s for s in reversed(working_slots) if self.can_reuse_slot(s)],
-            ]
+            park_order = sorted(
+                reversed(working_slots), key=lambda s: (not s.search_frozen, self.can_reuse_slot(s))
+            )
             for slot in park_order:
                 if (quota == "unlimited" or len(working_slots) <= quota) and (
                     max_total_slots is None or occupied_slots <= max_total_slots
@@ -479,11 +502,14 @@ class ExplorerPoolBase:
         can_open = self.can_start_new_direction()
         self.has_fast_fix_implementations()
         self.has_pending_implementations()
-        has_pending_continuations = self.has_continuation_parents()
         conclude_authors = self.conclude_author_names()
         waiting_authors = self.waiting_author_names()
         dormant_candidates = sorted(
-            (s for s in self.slots.values() if s.dormant and s.awaiting_experiment_id is None),
+            (
+                s
+                for s in self.slots.values()
+                if s.dormant and s.awaiting_experiment_id is None and not s.search_frozen
+            ),
             key=lambda s: (
                 0
                 if s.explorer_name in conclude_authors
@@ -514,14 +540,7 @@ class ExplorerPoolBase:
         search_open = (
             has_dormant_claimable
             or has_new_slot_claimable
-            or (
-                can_open
-                and (
-                    has_pending_continuations
-                    or bool(self.requested_directions)
-                    or not self.has_idle_search_slots()
-                )
-            )
+            or (can_open and self.needs_search_slot(dormant_candidates))
         )
         if not search_open or self.workflow.task.should_stop or quota == 0:
             if changed:
@@ -569,7 +588,7 @@ class ExplorerPoolBase:
             else 0
         )
         max_total_slots = self.max_elastic_explorer_slots(quota)
-        occupied_slots = sum(1 for s in self.slots.values() if not s.dormant)
+        occupied_slots = self.occupied_slot_count()
         target_count = (
             max(
                 1,
@@ -622,15 +641,10 @@ class ExplorerPoolBase:
                     fast_fix_only=not can_open,
                 )
             )
-            if not can_open:
-                if claim_conclude is None and claim_impl is None:
-                    break
-            elif (
+            if (
                 claim_conclude is None
                 and claim_impl is None
-                and not self.has_continuation_parents()
-                and not self.requested_directions
-                and self.has_idle_search_slots()
+                and (not can_open or not self.needs_search_slot(dormant_candidates))
             ):
                 break
             if dormant_match_idx is not None:
@@ -871,10 +885,7 @@ class ExplorerPoolBase:
         if len(working_slots) > quota:
             return True
         max_total = self.max_elastic_explorer_slots(quota)
-        return (
-            max_total is not None
-            and sum(1 for s in self.slots.values() if not s.dormant) > max_total
-        )
+        return max_total is not None and self.occupied_slot_count() > max_total
 
     async def park_slot_waiting(self, slot: ExplorerSlot) -> None:
         """Release `slot.explorer`'s active scheduler quota while keeping its pane open in `SLEEPING`."""
@@ -1147,12 +1158,20 @@ class ExplorerPoolBase:
         self.has_fast_fix_implementations()
         self.has_pending_implementations()
         claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
-        current = self.current_search_state()
+        items = self.workflow.exploration_pool.list()
+        current = self.current_search_state(items)
+        active_ids = {
+            item.exploration_id for item in items if item.status in ACTIVE_EXPLORATION_STATUSES
+        }
         conclude_authors = self.conclude_author_names()
         waiting_authors = self.waiting_author_names()
+        # Prefer ordinary idle slots for shared work (notably baseline conclusions).
+        # A strategic waiter can still handle an author-only fix or unblock a full pool.
         ordered_slots = sorted(
             self.slots.values(),
             key=lambda s: (
+                s.search_frozen,
+                isinstance(s.idle_search_state, SettlementWait),
                 0
                 if s.explorer_name in conclude_authors
                 else (1 if s.explorer_name in waiting_authors else 2),
@@ -1200,78 +1219,42 @@ class ExplorerPoolBase:
             claim_conclude = self.next_claimable_conclusion_id(
                 slot.explorer_name, excluded_ids=claimed_conclude_ids
             )
-            claim_fast_fix = (
-                None
-                if claim_conclude is not None
-                else self.next_claimable_implementation_id(
-                    slot.explorer_name,
-                    excluded_ids=claimed_impl_ids,
-                    fast_fix_only=True,
-                )
-            )
-            claim_deferred_impl = (
+            claim_impl = (
                 self.next_claimable_implementation_id(
-                    slot.explorer_name,
-                    excluded_ids=claimed_impl_ids,
-                    fast_fix_only=False,
+                    slot.explorer_name, excluded_ids=claimed_impl_ids, fast_fix_only=not can_open
                 )
-                if (can_open and claim_conclude is None and claim_fast_fix is None)
+                if claim_conclude is None
                 else None
             )
-            if slot.waiting_on_backpressure and (
-                claim_conclude is not None or claim_fast_fix is not None or can_open
-            ):
-                slot.waiting_on_backpressure = False
-                if claim_conclude is not None:
-                    claimed_conclude_ids.add(claim_conclude)
-                    slot.begin_round(NewExplorationRound())
-                elif claim_fast_fix is not None:
-                    claimed_impl_ids.add(claim_fast_fix)
-                    slot.begin_round(NewExplorationRound())
-                elif claim_deferred_impl is not None:
-                    claimed_impl_ids.add(claim_deferred_impl)
-                    slot.begin_round(NewExplorationRound())
-                elif can_open:
-                    slot.begin_round(
-                        self.claim_next_round_assignment(
-                            ignore_pending_implementations=True,
-                        )
-                    )
-                else:
-                    slot.begin_round(NewExplorationRound())
-                woke_any = True
-                continue
-            if slot.idle_search_state is not None and (
-                claim_conclude is not None
-                or claim_fast_fix is not None
-                or (
-                    can_open
-                    and (
-                        claim_deferred_impl is not None
-                        or self.has_claimable_round_assignment()
-                        or slot.idle_search_state != current
-                    )
+            idle = slot.idle_search_state
+            search_changed = (
+                idle.goal_digest != current[0] or active_ids.isdisjoint(idle.exploration_ids)
+                if isinstance(idle, SettlementWait)
+                else idle != current
+            )
+            if claim_conclude is not None:
+                claimed_conclude_ids.add(claim_conclude)
+                slot.begin_round()
+            elif claim_impl is not None:
+                claimed_impl_ids.add(claim_impl)
+                slot.begin_round()
+            elif (
+                can_open
+                and not slot.search_frozen
+                and (
+                    slot.waiting_on_backpressure
+                    or self.has_claimable_round_assignment()
+                    or search_changed
                 )
             ):
-                slot.idle_search_state = None
-                if claim_conclude is not None:
-                    claimed_conclude_ids.add(claim_conclude)
-                    slot.begin_round(NewExplorationRound())
-                elif claim_fast_fix is not None:
-                    claimed_impl_ids.add(claim_fast_fix)
-                    slot.begin_round(NewExplorationRound())
-                elif claim_deferred_impl is not None:
-                    claimed_impl_ids.add(claim_deferred_impl)
-                    slot.begin_round(NewExplorationRound())
-                elif can_open:
-                    slot.begin_round(
-                        self.claim_next_round_assignment(
-                            ignore_pending_implementations=True,
-                        )
-                    )
-                else:
-                    slot.begin_round(NewExplorationRound())
-                woke_any = True
+                slot.begin_round(
+                    self.claim_next_round_assignment(ignore_pending_implementations=True)
+                )
+            else:
+                continue
+            slot.waiting_on_backpressure = False
+            slot.idle_search_state = None
+            woke_any = True
         return woke_any
 
     def clear_idle_search_states(self) -> None:
@@ -1281,6 +1264,8 @@ class ExplorerPoolBase:
             len(self.pending_implementation_items) if self.has_pending_implementations() else 0
         )
         for slot in self.slots.values():
+            if slot.search_frozen:
+                continue
             if slot.idle_search_state is not None or slot.waiting_on_backpressure:
                 self.stash_round_assignment(slot)
                 slot.idle_search_state = None
@@ -1468,7 +1453,10 @@ class ExplorerPoolBase:
                 (
                     cp
                     for cp in reconciled_slots
-                    if cp.item_id is None and cp.awaiting_experiment_id is None and not cp.dormant
+                    if cp.item_id is None
+                    and cp.awaiting_experiment_id is None
+                    and cp.settlement_wait is None
+                    and not cp.dormant
                 ),
                 None,
             )
@@ -1516,14 +1504,9 @@ class ExplorerPoolBase:
             if cp.dormant:
                 self.stash_round_assignment(slot)
                 slot.dormant = True
-            elif (
-                cp.idle_search
-                and not self.ready_to_conclude
-                and not self.pending_implementation_items
-                and not self.pending_continuation_parents
-                and not self.requested_directions
-            ):
-                slot.idle_search_state = search_state_now
+            elif cp.item_id is None and (cp.idle_search or cp.settlement_wait is not None):
+                # The normal wake pass handles queued work and completed dependencies.
+                slot.idle_search_state = cp.settlement_wait or search_state_now
             self.slots[cp.explorer_name] = slot
         self.pending_implementation_items = deque(
             cid
@@ -1609,9 +1592,15 @@ class ExplorerPoolBase:
         """Return the number of `Explorer`s actively inside `conclude_exploration` right now."""
         return sum(1 for slot in self.slots.values() if slot.concluding_item)
 
-    def has_idle_search_slots(self) -> bool:
-        """Return True when at least one managed slot is parked awaiting frontier changes."""
-        return any(s.idle_search_state is not None for s in self.slots.values())
+    def needs_search_slot(self, dormant_candidates: list[ExplorerSlot]) -> bool:
+        """Resume one searcher if a quota reduction left only frozen slots active."""
+        if self.has_claimable_round_assignment() or not any(
+            s.idle_search_state is not None for s in self.slots.values()
+        ):
+            return True
+        return bool(dormant_candidates) and all(
+            s.dormant or s.search_frozen for s in self.slots.values()
+        )
 
     def paused_errors(self) -> list[AgentTransientTurnError]:
         """Return active `AgentTransientTurnError`s held by paused slots."""
@@ -1632,13 +1621,15 @@ class ExplorerPoolBase:
             for slot in self.slots.values()
         )
 
-    def current_search_state(self) -> SearchState:
+    def current_search_state(self, items: list[ExplorationItem] | None = None) -> SearchState:
         """Return `(goal_signature_hash, settled_items)` ignoring pure quota-rebalance revisions."""
         revision = self.workflow.task.current_task
-        goal_sig = hash(revision.task_submission.goal) if revision is not None else 0
+        goal = revision.task_submission.goal if revision is not None else ""
+        # Unlike Python's salted hash, this signature survives a checkpoint restart.
+        goal_sig = hashlib.sha256(goal.encode()).hexdigest()
         settled = tuple(
             (item.exploration_id, item.status)
-            for item in self.workflow.exploration_pool.list()
+            for item in (items if items is not None else self.workflow.exploration_pool.list())
             if item.exploration_id is not None
             and item.status in ("mature", "retired")
             and (

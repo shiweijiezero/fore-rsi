@@ -54,10 +54,16 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | 角色 | 所属位置 | 核心职责 | 专属 MCP 工具 |
 | --- | --- | --- | --- |
 | `Coordinator` | `global` 入口工作组 | 解析 `--task` 或用户对话生成 `TaskRevision`，调控配额、预算与启停状态，下发指定探索方向。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
-| `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，将指标突破或基座里程碑提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`switch_primary_parent`、`submit_exploration_update`、`submit_next_action` |
+| `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，将指标突破或基座里程碑提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`wait_for_settlement`、`report_no_viable_direction`、`switch_primary_parent`、`submit_exploration_update`、`submit_next_action` |
 | `Experimenter` | `experimenters` 实验池 | 开局现场调通资源锁、共享热环境、渐进快筛与运行手册，在连续对话中对排队分支做独立实验前预期评估与排序（含算力满载时的后台预筛），淘汰重复或低上限方案、退回启动报错分支、自主认领高预期实验、提前止损落后运行，并提交结构化测量报告。 | `assess_queued_experiment`、`claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report` |
 | `Checker`（`sidecar-checker`） | `<session>/subworkflows/sidecar-checker/` | 对 `--reference` 迁入与 `#0` 基线执行一步独立盲审；对候选 `#1+` 执行两步校验（`Verifier` 在隔离工作区复现校验、1 轮快速弹回明显缺陷，干净候选批量汇入跨模型家族 `Checker` 全新上下文终审）。 | `submit_verification_probe`、`submit_publication_check`、`submit_reference_check` |
 | `Watchdog`（`sidecar-watchdog`） | `<session>/subworkflows/sidecar-watchdog/` | 在连续 `Auditor` 对话中按实质进展与停滞信号零空转唤醒，按 4 步状态机逐项执行（一手证据核查 `WatchdogEvidenceAudit` -> 四维动态诊断 `WatchdogDynamicsDiagnosis` -> 发现任一问题即深挖协同角色与早期节点 `WatchdogDeepIssueExcavation` -> 行动提交 `WatchdogAuditDecision`）；常规观察（`observe`）直接发布巡查报告、成员技术提醒与 `requested_directions`，涉及共享状态变更的干预（`intervene`）经独立 `Checker` 盲审通过后再生效。 | `submit_watchdog_evidence_audit`、`submit_watchdog_dynamics_diagnosis`、`submit_watchdog_deep_issue_excavation`、`stage_knowledge_intervention`、`submit_watchdog_audit`、`submit_intervention_check` |
+
+收官时，Explorer 可以通过 `wait_for_settlement` 指定要等待的在途节点。等待期间会释放工作配额，重启后仍会保留等待条件。无关节点结案不会打断等待。指定节点全部结案、任务目标改变、收到明确指派或需要返修和结项时可以唤醒。只有确实没有值得尝试的方向时，才使用 `report_no_viable_direction`。
+
+随会话运行的 Watchdog 可以提交 `explorer_search={"explorer-2":"freeze"}`，经 Checker 审核后暂停指定 Explorer 开新方向。冻结状态在重启后保留，直到明确提交 `resume`。已有工作、返修和结项照常进行，至少留一名 Explorer 可以开新方向。
+
+退回实验失败后，原负责人仍能重试。实验池会检查失去负责人的实验，以及复查超时且没有存活本地进程的实验。已有的合规报告可以自动恢复。资源清理情况不明时会保留占用，直到 Experimenter 核实已释放。单次清理核验限时十分钟，逾期仍未清理会触发 Watchdog 复查，重试优先换人。如果连续两个停滞周期都没有进程或产物变化，系统会触发一次复查。待原负责人结束当前轮次且资源由该实验独占时，空闲同伴会接管原任务及其资源并立即检查。
 
 #### 执行流程
 
