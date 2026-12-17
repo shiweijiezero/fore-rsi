@@ -37,7 +37,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     same_directory,
 )
 
-from ..checkpoint import EXPLORERS_WORKGROUP_NAME, ExperimentQueueHint, SettlementWait
+from ..checkpoint import EXPLORERS_WORKGROUP_NAME, ExperimentQueueHint
 from ..workspaces import release_empty_checkout
 from .baseline_lifecycle import (
     broadcast_baseline_notice,
@@ -515,15 +515,11 @@ class ExplorationSubflow(ExplorerPoolBase):
                         slot.begin_round(next_round)
                         self.workflow.save_checkpoint()
                         self.wake_dispatcher()
-                    case SettlementWait() | NoViableDirectionFound():
-                        # Reconciliation owns the wake rules, including work queued during this turn.
+                    case NoViableDirectionFound(search_state=search_state):
+                        # Reconciliation also sees work queued while this turn was in progress.
                         slot.reset_round_counters()
                         slot.begin_round()
-                        slot.idle_search_state = (
-                            decision.search_state
-                            if isinstance(decision, NoViableDirectionFound)
-                            else decision
-                        )
+                        slot.idle_search_state = search_state
                         await self.park_slot_waiting(slot)
                         self.workflow.save_checkpoint()
                         return
@@ -566,19 +562,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, fast_id)
 
-            if slot.search_frozen and (
-                slot.direction_feedback is not None
-                or self.next_claimable_implementation_id(
-                    slot.explorer_name, excluded_ids=set(), fast_fix_only=False
-                )
-                is None
-            ):
-                self.stash_round_assignment(slot)
-                slot.begin_round()
-                slot.idle_search_state = self.current_search_state()
-                await self.park_slot_waiting(slot)
-                return "task_stopped"
-
             if self.should_park_surplus(slot):
                 await self.park_slot_dormant(slot)
                 return "task_stopped"
@@ -614,9 +597,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                 explorer = await self.ensure_slot_explorer(slot, allow_over_quota=True)
                 if explorer is None:
                     return "task_stopped"
-                if slot.search_frozen:
-                    # A reviewed freeze arrived while awaiting quota or member activation.
-                    return slot.current_round_spec()
                 if (
                     slot.direction_feedback is None
                     and slot.required_parent_exploration_id is None
@@ -631,7 +611,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                         slot.suggested_direction = claimed.suggested_direction
                         self.workflow.save_checkpoint()
                 selected = await self.select_direction(slot, slot.current_round_spec())
-            if isinstance(selected, (NewExplorationRound, NoViableDirectionFound, SettlementWait)):
+            if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
                 await self.reclaim_workspaces_if_needed()
                 return selected
             if selected is None:
@@ -745,7 +725,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         self,
         slot: ExplorerSlot,
         assignment: NewExplorationRound,
-    ) -> str | NewExplorationRound | NoViableDirectionFound | SettlementWait | None:
+    ) -> str | NewExplorationRound | NoViableDirectionFound | None:
         """Self-check and register a candidate direction (`status='exploring'`)."""
         explorer = slot.explorer
         assert explorer is not None
@@ -801,10 +781,6 @@ class ExplorationSubflow(ExplorerPoolBase):
         if exploration_item_id is None:
             slot.required_parent_exploration_id = None
             slot.suggested_direction = None
-            if explorer.waiting_for_ids:
-                return SettlementWait(
-                    exploration_ids=explorer.waiting_for_ids, goal_digest=state_before_propose[0]
-                )
             if explorer.reported_no_viable_direction:
                 has_in_flight = any(
                     it.exploration_id != BASELINE_ID and it.status in ACTIVE_EXPLORATION_STATUSES

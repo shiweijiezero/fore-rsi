@@ -46,7 +46,6 @@ __all__ = [
     "MIN_WATCHDOG_COOLDOWN_SECONDS",
     "WAVE_ONE_WATCHDOG_SECONDS",
     "apply_verified_intervention",
-    "deliver_explorer_instructions",
     "publish_target_watchdog_report",
     "run_watchdog_sidecar_subflow",
     "target_pool_audit_signature",
@@ -476,7 +475,10 @@ async def execute_watchdog_decision(
             review_number=auditor.review_number,
             draft_report_path=draft_report_path,
         )
-        deliver_explorer_instructions(workflow, decision)
+        deliver_requested_directions_to_target(
+            workflow,
+            decision.requested_directions,
+        )
         await deliver_nudges_to_target(
             workflow,
             auditor=auditor,
@@ -641,7 +643,6 @@ async def apply_verified_intervention(
                     cancel.reason,
                 )
 
-        deliver_explorer_instructions(workflow, decision)
         if (
             decision.role_quotas
             or decision.role_allocations
@@ -657,6 +658,10 @@ async def apply_verified_intervention(
                         experiment_resource_units=decision.experiment_resource_units,
                     )
 
+        deliver_requested_directions_to_target(
+            workflow,
+            decision.requested_directions,
+        )
         parent.request_report_refresh()
 
     await deliver_nudges_to_target(
@@ -670,26 +675,24 @@ async def apply_verified_intervention(
     )
 
 
-def deliver_explorer_instructions(
+def deliver_requested_directions_to_target(
     workflow: SidecarWatchdogWorkflow,
-    decision: WatchdogAuditDecision,
+    requested_directions: list[str],
 ) -> None:
-    """Apply reviewed search controls and queue each requested direction once."""
-    exploration = getattr(workflow.attached_parent, "exploration", None)
-    if exploration is None or not (decision.requested_directions or decision.explorer_search):
+    """Enqueue non-duplicate `requested_directions` onto `attached_parent.exploration` and wake slots."""
+    if not requested_directions:
         return
-    for name, action in decision.explorer_search.items():
-        slot = exploration.slots.get(name)
-        if slot is None:
-            continue
-        if action == "resume" and slot.search_frozen and isinstance(slot.idle_search_state, tuple):
-            slot.idle_search_state = None
-        slot.search_frozen = action == "freeze"
-    for direction in decision.requested_directions:
-        if direction not in exploration.requested_directions:
-            exploration.requested_directions.append(direction)
-    exploration.workflow.save_checkpoint()
-    exploration.wake_dispatcher()
+    parent = workflow.attached_parent
+    if parent is None:
+        return
+    exploration_subflow = getattr(parent, "exploration", None)
+    if exploration_subflow is None:
+        return
+    for direction in requested_directions:
+        if direction not in exploration_subflow.requested_directions:
+            exploration_subflow.requested_directions.append(direction)
+    exploration_subflow.clear_idle_search_states()
+    exploration_subflow.wake_dispatcher()
 
 
 def publish_target_watchdog_report(

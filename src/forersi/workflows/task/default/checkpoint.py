@@ -28,7 +28,6 @@ __all__ = [
     "InboxNoticeCheckpoint",
     "InterruptedRunCheckpoint",
     "QueuePriority",
-    "SettlementWait",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
     "load_checkpoint",
@@ -70,15 +69,6 @@ class ExperimentQueueHint(BaseModel):
         )
 
 
-class SettlementWait(BaseModel):
-    """Suspend open-ended search until all named candidates settle or the goal changes."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    exploration_ids: tuple[str, ...] = Field(min_length=1)
-    goal_digest: str
-
-
 class ExplorerSlotCheckpoint(BaseModel):
     """Saved identity, counters, and step position for one member of the `explorers` pool."""
 
@@ -86,9 +76,7 @@ class ExplorerSlotCheckpoint(BaseModel):
 
     explorer_name: str
     dormant: bool = False
-    search_frozen: bool = False
     idle_search: bool = False
-    settlement_wait: SettlementWait | None = None
     awaiting_experiment_id: str | None = None
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0

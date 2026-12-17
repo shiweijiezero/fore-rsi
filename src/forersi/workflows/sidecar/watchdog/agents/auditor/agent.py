@@ -201,10 +201,6 @@ class AuditorAgent(BaseAgent):
                 live_queues["unpromoted_settled_streak"] = getattr(
                     exploration_subflow, "unpromoted_settled_streak", 0
                 )
-                live_queues["explorer_slots"] = {
-                    name: {"search_frozen": slot.search_frozen, "dormant": slot.dormant}
-                    for name, slot in getattr(exploration_subflow, "slots", {}).items()
-                }
                 live_queues["ready_to_conclude"] = list(
                     getattr(exploration_subflow, "ready_to_conclude", ())
                 )

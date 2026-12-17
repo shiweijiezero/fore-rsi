@@ -72,7 +72,6 @@ __all__ = [
     "submit_next_action",
     "submit_reference_adoption",
     "switch_primary_parent",
-    "wait_for_settlement",
 ]
 
 
@@ -339,31 +338,6 @@ async def announce_exploration_focus(
         ),
         "active_in_flight_branches": ", ".join(active_branches),
     }
-
-
-async def wait_for_settlement(
-    exploration_ids: list[RequiredText], reason: RequiredText, *, explorer: "ExplorerAgent"
-) -> dict[str, bool]:
-    """Pause new direction search until all named active candidates settle. Explain the dependency."""
-    explorer.require_tool_submission(wait_for_settlement.__name__)
-    slot = explorer.workflow.exploration.slot_for_explorer(explorer)
-    if explorer.required_parent_exploration_id is not None or (
-        slot is not None and slot.suggested_direction is not None
-    ):
-        raise ToolError("Resolve the assigned direction before requesting a strategic wait.")
-    targets = tuple(dict.fromkeys(cid.strip().lstrip("#").strip() for cid in exploration_ids))
-    active = {
-        item.exploration_id
-        for item in explorer.workflow.exploration_pool.list()
-        if item.status in ACTIVE_EXPLORATION_STATUSES and item.exploration_id != BASELINE_ID
-    }
-    if not targets or not active.issuperset(targets):
-        raise ToolError(
-            "Specify one or more active non-baseline candidate IDs. Refresh the frontier."
-        )
-    explorer.waiting_for_ids = targets
-    logger.info("{} waiting for candidates {}: {}", explorer.get_full_name(), targets, reason)
-    return {"submitted": True}
 
 
 async def report_no_viable_direction(

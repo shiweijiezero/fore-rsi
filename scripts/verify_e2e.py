@@ -90,8 +90,8 @@ async def verify_end_to_end(
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
-    await verify_explorer_wait_and_experiment_recovery()
     await verify_multi_gpu_experimenter_dispatch()
+    await verify_experiment_recovery()
     await verify_scalable_pool_usage_and_reporting()
     await verify_checker_pool_and_subagents()
     await verify_directory_workflow_and_live_switching()
@@ -4484,385 +4484,6 @@ async def verify_submit_and_failure_reporting() -> None:
             )
 
 
-def build_experiment_workflow(
-    scratch: Path, goal: str, units: dict[str, str]
-) -> TaskDefaultWorkflow:
-    """Create an isolated team with two Experimenters and a settled baseline."""
-    from forersi import TaskDefaultWorkflow, WorkflowConfig
-    from forersi.workflow_runtimes import ExplorationItem
-    from forersi.workflow_runtimes.task import (
-        AgentAllocation,
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
-    )
-    from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
-    from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
-
-    wf = TaskDefaultWorkflow(
-        WorkflowConfig(workflow_name="task-default"),
-        scratch / "session",
-        cache_directory=scratch / "cache",
-    )
-    roles = {
-        "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)],
-    }
-    wf.task.publish_task(
-        TaskSubmission(
-            goal=goal,
-            constraints=TaskConstraints(
-                common_constraints={},
-                resources=Resource(
-                    deployment_resources={"gpu": "1xA100"},
-                    experiment_resources=ExperimentResources(units=units),
-                ),
-                stop_conditions=[],
-            ),
-            agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
-            environment_variables={},
-            task_comments=[],
-        )
-    )
-    wf.exploration = ExplorationSubflow(wf, "w1")
-    wf.experiments = ExperimentSubflow(wf, "w1")
-    wf.experiments.resource_units = dict(units)
-    wf.exploration_pool.add(
-        ExplorationItem(name="Baseline", description="Base", status="mature"),
-        task_revision_number=1,
-    )
-    return wf
-
-
-async def verify_explorer_wait_and_experiment_recovery() -> None:
-    """Exercise event-specific search waits and failed returns through real pool/checkpoint readers."""
-    from mcp.server.mcpserver.exceptions import ToolError
-
-    from forersi import WorkflowConfig
-    from forersi.config import AgentConfig
-    from forersi.utils.paths import write_private_text
-    from forersi.workflow_runtimes import ExplorationItem
-    from forersi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
-    from forersi.workflows.sidecar.watchdog.agents.auditor import (
-        AuditorAgent,
-        WatchdogAuditDecision,
-    )
-    from forersi.workflows.sidecar.watchdog.agents.auditor.tools import commit_watchdog_audit
-    from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
-        deliver_explorer_instructions,
-    )
-    from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
-    from forersi.workflows.task.default.agents.experimenter import ExperimenterAgent
-    from forersi.workflows.task.default.agents.experimenter.tools import return_queued_experiment
-    from forersi.workflows.task.default.agents.explorer import ExplorerAgent
-    from forersi.workflows.task.default.agents.explorer.tools import wait_for_settlement
-    from forersi.workflows.task.default.checkpoint import SettlementWait, load_checkpoint
-    from forersi.workflows.task.default.subflows.experiment_leases import free_units
-    from forersi.workflows.task.default.subflows.experiment_recovery import (
-        reconcile_experiment_ownership,
-    )
-    from forersi.workflows.task.default.subflows.experiment_tracking import (
-        PROCESS_TREE_STALL_SECONDS,
-    )
-
-    with tempfile.TemporaryDirectory(prefix="frsi-recovery-") as tmp:
-        root = Path(tmp).resolve()
-        workflow = build_experiment_workflow(
-            root, "Verify measurement recovery", {"unit1": "test", "unit2": "test"}
-        )
-        pool = workflow.exploration_pool
-        exploration = workflow.exploration
-        team = workflow.experiments
-
-        def candidate(name: str) -> str:
-            workspace = workflow.workspaces_directory / name
-            write_private_text(workspace / "run.py", "print('ok')\n")
-            return pool.add(
-                ExplorationItem(
-                    name=name,
-                    description=name,
-                    parent_exploration_ids=["0"],
-                    code_workspace_path=str(workspace),
-                    experiment_spec="Measure",
-                    status="exploring",
-                ),
-                task_revision_number=1,
-            )
-
-        first, second, other = candidate("First"), candidate("Second"), candidate("Other")
-        config = AgentConfig(harness="pi", model="gpt-5.4")
-        explorer = ExplorerAgent(
-            "explorer-1", exploration.ensure_workgroup(), config, workflow=workflow
-        )
-        explorer.step_tool_calls = StepToolCalls(
-            ExpectedToolCalls(step="select_direction", tools=frozenset({"wait_for_settlement"})),
-            attempt_number=1,
-        )
-        for parent, targets in (("0", [first]), (None, []), (None, ["0"]), (None, ["missing"])):
-            explorer.required_parent_exploration_id = parent
-            try:
-                await wait_for_settlement(targets, "Invalid wait", explorer=explorer)
-            except ToolError:
-                continue
-            raise AssertionError(f"Accepted wait for {targets} with required parent {parent}")
-        await wait_for_settlement(
-            [f"#{first}", f" # {second} ", first], "Wait for both parents", explorer=explorer
-        )
-        explorer.step_tool_calls = None
-        assert not explorer.reported_no_viable_direction and explorer.waiting_for_ids == (
-            first,
-            second,
-        )
-        slot = exploration.slot(explorer.agent_name)
-        slot.idle_search_state = SettlementWait(
-            exploration_ids=explorer.waiting_for_ids,
-            goal_digest=exploration.current_search_state()[0],
-        )
-        workflow.save_checkpoint()
-        exploration.restore_from_checkpoint(load_checkpoint(workflow.session_directory))
-        slot = exploration.slots[slot.explorer_name]
-        pool.update(other, status="mature")
-        pool.update(first, status="mature")
-        exploration.wake_idle_search_slots()
-        exploration.clear_idle_search_states()
-        assert not slot.is_working_slot() and exploration.needs_search_slot()
-
-        watchdog = SidecarWatchdogWorkflow(
-            WorkflowConfig(), root / "watchdog", cache_directory=root / "cache"
-        )
-        watchdog.checkpoint.target_session = str(workflow.session_directory)
-        auditor = AuditorAgent(
-            "auditor-1", watchdog.workgroups.ensure("auditors"), config, workflow=watchdog
-        )
-        freeze = WatchdogAuditDecision(
-            action="intervene", summary="Converging", explorer_search={"explorer-1": "freeze"}
-        )
-        resume = WatchdogAuditDecision(
-            action="intervene", summary="Converged", explorer_search={"explorer-1": "resume"}
-        )
-        try:
-            commit_watchdog_audit(auditor, freeze)
-        except ToolError as error:
-            assert "companion mode" in str(error) and "explorer_search" in str(error)
-        else:
-            raise AssertionError("Standalone Watchdog accepted a live search control")
-
-        # Resuming search must preserve a wait whose last parent is still active.
-        watchdog.attached_parent = workflow
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, freeze))
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
-        assert not slot.search_frozen and isinstance(slot.idle_search_state, SettlementWait)
-        pool.update(second, status="retired")
-        assert exploration.wake_idle_search_slots() and slot.is_working_slot()
-
-        for bad in (
-            freeze.model_copy(update={"action": "observe"}),
-            freeze.model_copy(update={"explorer_search": {"missing": "freeze"}}),
-            freeze.model_copy(
-                update={"explorer_search": dict.fromkeys(exploration.slots, "freeze")}
-            ),
-        ):
-            try:
-                commit_watchdog_audit(auditor, bad)
-            except ToolError:
-                continue
-            raise AssertionError("Invalid search control accepted")
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, freeze))
-        slot.suggested_direction = "Finish synthesis"
-        await exploration.run_slot(slot)
-        assert list(exploration.requested_directions) == ["Finish synthesis"]
-        exploration.restore_from_checkpoint(load_checkpoint(workflow.session_directory))
-        slot = exploration.slots[slot.explorer_name]
-        exploration.wake_idle_search_slots()
-        exploration.clear_idle_search_states()
-        assert slot.search_frozen and not slot.is_working_slot()
-
-        async def dispatched_names(quota: int) -> set[str]:
-            names = set()
-            async with asyncio.TaskGroup() as tasks:
-                await exploration.reconcile_explorer_pool(quota, tasks)
-                for current in exploration.slots.values():
-                    if current.driver_task is not None and not current.driver_task.done():
-                        names.add(current.explorer_name)
-                        current.driver_task.cancel()
-            return names
-
-        # Keep one searcher without waking a replacement for the frozen slot.
-        active = await dispatched_names(1)
-        assert len(active) == 1 and slot.explorer_name not in active
-        assert await dispatched_names(2) == active
-        exploration.requested_directions.clear()
-        for current in exploration.slots.values():
-            if not current.search_frozen:
-                await exploration.park_slot_dormant(current)
-        queued = candidate("Queued")
-        completion = team.queue_exploration_item_for_experiment(queued)
-        assert completion is not None
-        reconcile_experiment_ownership(team, time.monotonic())
-        assert (
-            queued in exploration.in_flight_experiments
-            and team.entries[queued].completion is completion
-        )
-        exploration.slot("explorer-2").awaiting_experiment_id = queued
-        assert await dispatched_names(3) == {"explorer-3", "explorer-4"}
-        assert team.cancel_queued_experiment(queued, "No longer needed")
-        for current in exploration.slots.values():
-            await exploration.park_slot_dormant(current)
-        # A dormant peer is still available for new searches.
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
-        assert not slot.search_frozen and slot.dormant
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, freeze))
-        assert await dispatched_names(1) == {"explorer-2"}
-        await exploration.park_slot_dormant(exploration.slot("explorer-2"))
-
-        member = ExperimenterAgent(
-            "experimenter-1", team.ensure_experimenter_workgroup(), config, workflow=workflow
-        )
-        team.members = [member]
-        team.busy_members.add(member)
-
-        def launch(name: str, unit: str, pid: int | None = None) -> str:
-            item_id = candidate(name)
-            completion = team.queue_exploration_item_for_experiment(item_id)
-            assert completion is not None
-            exploration.register_in_flight_experiment(item_id, completion)
-            team.claim_member_experiment(member, item_id, [unit], "Run")
-            team.track_member_experiment(
-                member, item_id, "running", "Checking", experiment_commands=["run"], pid=pid
-            )
-            return item_id
-
-        failed = launch("Startup", "unit1")
-        pool.update(failed, explorer_name=slot.explorer_name)
-        entry = team.entries[failed]
-        try:
-            await return_queued_experiment(
-                failed, "Startup \x1b[31mfailed", retire=False, experimenter=member
-            )
-        except ToolError as error:
-            assert "experiment_summary" in str(error)
-        else:
-            raise AssertionError("Expected invalid summary to reject the return")
-        assert pool.get(failed).status == "experimenting" and team.entries[failed] is entry
-        assert not entry.completion.done() and "unit1" not in free_units(team)
-        await return_queued_experiment(failed, "Startup failed", retire=False, experimenter=member)
-        assert pool.get(failed).status == "exploring" and entry.completion.cancelled()
-        # Freezing new searches still allows the dormant author to repair and conclude.
-        assert await dispatched_names(1) == {slot.explorer_name}
-        assert (
-            exploration.pop_fast_fix_implementation(preferred_explorer=slot.explorer_name)
-            is not None
-        )
-        await exploration.park_slot_dormant(slot)
-
-        missing = launch("Dropped", "unit1")
-        pool.update(missing, explorer_name=slot.explorer_name)
-        team.entries.pop(missing).completion.cancel()
-        directory = pool.item_directory(missing, pool.get(missing).name)
-        write_private_text(
-            directory / "experiment_report.json",
-            json.dumps(
-                {
-                    "exploration_id": missing,
-                    "experiment_summary": "Recovered",
-                    "measurements": [],
-                    "resources_released": True,
-                }
-            ),
-        )
-        write_private_text(directory / "experiment_report.md", "Recovered report.\n")
-        reconcile_experiment_ownership(team, time.monotonic())
-        await asyncio.sleep(0)
-        assert (
-            pool.get(missing).experiment_summary == "Recovered"
-            and missing in exploration.ready_to_conclude
-        )
-
-        assert await dispatched_names(1) == {slot.explorer_name}
-        deliver_explorer_instructions(watchdog, commit_watchdog_audit(auditor, resume))
-        assert slot.is_working_slot() and not slot.search_frozen
-
-        silent = launch("Silent", "unit1")
-        live = launch("Live", "unit2", os.getpid())
-        await asyncio.sleep(0)
-        watcher = exploration.in_flight_experiments[live]
-        watcher.cancel()
-        await asyncio.gather(watcher, return_exceptions=True)
-        assert team.entries[live].completion.cancelled()
-        run = team.entries[silent].running
-        assert run is not None
-        reconcile_experiment_ownership(team, run.next_check_at + PROCESS_TREE_STALL_SECONDS)
-        assert team.entries[silent].phase == "running" and team.entries[silent].owner is member
-        team.busy_members.remove(member)
-        assert (
-            live in exploration.in_flight_experiments and not team.entries[live].completion.done()
-        )
-        artifacts, _ = team.item_artifacts_and_estimate(silent)
-        run.refresh_pid(run.next_check_at, artifacts_dir=artifacts)
-        write_private_text(artifacts / "progress.log", "remote batch completed")
-        overdue = run.next_check_at + PROCESS_TREE_STALL_SECONDS
-        reconcile_experiment_ownership(team, overdue)
-        assert team.entries[silent].owner is member and not pool.get(silent).cleanup_pending
-        reconcile_experiment_ownership(team, overdue + PROCESS_TREE_STALL_SECONDS)
-        assert pool.get(silent).cleanup_pending and not free_units(team)
-        assert team.entries[live].phase == "running"
-        workflow.consume_watchdog_wake_reasons()
-        # Crossing 2**18 seconds rounds the elapsed difference just below the deadline.
-        team.entries[silent].cleanup_since = 262_000.1
-        overdue = team.entries[silent].cleanup_since + PROCESS_TREE_STALL_SECONDS
-        reconcile_experiment_ownership(team, overdue)
-        assert any(
-            f"#{silent} cleanup_pending" in reason
-            for reason in workflow.consume_watchdog_wake_reasons()
-        )
-        reconcile_experiment_ownership(team, overdue + 1)
-        assert not workflow.consume_watchdog_wake_reasons() and not free_units(team)
-        team.confirm_cleanup(silent, "Verified stopped")
-        await asyncio.sleep(0)
-        assert silent in exploration.ready_to_conclude and "unit1" in free_units(team)
-        peer = ExperimenterAgent(
-            "experimenter-2", team.ensure_experimenter_workgroup(), config, workflow=workflow
-        )
-        team.members.append(peer)
-        tracked = team.entries[live].running
-        assert tracked is not None
-        team.busy_members.add(member)
-        tracked.stall_wake_count = 2
-        tracked.last_activity_at -= PROCESS_TREE_STALL_SECONDS
-        team.track_member_experiment(member, live, "running", "Still checking")
-        run = team.entries[live].running
-        assert run is not None and run.last_activity_at == tracked.last_activity_at
-        workflow.consume_watchdog_wake_reasons()
-        reconcile_experiment_ownership(team, time.monotonic())
-        assert team.entries[live].owner is member and not workflow.consume_watchdog_wake_reasons()
-        team.busy_members.remove(member)
-        team.busy_members.add(peer)
-        reconcile_experiment_ownership(team, time.monotonic())
-        assert team.entries[live].owner is member and workflow.consume_watchdog_wake_reasons()
-        team.set_member_capacity(member, False, "Waiting on the live run", pause_member=True)
-        assert team.member_capacity[member] == "paused"
-        team.busy_members.clear()
-        team.dispatch_requested.clear()
-        team.tracking_changed.clear()
-        reconcile_experiment_ownership(team, time.monotonic())
-        assert team.entries[live].owner is peer and run.wake_reason == "stall_takeover"
-        assert member not in team.member_capacity
-        assert pool.get(live).experimenter_name == peer.agent_name
-        assert team.dispatch_requested.is_set() and team.tracking_changed.is_set()
-        assert run.pid == os.getpid() and team.entries[live].leased_units == ("unit2",)
-        reconcile_experiment_ownership(team, time.monotonic())
-        assert team.entries[live].owner is peer and not workflow.consume_watchdog_wake_reasons()
-        team.entries[live].owner = None
-        reconcile_experiment_ownership(team, time.monotonic())
-        assert pool.get(live).cleanup_pending and "unit2" not in free_units(team)
-        await asyncio.sleep(0)
-        assert not team.entries[live].completion.done()
-        team.confirm_cleanup(live, "Independent cleanup confirmed")
-        await asyncio.gather(*exploration.in_flight_experiments.values())
-        assert live in exploration.ready_to_conclude
-
-
 async def verify_multi_gpu_experimenter_dispatch() -> None:
     """Verify 2 Experimenters saturate 4 GPUs in one batch, avoid 60s PID churn, and coalesce 3-GPU runs."""
     import forersi
@@ -6846,6 +6467,262 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             with suppress(ProcessLookupError):
                 sleeper.terminate()
             await sleeper.wait()
+
+
+def build_experiment_workflow(
+    scratch: Path, goal: str, units: dict[str, str]
+) -> TaskDefaultWorkflow:
+    """Create an isolated team with two Experimenters and a settled baseline."""
+    from forersi import TaskDefaultWorkflow, WorkflowConfig
+    from forersi.workflow_runtimes import ExplorationItem
+    from forersi.workflow_runtimes.task import (
+        AgentAllocation,
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+    from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+
+    wf = TaskDefaultWorkflow(
+        WorkflowConfig(workflow_name="task-default"),
+        scratch / "session",
+        cache_directory=scratch / "cache",
+    )
+    roles = {
+        "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)],
+    }
+    wf.task.publish_task(
+        TaskSubmission(
+            goal=goal,
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={"gpu": "1xA100"},
+                    experiment_resources=ExperimentResources(units=units),
+                ),
+                stop_conditions=[],
+            ),
+            agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+            environment_variables={},
+            task_comments=[],
+        )
+    )
+    wf.exploration = ExplorationSubflow(wf, "w1")
+    wf.experiments = ExperimentSubflow(wf, "w1")
+    wf.experiments.resource_units = dict(units)
+    wf.exploration_pool.add(
+        ExplorationItem(name="Baseline", description="Base", status="mature"),
+        task_revision_number=1,
+    )
+    return wf
+
+
+async def verify_experiment_recovery() -> None:
+    """Verify idle Explorer wakeups, failed returns, orphan recovery and stall takeover."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from forersi.config import AgentConfig
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes import ExplorationItem
+    from forersi.workflows.task.default.agents.experimenter import ExperimenterAgent
+    from forersi.workflows.task.default.agents.experimenter.tools import return_queued_experiment
+    from forersi.workflows.task.default.subflows.experiment_leases import free_units
+    from forersi.workflows.task.default.subflows.experiment_recovery import (
+        reconcile_experiment_ownership,
+    )
+    from forersi.workflows.task.default.subflows.experiment_tracking import (
+        PROCESS_TREE_STALL_SECONDS,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="frsi-recovery-") as tmp:
+        root = Path(tmp).resolve()
+        workflow = build_experiment_workflow(
+            root, "Verify measurement recovery", {"unit1": "test", "unit2": "test"}
+        )
+        pool = workflow.exploration_pool
+        exploration = workflow.exploration
+        team = workflow.experiments
+
+        def candidate(name: str) -> str:
+            workspace = workflow.workspaces_directory / name
+            write_private_text(workspace / "run.py", "print('ok')\n")
+            return pool.add(
+                ExplorationItem(
+                    name=name,
+                    description=name,
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(workspace),
+                    experiment_spec="Measure",
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+
+        # Queue churn alone must not restart exhausted searches.
+        slot = exploration.slot("explorer-1")
+        idle_peer = exploration.slot("explorer-2")
+        slot.idle_search_state = idle_peer.idle_search_state = exploration.current_search_state()
+        queued = candidate("Queued")
+        completion = team.queue_exploration_item_for_experiment(queued)
+        assert completion is not None
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert (
+            queued in exploration.in_flight_experiments
+            and team.entries[queued].completion is completion
+        )
+        assert not exploration.wake_idle_search_slots() and not exploration.needs_search_slot()
+        assert team.cancel_queued_experiment(queued, "No longer needed")
+
+        config = AgentConfig(harness="pi", model="gpt-5.4")
+        member = ExperimenterAgent(
+            "experimenter-1", team.ensure_experimenter_workgroup(), config, workflow=workflow
+        )
+        team.members = [member]
+        team.busy_members.add(member)
+
+        def launch(name: str, unit: str, pid: int | None = None) -> str:
+            item_id = candidate(name)
+            completion = team.queue_exploration_item_for_experiment(item_id)
+            assert completion is not None
+            exploration.register_in_flight_experiment(item_id, completion)
+            team.claim_member_experiment(member, item_id, [unit], "Run")
+            team.track_member_experiment(
+                member, item_id, "running", "Checking", experiment_commands=["run"], pid=pid
+            )
+            return item_id
+
+        failed = launch("Startup", "unit1")
+        pool.update(failed, explorer_name=slot.explorer_name)
+        entry = team.entries[failed]
+        try:
+            await return_queued_experiment(
+                failed, "Startup \x1b[31mfailed", retire=False, experimenter=member
+            )
+        except ToolError as error:
+            assert "experiment_summary" in str(error)
+        else:
+            raise AssertionError("Expected invalid summary to reject the return")
+        assert pool.get(failed).status == "experimenting" and team.entries[failed] is entry
+        assert not entry.completion.done() and "unit1" not in free_units(team)
+        await return_queued_experiment(failed, "Startup failed", retire=False, experimenter=member)
+        assert pool.get(failed).status == "exploring" and entry.completion.cancelled()
+        # Only the author wakes for repair, even on repeated dispatcher passes.
+        assert slot.is_working_slot() and not idle_peer.is_working_slot()
+        assert not exploration.wake_idle_search_slots()
+        assert (
+            exploration.pop_fast_fix_implementation(preferred_explorer=slot.explorer_name)
+            is not None
+        )
+        slot.idle_search_state = exploration.current_search_state()
+
+        missing = launch("Dropped", "unit1")
+        pool.update(missing, explorer_name=slot.explorer_name)
+        team.entries.pop(missing).completion.cancel()
+        directory = pool.item_directory(missing, pool.get(missing).name)
+        write_private_text(
+            directory / "experiment_report.json",
+            json.dumps(
+                {
+                    "exploration_id": missing,
+                    "experiment_summary": "Recovered",
+                    "measurements": [],
+                    "resources_released": True,
+                }
+            ),
+        )
+        write_private_text(directory / "experiment_report.md", "Recovered report.\n")
+        reconcile_experiment_ownership(team, time.monotonic())
+        await asyncio.sleep(0)
+        assert (
+            pool.get(missing).experiment_summary == "Recovered"
+            and missing in exploration.ready_to_conclude
+        )
+
+        assert exploration.wake_idle_search_slots()
+        assert slot.is_working_slot() and not idle_peer.is_working_slot()
+        assert not exploration.wake_idle_search_slots()
+
+        silent = launch("Silent", "unit1")
+        live = launch("Live", "unit2", os.getpid())
+        await asyncio.sleep(0)
+        watcher = exploration.in_flight_experiments[live]
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        assert team.entries[live].completion.cancelled()
+        run = team.entries[silent].running
+        assert run is not None
+        reconcile_experiment_ownership(team, run.next_check_at + PROCESS_TREE_STALL_SECONDS)
+        assert team.entries[silent].phase == "running" and team.entries[silent].owner is member
+        team.busy_members.remove(member)
+        assert (
+            live in exploration.in_flight_experiments and not team.entries[live].completion.done()
+        )
+        artifacts, _ = team.item_artifacts_and_estimate(silent)
+        run.refresh_pid(run.next_check_at, artifacts_dir=artifacts)
+        write_private_text(artifacts / "progress.log", "remote batch completed")
+        overdue = run.next_check_at + PROCESS_TREE_STALL_SECONDS
+        reconcile_experiment_ownership(team, overdue)
+        assert team.entries[silent].owner is member and not pool.get(silent).cleanup_pending
+        reconcile_experiment_ownership(team, overdue + PROCESS_TREE_STALL_SECONDS)
+        assert pool.get(silent).cleanup_pending and not free_units(team)
+        assert team.entries[live].phase == "running"
+        workflow.consume_watchdog_wake_reasons()
+        # Crossing 2**18 seconds rounds the elapsed difference just below the deadline.
+        team.entries[silent].cleanup_since = 262_000.1
+        overdue = team.entries[silent].cleanup_since + PROCESS_TREE_STALL_SECONDS
+        reconcile_experiment_ownership(team, overdue)
+        assert any(
+            f"#{silent} cleanup_pending" in reason
+            for reason in workflow.consume_watchdog_wake_reasons()
+        )
+        reconcile_experiment_ownership(team, overdue + 1)
+        assert not workflow.consume_watchdog_wake_reasons() and not free_units(team)
+        team.confirm_cleanup(silent, "Verified stopped")
+        await asyncio.sleep(0)
+        assert silent in exploration.ready_to_conclude and "unit1" in free_units(team)
+        peer = ExperimenterAgent(
+            "experimenter-2", team.ensure_experimenter_workgroup(), config, workflow=workflow
+        )
+        team.members.append(peer)
+        tracked = team.entries[live].running
+        assert tracked is not None
+        team.busy_members.add(member)
+        tracked.stall_wake_count = 2
+        tracked.last_activity_at -= PROCESS_TREE_STALL_SECONDS
+        team.track_member_experiment(member, live, "running", "Still checking")
+        run = team.entries[live].running
+        assert run is not None and run.last_activity_at == tracked.last_activity_at
+        workflow.consume_watchdog_wake_reasons()
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert team.entries[live].owner is member and not workflow.consume_watchdog_wake_reasons()
+        team.busy_members.remove(member)
+        team.busy_members.add(peer)
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert team.entries[live].owner is member and workflow.consume_watchdog_wake_reasons()
+        team.set_member_capacity(member, False, "Waiting on the live run", pause_member=True)
+        assert team.member_capacity[member] == "paused"
+        team.busy_members.clear()
+        team.dispatch_requested.clear()
+        team.tracking_changed.clear()
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert team.entries[live].owner is peer and run.wake_reason == "stall_takeover"
+        assert member not in team.member_capacity
+        assert pool.get(live).experimenter_name == peer.agent_name
+        assert team.dispatch_requested.is_set() and team.tracking_changed.is_set()
+        assert run.pid == os.getpid() and team.entries[live].leased_units == ("unit2",)
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert team.entries[live].owner is peer and not workflow.consume_watchdog_wake_reasons()
+        team.entries[live].owner = None
+        reconcile_experiment_ownership(team, time.monotonic())
+        assert pool.get(live).cleanup_pending and "unit2" not in free_units(team)
+        await asyncio.sleep(0)
+        assert not team.entries[live].completion.done()
+        team.confirm_cleanup(live, "Independent cleanup confirmed")
+        await asyncio.gather(*exploration.in_flight_experiments.values())
+        assert live in exploration.ready_to_conclude
 
 
 def verify_builtin_workflows_and_prompts() -> None:
@@ -16684,7 +16561,6 @@ async def verify_checker_pool_and_subagents() -> None:
             report_no_viable_direction,
             submit_exploration_update,
             submit_next_action,
-            wait_for_settlement,
         )
 
         sub_sess = sess.parent / "slot-subflow-session"
@@ -16814,7 +16690,6 @@ async def verify_checker_pool_and_subagents() -> None:
                 self.current_exploration_item_id = None
                 self.required_parent_exploration_id = required_parent_exploration_id
                 self.reported_no_viable_direction = False
-                self.waiting_for_ids = ()
                 if not proposed_candidate:
                     proposed_candidate = True
                     rec = self.drafts_directory / f"{self.agent_name}-prop.md"
@@ -16855,19 +16730,12 @@ async def verify_checker_pool_and_subagents() -> None:
                 self.step_tool_calls = StepToolCalls(
                     ExpectedToolCalls(
                         step="select_direction",
-                        tools=frozenset({"report_no_viable_direction", "wait_for_settlement"}),
-                        require_all=False,
+                        tools=frozenset({"report_no_viable_direction"}),
                     ),
                     attempt_number=1,
                 )
                 try:
-                    await asyncio.wait_for(candidate_proposed.wait(), timeout=5.0)
-                    if not explorer_parked_once.is_set():
-                        await wait_for_settlement(
-                            ["1"], "Wait for the first evaluation", explorer=self
-                        )
-                    else:
-                        await report_no_viable_direction("No further viable work.", explorer=self)
+                    await report_no_viable_direction("No further viable work.", explorer=self)
                 finally:
                     self.step_tool_calls = None
                 explorer_parked_once.set()
@@ -17056,12 +16924,6 @@ async def verify_checker_pool_and_subagents() -> None:
                         measured_val = 1000.0
                     elif not item.prior_stage_durations:
                         await asyncio.wait_for(explorer_parked_once.wait(), timeout=5.0)
-                        from forersi.workflows.task.default.checkpoint import SettlementWait
-
-                        assert any(
-                            isinstance(slot.idle_search_state, SettlementWait)
-                            for slot in self.workflow.exploration.slots.values()
-                        )
                         status_val = "reference"
                         measured_val = 1280.0
                     else:
@@ -17265,14 +17127,6 @@ async def verify_checker_pool_and_subagents() -> None:
                     raise AssertionError(
                         f"Expected default `elastic_slots=False` to spawn 0 extra slots, got {spawned_drivers}"
                     )
-                # A passive freeze frees a physical slot when all other authors await results.
-                w_slot4.driver_task.cancel()
-                await asyncio.gather(w_slot4.driver_task, return_exceptions=True)
-                w_slot4.search_frozen = True
-                w_slot4.idle_search_state = elastic_sub.current_search_state()
-                await elastic_sub.reconcile_explorer_pool(4, el_tg)
-                await asyncio.sleep(0)
-                assert spawned_drivers == ["explorer-5"]
                 if elastic_wf.agent_scheduler.max_role_slots(
                     ExperimenterAgent, 2
                 ) != 2 or elastic_wf.agent_scheduler.is_role_elastic(ExperimenterAgent):
@@ -17298,36 +17152,12 @@ async def verify_checker_pool_and_subagents() -> None:
                     )
                 await elastic_sub.reconcile_explorer_pool(4, el_tg)
                 await asyncio.sleep(0.02)
-                # Elastic capacity must not replace the frozen searcher.
-                assert not w_slot4.is_working_slot()
-                w_slot4.search_frozen = False
-                w_slot4.idle_search_state = None
                 if spawned_drivers != ["explorer-5", "explorer-6", "explorer-7"] or (
                     sum(1 for s in elastic_sub.slots.values() if s.is_working_slot()) != 4
                 ):
                     raise AssertionError(
                         f"Expected opt-in elastic spawn of explorer-5..7 while explorer-1..3 await queued experiments, got {spawned_drivers}"
                     )
-                # Existing proposals can still use the full quota, even at the search limit.
-                waiting = elastic_sub.slots["explorer-1"]
-                waiting.search_frozen = True
-                assert elastic_sub.should_park_surplus(w_slot4)
-                deferred = elastic_wf.exploration_pool.add(
-                    ExplorationItem(
-                        name="Deferred",
-                        description="Pending implementation",
-                        parent_exploration_ids=["0"],
-                        status="exploring",
-                        explorer_name=w_slot4.explorer_name,
-                    ),
-                    task_revision_number=1,
-                )
-                elastic_sub.enqueue_pending_implementation(deferred)
-                assert not elastic_sub.should_park_surplus(w_slot4)
-                assert elastic_sub.pop_pending_implementation(
-                    preferred_explorer=w_slot4.explorer_name
-                ) == (deferred, None)
-                waiting.search_frozen = False
                 # Verify `2 * quota` (`8` total slots for `quota=4`) ceiling prevents unbounded
                 # `explorer-9+` spawning when all `8` slots enter `awaiting_experiment_id`.
                 for s_name in ("explorer-4", "explorer-5", "explorer-6", "explorer-7"):
@@ -17964,9 +17794,6 @@ async def verify_checker_pool_and_subagents() -> None:
         wd_auditor.review_number = 1
         wd_draft_1 = WatchdogReports(wd_wf.session_directory).start_review("auditor-1", 1)
         write_private_text(wd_draft_1, "# Watchdog Review 1\n")
-        sub_wf.exploration.slot("explorer-1")
-        frozen = sub_wf.exploration.slot("explorer-2")
-        frozen.idle_search_state = sub_wf.exploration.current_search_state()
         await apply_verified_intervention(
             wd_wf,
             revision=wd_rev,
@@ -17987,16 +17814,13 @@ async def verify_checker_pool_and_subagents() -> None:
                         reason="Superseded 2-GPU run",
                     )
                 ],
-                explorer_search={"explorer-2": "freeze"},
                 requested_directions=["Synthesize #1 + fast screen"],
             ),
             staged_kb_dir=None,
             target_kb_dir=(sub_sess / "knowledge_base").resolve(),
         )
         if (
-            not frozen.search_frozen
-            or frozen.is_working_slot()
-            or id_multi in sub_wf.experiments.entries
+            id_multi in sub_wf.experiments.entries
             or "Synthesize #1 + fast screen" not in sub_wf.exploration.requested_directions
         ):
             raise AssertionError(
@@ -18270,13 +18094,11 @@ async def verify_checker_pool_and_subagents() -> None:
                     action="intervene",
                     summary="Concentrate Explorer slots on gpt-5.4 xhigh.",
                     requested_directions=["Synthesize #1 with persistent warp specialization"],
-                    explorer_search={"explorer-2": "resume"},
                     role_allocations={"Explorer": rebalanced_explorer_allocs},
                 ),
                 staged_kb_dir=None,
                 target_kb_dir=(sub_sess / "knowledge_base").resolve(),
             )
-            assert not frozen.search_frozen and frozen.is_working_slot()
             explorer_quotas_now = sub_wf.agent_scheduler.quotas.get(ExplorerAgent, {})
             if (
                 explorer_quotas_now.get(("codex", "gpt-5.4", "xhigh")) != 3
