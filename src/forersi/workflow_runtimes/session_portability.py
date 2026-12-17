@@ -62,7 +62,6 @@ TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
-        ".watchdog-audit-active",
         ".coordinator-prompts.jsonl",
         ".quota-auto-resume.json",
         ".host-guardian.json",
@@ -297,12 +296,6 @@ def rebase_relocated_session_directory(
         record.get("references") if isinstance(record.get("references"), list) else None
     )
     rebase_workflow_checkpoint_file(
-        session_root,
-        output_root=output_root,
-        relocated_copy=relocated_copy,
-        rebased_references=rebased_references,
-    )
-    rebase_pending_audit_baseline(
         session_root,
         output_root=output_root,
         relocated_copy=relocated_copy,
@@ -1027,117 +1020,6 @@ def rebase_workflow_checkpoint_file(
             write_private_text(
                 checkpoint_path,
                 json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            )
-
-
-def rebase_pending_audit_baseline(
-    session_root: Path,
-    *,
-    output_root: Path,
-    relocated_copy: bool,
-    rebased_references: Sequence[object] | None = None,
-) -> None:
-    """Rebase absolute host paths inside `runtime/workflow/pending_audit_baseline/manifest.json` on relocation."""
-    baseline_root = (
-        session_root
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "pending_audit_baseline"
-    )
-    manifest_file = baseline_root / "manifest.json"
-    if not manifest_file.is_file():
-        return
-    try:
-        payload = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return
-    if not isinstance(payload, dict):
-        return
-
-    raw_target = str(payload.get("target_directory") or "").strip()
-    new_target_root: Path | None = None
-    if session_root.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-        new_target_root = session_root.parent.parent.resolve()
-    elif rebased_references and isinstance(rebased_references[0], dict):
-        ref_directory = str(rebased_references[0].get("directory") or "").strip()
-        if ref_directory and Path(ref_directory).is_dir():
-            new_target_root = Path(ref_directory).resolve()
-    if new_target_root is None and raw_target:
-        normalized_old = raw_target.replace("\\", "/").rstrip("/")
-        leaf_name = normalized_old.rsplit("/", 1)[-1].strip()
-        if leaf_name and (relocated_copy or not Path(raw_target).is_dir()):
-            sibling_target = (output_root / leaf_name).resolve()
-            if sibling_target.is_dir():
-                new_target_root = sibling_target
-    if new_target_root is None and raw_target and Path(raw_target).is_dir():
-        new_target_root = Path(raw_target).resolve()
-
-    normalized_old_prefix = raw_target.replace("\\", "/").rstrip("/")
-
-    def rebase_baseline_path(raw_path: str) -> str:
-        if new_target_root is not None:
-            normalized_entry = raw_path.replace("\\", "/")
-            if normalized_old_prefix and (
-                normalized_entry == normalized_old_prefix
-                or normalized_entry.startswith(normalized_old_prefix + "/")
-            ):
-                suffix = normalized_entry[len(normalized_old_prefix) :].lstrip("/")
-                if not suffix:
-                    return str(new_target_root)
-                rebased_leaf = new_target_root / suffix
-                return (
-                    str(rebased_leaf.parent.resolve() / rebased_leaf.name)
-                    if rebased_leaf.is_symlink()
-                    else str(rebased_leaf.resolve())
-                )
-            rebased_target_internal = rebase_session_internal_path(raw_path, new_target_root)
-            if rebased_target_internal != raw_path:
-                return rebased_target_internal
-        return rebase_session_internal_path(raw_path, session_root)
-
-    changed = False
-    expected_backup_dir = str((baseline_root / "backups").resolve())
-    if payload.get("backup_directory") != expected_backup_dir:
-        payload["backup_directory"] = expected_backup_dir
-        changed = True
-    if new_target_root is not None and payload.get("target_directory") != str(new_target_root):
-        payload["target_directory"] = str(new_target_root)
-        changed = True
-
-    for dict_key in ("digests", "git_workspaces"):
-        raw_mapping = payload.get(dict_key)
-        if isinstance(raw_mapping, dict):
-            rebased_mapping = {
-                rebase_baseline_path(str(entry_key)): entry_value
-                for entry_key, entry_value in raw_mapping.items()
-            }
-            if rebased_mapping != raw_mapping:
-                payload[dict_key] = rebased_mapping
-                changed = True
-
-    for list_key in ("non_git_workspaces", "deleted_git_paths"):
-        raw_items = payload.get(list_key)
-        if isinstance(raw_items, list):
-            rebased_items = [rebase_baseline_path(str(item)) for item in raw_items if item]
-            if rebased_items != raw_items:
-                payload[list_key] = rebased_items
-                changed = True
-
-    raw_offsets = payload.get("auditor_transcript_offsets")
-    if isinstance(raw_offsets, dict):
-        rebased_offsets = {
-            rebase_session_internal_path(str(transcript_key), session_root): offset_value
-            for transcript_key, offset_value in raw_offsets.items()
-        }
-        if rebased_offsets != raw_offsets:
-            payload["auditor_transcript_offsets"] = rebased_offsets
-            changed = True
-
-    if changed:
-        with suppress(OSError):
-            write_private_text(
-                manifest_file,
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             )
 
 

@@ -983,19 +983,22 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     @classmethod
     def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Mirror unbound turn-1 headless transcripts and native subagent JSONLs into `workflow_directory`."""
-        claude_directory = cls.harness_dir(workflow_directory)
+        resolved_workflow = workflow_directory.resolve()
+        if not owns_native_harness_storage(resolved_workflow):
+            return
+        claude_directory = cls.harness_dir(resolved_workflow)
         if not claude_directory.is_dir():
             return
         default_profile = Path(
             os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
         ).expanduser()
-        bindings_by_stem: list[tuple[str, dict[str, object]]] = []
+        bindings_by_stem: list[tuple[str, dict[str, object], bool]] = []
         for record_file in sorted(claude_directory.glob("member-*.session")):
             member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
                 if isinstance(parsed_binding, dict):
-                    bindings_by_stem.append((member_stem, parsed_binding))
+                    bindings_by_stem.append((member_stem, parsed_binding, False))
         for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
             member_stem = history_file.name.removesuffix(".history-sessions")
             with suppress(OSError):
@@ -1006,18 +1009,28 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     with suppress(ValueError):
                         parsed_history = json.loads(stripped_line)
                         if isinstance(parsed_history, dict):
-                            bindings_by_stem.append((member_stem, parsed_history))
+                            bindings_by_stem.append((member_stem, parsed_history, True))
 
-        for member_stem, binding in bindings_by_stem:
+        for member_stem, binding, is_history in bindings_by_stem:
             conversation_id = str(binding.get("id") or "").strip()
             if not conversation_id:
                 continue
+            raw_link = str(binding.get("transcript_link") or "").strip()
+            # Relocated/copied history entries have `transcript_link` stripped; never re-probe
+            # host `~/.claude` for them or we could mirror another live session's subagents/hardlinks.
+            if is_history and not raw_link:
+                continue
             owned_dir = claude_directory / "projects" / "agents" / member_stem
             owned_transcript = owned_dir / f"{conversation_id}.jsonl"
+            if (
+                raw_link
+                and owned_transcript.is_file()
+                and not is_bound_claude_transcript(Path(raw_link), owned_transcript)
+            ):
+                continue
             raw_profile = str(binding.get("native_profile") or "").strip()
             profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
             native_candidates: list[Path] = []
-            raw_link = str(binding.get("transcript_link") or "").strip()
             if raw_link:
                 native_candidates.append(Path(raw_link))
             projects_root = profile_dir / "projects"
@@ -1032,6 +1045,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             native_candidates.append(synthetic_root)
 
             for native_transcript in native_candidates:
+                foreign_native = False
+                with suppress(OSError):
+                    if native_transcript.is_symlink():
+                        foreign_native = not native_transcript.resolve().is_relative_to(
+                            resolved_workflow
+                        )
+                    elif (
+                        native_transcript.is_file()
+                        and owned_transcript.is_file()
+                        and not is_bound_claude_transcript(native_transcript, owned_transcript)
+                        and native_transcript.stat().st_nlink > 1
+                    ):
+                        foreign_native = True
+                if foreign_native:
+                    continue
                 with suppress(OSError):
                     if (
                         native_transcript.is_file()

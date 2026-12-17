@@ -38,6 +38,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
+import psutil
+
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
     remove_directory_tree,
@@ -45,7 +47,7 @@ from forersi.utils.paths import (
     write_private_bytes,
     write_private_text,
 )
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -59,6 +61,7 @@ from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.workspace_provisioning import is_ignored_fingerprint_rel_path
 
+from ...checkpoint import load_watchdog_checkpoint, save_watchdog_checkpoint
 from .write_attribution import (
     capture_auditor_transcript_offsets,
     collect_auditor_write_tool_payloads,
@@ -71,21 +74,26 @@ if TYPE_CHECKING:
     from .agent import AuditorAgent
 
 __all__ = [
+    "WATCHDOG_AUDIT_ACTIVE_FILENAME",
     "TargetMutableSnapshot",
     "advance_baseline_before_settlement",
     "clear_pending_watchdog_baseline",
+    "clear_watchdog_audit_active_marker",
     "detect_changed_target_mutable_files",
     "ensure_pending_watchdog_baseline",
     "normalize_rollback_path",
+    "reconcile_watchdog_audit_marker",
     "rollback_orphaned_watchdog_baseline",
     "rollback_unapproved_watchdog_edits",
     "rollback_uncommitted_watchdog_mutations",
+    "write_watchdog_audit_active_marker",
 ]
 
 PENDING_BASELINE_DIR_NAME = "pending_audit_baseline"
 BASELINE_MANIFEST_FILENAME = "manifest.json"
 BASELINE_BACKUPS_DIR_NAME = "backups"
 SYMLINK_DIGEST_PREFIX = "symlink:"
+WATCHDOG_AUDIT_ACTIVE_FILENAME = ".watchdog-audit-active"
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +125,11 @@ def ensure_pending_watchdog_baseline(
     """Load an existing persisted baseline for `(review_number, target_dir)` or capture a fresh one."""
     resolved_target = target_dir.expanduser().resolve()
     baseline_root = pending_baseline_directory(workflow.session_directory)
-    existing = load_persisted_baseline(baseline_root)
+    existing = load_persisted_baseline(
+        baseline_root,
+        target_dir=resolved_target,
+        sidecar_session_dir=workflow.session_directory,
+    )
     if (
         existing is not None
         and existing.review_number == review_number
@@ -135,7 +147,11 @@ def ensure_pending_watchdog_baseline(
         review_number=review_number,
         backup_directory=backups_dir,
     )
-    save_persisted_baseline(baseline_root, captured)
+    save_persisted_baseline(
+        baseline_root,
+        captured,
+        sidecar_session_dir=workflow.session_directory,
+    )
     return captured
 
 
@@ -188,7 +204,11 @@ def advance_baseline_before_settlement(
             pool_signature=baseline_snapshot.pool_signature,
             auditor_transcript_offsets=updated_offsets,
         )
-        save_persisted_baseline(baseline_root, locked)
+        save_persisted_baseline(
+            baseline_root,
+            locked,
+            sidecar_session_dir=workflow.session_directory,
+        )
         return locked
 
     backups_dir = (
@@ -264,7 +284,11 @@ def advance_baseline_before_settlement(
         pool_signature=fresh.pool_signature,
         auditor_transcript_offsets=updated_offsets,
     )
-    save_persisted_baseline(baseline_root, advanced)
+    save_persisted_baseline(
+        baseline_root,
+        advanced,
+        sidecar_session_dir=workflow.session_directory,
+    )
     return advanced
 
 
@@ -508,7 +532,11 @@ def rollback_uncommitted_watchdog_mutations(
     auditor: AuditorAgent | None = None,
 ) -> list[str]:
     """Roll back uncommitted `Auditor` edits when a review cycle aborts before settlement."""
-    baseline = load_persisted_baseline(pending_baseline_directory(workflow.session_directory))
+    baseline = load_persisted_baseline(
+        pending_baseline_directory(workflow.session_directory),
+        target_dir=target_dir,
+        sidecar_session_dir=workflow.session_directory,
+    )
     if baseline is None and auditor is not None:
         baseline = auditor.pre_turn_mutable_snapshot
     if baseline is None:
@@ -538,9 +566,15 @@ def rollback_orphaned_watchdog_baseline(
             +-- missing or target absent --> clear baseline dir -> return `[]`
             +-- present --> `detect_changed_target_mutable_files(..., sidecar_session_dir=<sidecar>)`
                             --> `rollback_unapproved_watchdog_edits` -> clear baseline dir
+                            --> persist `orphan_notice` into `<sidecar>` checkpoint `pending_feedback`
     """
     resolved_sidecar = sidecar_session_dir.expanduser().resolve()
-    baseline = load_persisted_baseline(pending_baseline_directory(resolved_sidecar))
+    baseline_root = pending_baseline_directory(resolved_sidecar)
+    baseline = load_persisted_baseline(
+        baseline_root,
+        target_dir=target_dir,
+        sidecar_session_dir=resolved_sidecar,
+    )
     if baseline is None:
         return []
     effective_target_raw = target_dir if target_dir is not None else Path(baseline.target_directory)
@@ -558,12 +592,112 @@ def rollback_orphaned_watchdog_baseline(
     )
     rolled_back = rollback_unapproved_watchdog_edits(baseline, changed_paths, resolved_target)
     clear_pending_watchdog_baseline(resolved_sidecar)
+    if rolled_back:
+        record_orphan_rollback_feedback(resolved_sidecar, rolled_back)
     return rolled_back
 
 
 def clear_pending_watchdog_baseline(sidecar_session_dir: Path) -> None:
     """Delete `<sidecar_session>/runtime/workflow/pending_audit_baseline/` once an audit settles."""
     remove_directory_tree(pending_baseline_directory(sidecar_session_dir), ignore_errors=True)
+
+
+def write_watchdog_audit_active_marker(
+    target_dir: Path,
+    *,
+    sidecar_session_dir: Path,
+) -> None:
+    """Write `<target_dir>/runtime/.watchdog-audit-active` so live `.workflow-switch` awaits blind `Checker`."""
+    resolved_target = target_dir.expanduser().resolve()
+    runtime_dir = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+    marker_path = runtime_dir / WATCHDOG_AUDIT_ACTIVE_FILENAME
+    current_pid = os.getpid()
+    created_at: float | None = None
+    with suppress(OSError, psutil.Error):
+        created_at = process_create_time(psutil.Process(current_pid))
+    payload: dict[str, object] = {
+        "pid": current_pid,
+        "target_session": str(resolved_target),
+        "sidecar_session": str(sidecar_session_dir.expanduser().resolve()),
+        "had_workflow_switch": (runtime_dir / ".workflow-switch").is_file(),
+    }
+    if created_at is not None:
+        payload["process_created_at"] = created_at
+    with suppress(OSError):
+        write_private_text(
+            marker_path,
+            json.dumps(payload, ensure_ascii=False) + "\n",
+        )
+
+
+def clear_watchdog_audit_active_marker(target_dir: Path) -> None:
+    """Remove `<target_dir>/runtime/.watchdog-audit-active` after an audit settles or rolls back."""
+    marker_path = (
+        target_dir.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WATCHDOG_AUDIT_ACTIVE_FILENAME
+    )
+    with suppress(OSError):
+        marker_path.unlink(missing_ok=True)
+
+
+def reconcile_watchdog_audit_marker(target_dir: Path) -> tuple[bool, Path | None]:
+    """Check `<target_dir>/runtime/.watchdog-audit-active`, cleaning stale markers and unapproved `.workflow-switch`.
+
+    Returns `(is_live, sidecar_session_dir)`. When the owning Watchdog PID has exited or the marker
+    was copied from another session directory, removes the stale marker (and unlinks an unapproved
+    `.workflow-switch` created during the crashed review).
+    """
+    resolved_target = target_dir.expanduser().resolve()
+    runtime_dir = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+    marker_path = runtime_dir / WATCHDOG_AUDIT_ACTIVE_FILENAME
+    if not marker_path.is_file():
+        return False, None
+    try:
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        with suppress(OSError):
+            marker_path.unlink(missing_ok=True)
+        return False, None
+    if not isinstance(payload, dict):
+        with suppress(OSError):
+            marker_path.unlink(missing_ok=True)
+        return False, None
+    raw_recorded_target = payload.get("target_session")
+    copied_from_other_target = False
+    if isinstance(raw_recorded_target, str) and raw_recorded_target.strip():
+        with suppress(OSError):
+            copied_from_other_target = (
+                Path(raw_recorded_target).expanduser().resolve() != resolved_target
+            )
+    raw_sidecar = payload.get("sidecar_session")
+    sidecar_dir = (
+        Path(raw_sidecar).expanduser().resolve()
+        if isinstance(raw_sidecar, str) and raw_sidecar.strip() and not copied_from_other_target
+        else None
+    )
+    if not copied_from_other_target:
+        raw_pid = payload.get("pid")
+        expected_created = payload.get("process_created_at")
+        if isinstance(raw_pid, int) and raw_pid > 0 and psutil.pid_exists(raw_pid):
+            try:
+                live_process = psutil.Process(raw_pid)
+                if live_process.status() != psutil.STATUS_ZOMBIE and (
+                    not isinstance(expected_created, (int, float))
+                    or abs(process_create_time(live_process) - float(expected_created)) <= 2.0
+                ):
+                    return True, sidecar_dir
+            except psutil.AccessDenied:
+                if not isinstance(expected_created, (int, float)):
+                    return True, sidecar_dir
+            except psutil.Error:
+                pass
+    if payload.get("had_workflow_switch") is False:
+        with suppress(OSError):
+            (runtime_dir / ".workflow-switch").unlink(missing_ok=True)
+    with suppress(OSError):
+        marker_path.unlink(missing_ok=True)
+    return False, sidecar_dir
 
 
 def normalize_rollback_path(path: Path) -> Path:
@@ -682,8 +816,13 @@ def pending_baseline_directory(sidecar_session_dir: Path) -> Path:
     )
 
 
-def load_persisted_baseline(baseline_root: Path) -> TargetMutableSnapshot | None:
-    """Load `TargetMutableSnapshot` from `<baseline_root>/manifest.json` when valid."""
+def load_persisted_baseline(
+    baseline_root: Path,
+    *,
+    target_dir: Path | None = None,
+    sidecar_session_dir: Path | None = None,
+) -> TargetMutableSnapshot | None:
+    """Load `TargetMutableSnapshot` from `<baseline_root>/manifest.json` and expand portable paths."""
     manifest_file = baseline_root / BASELINE_MANIFEST_FILENAME
     if not manifest_file.is_file():
         return None
@@ -691,29 +830,45 @@ def load_persisted_baseline(baseline_root: Path) -> TargetMutableSnapshot | None
         raw = json.loads(manifest_file.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return None
+        resolved_sidecar = (
+            sidecar_session_dir.expanduser().resolve()
+            if sidecar_session_dir is not None
+            else baseline_root.expanduser().resolve().parents[2]
+        )
+        raw_target = str(raw.get("target_directory") or "").strip()
+        resolved_target: Path | None = None
+        if target_dir is not None:
+            resolved_target = target_dir.expanduser().resolve()
+        elif resolved_sidecar.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+            resolved_target = resolved_sidecar.parent.parent.resolve()
+        elif raw_target:
+            resolved_target = Path(raw_target).expanduser().resolve()
+
         raw_pool = raw.get("pool_signature") or ()
         pool_signature = tuple(tuple(row) for row in raw_pool if isinstance(row, (list, tuple)))
         return TargetMutableSnapshot(
-            target_directory=str(raw.get("target_directory") or ""),
+            target_directory=str(resolved_target) if resolved_target is not None else raw_target,
             review_number=int(raw.get("review_number") or 0),
-            backup_directory=str(
-                raw.get("backup_directory") or (baseline_root / BASELINE_BACKUPS_DIR_NAME)
-            ),
+            backup_directory=str((baseline_root / BASELINE_BACKUPS_DIR_NAME).resolve()),
             digests={
-                str(key): str(value)
+                decode_portable_baseline_path(str(key), resolved_target): str(value)
                 for key, value in (raw.get("digests") or {}).items()
                 if isinstance(key, str) and isinstance(value, str)
             },
             git_workspaces={
-                str(key): str(value)
+                decode_portable_baseline_path(str(key), resolved_target): str(value)
                 for key, value in (raw.get("git_workspaces") or {}).items()
                 if isinstance(key, str) and isinstance(value, str)
             },
             non_git_workspaces=tuple(
-                str(item) for item in (raw.get("non_git_workspaces") or ()) if item
+                decode_portable_baseline_path(str(item), resolved_target)
+                for item in (raw.get("non_git_workspaces") or ())
+                if item
             ),
             deleted_git_paths=tuple(
-                str(item) for item in (raw.get("deleted_git_paths") or ()) if item
+                decode_portable_baseline_path(str(item), resolved_target)
+                for item in (raw.get("deleted_git_paths") or ())
+                if item
             ),
             has_workflow_context=bool(raw.get("has_workflow_context", False)),
             settlement_entered=bool(raw.get("settlement_entered", False)),
@@ -721,7 +876,7 @@ def load_persisted_baseline(baseline_root: Path) -> TargetMutableSnapshot | None
             workers_active_at_snapshot=bool(raw.get("workers_active_at_snapshot", False)),
             pool_signature=pool_signature,
             auditor_transcript_offsets={
-                str(key): int(value)
+                decode_portable_baseline_path(str(key), resolved_sidecar): int(value)
                 for key, value in (raw.get("auditor_transcript_offsets") or {}).items()
                 if isinstance(key, str) and isinstance(value, int)
             },
@@ -730,26 +885,104 @@ def load_persisted_baseline(baseline_root: Path) -> TargetMutableSnapshot | None
         return None
 
 
-def save_persisted_baseline(baseline_root: Path, snapshot: TargetMutableSnapshot) -> None:
-    """Atomically write `snapshot` metadata to `<baseline_root>/manifest.json`."""
+def save_persisted_baseline(
+    baseline_root: Path,
+    snapshot: TargetMutableSnapshot,
+    *,
+    sidecar_session_dir: Path | None = None,
+) -> None:
+    """Atomically write location-independent `snapshot` metadata to `<baseline_root>/manifest.json`."""
     manifest_file = baseline_root / BASELINE_MANIFEST_FILENAME
+    resolved_target = (
+        Path(snapshot.target_directory).expanduser().resolve()
+        if snapshot.target_directory
+        else None
+    )
+    resolved_sidecar = (
+        sidecar_session_dir.expanduser().resolve()
+        if sidecar_session_dir is not None
+        else baseline_root.expanduser().resolve().parents[2]
+    )
     payload = {
         "target_directory": snapshot.target_directory,
         "review_number": snapshot.review_number,
-        "backup_directory": snapshot.backup_directory,
-        "digests": snapshot.digests,
-        "git_workspaces": snapshot.git_workspaces,
-        "non_git_workspaces": list(snapshot.non_git_workspaces),
-        "deleted_git_paths": list(snapshot.deleted_git_paths),
+        "digests": {
+            encode_portable_baseline_path(key, resolved_target): value
+            for key, value in snapshot.digests.items()
+        },
+        "git_workspaces": {
+            encode_portable_baseline_path(key, resolved_target): value
+            for key, value in snapshot.git_workspaces.items()
+        },
+        "non_git_workspaces": [
+            encode_portable_baseline_path(item, resolved_target)
+            for item in snapshot.non_git_workspaces
+        ],
+        "deleted_git_paths": [
+            encode_portable_baseline_path(item, resolved_target)
+            for item in snapshot.deleted_git_paths
+        ],
         "has_workflow_context": snapshot.has_workflow_context,
         "settlement_entered": snapshot.settlement_entered,
         "parent_steering_revision": snapshot.parent_steering_revision,
         "workers_active_at_snapshot": snapshot.workers_active_at_snapshot,
         "pool_signature": [list(entry) for entry in snapshot.pool_signature],
-        "auditor_transcript_offsets": snapshot.auditor_transcript_offsets,
+        "auditor_transcript_offsets": {
+            encode_portable_baseline_path(key, resolved_sidecar): value
+            for key, value in snapshot.auditor_transcript_offsets.items()
+        },
     }
     with suppress(OSError):
         write_private_text(manifest_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def record_orphan_rollback_feedback(sidecar_session_dir: Path, rolled_back: Sequence[str]) -> None:
+    """Persist an orphan-rollback notice into `<sidecar_session_dir>` checkpoint `pending_feedback`."""
+    if not rolled_back:
+        return
+    orphan_notice = (
+        "A prior Watchdog audit crashed before blind Checker settlement and its "
+        f"uncommitted disk edits were rolled back on startup ({list(rolled_back)}); "
+        "re-apply verified repairs in Step 5 if still needed."
+    )
+    with suppress(OSError, ValueError):
+        checkpoint = load_watchdog_checkpoint(sidecar_session_dir)
+        existing_feedback = checkpoint.pending_feedback or ""
+        if orphan_notice not in existing_feedback:
+            checkpoint.pending_feedback = (
+                "\n\n".join(part for part in (orphan_notice, existing_feedback) if part) or None
+            )
+            save_watchdog_checkpoint(sidecar_session_dir, checkpoint)
+
+
+def encode_portable_baseline_path(raw_path: str, base_dir: Path | None) -> str:
+    """Encode `raw_path` relative to `base_dir` (POSIX) without dereferencing leaf symlinks."""
+    if not raw_path or base_dir is None:
+        return raw_path
+    normalized_base = str(base_dir.expanduser().resolve()).replace("\\", "/").rstrip("/")
+    normalized_raw = raw_path.replace("\\", "/")
+    if normalized_raw == normalized_base:
+        return "."
+    prefix = normalized_base + "/"
+    if normalized_raw.startswith(prefix):
+        return normalized_raw[len(prefix) :]
+    if os.name == "nt" and normalized_raw.lower().startswith(prefix.lower()):
+        return normalized_raw[len(prefix) :]
+    return raw_path
+
+
+def decode_portable_baseline_path(encoded_path: str, base_dir: Path | None) -> str:
+    """Expand a portable relative POSIX path against `base_dir`, preserving leaf symlinks."""
+    if not encoded_path or base_dir is None:
+        return encoded_path
+    candidate = Path(encoded_path)
+    if candidate.is_absolute() or (
+        len(encoded_path) >= 2 and encoded_path[0].isalpha() and encoded_path[1] == ":"
+    ):
+        return encoded_path
+    resolved_base = base_dir.expanduser().resolve()
+    expanded = resolved_base if encoded_path == "." else (resolved_base / encoded_path)
+    return str(normalize_rollback_path(expanded))
 
 
 def compute_entry_digest(entry: Path) -> str | None:

@@ -1527,10 +1527,6 @@ class ExplorerPoolBase:
                 peers.append(slot.explorer_name)
         return peers
 
-    def active_concluders_count(self) -> int:
-        """Return the number of `Explorer`s actively inside `conclude_exploration` right now."""
-        return sum(1 for slot in self.slots.values() if slot.concluding_item)
-
     def needs_search_slot(self) -> bool:
         """Open a search for assigned work or while no Explorer has exhausted the frontier."""
         return self.has_claimable_round_assignment() or not any(

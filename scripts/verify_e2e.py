@@ -11237,11 +11237,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
             format_jsonl_sequence,
         )
         from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
-        from forersi.workflow_runtimes.session_monitor import (
-            clear_watchdog_audit_active_marker,
-            inspect_watchdog_audit_marker,
-            write_watchdog_audit_active_marker,
-        )
         from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
         from forersi.workflows.maintain.default.agents.checker.tools import (
             MaintenanceCheckDecision,
@@ -11296,9 +11291,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
             TargetMutableSnapshot,
+            clear_watchdog_audit_active_marker,
             ensure_pending_watchdog_baseline,
+            reconcile_watchdog_audit_marker,
             rollback_unapproved_watchdog_edits,
             rollback_uncommitted_watchdog_mutations,
+            write_watchdog_audit_active_marker,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
             snapshot_target_mutable_files as snapshot_watchdog_mutable_files,
@@ -11649,10 +11647,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
             cq_wf.session_directory,
             sidecar_session_dir=wd_wf.session_directory,
         )
-        if not inspect_watchdog_audit_marker(cq_wf.session_directory)[0]:
+        if not reconcile_watchdog_audit_marker(cq_wf.session_directory)[0]:
             raise AssertionError("Expected live `.watchdog-audit-active` PID marker to hold.")
         clear_watchdog_audit_active_marker(cq_wf.session_directory)
-        if inspect_watchdog_audit_marker(cq_wf.session_directory)[0]:
+        if reconcile_watchdog_audit_marker(cq_wf.session_directory)[0]:
             raise AssertionError("Expected cleared `.watchdog-audit-active` marker to release.")
 
         ws_git_probe = cq_wf.session_directory / "workspaces" / "1-git-rollback"
@@ -12236,7 +12234,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
             + "\n",
         )
-        marker_live, dead_sidecar_ref = inspect_watchdog_audit_marker(cq_wf.session_directory)
+        marker_live, dead_sidecar_ref = reconcile_watchdog_audit_marker(cq_wf.session_directory)
         if (
             marker_live
             or dead_sidecar_ref != wd_wf.session_directory.resolve()
@@ -12422,7 +12420,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
             # `normalize_watchdog_modified_paths` & `target_knowledge_was_modified` must preserve
             # leaf symlinks (including dangling/outside links) and allow deleting non-empty subdirs;
-            # `rebase_pending_audit_baseline` must preserve symlink keys in `digests` on relocation.
+            # portable relative keys in `pending_audit_baseline` must preserve symlinks on relocation.
             from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
                 normalize_watchdog_modified_paths,
                 target_knowledge_was_modified,
@@ -12456,7 +12454,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"Expected Watchdog path normalization to preserve leaf symlinks without dereferencing: {norm_sym_paths!r}"
                 )
 
-            # Relocation of `pending_audit_baseline` must not dereference symlink digest keys.
+            # Portable relative paths in `pending_audit_baseline/manifest.json` must survive
+            # session copy/relocation directly without dereferencing symlink keys, and roll back
+            # mutated symlink entries cleanly on the relocated copy without touching `outside_file`.
             reloc_sym_snap = ensure_pending_watchdog_baseline(
                 r1_crash_target,
                 review_number=4,
@@ -12465,31 +12465,35 @@ async def verify_directory_workflow_and_live_switching() -> None:
             _ = reloc_sym_snap
             relocated_sym_dir = ev_outputs / "r1-sym-relocated"
             shutil.copytree(r1_crash_target, relocated_sym_dir, symlinks=True)
-            rebase_relocated_session_directory(
-                relocated_sym_dir,
-                output_dir=ev_outputs,
-                force=True,
-            )
+            reloc_wd_dir = relocated_sym_dir / "subworkflows" / "sidecar-watchdog"
             reloc_manifest = json.loads(
                 (
-                    relocated_sym_dir
-                    / "subworkflows"
-                    / "sidecar-watchdog"
+                    reloc_wd_dir
                     / "runtime"
                     / "workflow"
                     / "pending_audit_baseline"
                     / "manifest.json"
                 ).read_text(encoding="utf-8")
             )
-            expected_reloc_kb_link = str(
-                (relocated_sym_dir / "knowledge_base" / "knowledge").resolve() / "ext_link.md"
-            )
             if (
-                expected_reloc_kb_link not in reloc_manifest["digests"]
+                "knowledge_base/knowledge/ext_link.md" not in reloc_manifest["digests"]
                 or str(outside_file.resolve()) in reloc_manifest["digests"]
             ):
                 raise AssertionError(
-                    f"Expected `rebase_pending_audit_baseline` to keep symlink key intact: {list(reloc_manifest['digests'])!r}"
+                    f"Expected portable relative symlink key in `pending_audit_baseline/manifest.json`: {list(reloc_manifest['digests'])!r}"
+                )
+            reloc_kb_link = relocated_sym_dir / "knowledge_base" / "knowledge" / "ext_link.md"
+            reloc_kb_link.unlink()
+            write_private_text(reloc_kb_link, "OVERWRITTEN_REGULAR_FILE\n")
+            reloc_rolled = rollback_orphaned_watchdog_baseline(reloc_wd_dir, relocated_sym_dir)
+            if (
+                not reloc_rolled
+                or not reloc_kb_link.is_symlink()
+                or Path(os.readlink(reloc_kb_link)) != outside_file
+                or outside_file.read_text(encoding="utf-8") != "OUTSIDE = True\n"
+            ):
+                raise AssertionError(
+                    f"Expected relocated symlink baseline rollback to restore symlink without touching external target: rolled={reloc_rolled!r}"
                 )
             kb_outside_link.unlink(missing_ok=True)
             dangling_shared_link.unlink(missing_ok=True)
@@ -12564,7 +12568,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             live_standalone_target,
             "paused stop test",
         )
-        sa_still_live, sa_ref = inspect_watchdog_audit_marker(live_standalone_target)
+        sa_still_live, sa_ref = reconcile_watchdog_audit_marker(live_standalone_target)
         if (
             not sa_still_live
             or sa_ref != live_standalone_wd.resolve()
@@ -12581,7 +12585,91 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 "Expected `finalize_paused_session_stop` to leave a live standalone Watchdog audit untouched."
             )
+        # Same-host copy containing a copied live `.watchdog-audit-active` marker must reconcile as
+        # stale without touching the original session's live marker or sidecar.
+        copied_live_target = ev_outputs / "paused-target-live-wd-copy"
+        shutil.copytree(live_standalone_target, copied_live_target)
+        copy_marker_live, copy_marker_ref = reconcile_watchdog_audit_marker(copied_live_target)
+        if (
+            copy_marker_live
+            or copy_marker_ref is not None
+            or (copied_live_target / "runtime" / ".watchdog-audit-active").exists()
+            or not reconcile_watchdog_audit_marker(live_standalone_target)[0]
+        ):
+            raise AssertionError(
+                f"Expected copied `.watchdog-audit-active` marker to reconcile as stale without disturbing original: live={copy_marker_live!r}, ref={copy_marker_ref!r}"
+            )
         clear_watchdog_audit_active_marker(live_standalone_target)
+
+        # Companion Watchdog crash recovery must NOT deadlock `.workflow-switch` in standby or
+        # disabled-Watchdog resumes AND must persist `orphan_notice` into companion checkpoint
+        # `pending_feedback` before `SidecarWatchdogWorkflow` starts.
+        from forersi.workflows.sidecar.watchdog.checkpoint import load_watchdog_checkpoint
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            prepare_watchdog_subflow_startup,
+        )
+        from forersi.workflows.task.default.checkpoint import (
+            TaskDefaultWorkflowCheckpoint,
+        )
+        from forersi.workflows.task.default.checkpoint import (
+            save_checkpoint as save_task_default_checkpoint,
+        )
+
+        orphan_resume_target = ev_outputs / "orphan-resume-companion"
+        orphan_shared_file = orphan_resume_target / "shared" / "probe.py"
+        write_private_text(orphan_shared_file, "BASELINE = 1\n")
+        write_private_text(
+            orphan_resume_target / "runtime" / "workflow.json",
+            json.dumps({"session_name": "orphan-resume-companion", "state": "stopped"}) + "\n",
+        )
+        save_task_default_checkpoint(
+            orphan_resume_target,
+            TaskDefaultWorkflowCheckpoint(watchdog_audit_in_progress=True),
+        )
+        orphan_comp_dir = orphan_resume_target / "subworkflows" / "sidecar-watchdog"
+        orphan_comp_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        ensure_pending_watchdog_baseline(
+            orphan_resume_target,
+            review_number=7,
+            workflow=orphan_comp_wf,
+        )
+        write_private_text(orphan_shared_file, "CRASHED_MUTATION = 99\n")
+        orphan_parent_wf = forersi.TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default"),
+            orphan_resume_target,
+        )
+        orphan_parent_wf.reclaim_orphaned_watchdog_edits()
+        orphan_parent_wf.prepare_resumed_identities()
+        persisted_comp_ckpt = load_watchdog_checkpoint(orphan_comp_dir)
+        if (
+            orphan_shared_file.read_text(encoding="utf-8") != "BASELINE = 1\n"
+            or orphan_parent_wf.watchdog_audit_in_progress
+            or not orphan_parent_wf.watchdog_resume_interrupted_audit
+            or not persisted_comp_ckpt.pending_feedback
+            or "rolled back on startup" not in persisted_comp_ckpt.pending_feedback
+        ):
+            raise AssertionError(
+                f"Expected companion crash recovery to roll back disk, keep `.workflow-switch` unlocked, and persist `orphan_notice`: "
+                f"in_progress={orphan_parent_wf.watchdog_audit_in_progress!r}, resume_flag={orphan_parent_wf.watchdog_resume_interrupted_audit!r}, feedback={persisted_comp_ckpt.pending_feedback!r}"
+            )
+        reloaded_comp_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        reloaded_comp_wf.attached_parent = orphan_parent_wf
+        reloaded_comp_wf.restore_saved_checkpoint()
+        prepare_watchdog_subflow_startup(reloaded_comp_wf)
+        if (
+            orphan_parent_wf.watchdog_resume_interrupted_audit
+            or not reloaded_comp_wf.checkpoint.pending_feedback
+            or "rolled back on startup" not in reloaded_comp_wf.checkpoint.pending_feedback
+        ):
+            raise AssertionError(
+                f"Expected companion `SidecarWatchdogWorkflow` startup to clear resume flag and retain `orphan_notice`: flag={orphan_parent_wf.watchdog_resume_interrupted_audit!r}"
+            )
         wd_auditor.pre_turn_mutable_snapshot = saved_concurrent_snap
         sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
         write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")
@@ -24023,6 +24111,71 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 f"Expected copied Claude hardlink session (new inode) to archive `.session` & strip `transcript_link` without touching live hardlink: copy_rec={hl_copy_rec.exists()}, hist={hl_copy_hist_lines!r}"
                             )
+                        # After same-host copy + reconcile, `snapshot_portable_storage(hl_copy_sess)`
+                        # must NEVER pull live evolving subagent JSONLs or Windows hardlinked root
+                        # transcripts from `hl_sess`'s host profile into `hl_copy_sess`.
+                        hl_copy_wf_record = json.loads(
+                            (hl_copy_sess / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        hl_copy_wf_record["session_name"] = "claude-hardlink-copy"
+                        hl_copy_wf_record["storage_root"] = str(machine_c_outputs.resolve())
+                        write_private_text(
+                            hl_copy_sess / "runtime" / "workflow.json",
+                            json.dumps(hl_copy_wf_record) + "\n",
+                        )
+                        ClaudeCodeAgentRuntime.snapshot_portable_storage(hl_sess)
+                        hl_copy_owned_active = (
+                            hl_copy_rec.parent
+                            / "projects"
+                            / "agents"
+                            / hl_copy_rec.stem
+                            / f"{hl_active_uuid}.jsonl"
+                        )
+                        hl_copy_subagent = (
+                            hl_copy_rec.parent
+                            / "projects"
+                            / "agents"
+                            / hl_copy_rec.stem
+                            / hl_active_uuid
+                            / "subagents"
+                            / "agent-1.jsonl"
+                        )
+                        live_extra_turn = (
+                            json.dumps(
+                                {
+                                    "type": "assistant",
+                                    "message": {
+                                        "id": "msg_live_only",
+                                        "model": "claude-opus-4-6",
+                                        "usage": {"input_tokens": 900, "output_tokens": 100},
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+                        with hl_owned_active.open("a", encoding="utf-8") as live_fh:
+                            live_fh.write(live_extra_turn)
+                        write_private_text(
+                            hl_subagent_dir / "agent-1.jsonl",
+                            turn1_claude + live_extra_turn,
+                        )
+                        write_private_text(
+                            hl_subagent_dir / "agent-2-live-only.jsonl",
+                            live_extra_turn,
+                        )
+                        ClaudeCodeAgentRuntime.snapshot_portable_storage(hl_copy_sess)
+                        hl_copy_subagent_2 = hl_copy_subagent.parent / "agent-2-live-only.jsonl"
+                        if (
+                            "msg_live_only" in hl_copy_owned_active.read_text(encoding="utf-8")
+                            or (
+                                hl_copy_subagent.is_file()
+                                and "msg_live_only" in hl_copy_subagent.read_text(encoding="utf-8")
+                            )
+                            or hl_copy_subagent_2.exists()
+                        ):
+                            raise AssertionError(
+                                "Expected `ClaudeCodeAgentRuntime.snapshot_portable_storage` on a same-host copied session never to contaminate root or subagent transcripts from the live original."
+                            )
                         await ClaudeCodeAgentRuntime.remove_workflow_storage(hl_sess)
                         if (
                             hl_native_active.exists()
@@ -24106,6 +24259,129 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         raise AssertionError(
                             f"Expected migrated Codex `remove_workflow_storage` to clean SQLite rows without spawning `CodexAppServer`: remaining={remaining_mig}, spawned={codex_spawn_sentinel.exists()}"
                         )
+
+                    # Same-host copied Codex session must NEVER overwrite its local rollout snapshot
+                    # or stream the original live session's `$CODEX_HOME` rollout via SSH responder.
+                    from forersi.sessions.remote_responder import (
+                        collect_codex_virtual_entries,
+                        should_sync_relative_path,
+                    )
+
+                    codex_iso_home = port_root / "codex-iso-home"
+                    codex_orig_sess = machine_a_outputs / "codex-iso-orig"
+                    codex_copy_sess = machine_c_outputs / "codex-iso-copy"
+                    codex_iso_tid = "01999999-3333-7444-8555-666666666601"
+                    codex_iso_rollout_name = f"rollout-2026-01-01T00-00-01-{codex_iso_tid}.jsonl"
+                    codex_orig_rollout_v1 = (
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":200,"total_tokens":500}}}}\n'
+                    )
+                    codex_orig_rollout_v2 = (
+                        codex_orig_rollout_v1
+                        + '{"timestamp":"2026-01-01T00:00:09Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":700,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":200,"total_tokens":900}}}}\n'
+                    )
+                    write_private_text(
+                        codex_orig_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "codex-iso-orig",
+                                "workflow_name": "task-default",
+                                "storage_root": str(machine_a_outputs.resolve()),
+                                "state": "running",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        CodexAgentRuntime.member_file_path(
+                            codex_orig_sess, "explorers", "explorer-1", ".id"
+                        ),
+                        f"{codex_iso_tid}\n",
+                    )
+                    write_private_text(
+                        codex_iso_home / "sessions" / codex_iso_rollout_name,
+                        codex_orig_rollout_v1,
+                    )
+                    with open_thread_index() as iso_idx:
+                        iso_idx.execute(
+                            "INSERT OR REPLACE INTO codex_threads "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(codex_orig_sess.resolve()),
+                                "member-explorers-explorer-1.id",
+                                codex_iso_tid,
+                                str(codex_iso_home),
+                                str(codex_iso_home),
+                                None,
+                            ),
+                        )
+                    prev_codex_home_env = os.environ.get("CODEX_HOME")
+                    os.environ["CODEX_HOME"] = str(codex_iso_home)
+                    try:
+                        CodexAgentRuntime.snapshot_portable_storage(codex_orig_sess)
+                        shutil.copytree(codex_orig_sess, codex_copy_sess)
+                        write_private_text(
+                            codex_copy_sess / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "codex-iso-copy",
+                                    "workflow_name": "task-default",
+                                    "storage_root": str(machine_c_outputs.resolve()),
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        CodexAgentRuntime.reconcile_relocated_storage(codex_copy_sess)
+                        # Live original grows in `$CODEX_HOME`:
+                        write_private_text(
+                            codex_iso_home / "sessions" / codex_iso_rollout_name,
+                            codex_orig_rollout_v2,
+                        )
+                        CodexAgentRuntime.snapshot_portable_storage(codex_copy_sess)
+                        copy_mirrored_rollout = (
+                            codex_copy_sess
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / codex_iso_rollout_name
+                        )
+                        remote_copy_rollouts, _ = collect_codex_virtual_entries(codex_copy_sess, {})
+                        expected_virtual_key = (
+                            f"runtime/harnesses/codex/sessions/{codex_iso_rollout_name}"
+                        )
+                        if (
+                            "900" in copy_mirrored_rollout.read_text(encoding="utf-8")
+                            or remote_copy_rollouts.get(expected_virtual_key)
+                            != copy_mirrored_rollout
+                        ):
+                            raise AssertionError(
+                                f"Expected same-host copied Codex session to stay isolated from live original `$CODEX_HOME` rollout in both snapshot and SSH responder: remote={remote_copy_rollouts!r}"
+                            )
+                        for excluded_dir in (
+                            "pending_audit_baseline",
+                            "portable_workflow",
+                            "portable_active_workflow",
+                            "ephemeral_subagents",
+                        ):
+                            if should_sync_relative_path(
+                                ("runtime", "workflow", excluded_dir, "x.json")
+                            ):
+                                raise AssertionError(
+                                    f"Expected SSH responder to exclude non-UI snapshot dir {excluded_dir!r}."
+                                )
+                    finally:
+                        with open_thread_index() as iso_idx:
+                            iso_idx.execute(
+                                "DELETE FROM codex_threads WHERE workflow = ?",
+                                (str(codex_orig_sess.resolve()),),
+                            )
+                        if prev_codex_home_env is None:
+                            os.environ.pop("CODEX_HOME", None)
+                        else:
+                            os.environ["CODEX_HOME"] = prev_codex_home_env
 
                     reloc_tgt_a = machine_a_outputs / "reloc-target-sess"
                     (reloc_tgt_a / "explorations").mkdir(parents=True, exist_ok=True)

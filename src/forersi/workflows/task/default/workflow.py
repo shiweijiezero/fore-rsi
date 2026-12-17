@@ -56,10 +56,6 @@ from forersi.workflow_runtimes.session_location import (
     rebase_session_internal_path,
     resolve_archived_workflow_source,
 )
-from forersi.workflow_runtimes.session_monitor import (
-    clear_watchdog_audit_active_marker,
-    inspect_watchdog_audit_marker,
-)
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_active_workflow_overlay,
 )
@@ -85,6 +81,8 @@ from forersi.workflows.sidecar.watchdog import (
     PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR,
 )
 from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+    clear_watchdog_audit_active_marker,
+    reconcile_watchdog_audit_marker,
     rollback_orphaned_watchdog_baseline,
 )
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
@@ -189,6 +187,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.watchdog_last_review_elapsed_seconds: float | None = None
         self.watchdog_foundation_audited = False
         self.watchdog_audit_in_progress = False
+        self.watchdog_resume_interrupted_audit = False
         self.base_prompts_dirs = tuple(
             dict.fromkeys(
                 Path(p).resolve()
@@ -600,7 +599,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             / ATTACHED_WATCHDOG_SIDECAR_NAME
         )
         rollback_orphaned_watchdog_baseline(companion_watchdog_dir, session_directory)
-        audit_live, marker_sidecar_dir = inspect_watchdog_audit_marker(session_directory)
+        audit_live, marker_sidecar_dir = reconcile_watchdog_audit_marker(session_directory)
         resolved_companion = companion_watchdog_dir.resolve()
         if not audit_live:
             if marker_sidecar_dir is not None and marker_sidecar_dir != resolved_companion:
@@ -646,7 +645,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.watchdog_last_review_elapsed_seconds
         )
         self.watchdog_foundation_audited = self.checkpoint.watchdog_foundation_audited
-        self.watchdog_audit_in_progress = self.checkpoint.watchdog_audit_in_progress
+        self.watchdog_resume_interrupted_audit = self.checkpoint.watchdog_audit_in_progress
+        self.watchdog_audit_in_progress = False
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
             self.workgroups.global_workgroup.saved_agent_names[CoordinatorAgent.role_name] = (
@@ -737,7 +737,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.watchdog_last_review_elapsed_seconds
                     ),
                     "watchdog_foundation_audited": self.watchdog_foundation_audited,
-                    "watchdog_audit_in_progress": self.watchdog_audit_in_progress,
+                    "watchdog_audit_in_progress": (
+                        self.watchdog_audit_in_progress or self.watchdog_resume_interrupted_audit
+                    ),
                     "pending_agent_inboxes": pending_inboxes,
                     "retired_records": retired_records,
                 }
@@ -758,7 +760,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             watchdog_wake_settled_target=self.watchdog_wake_settled_target,
             watchdog_last_review_elapsed_seconds=self.watchdog_last_review_elapsed_seconds,
             watchdog_foundation_audited=self.watchdog_foundation_audited,
-            watchdog_audit_in_progress=self.watchdog_audit_in_progress,
+            watchdog_audit_in_progress=(
+                self.watchdog_audit_in_progress or self.watchdog_resume_interrupted_audit
+            ),
             settled_since_watchdog=self.exploration.settled_since_watchdog,
             experimenter_pool_agents=self.experiments.snapshot_agent_names(),
             explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
@@ -1443,7 +1447,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             / ATTACHED_WATCHDOG_SIDECAR_NAME
         )
         rollback_orphaned_watchdog_baseline(companion_watchdog_dir, self.session_directory)
-        audit_live, dead_sidecar_dir = inspect_watchdog_audit_marker(self.session_directory)
+        audit_live, dead_sidecar_dir = reconcile_watchdog_audit_marker(self.session_directory)
         if (
             not audit_live
             and dead_sidecar_dir is not None
@@ -1456,7 +1460,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         request_file = self.workflow_switch_request_path(self.session_directory)
         while not self.shutting_down:
             if request_file.is_file() and not self.watchdog_audit_in_progress:
-                audit_live, dead_sidecar_dir = inspect_watchdog_audit_marker(self.session_directory)
+                audit_live, dead_sidecar_dir = reconcile_watchdog_audit_marker(
+                    self.session_directory
+                )
                 if not audit_live and dead_sidecar_dir is not None:
                     rollback_orphaned_watchdog_baseline(dead_sidecar_dir, self.session_directory)
                 if not audit_live and request_file.is_file():

@@ -83,6 +83,10 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
         ".chart_cache",
         "scratch",
         "browser_sandbox",
+        "pending_audit_baseline",
+        "portable_workflow",
+        "portable_active_workflow",
+        "ephemeral_subagents",
         "__pycache__",
         ".git",
         ".pytest_cache",
@@ -392,7 +396,12 @@ def collect_codex_virtual_entries(
                 if child_directory.is_dir():
                     workflow_roots.append(child_directory)
 
-    indexed_homes, indexed_workflow_members, indexed_workflow_subagents = read_remote_codex_index()
+    (
+        owned_homes,
+        thread_owners,
+        indexed_workflow_members,
+        indexed_workflow_subagents,
+    ) = read_remote_codex_index()
     default_codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     now_monotonic = time.monotonic()
     rollout_entries: dict[str, Path] = {}
@@ -401,8 +410,11 @@ def collect_codex_virtual_entries(
     for workflow_root in workflow_roots:
         codex_directory = workflow_root / "runtime" / "harnesses" / "codex"
         workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
+        owns_native_storage = remote_workflow_owns_native_storage(workflow_root)
         matched_member_threads: dict[str, list[str]] = {}
         matched_subagent_threads: dict[str, list[str]] = {}
+        owned_indexed_threads: set[str] = set()
+        active_id_file_threads: set[str] = set()
         discovered_thread_ids: list[str] = []
 
         if codex_directory.is_dir():
@@ -449,19 +461,17 @@ def collect_codex_virtual_entries(
                         encoding="utf-8", errors="replace"
                     ).splitlines():
                         thread_id = raw_line.strip()
-                        if (
-                            thread_id
-                            and "/" not in thread_id
-                            and "\\" not in thread_id
-                            and thread_id not in discovered_thread_ids
-                        ):
-                            discovered_thread_ids.append(thread_id)
+                        if thread_id and "/" not in thread_id and "\\" not in thread_id:
+                            active_id_file_threads.add(thread_id)
+                            if thread_id not in discovered_thread_ids:
+                                discovered_thread_ids.append(thread_id)
 
         for (indexed_workflow, member_name), thread_list in indexed_workflow_members.items():
             if indexed_workflow in workflow_keys and member_name.startswith("member-"):
                 stem = member_name.split(".", 1)[0]
                 bucket = matched_member_threads.setdefault(stem, [])
                 for item_id in thread_list:
+                    owned_indexed_threads.add(item_id)
                     if item_id not in bucket:
                         bucket.append(item_id)
         for (indexed_workflow, member_name), thread_list in indexed_workflow_subagents.items():
@@ -469,6 +479,7 @@ def collect_codex_virtual_entries(
                 stem = member_name.split(".", 1)[0]
                 bucket = matched_subagent_threads.setdefault(stem, [])
                 for item_id in thread_list:
+                    owned_indexed_threads.add(item_id)
                     if item_id not in bucket:
                         bucket.append(item_id)
 
@@ -504,7 +515,8 @@ def collect_codex_virtual_entries(
         for thread_id in discovered_thread_ids:
             if "/" in thread_id or "\\" in thread_id:
                 continue
-            cached_entry = codex_rollout_cache.get(thread_id)
+            cache_key = f"{relative_codex_posix}:{thread_id}"
+            cached_entry = codex_rollout_cache.get(cache_key)
             rollout_file: Path | None = None
             if cached_entry is not None:
                 cached_path, checked_at = cached_entry
@@ -513,31 +525,66 @@ def collect_codex_virtual_entries(
                 elif now_monotonic - checked_at < CODEX_MISSING_ROLLOUT_RECHECK_SECONDS:
                     continue
             if rollout_file is None:
+                is_foreign_thread = any(
+                    owner not in workflow_keys for owner in thread_owners.get(thread_id, ())
+                )
+                owned_home = next(
+                    (
+                        owned_homes[(workflow_key, thread_id)]
+                        for workflow_key in workflow_keys
+                        if (workflow_key, thread_id) in owned_homes
+                    ),
+                    None,
+                )
                 search_homes: list[Path] = []
-                if thread_id in indexed_homes:
-                    search_homes.append(indexed_homes[thread_id])
+                if owned_home is not None and owns_native_storage and not is_foreign_thread:
+                    search_homes.append(owned_home)
                 if codex_directory.is_dir() and codex_directory not in search_homes:
                     search_homes.append(codex_directory)
-                if default_codex_home not in search_homes:
+                if (
+                    owns_native_storage
+                    and not is_foreign_thread
+                    and (thread_id in owned_indexed_threads or thread_id in active_id_file_threads)
+                    and default_codex_home not in search_homes
+                ):
                     search_homes.append(default_codex_home)
                 rollout_file = locate_remote_codex_rollout(thread_id, search_homes)
-                codex_rollout_cache[thread_id] = (rollout_file, now_monotonic)
+                codex_rollout_cache[cache_key] = (rollout_file, now_monotonic)
             if rollout_file is not None:
                 virtual_posix = f"{relative_codex_posix}/sessions/{rollout_file.name}"
                 rollout_entries[virtual_posix] = rollout_file
     return rollout_entries, history_entries
 
 
+def remote_workflow_owns_native_storage(workflow_root: Path) -> bool:
+    """Return `False` when `workflow_root` is an unrebased same-host copy whose record names another path."""
+    record = read_json_dictionary(workflow_root / "runtime" / "workflow.json")
+    if not record:
+        return True
+    resolved_root = workflow_root.resolve()
+    saved_name = str(record.get("session_name") or "").strip()
+    if saved_name and saved_name != resolved_root.name:
+        return False
+    saved_storage_root = str(record.get("storage_root") or "").strip()
+    if saved_storage_root:
+        with suppress(OSError):
+            if Path(saved_storage_root).expanduser().resolve() != resolved_root.parent:
+                return False
+    return True
+
+
 def read_remote_codex_index() -> tuple[
-    dict[str, Path],
+    dict[tuple[str, str], Path],
+    dict[str, set[str]],
     dict[tuple[str, str], list[str]],
     dict[tuple[str, str], list[str]],
 ]:
-    """Read `thread_id -> codex_home`, parent member threads, and subagent threads from SQLite."""
+    """Read `(workflow, thread_id) -> codex_home`, thread owners, parent member threads, and subagent threads."""
     session_index_file = remote_user_state_directory() / "sessions.sqlite3"
     if not session_index_file.is_file():
-        return {}, {}, {}
-    homes: dict[str, Path] = {}
+        return {}, {}, {}, {}
+    owned_homes: dict[tuple[str, str], Path] = {}
+    thread_owners: dict[str, set[str]] = {}
     workflow_members: dict[tuple[str, str], list[str]] = {}
     workflow_subagents: dict[tuple[str, str], list[str]] = {}
     with suppress(Exception):
@@ -548,13 +595,21 @@ def read_remote_codex_index() -> tuple[
                     for workflow_path, member_name, thread_id, codex_home in connection.execute(
                         f"SELECT workflow, member, thread_id, codex_home FROM {table_name} ORDER BY rowid ASC"
                     ):
-                        if thread_id and codex_home:
-                            homes[str(thread_id)] = Path(str(codex_home))
-                        if workflow_path and member_name and thread_id:
+                        clean_workflow = str(workflow_path or "")
+                        clean_id = str(thread_id or "")
+                        if clean_workflow and clean_id:
+                            thread_owners.setdefault(clean_id, set()).add(clean_workflow)
+                            with suppress(OSError):
+                                resolved_owner = str(Path(clean_workflow).resolve())
+                                thread_owners[clean_id].add(resolved_owner)
+                                if codex_home:
+                                    owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
+                            if codex_home:
+                                owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
+                        if clean_workflow and member_name and clean_id:
                             bucket = workflow_members.setdefault(
-                                (str(workflow_path), str(member_name)), []
+                                (clean_workflow, str(member_name)), []
                             )
-                            clean_id = str(thread_id)
                             if clean_id not in bucket:
                                 bucket.append(clean_id)
             with suppress(sqlite3.Error):
@@ -562,18 +617,26 @@ def read_remote_codex_index() -> tuple[
                     "SELECT workflow, member, thread_id, codex_home "
                     "FROM codex_subagent_threads ORDER BY rowid ASC"
                 ):
-                    if thread_id and codex_home:
-                        homes[str(thread_id)] = Path(str(codex_home))
-                    if workflow_path and member_name and thread_id:
+                    clean_workflow = str(workflow_path or "")
+                    clean_id = str(thread_id or "")
+                    if clean_workflow and clean_id:
+                        thread_owners.setdefault(clean_id, set()).add(clean_workflow)
+                        with suppress(OSError):
+                            resolved_owner = str(Path(clean_workflow).resolve())
+                            thread_owners[clean_id].add(resolved_owner)
+                            if codex_home:
+                                owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
+                        if codex_home:
+                            owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
+                    if clean_workflow and member_name and clean_id:
                         bucket = workflow_subagents.setdefault(
-                            (str(workflow_path), str(member_name)), []
+                            (clean_workflow, str(member_name)), []
                         )
-                        clean_id = str(thread_id)
                         if clean_id not in bucket:
                             bucket.append(clean_id)
         finally:
             connection.close()
-    return homes, workflow_members, workflow_subagents
+    return owned_homes, thread_owners, workflow_members, workflow_subagents
 
 
 def locate_remote_codex_rollout(thread_id: str, search_homes: Sequence[Path]) -> Path | None:

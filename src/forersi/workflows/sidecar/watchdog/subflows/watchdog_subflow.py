@@ -23,12 +23,7 @@ from forersi.workflow_runtimes.base_agent import (
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME, KnowledgeBase
 from forersi.workflow_runtimes.knowledge_trees import mirror_knowledge_tree
-from forersi.workflow_runtimes.session_monitor import (
-    capture_session_snapshot,
-    clear_watchdog_audit_active_marker,
-    inspect_watchdog_audit_marker,
-    write_watchdog_audit_active_marker,
-)
+from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
@@ -37,13 +32,17 @@ from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_f
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
 from ..agents.auditor.baseline_snapshot import (
+    clear_watchdog_audit_active_marker,
     normalize_rollback_path,
+    reconcile_watchdog_audit_marker,
     rollback_orphaned_watchdog_baseline,
     rollback_unapproved_watchdog_edits,
     rollback_uncommitted_watchdog_mutations,
+    write_watchdog_audit_active_marker,
 )
 from ..agents.auditor.tools import target_knowledge_was_modified
 from ..agents.checker import CheckerAgent, InterventionCheckDecision
+from ..checkpoint import load_watchdog_checkpoint
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
@@ -626,28 +625,26 @@ def prepare_watchdog_subflow_startup(
             workflow.session_directory,
             startup_target,
         )
-        audit_live, marker_sidecar_dir = inspect_watchdog_audit_marker(startup_target)
+        audit_live, marker_sidecar_dir = reconcile_watchdog_audit_marker(startup_target)
         if not audit_live or marker_sidecar_dir == workflow.session_directory.resolve():
             clear_watchdog_audit_active_marker(startup_target)
         if orphan_rolled_back:
-            orphan_notice = (
-                "A prior Watchdog audit crashed before blind Checker settlement and its "
-                f"uncommitted disk edits were rolled back on startup ({orphan_rolled_back}); "
-                "re-apply verified repairs in Step 5 if still needed."
-            )
-            workflow.checkpoint.pending_feedback = (
-                "\n\n".join(
-                    part for part in (orphan_notice, workflow.checkpoint.pending_feedback) if part
-                )
-                or None
-            )
-            workflow.save_checkpoint()
+            persisted_feedback = load_watchdog_checkpoint(
+                workflow.session_directory
+            ).pending_feedback
+            if persisted_feedback:
+                workflow.checkpoint.pending_feedback = persisted_feedback
     if initial_parent is None:
         return None
-    if getattr(initial_parent, "watchdog_audit_in_progress", False):
+    if getattr(initial_parent, "watchdog_resume_interrupted_audit", False) or getattr(
+        initial_parent, "watchdog_audit_in_progress", False
+    ):
+        if hasattr(initial_parent, "watchdog_resume_interrupted_audit"):
+            initial_parent.__dict__["watchdog_resume_interrupted_audit"] = False
         request_review_hook = getattr(initial_parent, "request_watchdog_review", None)
         if callable(request_review_hook):
             request_review_hook("resuming interrupted watchdog review")
+        initial_parent.save_checkpoint()
     if getattr(initial_parent, "watchdog_last_review_elapsed_seconds", None) is None:
         initial_parent.__dict__["watchdog_last_review_elapsed_seconds"] = (
             initial_parent.task.elapsed_seconds
@@ -667,6 +664,8 @@ def mark_parent_watchdog_audit_started(parent: TaskPoolWorkflow | None) -> None:
     exploration_subflow = getattr(parent, "exploration", None)
     if exploration_subflow is not None and hasattr(exploration_subflow, "settled_since_watchdog"):
         exploration_subflow.settled_since_watchdog = 0
+    if hasattr(parent, "watchdog_resume_interrupted_audit"):
+        parent.__dict__["watchdog_resume_interrupted_audit"] = False
     if hasattr(parent, "watchdog_audit_in_progress"):
         parent.__dict__["watchdog_audit_in_progress"] = True
     save_hook = getattr(parent, "save_checkpoint", None)
@@ -735,11 +734,17 @@ def finalize_watchdog_cycle_cleanup(
                 or None
             )
             workflow.save_checkpoint()
-    audit_live, marker_sidecar_dir = inspect_watchdog_audit_marker(target_dir)
+    audit_live, marker_sidecar_dir = reconcile_watchdog_audit_marker(target_dir)
     if not audit_live or marker_sidecar_dir == workflow.session_directory.resolve():
         clear_watchdog_audit_active_marker(target_dir)
-    if parent is not None and hasattr(parent, "watchdog_audit_in_progress"):
-        parent.__dict__["watchdog_audit_in_progress"] = False
+    if parent is not None:
+        if hasattr(parent, "watchdog_resume_interrupted_audit"):
+            parent.__dict__["watchdog_resume_interrupted_audit"] = False
+        if hasattr(parent, "watchdog_audit_in_progress"):
+            parent.__dict__["watchdog_audit_in_progress"] = False
+        save_hook = getattr(parent, "save_checkpoint", None)
+        if callable(save_hook):
+            save_hook()
 
 
 def compute_companion_watchdog_wait_seconds(
