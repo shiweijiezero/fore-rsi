@@ -70,7 +70,9 @@ from .record_file import (
     bind_agy_member_conversations,
     is_link_or_junction,
     link_directory,
+    read_agy_foreign_host_ids,
     remove_agy_brain_entry,
+    snapshot_agy_member_conversations,
 )
 from .transcript_view import decode_transcript_arg
 from .usage import (
@@ -756,7 +758,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                         and not self.workflow_turn_active
                         and not self.active_turn
                     ):
-                        return
+                        break
                     if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
                         remaining = self.awaiting_start_deadline - time.monotonic()
                         if remaining <= 0:
@@ -825,7 +827,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and self.agent_state in SETTLED_COMPOSER_STATES
                     and self.pending_input_count == 0
                 ):
-                    return
+                    break
                 if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
                     remaining = self.awaiting_start_deadline - time.monotonic()
                     if remaining <= 0:
@@ -849,6 +851,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     timeout = 1.0
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.changed.wait(), timeout=timeout)
+        self.snapshot_portable_storage(self.workflow_directory)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
@@ -1061,6 +1064,10 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
+        from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
+
+        if is_unrebased_session_copy(workflow_directory):
+            return
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
         session_ids: set[str] = set()
@@ -1135,18 +1142,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @staticmethod
     def read_foreign_host_ids(agy_directory: Path) -> set[str]:
-        """Read host-owned `conversation_id`s recorded during same-machine session import."""
-        marker_file = agy_directory / ".foreign-host-ids"
-        if not marker_file.is_file():
-            return set()
-        try:
-            return {
-                line.strip()
-                for line in marker_file.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            }
-        except OSError:
-            return set()
+        """Read host-owned `conversation_id`s recorded during same-machine session relocation."""
+        return read_agy_foreign_host_ids(agy_directory)
 
     @staticmethod
     def is_brain_owned_outside_workflow(
@@ -1170,6 +1167,27 @@ class AntigravityAgentRuntime(AgentRuntime):
             if not resolved_target.is_relative_to(resolved_workflow):
                 return True
         return False
+
+    @classmethod
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+        """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
+        from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
+
+        agy_directory = cls.harness_dir(workflow_directory)
+        if not agy_directory.is_dir():
+            return
+        member_stems: set[str] = set()
+        with suppress(OSError):
+            for entry in agy_directory.iterdir():
+                if not entry.is_file():
+                    continue
+                parsed = decode_member_entry(entry.name)
+                if parsed is None or parsed[2] is None:
+                    continue
+                if parsed[2] in ("id", "history-ids") or parsed[2].endswith(".id"):
+                    member_stems.add(encode_member_stem(parsed[0], parsed[1]))
+        for stem in sorted(member_stems):
+            snapshot_agy_member_conversations(agy_directory / f"{stem}.id")
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
@@ -1259,6 +1277,46 @@ class AntigravityAgentRuntime(AgentRuntime):
                 for raw_line in history_record.read_text(encoding="utf-8").splitlines():
                     with suppress(ValueError):
                         mark_if_foreign_live_brain(str(UUID(raw_line.strip())))
+
+        checkpoint_path = (
+            workflow_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if checkpoint_path.is_file():
+            with suppress(OSError, ValueError):
+                raw_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                retired = raw_ckpt.get("retired_records") if isinstance(raw_ckpt, dict) else None
+                if isinstance(retired, dict):
+                    for paths in retired.values():
+                        if not isinstance(paths, list):
+                            continue
+                        for raw_path in paths:
+                            if not isinstance(raw_path, str):
+                                continue
+                            parts = Path(raw_path).parts
+                            for marker, offset in (("brain", 1), ("conversations", 2)):
+                                if marker in parts:
+                                    idx = parts.index(marker)
+                                    if idx + offset < len(parts):
+                                        with suppress(ValueError):
+                                            mark_if_foreign_live_brain(
+                                                str(UUID(parts[idx + offset]))
+                                            )
+
+        seed_roots: list[str] = []
+        for id_entry in sorted(agy_directory.glob("member-*.id")):
+            with suppress(OSError, ValueError):
+                seed_roots.append(str(UUID(id_entry.read_text(encoding="utf-8").strip())))
+        for hist_entry in sorted(agy_directory.glob("member-*.history-ids")):
+            with suppress(OSError):
+                for raw_line in hist_entry.read_text(encoding="utf-8").splitlines():
+                    with suppress(ValueError):
+                        seed_roots.append(str(UUID(raw_line.strip())))
+        for sub_id in discover_agy_descendant_ids(seed_roots, agy_dir=agy_directory):
+            with suppress(ValueError):
+                mark_if_foreign_live_brain(str(UUID(sub_id)))
 
         if foreign_ids:
             with suppress(OSError):

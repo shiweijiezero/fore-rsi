@@ -64,7 +64,6 @@ from forersi.utils.paths import stage_runtime_asset, write_private_text
 
 __all__ = [
     "ClaudeCodeAgentRuntime",
-    "parse_claude_ephemeral_json",
 ]
 
 
@@ -585,6 +584,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             if event.get("is_error") is True:
                 detail = str(event.get("result") or "Claude Code headless turn returned an error.")
                 self.last_headless_result_error = detail
+        if kind in ("assistant", "user", "result"):
+            with suppress(OSError):
+                self.snapshot_portable_storage(self.workflow_directory)
 
     def sync_headless_transcript(self, profile: Path) -> None:
         """Bind `<profile>/projects/*/<conversation_id>.jsonl` into workflow storage once written."""
@@ -593,16 +595,27 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             return
         member_base = self.get_agent_file_path("")
         owned = session_directory(member_base) / f"{conv_id}.jsonl"
-        if owned.is_file():
-            return
-        projects_root = profile / "projects"
-        if not projects_root.is_dir():
-            return
-        for candidate in projects_root.glob(f"*/{conv_id}.jsonl"):
-            if candidate.is_file():
-                with suppress(OSError, ValueError):
-                    bind_session_transcript(member_base, candidate)
-                return
+        already_linked = False
+        record = member_base.with_suffix(".session")
+        if owned.is_file() and record.is_file():
+            with suppress(OSError, ValueError):
+                binding = json.loads(record.read_bytes())
+                raw_link = binding.get("transcript_link") if isinstance(binding, dict) else None
+                if isinstance(raw_link, str) and raw_link:
+                    link_candidate = Path(raw_link)
+                    already_linked = (
+                        link_candidate.is_symlink() and link_candidate.resolve() == owned.resolve()
+                    )
+        if not already_linked:
+            projects_root = profile / "projects"
+            if projects_root.is_dir():
+                for candidate in projects_root.glob(f"*/{conv_id}.jsonl"):
+                    if candidate.is_file():
+                        with suppress(OSError, ValueError):
+                            bind_session_transcript(member_base, candidate)
+                        break
+        with suppress(OSError):
+            self.snapshot_portable_storage(self.workflow_directory)
 
     async def stop_headless_turn(self) -> None:
         """Cancel any active headless Claude turn runner and reap its subprocess tree."""
@@ -898,6 +911,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
         Called by `WorkflowRunner.delete_workflow_session` during `forersi delete`.
         """
+        from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
+
+        if is_unrebased_session_copy(workflow_directory):
+            return
         claude_directory = cls.harness_dir(workflow_directory)
         records_and_bindings: list[tuple[Path, dict[str, object]]] = []
         for record in claude_directory.glob("member-*.session"):
@@ -944,6 +961,97 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     subagent_root = link_path.parent / valid_uuid
                     if subagent_root.is_dir() and not subagent_root.is_symlink():
                         shutil.rmtree(subagent_root, ignore_errors=True)
+
+    @classmethod
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+        """Mirror unbound turn-1 headless transcripts and native subagent JSONLs into `workflow_directory`."""
+        claude_directory = cls.harness_dir(workflow_directory)
+        if not claude_directory.is_dir():
+            return
+        default_profile = Path(
+            os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
+        ).expanduser()
+        bindings_by_stem: list[tuple[str, dict[str, object]]] = []
+        for record_file in sorted(claude_directory.glob("member-*.session")):
+            member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_binding, dict):
+                    bindings_by_stem.append((member_stem, parsed_binding))
+        for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+            member_stem = history_file.name.removesuffix(".history-sessions")
+            with suppress(OSError):
+                for raw_line in history_file.read_text(encoding="utf-8").splitlines():
+                    stripped_line = raw_line.strip()
+                    if not stripped_line:
+                        continue
+                    with suppress(ValueError):
+                        parsed_hist = json.loads(stripped_line)
+                        if isinstance(parsed_hist, dict):
+                            bindings_by_stem.append((member_stem, parsed_hist))
+
+        for member_stem, binding in bindings_by_stem:
+            conversation_id = str(binding.get("id") or "").strip()
+            if not conversation_id:
+                continue
+            owned_dir = claude_directory / "projects" / "agents" / member_stem
+            owned_transcript = owned_dir / f"{conversation_id}.jsonl"
+            raw_profile = str(binding.get("native_profile") or "").strip()
+            profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
+            native_candidates: list[Path] = []
+            raw_link = str(binding.get("transcript_link") or "").strip()
+            if raw_link:
+                native_candidates.append(Path(raw_link))
+            projects_root = profile_dir / "projects"
+            if projects_root.is_dir():
+                with suppress(OSError):
+                    for candidate in sorted(projects_root.glob(f"*/{conversation_id}.jsonl")):
+                        if candidate not in native_candidates:
+                            native_candidates.append(candidate)
+                    for sub_root in sorted(projects_root.glob(f"*/{conversation_id}")):
+                        synthetic_root = sub_root.parent / f"{conversation_id}.jsonl"
+                        if synthetic_root not in native_candidates:
+                            native_candidates.append(synthetic_root)
+
+            for native_transcript in native_candidates:
+                with suppress(OSError):
+                    if (
+                        native_transcript.is_file()
+                        and not native_transcript.is_symlink()
+                        and (
+                            not owned_transcript.is_file()
+                            or native_transcript.resolve() != owned_transcript.resolve()
+                        )
+                    ):
+                        source_stat = native_transcript.stat()
+                        should_copy_root = not owned_transcript.is_file() or (
+                            owned_transcript.stat().st_size != source_stat.st_size
+                            or owned_transcript.stat().st_mtime_ns < source_stat.st_mtime_ns
+                        )
+                        if should_copy_root:
+                            owned_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            shutil.copy2(native_transcript, owned_transcript)
+
+                native_subagents = native_transcript.parent / conversation_id / "subagents"
+                if not native_subagents.is_dir():
+                    continue
+                owned_subagents = owned_dir / conversation_id / "subagents"
+                with suppress(OSError):
+                    for sub_file in sorted(native_subagents.glob("*.jsonl")):
+                        if not sub_file.is_file() or sub_file.is_symlink():
+                            continue
+                        target_sub = owned_subagents / sub_file.name
+                        if target_sub.is_file() and target_sub.resolve() == sub_file.resolve():
+                            continue
+                        sub_stat = sub_file.stat()
+                        if (
+                            target_sub.is_file()
+                            and target_sub.stat().st_size == sub_stat.st_size
+                            and target_sub.stat().st_mtime_ns >= sub_stat.st_mtime_ns
+                        ):
+                            continue
+                        owned_subagents.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        shutil.copy2(sub_file, target_sub)
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
@@ -1176,6 +1284,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             and self.native_active_subagents() != sub_before
         ):
             self.on_model_selection_changed()
+        if kind in ("subagent_complete", "complete", "failed"):
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_portable_storage, self.workflow_directory)
         return Response(status_code=200)
 
     async def disconnect(self, stream_token: object | None = None) -> None:

@@ -26,13 +26,14 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.task_state import read_task_stop
 
@@ -43,11 +44,13 @@ __all__ = [
     "QUOTA_RESET_ETA_RE",
     "ROLLING_QUOTA_KEYWORDS",
     "compact_reset_eta",
+    "format_compact_eta_seconds",
     "is_quota_auto_resume_enabled",
     "parse_quota_stop_actor_and_model",
     "parse_reset_eta_seconds",
     "quota_auto_resume_due_signature",
     "read_saved_paused_at_epoch",
+    "spawn_detached_host_guardian",
     "spawn_detached_quota_resume_watcher",
     "spawn_detached_session_resume",
     "toggle_quota_auto_resume",
@@ -57,11 +60,18 @@ QUOTA_MEMBER_MODEL_RE = re.compile(
     r"(?:Model quota or billing limit reached on\s+([^\s(]+)\s*\(([^)]+)\)|Per-harness budget reached\s*\(([^)]+)\))",
     flags=re.IGNORECASE,
 )
-QUOTA_RESET_ETA_RE = re.compile(r"Resets?\s+in\s+([0-9hms\s]+)", flags=re.IGNORECASE)
+ETA_UNIT_TOKEN_PATTERN = r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])"
+QUOTA_RESET_ETA_RE = re.compile(
+    rf"Resets?\s+in\s+(\d+\s*{ETA_UNIT_TOKEN_PATTERN}(?:[\s,]*\d+\s*{ETA_UNIT_TOKEN_PATTERN})*)",
+    flags=re.IGNORECASE,
+)
 QUOTA_AUTO_RESUME_GRACE_SECONDS = 15.0
 DEFAULT_QUOTA_FALLBACK_RESET_SECONDS = 1800.0
-MAX_QUOTA_WATCHER_WAIT_SECONDS = 21600.0
 QUOTA_AUTO_RESUME_LOCK_NAME = ".quota-auto-resume.json"
+HOST_GUARDIAN_LOCK_NAME = ".host-guardian.json"
+HOST_CRASH_RECOVERY_RECORD_NAME = ".host-crash-recovery.json"
+HOST_GUARDIAN_POLL_SECONDS = 15.0
+MAX_ZERO_PROGRESS_HOST_RECOVERIES = 3
 
 ROLLING_QUOTA_KEYWORDS = (
     "quota",
@@ -109,15 +119,17 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
     countdown = quota_reset_remaining_seconds(session_directory)
     if countdown is None:
         return False
-    remaining_seconds, workflow_signature = countdown
-    if remaining_seconds > MAX_QUOTA_WATCHER_WAIT_SECONDS:
-        return False
+    _, workflow_signature = countdown
 
     lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / QUOTA_AUTO_RESUME_LOCK_NAME
     if lock_path.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             existing = json.loads(lock_path.read_text(encoding="utf-8"))
-            if isinstance(existing, dict) and existing.get("wf_sig") == list(workflow_signature):
+            if (
+                isinstance(existing, dict)
+                and existing.get("wf_sig") == list(workflow_signature)
+                and is_background_helper_alive(existing)
+            ):
                 return False
 
     try:
@@ -131,6 +143,8 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
                 str(workflow_signature[0]),
                 str(workflow_signature[1]),
             ],
+            cwd=tempfile.gettempdir(),
+            env=detached_recovery_process_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -139,7 +153,91 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
         )
         write_private_text(
             lock_path,
-            json.dumps({"pid": process.pid, "wf_sig": list(workflow_signature)}) + "\n",
+            json.dumps(build_helper_lock_payload(process.pid, wf_sig=list(workflow_signature)))
+            + "\n",
+        )
+        return True
+    except OSError:
+        return False
+
+
+def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> bool:
+    """Spawn a zero-token guardian that recovers an opted-in running host from unexpected `SIGKILL`/OOM.
+
+    Guardian launch flow:
+        verify standalone root session (`!subworkflows`, `!remote_ssh_target`, `auto_resume` enabled)
+          --> verify `runtime/workflow.json` reports an active `RUNNING` `(pid, process_created_at)`
+          --> deduplicate against `.host-guardian.json` matching `(pid, process_created_at)`
+          --> spawn detached `python -m forersi.workflow_runtimes.quota_recovery --guard-host ...`
+    """
+    if os.environ.get("FORERSI_SANDBOX_ID") and os.environ.get("FORERSI_TEST_HOST_GUARDIAN") != "1":
+        return False
+    resolved_directory = session_directory.resolve()
+    if resolved_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        return False
+    record_path = (
+        resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    try:
+        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw_record, dict) or raw_record.get("remote_ssh_target"):
+        return False
+    if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
+        return False
+    if not (
+        is_quota_auto_resume_enabled(resolved_directory)
+        or bool(raw_record.get("auto_resume_on_quota_reset"))
+    ):
+        return False
+
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    host_pid = raw_record.get("pid")
+    host_created_at = raw_record.get("process_created_at")
+    if not WorkflowRunner.has_valid_process_identity(host_pid, host_created_at):
+        return False
+    assert isinstance(host_pid, int) and isinstance(host_created_at, int | float)
+    if WorkflowRunner.matching_workflow_process(host_pid, float(host_created_at)) is None:
+        return False
+
+    lock_path = resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_GUARDIAN_LOCK_NAME
+    host_identity = [int(host_pid), float(host_created_at)]
+    if lock_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            existing = json.loads(lock_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(existing, dict)
+                and existing.get("host_identity") == host_identity
+                and is_background_helper_alive(existing)
+            ):
+                return False
+
+    try:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "forersi.workflow_runtimes.quota_recovery",
+                "--guard-host",
+                session_name,
+                str(resolved_directory),
+                str(int(host_pid)),
+                repr(float(host_created_at)),
+            ],
+            cwd=tempfile.gettempdir(),
+            env=detached_recovery_process_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        write_private_text(
+            lock_path,
+            json.dumps(build_helper_lock_payload(process.pid, host_identity=host_identity)) + "\n",
         )
         return True
     except OSError:
@@ -161,6 +259,8 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
                 "--output-dir",
                 str(output_dir.resolve()),
             ],
+            cwd=tempfile.gettempdir(),
+            env=detached_recovery_process_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -170,65 +270,6 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
         return True
     except OSError:
         return False
-
-
-def set_quota_auto_resume_enabled(
-    session_directory: Path,
-    enabled: bool,
-    *,
-    session_name: str | None = None,
-) -> bool:
-    """Persist `auto_resume_on_quota_reset` across `Task` revisions and `runtime/workflow.json`.
-
-    Preserves `workflow.json` modification timestamps so pause-countdown clocks anchored on `mtime`
-    are not reset when the user toggles auto-resume while paused, and spawns the background watcher
-    immediately when `enabled` is `True`.
-    """
-    # Break import cycle with workflow_runtimes.task.
-    from forersi.workflow_runtimes.task import Task
-
-    resolved_directory = session_directory.resolve()
-    task_store = Task(resolved_directory, auto_start_clock=False)
-    if (
-        (current_revision := task_store.current_task) is not None
-        and current_revision.task_submission.constraints.auto_resume_on_quota_reset != enabled
-    ):
-        updated_constraints = current_revision.task_submission.constraints.model_copy(
-            update={"auto_resume_on_quota_reset": enabled}
-        )
-        with suppress(ValueError):
-            task_store.publish_task(
-                current_revision.task_submission.model_copy(
-                    update={"constraints": updated_constraints}
-                ),
-                allow_clear_stop=True,
-            )
-
-    record_path = (
-        resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    if record_path.is_file():
-        with suppress(OSError, ValueError):
-            original_stat = record_path.stat()
-            raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(raw_record, dict)
-                and raw_record.get("auto_resume_on_quota_reset") != enabled
-                and str(raw_record.get("state") or "") != WorkflowState.RUNNING.value
-            ):
-                raw_record["auto_resume_on_quota_reset"] = enabled
-                write_private_text(
-                    record_path,
-                    json.dumps(raw_record, indent=2, ensure_ascii=False) + "\n",
-                )
-                os.utime(record_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-
-    if enabled:
-        spawn_detached_quota_resume_watcher(
-            session_name or resolved_directory.name,
-            resolved_directory,
-        )
-    return enabled
 
 
 def toggle_quota_auto_resume(session_directory: Path) -> bool:
@@ -254,52 +295,6 @@ def quota_auto_resume_due_signature(
         return None
     remaining_seconds, workflow_signature = countdown
     return workflow_signature if remaining_seconds <= 0.0 else None
-
-
-def quota_reset_remaining_seconds(
-    session_directory: Path,
-    *,
-    now_epoch: float | None = None,
-) -> tuple[float, tuple[int, int]] | None:
-    """Return `(seconds_until_auto_resume, workflow_signature)` for a quota-paused session, or `None`."""
-    record_path = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    try:
-        record_stat = record_path.stat()
-        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw_record, dict):
-        return None
-    if str(raw_record.get("state") or "") != WorkflowState.STOPPED.value:
-        return None
-    if is_standby_viewer_live(raw_record):
-        return None
-    if read_task_stop(session_directory) is not None:
-        return None
-    stop_reason = str(raw_record.get("stop_reason") or "").strip()
-    if not is_rolling_quota_stop_reason(stop_reason):
-        return None
-
-    eta_match = QUOTA_RESET_ETA_RE.search(stop_reason)
-    parsed_eta = parse_reset_eta_seconds(eta_match.group(1)) if eta_match else None
-    wait_window = (
-        parsed_eta if parsed_eta is not None else DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
-    ) + QUOTA_AUTO_RESUME_GRACE_SECONDS
-    saved_paused_at = raw_record.get("paused_at")
-    if (
-        isinstance(saved_paused_at, int | float)
-        and not isinstance(saved_paused_at, bool)
-        and math.isfinite(float(saved_paused_at))
-        and float(saved_paused_at) > 0.0
-    ):
-        paused_at = float(saved_paused_at)
-    else:
-        paused_at = record_stat.st_mtime_ns / 1_000_000_000.0
-    current_epoch = time.time() if now_epoch is None else now_epoch
-    remaining_seconds = wait_window - max(0.0, current_epoch - paused_at)
-    return remaining_seconds, (record_stat.st_mtime_ns, record_stat.st_size)
 
 
 def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
@@ -374,6 +369,284 @@ def read_saved_paused_at_epoch(session_directory: Path) -> float | None:
     return record_stat.st_mtime_ns / 1_000_000_000.0
 
 
+def parse_quota_stop_actor_and_model(raw_reason: str) -> tuple[str, str]:
+    """Extract `(member_label, model_or_harness)` from a canonical quota or harness-cap stop string."""
+    match = QUOTA_MEMBER_MODEL_RE.search(raw_reason)
+    if match is None:
+        return ("", "")
+    member = (match.group(1) or "").strip()
+    model = (match.group(2) or match.group(3) or "").strip()
+    return (member, model)
+
+
+def parse_reset_eta_seconds(raw_eta: str) -> float | None:
+    """Parse multi-day or sub-day duration strings (`2d 4h`, `1h47m39s`, `45m`, `30s`) into seconds."""
+    matches = re.findall(
+        r"(\d+)\s*(days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])",
+        raw_eta.lower(),
+    )
+    if not matches:
+        return None
+    total_seconds = 0.0
+    for amount_text, raw_unit in matches:
+        amount = int(amount_text)
+        unit = raw_unit[0]
+        if unit == "d":
+            total_seconds += amount * 86400.0
+        elif unit == "h":
+            total_seconds += amount * 3600.0
+        elif unit == "m":
+            total_seconds += amount * 60.0
+        elif unit == "s":
+            total_seconds += float(amount)
+    return total_seconds if total_seconds > 0.0 else None
+
+
+def compact_reset_eta(raw_eta: str) -> str:
+    """Normalize and trim trailing fine units from long countdowns (`2 days 4 hours 15m` -> `2d4h`)."""
+    matches = re.findall(
+        r"(\d+)\s*(days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])",
+        raw_eta.lower(),
+    )
+    if not matches:
+        return "".join(raw_eta.split())
+    parts = [(int(amount_text), raw_unit[0]) for amount_text, raw_unit in matches]
+    units_present = {unit for _, unit in parts}
+    if "d" in units_present:
+        kept = [(amount, unit) for amount, unit in parts if unit in ("d", "h")][:2]
+        return "".join(f"{amount}{unit}" for amount, unit in kept)
+    if "h" in units_present and "m" in units_present:
+        kept = [(amount, unit) for amount, unit in parts if unit in ("h", "m")][:2]
+        return "".join(f"{amount}{unit}" for amount, unit in kept)
+    return "".join(f"{amount}{unit}" for amount, unit in parts)
+
+
+def format_compact_eta_seconds(seconds: float) -> str:
+    """Format remaining positive countdown seconds into compact multi-day or sub-day labels (`6d3h`, `1h47m`, `12m`, `30s`)."""
+    total_seconds = max(1, round(seconds))
+    if total_seconds >= 86400:
+        days = total_seconds // 86400
+        hours = (total_seconds % 86400) // 3600
+        return f"{days}d{hours}h" if hours else f"{days}d"
+    if total_seconds >= 3600:
+        hours = total_seconds // 3600
+        minutes = (total_seconds % 3600) // 60
+        return f"{hours}h{minutes}m" if minutes else f"{hours}h"
+    if total_seconds >= 60:
+        return f"{total_seconds // 60}m"
+    return f"{total_seconds}s"
+
+
+def set_quota_auto_resume_enabled(
+    session_directory: Path,
+    enabled: bool,
+    *,
+    session_name: str | None = None,
+) -> bool:
+    """Persist `auto_resume_on_quota_reset` across `Task` revisions and `runtime/workflow.json`.
+
+    Preserves `workflow.json` modification timestamps so pause-countdown clocks anchored on `mtime`
+    are not reset when the user toggles auto-resume while paused, and spawns the background watcher
+    immediately when `enabled` is `True`.
+    """
+    # Break import cycle with workflow_runtimes.task.
+    from forersi.workflow_runtimes.task import Task
+
+    resolved_directory = session_directory.resolve()
+    task_store = Task(resolved_directory, auto_start_clock=False)
+    if (
+        (current_revision := task_store.current_task) is not None
+        and current_revision.task_submission.constraints.auto_resume_on_quota_reset != enabled
+    ):
+        updated_constraints = current_revision.task_submission.constraints.model_copy(
+            update={"auto_resume_on_quota_reset": enabled}
+        )
+        with suppress(ValueError):
+            task_store.publish_task(
+                current_revision.task_submission.model_copy(
+                    update={"constraints": updated_constraints}
+                ),
+                allow_clear_stop=True,
+            )
+
+    record_path = (
+        resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if record_path.is_file():
+        with suppress(OSError, ValueError):
+            original_stat = record_path.stat()
+            raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw_record, dict)
+                and raw_record.get("auto_resume_on_quota_reset") != enabled
+            ):
+                preserve_mtime = str(raw_record.get("state") or "") != WorkflowState.RUNNING.value
+                raw_record["auto_resume_on_quota_reset"] = enabled
+                write_private_text(
+                    record_path,
+                    json.dumps(raw_record, indent=2, ensure_ascii=False) + "\n",
+                )
+                if preserve_mtime:
+                    os.utime(record_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+
+    if enabled:
+        resolved_name = session_name or resolved_directory.name
+        spawn_detached_quota_resume_watcher(resolved_name, resolved_directory)
+        spawn_detached_host_guardian(resolved_name, resolved_directory)
+    return enabled
+
+
+def should_recover_unexpected_host_death(
+    session_directory: Path,
+    *,
+    expected_pid: int,
+    expected_created_at: float,
+) -> bool:
+    """Return `True` when `expected_pid` died unexpectedly (`SIGKILL`/OOM) before zero-progress circuit break."""
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    if not is_quota_auto_resume_enabled(session_directory):
+        return False
+    if WorkflowRunner.stop_request_path(session_directory).is_file():
+        return False
+    if read_task_stop(session_directory) is not None:
+        return False
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    try:
+        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw_record, dict) or raw_record.get("remote_ssh_target"):
+        return False
+    if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
+        return False
+    if raw_record.get("pid") != expected_pid:
+        return False
+    saved_created = raw_record.get("process_created_at")
+    if (
+        not isinstance(saved_created, int | float)
+        or abs(float(saved_created) - expected_created_at) > 1.0
+    ):
+        return False
+    if WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at) is not None:
+        return False
+
+    progress_signature = session_crash_progress_signature(session_directory)
+    crash_record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_CRASH_RECOVERY_RECORD_NAME
+    )
+    consecutive_stalled_crashes = 0
+    if crash_record_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(crash_record_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("progress_signature") == progress_signature
+                and isinstance(parsed.get("consecutive_crashes"), int)
+                and not isinstance(parsed.get("consecutive_crashes"), bool)
+            ):
+                consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
+    if consecutive_stalled_crashes >= MAX_ZERO_PROGRESS_HOST_RECOVERIES:
+        return False
+    with suppress(OSError):
+        write_private_text(
+            crash_record_path,
+            json.dumps(
+                {
+                    "progress_signature": progress_signature,
+                    "consecutive_crashes": consecutive_stalled_crashes + 1,
+                }
+            )
+            + "\n",
+        )
+    return True
+
+
+def session_crash_progress_signature(session_directory: Path) -> list[list[int | str]]:
+    """Capture a causal persisted-progress fingerprint so crash counters reset only on real forward progress."""
+    from forersi.workflow_runtimes.exploration_pool import (
+        EXPLORATION_DB_FILENAME,
+        EXPLORATIONS_DIR_NAME,
+    )
+
+    tracked_files = [
+        session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME,
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json",
+    ]
+    task_directory = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if task_directory.is_dir():
+        with suppress(OSError):
+            tracked_files.extend(
+                sorted(
+                    entry
+                    for entry in task_directory.iterdir()
+                    if entry.name.startswith("revision_") and entry.name.endswith(".json")
+                )
+            )
+    fingerprint: list[list[int | str]] = []
+    for tracked in tracked_files:
+        with suppress(OSError):
+            if tracked.is_file():
+                stat = tracked.stat()
+                fingerprint.append(
+                    [
+                        tracked.relative_to(session_directory).as_posix(),
+                        int(stat.st_mtime_ns),
+                        int(stat.st_size),
+                    ]
+                )
+    return fingerprint
+
+
+def quota_reset_remaining_seconds(
+    session_directory: Path,
+    *,
+    now_epoch: float | None = None,
+) -> tuple[float, tuple[int, int]] | None:
+    """Return `(seconds_until_auto_resume, workflow_signature)` for a quota-paused session, or `None`."""
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    try:
+        record_stat = record_path.stat()
+        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw_record, dict):
+        return None
+    if str(raw_record.get("state") or "") != WorkflowState.STOPPED.value:
+        return None
+    if is_standby_viewer_live(raw_record):
+        return None
+    if read_task_stop(session_directory) is not None:
+        return None
+    stop_reason = str(raw_record.get("stop_reason") or "").strip()
+    if not is_rolling_quota_stop_reason(stop_reason):
+        return None
+
+    eta_match = QUOTA_RESET_ETA_RE.search(stop_reason)
+    parsed_eta = parse_reset_eta_seconds(eta_match.group(1)) if eta_match else None
+    wait_window = (
+        parsed_eta if parsed_eta is not None else DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
+    ) + QUOTA_AUTO_RESUME_GRACE_SECONDS
+    saved_paused_at = raw_record.get("paused_at")
+    if (
+        isinstance(saved_paused_at, int | float)
+        and not isinstance(saved_paused_at, bool)
+        and math.isfinite(float(saved_paused_at))
+        and float(saved_paused_at) > 0.0
+    ):
+        paused_at = float(saved_paused_at)
+    else:
+        paused_at = record_stat.st_mtime_ns / 1_000_000_000.0
+    current_epoch = time.time() if now_epoch is None else now_epoch
+    remaining_seconds = wait_window - max(0.0, current_epoch - paused_at)
+    return remaining_seconds, (record_stat.st_mtime_ns, record_stat.st_size)
+
+
 def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
     """Return whether `raw_record` currently has an attached live `WorkProgressApp` standby host."""
     if raw_record.get("standby_live"):
@@ -401,53 +674,72 @@ def is_rolling_quota_stop_reason(stop_reason: str | None) -> bool:
     return any(keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS)
 
 
-def parse_quota_stop_actor_and_model(raw_reason: str) -> tuple[str, str]:
-    """Extract `(member_label, model_or_harness)` from a canonical quota or harness-cap stop string."""
-    match = QUOTA_MEMBER_MODEL_RE.search(raw_reason)
-    if match is None:
-        return ("", "")
-    member = (match.group(1) or "").strip()
-    model = (match.group(2) or match.group(3) or "").strip()
-    return (member, model)
+def run_host_guardian_loop(
+    session_name: str,
+    session_directory: Path,
+    expected_pid: int,
+    expected_created_at: float,
+) -> int:
+    """Monitor `(expected_pid, expected_created_at)` at zero tokens, recovering from `SIGKILL`/OOM or quota pause."""
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-
-def parse_reset_eta_seconds(raw_eta: str) -> float | None:
-    """Parse a `Resets in 1h47m39s` / `45m` / `30s` duration string into total seconds."""
-    matches = re.findall(r"(\d+)\s*([hms])", raw_eta.lower())
-    if not matches:
-        return None
-    total_seconds = 0.0
-    for amount_text, unit in matches:
-        amount = int(amount_text)
-        if unit == "h":
-            total_seconds += amount * 3600.0
-        elif unit == "m":
-            total_seconds += amount * 60.0
-        elif unit == "s":
-            total_seconds += float(amount)
-    return total_seconds if total_seconds > 0.0 else None
-
-
-def compact_reset_eta(raw_eta: str) -> str:
-    """Trim trailing seconds from long countdowns (`2h53m37s` -> `2h53m`) for human display."""
-    compact = "".join(raw_eta.split())
-    if "h" in compact and "m" in compact and compact.endswith("s"):
-        minute_index = compact.find("m")
-        return compact[: minute_index + 1]
-    return compact
+    lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_GUARDIAN_LOCK_NAME
+    expected_identity = [expected_pid, expected_created_at]
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    try:
+        while record_path.is_file():
+            if not is_quota_auto_resume_enabled(session_directory):
+                return 0
+            if (
+                WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at)
+                is not None
+            ):
+                time.sleep(HOST_GUARDIAN_POLL_SECONDS)
+                continue
+            time.sleep(2.0)
+            if should_recover_unexpected_host_death(
+                session_directory,
+                expected_pid=expected_pid,
+                expected_created_at=expected_created_at,
+            ):
+                spawn_detached_session_resume(session_name, session_directory.parent)
+            else:
+                spawn_detached_quota_resume_watcher(session_name, session_directory)
+            return 0
+        return 0
+    finally:
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            if lock_path.is_file():
+                data = json.loads(lock_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("host_identity") == expected_identity:
+                    lock_path.unlink(missing_ok=True)
 
 
 def run_quota_resume_watcher_cli(argv: list[str]) -> int:
-    """Execute quota preference persistence, paused-stop finalization, or zero-token reset watch.
+    """Execute quota preference persistence, paused-stop finalization, host guardian, or quota watch.
 
     CLI modes:
         --set-auto-resume <session_name> <session_dir> <0|1>
-            --> persist `auto_resume_on_quota_reset` & arm background watcher
+            --> persist `auto_resume_on_quota_reset` & arm background watcher/guardian
         --finalize-paused-stop <session_dir>
             --> run `wf_cls.finalize_paused_session_stop` & clear `.stop-request`
+        --guard-host <session_name> <session_dir> <host_pid> <host_created_at>
+            --> monitor active host at zero tokens & auto-resume on `SIGKILL`/OOM or quota pause
         <session_name> <session_dir> <mtime_ns> <size>
             --> sleep at zero tokens until `expected_signature` reaches reset window --> resume
     """
+    if argv and argv[0] == "--guard-host":
+        if len(argv) != 5:
+            return 2
+        return run_host_guardian_loop(
+            argv[1],
+            Path(argv[2]).resolve(),
+            int(argv[3]),
+            float(argv[4]),
+        )
     if argv and argv[0] == "--set-auto-resume":
         if len(argv) != 4:
             return 2
@@ -486,9 +778,8 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     session_directory = Path(raw_directory).resolve()
     expected_signature = (int(raw_mtime), int(raw_size))
     lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / QUOTA_AUTO_RESUME_LOCK_NAME
-    deadline = time.monotonic() + MAX_QUOTA_WATCHER_WAIT_SECONDS
     try:
-        while time.monotonic() < deadline:
+        while True:
             if not is_quota_auto_resume_enabled(session_directory):
                 return 0
             countdown = quota_reset_remaining_seconds(session_directory)
@@ -501,13 +792,81 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
                 spawn_detached_session_resume(session_name, session_directory.parent)
                 return 0
             time.sleep(min(15.0, max(0.5, remaining_seconds)))
-        return 0
     finally:
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             if lock_path.is_file():
                 data = json.loads(lock_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("wf_sig") == list(expected_signature):
+                if (
+                    isinstance(data, dict)
+                    and data.get("wf_sig") == list(expected_signature)
+                    and data.get("pid") in (None, os.getpid())
+                ):
                     lock_path.unlink(missing_ok=True)
+
+
+def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, object]:
+    """Build a background helper lock payload recording `(pid, process_created_at)` plus `extra_fields`."""
+    import psutil
+
+    payload: dict[str, object] = {"pid": pid}
+    with suppress(psutil.Error, OSError):
+        payload["process_created_at"] = process_create_time(psutil.Process(pid))
+    payload.update(extra_fields)
+    return payload
+
+
+def is_background_helper_alive(lock_payload: dict[str, object]) -> bool:
+    """Return whether `lock_payload` references a live non-zombie process matching `process_created_at`."""
+    import psutil
+
+    raw_pid = lock_payload.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return False
+    try:
+        proc = psutil.Process(raw_pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        recorded_created = lock_payload.get("process_created_at")
+        return not (
+            isinstance(recorded_created, int | float)
+            and not isinstance(recorded_created, bool)
+            and abs(process_create_time(proc) - float(recorded_created)) > 1.0
+        )
+    except (psutil.Error, OSError):
+        return False
+
+
+def detached_recovery_process_env() -> dict[str, str] | None:
+    """Build sanitized background-process environment preserving active macOS `.pyz` `PYTHONPATH`."""
+    from forersi.ui.tui.tui_runner import sanitized_terminal_env
+
+    extra: dict[str, str] | None = None
+    pyz_archive = resolve_active_pyz_archive()
+    if pyz_archive is not None:
+        archive_entry = str(pyz_archive)
+        existing_pythonpath = os.environ.get("PYTHONPATH", "")
+        existing_parts = [part for part in existing_pythonpath.split(os.pathsep) if part]
+        if archive_entry not in existing_parts:
+            merged_pythonpath = os.pathsep.join([archive_entry, *existing_parts])
+        else:
+            merged_pythonpath = existing_pythonpath
+        extra = {"PYTHONPATH": merged_pythonpath}
+    return sanitized_terminal_env(extra=extra, strip_forersi_pane=True)
+
+
+def resolve_active_pyz_archive() -> Path | None:
+    """Return the active `.pyz` archive serving `forersi` when running inside a packaged macOS pane."""
+    if sys.argv and sys.argv[0].endswith(".pyz"):
+        candidate = Path(sys.argv[0]).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+    import forersi
+
+    module_path = Path(getattr(forersi, "__file__", "") or "")
+    for ancestor in (module_path, *module_path.parents):
+        if ancestor.suffix == ".pyz" and ancestor.is_file():
+            return ancestor.resolve()
+    return None
 
 
 if __name__ == "__main__":

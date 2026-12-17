@@ -12,10 +12,12 @@ by `forersi.agent_runtimes.usage`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,11 +40,14 @@ __all__ = [
     "MemberAccumulator",
     "MemberUsage",
     "TokenUsage",
+    "can_use_claude_transcript_link",
     "decode_member_entry",
     "encode_member_stem",
     "infer_role_name",
+    "is_unrebased_session_copy",
     "iter_jsonl_dicts",
     "lookup_cached_member",
+    "merge_codex_rollout_files",
     "parse_usage_map",
     "sort_usage_map",
     "stat_sig",
@@ -476,3 +481,87 @@ def parse_usage_map(raw: object) -> dict[str, TokenUsage]:
 def sort_usage_map(mapping: Mapping[str, TokenUsage]) -> dict[str, TokenUsage]:
     """Return `mapping` ordered by descending total tokens, then key."""
     return dict(sorted(mapping.items(), key=lambda pair: (-pair[1].total_tokens, pair[0])))
+
+
+def is_unrebased_session_copy(session_directory: Path) -> bool:
+    """Return whether `session_directory` is an un-rebased filesystem copy of another session directory."""
+    resolved = session_directory.resolve()
+    current_hostname = (
+        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+    )
+    probe_roots = (
+        (resolved, resolved.parent.parent)
+        if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        else (resolved,)
+    )
+    for root in probe_roots:
+        expected_location = f"{current_hostname}:{root}"
+        marker_path = root / WorkflowConfig.RUNTIME_DIR_NAME / ".host-location.json"
+        if marker_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                if isinstance(marker, dict):
+                    saved_location = str(marker.get("host_location") or "").strip()
+                    if saved_location and saved_location != expected_location:
+                        return True
+        if root.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+            record_path = (
+                root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            if record_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if isinstance(record, dict):
+                        saved_name = str(record.get("session_name") or "").strip()
+                        if saved_name and saved_name != root.name:
+                            return True
+    return False
+
+
+def can_use_claude_transcript_link(link_path: Path, *, claude_dir: Path) -> bool:
+    """Return whether `link_path` belongs to `claude_dir` rather than a foreign copied session."""
+    resolved_claude_dir = claude_dir.resolve()
+    session_root = resolved_claude_dir.parent.parent.parent
+    if is_unrebased_session_copy(session_root):
+        return False
+    try:
+        if link_path.is_symlink() or link_path.exists():
+            resolved_link = link_path.resolve()
+            normalized = str(resolved_link).replace("\\", "/")
+            claude_harness_marker = (
+                f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/claude/"
+            )
+            if claude_harness_marker in normalized and not resolved_link.is_relative_to(
+                resolved_claude_dir
+            ):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def merge_codex_rollout_files(
+    native_files: Sequence[Path],
+    mirrored_files: Sequence[Path],
+) -> list[Path]:
+    """Deduplicate native `$CODEX_HOME` and mirrored `runtime/harnesses/codex/sessions/` rollouts by filename."""
+    by_logical_name: OrderedDict[str, Path] = OrderedDict()
+    for candidate in (*native_files, *mirrored_files):
+        if not candidate.is_file():
+            continue
+        logical_name = candidate.name.removesuffix(".zst")
+        existing = by_logical_name.get(logical_name)
+        if existing is None:
+            by_logical_name[logical_name] = candidate
+            continue
+        existing_uncompressed = existing.suffix != ".zst"
+        candidate_uncompressed = candidate.suffix != ".zst"
+        if candidate_uncompressed and not existing_uncompressed:
+            by_logical_name[logical_name] = candidate
+            continue
+        if existing_uncompressed and not candidate_uncompressed:
+            continue
+        with suppress(OSError):
+            if candidate.stat().st_size > existing.stat().st_size:
+                by_logical_name[logical_name] = candidate
+    return list(by_logical_name.values())

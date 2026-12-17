@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -39,8 +41,6 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "DERIVED_SUMMARY_REPORT_FILENAMES",
-    "MONITOR_POLL_SECONDS",
     "SessionMonitor",
     "SessionSnapshot",
     "build_monitored_session_context",
@@ -252,73 +252,46 @@ def resolve_monitored_session_target(
     default_output_dir: Path,
     session_ref: str,
 ) -> tuple[str, Path, Path]:
-    """Resolve `session_ref` (bare name or explicit session directory path) to `(name, out_dir, session_dir)`."""
+    """Resolve `session_ref` (bare name or explicit/relocated path) to `(name, out_dir, session_dir)`."""
     cleaned = session_ref.strip()
     if not cleaned or cleaned in {".", ".."}:
         raise ValueError(f"Invalid monitored session reference: {session_ref!r}")
-    raw_path = Path(cleaned).expanduser()
-    if raw_path.is_absolute() or len(raw_path.parts) > 1:
+    normalized = cleaned.replace("\\", "/").rstrip("/")
+    is_windows_drive = len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"
+    is_foreign_os_path = (os.name != "nt" and ("\\" in cleaned or is_windows_drive)) or (
+        os.name == "nt" and cleaned.startswith("/") and not cleaned.startswith("//")
+    )
+    raw_path = Path(cleaned).expanduser() if not is_foreign_os_path else Path(normalized)
+    looks_like_path = (
+        is_foreign_os_path or "/" in normalized or raw_path.is_absolute() or len(raw_path.parts) > 1
+    )
+    if looks_like_path and not is_foreign_os_path:
         resolved_session = raw_path.resolve()
         name = resolved_session.name
         if not name or name in {".", ".."}:
             raise ValueError(f"Invalid monitored session path: {session_ref!r}")
-        return name, resolved_session.parent.resolve(), resolved_session
+        if resolved_session.is_dir():
+            return name, resolved_session.parent.resolve(), resolved_session
+
+    leaf_name = normalized.rsplit("/", 1)[-1].strip()
+    if not leaf_name or leaf_name in {".", ".."} or (len(leaf_name) == 2 and leaf_name[1] == ":"):
+        raise ValueError(f"Invalid monitored session path: {session_ref!r}")
     out_root = default_output_dir.resolve()
-    return cleaned, out_root, WorkflowRunner.session_directory(out_root, cleaned).resolve()
+    local_candidate = WorkflowRunner.session_directory(out_root, leaf_name).resolve()
+    if local_candidate.is_dir():
+        return leaf_name, out_root, local_candidate
+    from forersi.sessions.manager import resolve_session_storage
 
-
-def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
-    """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
-    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
-    session_info: dict[str, object] = {}
-    record: dict[str, object] | None = None
-    try:
-        record = WorkflowRunner.read_workflow_session(session_dir)
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
-        if raw_rec_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                parsed = json.loads(raw_rec_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    record = parsed
-    if record is not None:
-        session_info["state"] = record.get("state")
-        session_info["workflow_spec"] = record.get("workflow_spec")
-        if record.get("stop_reason"):
-            session_info["stop_reason"] = record.get("stop_reason")
-
-    active_wf_file = runtime_dir / "active_workflow.json"
-    if active_wf_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
-            if isinstance(parsed_wf, dict):
-                session_info["active_workflow"] = parsed_wf
-
-    live_agents: list[dict[str, object]] = []
-    states_file = runtime_dir / "agent_states.json"
-    if states_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            payload = json.loads(states_file.read_text(encoding="utf-8"))
-            members = payload.get("members") if isinstance(payload, dict) else None
-            if isinstance(members, list):
-                for row in members:
-                    if not isinstance(row, dict):
-                        continue
-                    wg = str(row.get("workgroup") or "").strip()
-                    ag = str(row.get("agent") or "").strip()
-                    if wg and ag:
-                        live_agents.append(
-                            {
-                                "member": f"{wg}/{ag}",
-                                "role": row.get("role"),
-                                "state": row.get("state"),
-                                "step": row.get("step"),
-                                "item_ids": row.get("item_ids") or [],
-                                "model": row.get("model"),
-                                "transcript_path": row.get("transcript_path"),
-                            }
-                        )
-    return session_info, live_agents
+    with suppress(OSError, sqlite3.Error):
+        bound_root = resolve_session_storage(leaf_name, out_root).resolve()
+        if bound_root != out_root:
+            bound_candidate = WorkflowRunner.session_directory(bound_root, leaf_name).resolve()
+            if bound_candidate.is_dir():
+                return leaf_name, bound_root, bound_candidate
+    if looks_like_path and not is_foreign_os_path:
+        resolved_session = raw_path.resolve()
+        return resolved_session.name, resolved_session.parent.resolve(), resolved_session
+    return leaf_name, out_root, local_candidate
 
 
 def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnapshot:
@@ -493,9 +466,9 @@ def build_monitored_session_context(
         if (session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
             with suppress(Exception):
                 saved_task = Task(session_dir, auto_start_clock=False)
-                if (cur_rev := saved_task.current_task) is not None:
+                if (current_revision := saved_task.current_task) is not None:
                     configured_units = len(
-                        cur_rev.task_submission.constraints.resources.experiment_resources.units
+                        current_revision.task_submission.constraints.resources.experiment_resources.units
                     )
         unit_utilization = (
             round(min(1.0, usage.experiment_unit_seconds / (active_secs * configured_units)), 3)
@@ -632,3 +605,57 @@ def build_monitored_session_context(
             "agent_conversations": conversations,
         }
     return None
+
+
+def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
+    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
+    session_info: dict[str, object] = {}
+    record: dict[str, object] | None = None
+    try:
+        record = WorkflowRunner.read_workflow_session(session_dir)
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if raw_rec_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(raw_rec_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    record = parsed
+    if record is not None:
+        session_info["state"] = record.get("state")
+        session_info["workflow_spec"] = record.get("workflow_spec")
+        if record.get("stop_reason"):
+            session_info["stop_reason"] = record.get("stop_reason")
+
+    active_wf_file = runtime_dir / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_wf, dict):
+                session_info["active_workflow"] = parsed_wf
+
+    live_agents: list[dict[str, object]] = []
+    states_file = runtime_dir / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            members = payload.get("members") if isinstance(payload, dict) else None
+            if isinstance(members, list):
+                for row in members:
+                    if not isinstance(row, dict):
+                        continue
+                    workgroup = str(row.get("workgroup") or "").strip()
+                    agent = str(row.get("agent") or "").strip()
+                    if workgroup and agent:
+                        live_agents.append(
+                            {
+                                "member": f"{workgroup}/{agent}",
+                                "role": row.get("role"),
+                                "state": row.get("state"),
+                                "step": row.get("step"),
+                                "item_ids": row.get("item_ids") or [],
+                                "model": row.get("model"),
+                                "transcript_path": row.get("transcript_path"),
+                            }
+                        )
+    return session_info, live_agents

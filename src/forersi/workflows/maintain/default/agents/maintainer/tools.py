@@ -26,7 +26,11 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     resolve_git_common_dir,
 )
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    missing_cited_surface_tokens,
+    resolve_candidate_git_base,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -204,7 +208,7 @@ class ModuleArchitectureSelfAudit(BaseModel):
         description=(
             "Repo-wide `rg` caller trace across every touched, replaced, or newly added class, "
             "function, field, attribute, constant, `__all__` export, prompt variable, i18n key, "
-            "and branch—confirming zero dead/unread fields or functions, zero superseded helpers "
+            "and branch, confirming zero dead/unread fields or functions, zero superseded helpers "
             "kept alive only by `__all__` or old tests, and zero helpers duplicating an existing "
             "owning module."
         )
@@ -226,6 +230,16 @@ class ModuleArchitectureSelfAudit(BaseModel):
             "and unabbreviated (zero `_foo`, zero `sdir`/`wg`/`cur`/`hb`), and multi-stage flows "
             "carry code-aligned ASCII diagrams."
         )
+    )
+    zero_ceremony_and_numeric_bounds_check: str = Field(
+        default="",
+        description=(
+            "Audit of every AST-extracted `added_cli_surfaces` entry (confirming zero unnecessary "
+            "subcommands, flags, or bundle formats where existing commands + crash-safe live on-disk "
+            "state suffice) and every `added_numeric_cap_constants` entry (confirming zero heuristic "
+            "calendar/round/retry caps like `8 days` or `N rounds` substituting for causal state/event "
+            "termination), citing each detected surface/constant name explicitly."
+        ),
     )
     unresolved_architecture_defects: list[str] = Field(
         default_factory=list,
@@ -490,7 +504,7 @@ async def create_maintenance_candidate(
     created_id = workflow.exploration_pool.add(
         candidate_item,
         task_revision_number=revision.revision_number,
-        record_entry=f"# Candidate #{next_id} — {submission.name}\n\n{submission.description}\n",
+        record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
     maintainer.active_candidate_id = created_id
     workflow.checkpoint.active_candidate_id = created_id
@@ -873,10 +887,16 @@ def validate_module_architecture_self_audit(
                 else ()
             ),
         ]
+        repository_root = (
+            Path(workflow.checkpoint.repository_root).expanduser().resolve()
+            if workflow.checkpoint.repository_root
+            else None
+        )
         craft_report = audit_fore_rsi_craft(
             worktree_root,
             target_paths=touched_targets,
             expected_deleted_paths=deleted_targets,
+            git_base=resolve_candidate_git_base(worktree_root, repository_root),
         )
         if craft_report.hard_violations and not cleaned_defects:
             raise ToolError(
@@ -884,6 +904,29 @@ def validate_module_architecture_self_audit(
                 f"({list(craft_report.hard_violations)}); fix them in place inside `{worktree_root}` "
                 "before submitting clean Step-5 architecture audit."
             )
+        if not cleaned_defects:
+            combined_surface_audit = (
+                f"{architecture_audit.zero_ceremony_and_numeric_bounds_check}\n"
+                f"{architecture_audit.dead_and_redundant_code_cleanup_check}"
+            )
+            missing_cli = missing_cited_surface_tokens(
+                craft_report.added_cli_surfaces,
+                combined_surface_audit,
+            )
+            missing_caps = missing_cited_surface_tokens(
+                craft_report.added_numeric_cap_constants,
+                combined_surface_audit,
+            )
+            if missing_cli or missing_caps:
+                raise ToolError(
+                    "Deterministic diff-surface audit found newly added CLI surfaces or numeric "
+                    "cap/duration constants not explicitly audited in "
+                    "`zero_ceremony_and_numeric_bounds_check` "
+                    f"(unreviewed_cli={missing_cli}, unreviewed_numeric_caps={missing_caps}). "
+                    "Delete gratuitous CLI ceremony (prep/export/import subcommands, wrapper flags) "
+                    "and arbitrary heuristic/calendar/count caps (use state/event/provider-driven "
+                    "termination), or cite and justify each irreducible OS/protocol contract by name."
+                )
     return architecture_audit.model_copy(
         update={
             "inspected_complete_modules": cleaned_modules,
@@ -994,6 +1037,27 @@ def validate_worktree_verification_report(
     return report.model_copy(update={"candidate_id": candidate_id})
 
 
+def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
+    """Resolve the active candidate worktree directory (or fallback repository root) on disk."""
+    candidate_id = (
+        maintainer.current_implementation.candidate_id
+        if maintainer.current_implementation is not None
+        else maintainer.active_candidate_id
+    )
+    if candidate_id:
+        try:
+            item = maintainer.workflow.exploration_pool.get(candidate_id.strip().lstrip("#"))
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                return Path(item.code_workspace_path).resolve()
+        except FileNotFoundError:
+            pass
+    if maintainer.workflow.checkpoint.repository_root:
+        repo_path = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
+        if repo_path.is_dir():
+            return repo_path
+    return Path.cwd().resolve()
+
+
 def resolve_git_repository_root(candidate_path: Path) -> Path:
     """Resolve `candidate_path` to its enclosing Git repository top-level directory."""
     resolved = candidate_path.expanduser().resolve()
@@ -1025,24 +1089,3 @@ def require_maintenance_candidate_item(
         raise ToolError(
             f"Candidate #{candidate_id} not found (existing IDs: {known_ids})."
         ) from error
-
-
-def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
-    """Resolve the active candidate worktree directory (or fallback repository root) on disk."""
-    candidate_id = (
-        maintainer.current_implementation.candidate_id
-        if maintainer.current_implementation is not None
-        else maintainer.active_candidate_id
-    )
-    if candidate_id:
-        try:
-            item = maintainer.workflow.exploration_pool.get(candidate_id.strip().lstrip("#"))
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                return Path(item.code_workspace_path).resolve()
-        except FileNotFoundError:
-            pass
-    if maintainer.workflow.checkpoint.repository_root:
-        repo_path = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
-        if repo_path.is_dir():
-            return repo_path
-    return Path.cwd().resolve()

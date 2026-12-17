@@ -27,6 +27,8 @@ from forersi.agent_runtimes.usage_store import (
     store_cached_member,
 )
 
+from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
+
 __all__ = [
     "AGY_SESSION_USAGE_CACHE",
     "AGY_SUBAGENT_CREATED_RE",
@@ -200,24 +202,35 @@ def find_agy_transcript(
 ) -> Path | None:
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
     rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
+    owned_match: Path | None = None
     if agy_dir is not None:
         conv_root = agy_dir / "conversations"
         if member_stem is not None:
             owned = conv_root / member_stem / conversation_id / rel_log
             if owned.is_file():
-                return owned.resolve()
+                owned_match = owned.resolve()
         elif conv_root.is_dir():
             for match in conv_root.glob(
                 f"*/{conversation_id}/.system_generated/logs/transcript.jsonl"
             ):
                 if match.is_file():
-                    return match.resolve()
+                    owned_match = match.resolve()
+                    break
     native_root = Path.home() / ".gemini"
-    for store in ("antigravity-cli", "antigravity"):
-        candidate = native_root / store / "brain" / conversation_id / rel_log
+    for store in AGY_BRAIN_STORES:
+        native_brain = native_root / store / "brain" / conversation_id
+        if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=agy_dir):
+            continue
+        if owned_match is not None and is_link_or_junction(native_brain):
+            continue
+        candidate = native_brain / rel_log
         if candidate.is_file():
-            return candidate.resolve()
-    return None
+            if owned_match is None:
+                return candidate.resolve()
+            with suppress(OSError):
+                if candidate.stat().st_size > owned_match.stat().st_size:
+                    return candidate.resolve()
+    return owned_match
 
 
 def discover_agy_descendant_ids(

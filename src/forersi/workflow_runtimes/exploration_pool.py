@@ -62,7 +62,6 @@ __all__ = [
     "EXPLORATIONS_DIR_NAME",
     "EXPLORATION_DB_FILENAME",
     "EXPLORATION_RECORD_FILENAME",
-    "MAX_EXPLORATION_NAME_CELLS",
     "PROGRESS_FILENAME",
     "ExplorationItem",
     "ExplorationItemStatus",
@@ -1215,6 +1214,142 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
         return affected_conditions
 
+    def demote_mature_item(
+        self,
+        exploration_id: str,
+        reason: str,
+    ) -> bool:
+        """Demote a tainted non-`#0` `'mature'` node to `'retired'` and purge active valid/reference readings.
+
+        Called by `Watchdog` (`apply_verified_intervention`) after blind `Checker` verification
+        whenever a `'mature'` promotion (including `adopted_conditions=[]` foundations or qualitative
+        `design` milestones) violated task or `operator_intent.md` contracts, copied precompiled
+        artifacts instead of editable source, leaked evaluation splits, or failed deliverable craft.
+
+        Write flow (atomic across SQLite and item files):
+            BEGIN IMMEDIATE --> verify `exploration_id != '0'` and `item.status == 'mature'`
+                --> downgrade any `'valid'` / `'reference'` measurements to `status='failed', value=None`
+                --> set `status='retired'`, `adopted_conditions=[]`, and `branch_stop_reason`
+                --> rewrite `experiment_report*.json`, append audit note to `record.md`, rewrite `progress.md`
+                --> COMMIT --> fire `on_update`
+        """
+        clean_id = exploration_id.strip().lstrip("#").strip()
+        if not clean_id or clean_id == BASELINE_ID:
+            raise ValueError(
+                "Cannot demote baseline '#0'; re-seed or repair the baseline checkout instead."
+            )
+        clean_reason = " ".join(reason.split()).strip()
+        if not clean_reason:
+            raise ValueError("Mature-node demotion requires a non-empty reason.")
+
+        with self.write_transaction() as (database, undo):
+            item = self.fetch_item(database, clean_id)
+            if item.status != "mature":
+                return False
+
+            def demote_rows(
+                rows: Sequence[ExperimentMetricResult],
+            ) -> tuple[list[ExperimentMetricResult], bool]:
+                changed = False
+                rewritten: list[ExperimentMetricResult] = []
+                for row in rows:
+                    if row.status in ("valid", "reference"):
+                        changed = True
+                        prior_val = (
+                            f"{row.value} {row.unit}".strip()
+                            if row.value is not None
+                            else row.status
+                        )
+                        tag = f"[demoted mature {row.status} ({prior_val}): {clean_reason}]"
+                        ev = row.evidence or ""
+                        new_ev = ev if tag in ev else f"{ev} {tag}".strip()
+                        rewritten.append(
+                            row.model_copy(
+                                update={
+                                    "status": "failed",
+                                    "value": None,
+                                    "evidence": new_ev,
+                                }
+                            )
+                        )
+                    else:
+                        rewritten.append(row)
+                return rewritten, changed
+
+            new_measurements, active_changed = demote_rows(item.measurements)
+            new_prior_evals: list[StageEvaluationRecord] = []
+            prior_changed = False
+            for stage_rec in item.prior_stage_evaluations:
+                stage_rows, stage_mod = demote_rows(stage_rec.measurements)
+                if stage_mod:
+                    prior_changed = True
+                    new_prior_evals.append(
+                        stage_rec.model_copy(update={"measurements": stage_rows})
+                    )
+                else:
+                    new_prior_evals.append(stage_rec)
+
+            new_stop_reason = (
+                item.branch_stop_reason
+                or f"Demoted from mature after quality/contract audit: {clean_reason}"
+            )
+            updated = ExplorationItem.model_validate(
+                {
+                    **item.model_dump(),
+                    "exploration_id": clean_id,
+                    "status": "retired",
+                    "branch_stop_reason": new_stop_reason,
+                    "measurements": new_measurements,
+                    "prior_stage_evaluations": new_prior_evals,
+                    "adopted_conditions": [],
+                }
+            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+
+            directory = self.item_directory(clean_id, updated.name)
+            if active_changed:
+                report_json = directory / EXPERIMENT_REPORT_FILENAME
+                if report_json.is_file():
+                    with suppress(OSError, ValueError):
+                        before_json = report_json.read_text(encoding="utf-8")
+                        parsed_json = json.loads(before_json)
+                        if isinstance(parsed_json, dict):
+                            parsed_json["measurements"] = [
+                                m.model_dump(mode="json") for m in new_measurements
+                            ]
+                            after_json = (
+                                json.dumps(parsed_json, indent=2, ensure_ascii=False) + "\n"
+                            )
+                            if after_json != before_json:
+                                write_private_text(report_json, after_json)
+                                undo.callback(write_private_text, report_json, before_json)
+            if prior_changed:
+                stage_by_num = {rec.stage: rec.measurements for rec in new_prior_evals}
+                for stage_num, stage_rows in stage_by_num.items():
+                    for stage_file in sorted(
+                        directory.glob(f"experiment_report.stage-{stage_num}-*.json")
+                    ):
+                        with suppress(OSError, ValueError):
+                            before_s = stage_file.read_text(encoding="utf-8")
+                            parsed_s = json.loads(before_s)
+                            if isinstance(parsed_s, dict):
+                                parsed_s["measurements"] = [
+                                    m.model_dump(mode="json") for m in stage_rows
+                                ]
+                                after_s = json.dumps(parsed_s, indent=2, ensure_ascii=False) + "\n"
+                                if after_s != before_s:
+                                    write_private_text(stage_file, after_s)
+                                    undo.callback(write_private_text, stage_file, before_s)
+
+            audit_note = f"\n## Mature Promotion Demoted (`Watchdog` / `Checker`)\n\n- Reason: {clean_reason}\n"
+            self.append_record_file(directory / EXPLORATION_RECORD_FILENAME, audit_note, undo)
+            progress = directory / PROGRESS_FILENAME
+            before_prog, after_prog = progress_markdown(item), progress_markdown(updated)
+            if before_prog != after_prog:
+                write_private_text(progress, after_prog)
+                undo.callback(write_private_text, progress, before_prog)
+        return True
+
     def active_items_summary(
         self, *, exclude_id: str | None = None
     ) -> builtins.list[dict[str, object]]:
@@ -1751,6 +1886,33 @@ def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) 
         raise ValueError(f"Invalid submission at {path}: {problems}") from error
 
 
+def format_seconds(seconds: int) -> str:
+    """Format integer seconds into a concise duration label (`45s`, `3m`, `2m 14s`, `1h 10m`)."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    if minutes:
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    return f"{secs}s"
+
+
+def format_compact_duration(seconds: int) -> str:
+    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m{secs:02d}s" if secs else f"{mins}m"
+    rounded_mins = round(total / 60)
+    if rounded_mins < 60:
+        return f"{rounded_mins}m"
+    hours, rem = divmod(rounded_mins, 60)
+    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
+
+
 def ancestor_ids_for_parents(database: sqlite3.Connection, parents: Sequence[str]) -> set[str]:
     """Return all direct and transitive ancestor IDs reachable from `parents`."""
     if not parents:
@@ -1789,33 +1951,6 @@ def validate_exploration_schema(database: sqlite3.Connection) -> None:
     required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
     if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
-
-
-def format_seconds(seconds: int) -> str:
-    """Format integer seconds into a concise duration label (`45s`, `3m`, `2m 14s`, `1h 10m`)."""
-    total = max(0, int(seconds))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
-    if minutes:
-        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
-    return f"{secs}s"
-
-
-def format_compact_duration(seconds: int) -> str:
-    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
-    total = max(0, int(seconds))
-    if total < 60:
-        return f"{total}s"
-    if total < 600:
-        mins, secs = divmod(total, 60)
-        return f"{mins}m{secs:02d}s" if secs else f"{mins}m"
-    rounded_mins = round(total / 60)
-    if rounded_mins < 60:
-        return f"{rounded_mins}m"
-    hours, rem = divmod(rounded_mins, 60)
-    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
 
 
 def progress_markdown(item: ExplorationItem) -> str:
@@ -1905,7 +2040,9 @@ def progress_markdown(item: ExplorationItem) -> str:
                 f"{indent(f'- Evidence: {measurement.evidence}', '  ')}\n"
             )
             for parent in measurement.parents:
-                comparison = f"- Measured parent #{parent.exploration_id}: {parent.value} — {parent.evidence}\n"
+                comparison = (
+                    f"- Measured parent #{parent.exploration_id}: {parent.value} ({parent.evidence})\n"
+                )
                 sections.append(indent(comparison, "  "))
     if item.analysis_summary or item.adopted_conditions:
         sections.append("\n## Analysis\n\n")
@@ -1995,8 +2132,11 @@ def item_from_row(
     if fields.get("required_units") is None:
         fields["required_units"] = 1
     if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
+        raw_exploration_id = fields.get("exploration_id")
         fields["code_workspace_path"] = rebase_workspace_path_string(
-            fields["code_workspace_path"], session_directory
+            fields["code_workspace_path"],
+            session_directory,
+            exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
     return ExplorationItem.model_validate(fields)
 

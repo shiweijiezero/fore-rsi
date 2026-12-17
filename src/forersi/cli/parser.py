@@ -15,16 +15,12 @@ from forersi.config import Config
 
 __all__ = [
     "SESSION_ACTIONS",
-    "SessionActionLiteral",
-    "coalesce_repeated_option",
     "parse_args",
     "try_fast_parse_args",
 ]
 
-SessionActionLiteral = Literal["run", "resume", "list", "stop", "delete", "export", "import"]
-SESSION_ACTIONS: frozenset[str] = frozenset(
-    {"run", "resume", "list", "stop", "delete", "export", "import"}
-)
+SessionActionLiteral = Literal["run", "resume", "list", "stop", "delete"]
+SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "list", "stop", "delete"})
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
@@ -100,7 +96,7 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.detach = True
             idx += 1
             continue
-        if normalized not in ("--session", "--ssh", "--output-dir", "--cache-dir", "--archive"):
+        if normalized not in ("--session", "--ssh", "--output-dir", "--cache-dir"):
             return None
         if has_eq:
             if not inline_value:
@@ -116,8 +112,6 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.session = value
         elif normalized == "--ssh":
             config.ssh = value
-        elif normalized == "--archive":
-            config.archive = Path(value)
         elif normalized == "--output-dir":
             config.output_dir = Path(value)
         else:

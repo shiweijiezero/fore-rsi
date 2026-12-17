@@ -389,7 +389,11 @@ class CodexAgentRuntime(AgentRuntime):
         """Wait until `self.app_server` observes completion of all registered workflow inputs."""
         if self.app_server is None:
             raise RuntimeError("Submit a Codex message before waiting for settle.")
-        await self.app_server.wait_for_settle()
+        try:
+            await self.app_server.wait_for_settle()
+        finally:
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_portable_storage, self.workflow_directory)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether `CodexAppServer` currently has an in-flight tool or command item."""
@@ -1008,6 +1012,73 @@ class CodexAgentRuntime(AgentRuntime):
         return parsed
 
 
+def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:
+    """Resolve the bundled native `codex.exe` behind a Windows npm, pnpm, or Yarn `.cmd`/`.bat` shim.
+
+    Called by `CodexAgentRuntime.find_executable()`. Inspects both the sibling `node_modules`
+    layout next to `executable` and any `@openai/codex` package root referenced inside the batch
+    shim (resolving pnpm/Yarn junctions so sibling `@openai/codex-win32-*` packages are found).
+    Returns `None` when `executable` is a standalone wrapper without a bundled `codex.exe`.
+    """
+    raw_arch = (machine if machine is not None else platform.machine()).lower()
+    architecture = "arm64" if raw_arch in {"arm64", "aarch64"} else "x64"
+    triple = "aarch64" if architecture == "arm64" else "x86_64"
+
+    raw_packages: list[Path] = [executable.parent / "node_modules" / "@openai" / "codex"]
+    if executable.suffix.lower() in {".cmd", ".bat"} and executable.is_file():
+        with suppress(OSError):
+            shim_text = executable.read_text(encoding="utf-8", errors="ignore")[:16384]
+            shim_dir = f"{executable.parent}{os.sep}"
+            for match in SHIM_CODEX_PACKAGE_RE.finditer(shim_text):
+                raw_ref = match.group(1) or match.group(2)
+                if not raw_ref:
+                    continue
+                expanded = re.sub(
+                    r"%(?:~dp0|dp0%)[\\/]*",
+                    lambda _: shim_dir,
+                    raw_ref,
+                    flags=re.IGNORECASE,
+                )
+                expanded = os.path.expandvars(expanded).replace("\\", "/")
+                candidate = Path(expanded)
+                if not candidate.is_absolute():
+                    candidate = executable.parent / candidate
+                raw_packages.append(Path(os.path.normpath(candidate)))
+
+    package_dirs: list[Path] = []
+    for pkg in raw_packages:
+        if pkg not in package_dirs:
+            package_dirs.append(pkg)
+        with suppress(OSError):
+            resolved = pkg.resolve()
+            if resolved not in package_dirs:
+                package_dirs.append(resolved)
+
+    for pkg_dir in package_dirs:
+        module_roots = [pkg_dir / "node_modules"]
+        if pkg_dir.parent.name.lower() == "@openai":
+            module_roots.append(pkg_dir.parent.parent)
+        for root in module_roots:
+            native = (
+                root
+                / "@openai"
+                / f"codex-win32-{architecture}"
+                / "vendor"
+                / f"{triple}-pc-windows-msvc"
+                / "bin"
+                / "codex.exe"
+            )
+            if native.is_file():
+                return native.absolute()
+        for vendor_subdir in ("bin", "codex"):
+            vendor_exe = (
+                pkg_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
+            )
+            if vendor_exe.is_file():
+                return vendor_exe.absolute()
+    return None
+
+
 def parse_codex_ephemeral_jsonl(
     stdout: str,
     *,
@@ -1144,70 +1215,3 @@ def append_unique_history_ids(history_path: Path, new_thread_ids: Sequence[str])
             history_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_private_text(history_path, "\n".join(merged) + "\n")
     return merged
-
-
-def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:
-    """Resolve the bundled native `codex.exe` behind a Windows npm, pnpm, or Yarn `.cmd`/`.bat` shim.
-
-    Called by `CodexAgentRuntime.find_executable()`. Inspects both the sibling `node_modules`
-    layout next to `executable` and any `@openai/codex` package root referenced inside the batch
-    shim (resolving pnpm/Yarn junctions so sibling `@openai/codex-win32-*` packages are found).
-    Returns `None` when `executable` is a standalone wrapper without a bundled `codex.exe`.
-    """
-    raw_arch = (machine if machine is not None else platform.machine()).lower()
-    architecture = "arm64" if raw_arch in {"arm64", "aarch64"} else "x64"
-    triple = "aarch64" if architecture == "arm64" else "x86_64"
-
-    raw_packages: list[Path] = [executable.parent / "node_modules" / "@openai" / "codex"]
-    if executable.suffix.lower() in {".cmd", ".bat"} and executable.is_file():
-        with suppress(OSError):
-            shim_text = executable.read_text(encoding="utf-8", errors="ignore")[:16384]
-            shim_dir = f"{executable.parent}{os.sep}"
-            for match in SHIM_CODEX_PACKAGE_RE.finditer(shim_text):
-                raw_ref = match.group(1) or match.group(2)
-                if not raw_ref:
-                    continue
-                expanded = re.sub(
-                    r"%(?:~dp0|dp0%)[\\/]*",
-                    lambda _: shim_dir,
-                    raw_ref,
-                    flags=re.IGNORECASE,
-                )
-                expanded = os.path.expandvars(expanded).replace("\\", "/")
-                candidate = Path(expanded)
-                if not candidate.is_absolute():
-                    candidate = executable.parent / candidate
-                raw_packages.append(Path(os.path.normpath(candidate)))
-
-    package_dirs: list[Path] = []
-    for pkg in raw_packages:
-        if pkg not in package_dirs:
-            package_dirs.append(pkg)
-        with suppress(OSError):
-            resolved = pkg.resolve()
-            if resolved not in package_dirs:
-                package_dirs.append(resolved)
-
-    for pkg_dir in package_dirs:
-        module_roots = [pkg_dir / "node_modules"]
-        if pkg_dir.parent.name.lower() == "@openai":
-            module_roots.append(pkg_dir.parent.parent)
-        for root in module_roots:
-            native = (
-                root
-                / "@openai"
-                / f"codex-win32-{architecture}"
-                / "vendor"
-                / f"{triple}-pc-windows-msvc"
-                / "bin"
-                / "codex.exe"
-            )
-            if native.is_file():
-                return native.absolute()
-        for vendor_subdir in ("bin", "codex"):
-            vendor_exe = (
-                pkg_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
-            )
-            if vendor_exe.is_file():
-                return vendor_exe.absolute()
-    return None

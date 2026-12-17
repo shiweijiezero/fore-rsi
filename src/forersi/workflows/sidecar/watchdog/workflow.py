@@ -10,12 +10,13 @@
    - Sleeps at zero idle tokens between scheduled or event-driven wakeups.
    - Observational pulses (`action='observe'`) publish `<session>/watchdog/<agent>-review-<n>.md`
      and deliver low-impact peer `nudges` and `requested_directions` directly without waking `Checker`.
-   - High-impact interventions (`action='intervene'` — staged `knowledge_base/` edits, measurement
-     invalidations, queued experiment cancellations, or role/resource rebalancing) pass blind
-     cross-family `Checker` verification before live commit.
+   - High-impact interventions (`action='intervene'`: staged `knowledge_base/` edits, measurement
+     invalidations, tainted `mature`-node demotions, queued experiment cancellations, or
+     role/resource rebalancing) pass blind cross-family `Checker` verification before live commit.
 2. Standalone oversight session (`forersi --workflow sidecar-watchdog --reference <session>`):
    monitors a detached session via `SessionMonitor(..., wake_on_watchdog_reports=False)` and
-   applies blind-checked `knowledge_base/` and `invalidate_measurements` repairs.
+   applies blind-checked `knowledge_base/`, `invalidate_measurements`, and `demote_mature_nodes`
+   repairs while refreshing `<session>/report.md` and `explorations/frontier_brief.md`.
 """
 
 from __future__ import annotations
@@ -70,12 +71,13 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
     End-to-end `sidecar-watchdog` flow:
         Coordinator (`global`) / attached parent session
             --> zero-idle-token wait (`wait_for_next_watchdog_trigger` / `SessionMonitor`)
-            --> [4-Step Oversight State Machine (`Auditor`)]
-                  Step 1: `WatchdogEvidenceAudit` (raw transcripts, `artifacts/`, 100% workload/deliverable parity)
-                  Step 2: `WatchdogDynamicsDiagnosis` (plateau vs jumps, unmerged leaders, screening speed, quotas)
-                  +-- any issue / anomaly / correction --> Step 3 `WatchdogDeepIssueExcavation`
-                  Step 4: `WatchdogAuditDecision`:
-                    +-- `action='observe'`   --> publish review + deliver `nudges` / `requested_directions` directly
+            --> [5-Step Team Brain & Quality-Gate State Machine (`Auditor`)]
+                  Step 1: `WatchdogEvidenceAudit` (hard task/`operator_intent.md` contracts, 100% parity, tainted `mature` check)
+                  Step 2: `WatchdogCeilingAndExternalBenchmark` (external SOTA/literature survey & true ceiling gap)
+                  Step 3: `WatchdogDynamicsDiagnosis` (portfolio coverage, deep-work protection, synthesis, `shared/` speed, quotas)
+                  +-- any defect / tainted `mature` / ceiling gap / unstaffed objective / anomaly --> Step 4 `WatchdogDeepIssueExcavation`
+                  Step 5: `WatchdogAuditDecision`:
+                    +-- `action='observe'`   --> publish review + deliver prioritized `requested_directions` & `nudges`
                     +-- `action='intervene'` --> blind `Checker.review_intervention` --> atomic live commit / rework
     """
 
@@ -128,11 +130,18 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
         raw = (self.checkpoint.target_session or "").strip()
-        if not raw and self.reference_sessions:
-            raw = str(self.reference_sessions[0].directory)
-        if not raw:
+        resolved: Path | None = None
+        if raw:
+            _, _, candidate = resolve_monitored_session_target(self.session_directory.parent, raw)
+            if candidate.is_dir() or not self.reference_sessions:
+                resolved = candidate
+        if resolved is None and self.reference_sessions:
+            _, _, resolved = resolve_monitored_session_target(
+                self.session_directory.parent,
+                str(self.reference_sessions[0].directory),
+            )
+        if resolved is None:
             return None
-        _, _, resolved = resolve_monitored_session_target(self.session_directory.parent, raw)
         self.checkpoint.target_session = str(resolved)
         return resolved
 

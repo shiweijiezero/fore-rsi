@@ -110,10 +110,6 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
         """Ensure one live quota-eligible `CheckerAgent` in `checkers` (preferring cross-family)."""
         return cast("CheckerAgent", await super().ensure_checker_member(workspace_id))
 
-    async def deliver_curator_steering(self, note: str) -> None:
-        """Deliver live steering from `Coordinator` to `Curator` via mid-turn steer or inbox."""
-        await self.deliver_lead_steering(note)
-
     def baseline_item(self) -> ExplorationItem | None:
         """Return `#0` from `ExplorationPool` when registered, else `None`."""
         try:

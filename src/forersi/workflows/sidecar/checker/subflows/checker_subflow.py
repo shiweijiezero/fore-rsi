@@ -53,13 +53,18 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
         return
 
     raw_target = (workflow.checkpoint.target_session or "").strip()
-    if not raw_target and workflow.reference_sessions:
-        raw_target = str(workflow.reference_sessions[0].directory)
     target_dir: Path | None = None
     if raw_target:
-        _, _, target_dir = resolve_monitored_session_target(
+        _, _, candidate_target = resolve_monitored_session_target(
             workflow.session_directory.parent,
             raw_target,
+        )
+        if candidate_target.is_dir() or not workflow.reference_sessions:
+            target_dir = candidate_target
+    if target_dir is None and workflow.reference_sessions:
+        _, _, target_dir = resolve_monitored_session_target(
+            workflow.session_directory.parent,
+            str(workflow.reference_sessions[0].directory),
         )
     if target_dir is None or not (target_dir / "explorations" / "lineage.sqlite3").is_file():
         workflow.report_outcome = "Attach a target session via `--reference <session>` to run standalone `sidecar-checker` audits."
@@ -184,6 +189,26 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
         f"Standalone verification of `{target_dir.name}` completed: "
         f"{approved_count} verified clean, {rejected_count} flagged for rework."
     )
+
+
+async def provision_verification_workspace(
+    workflow: SidecarCheckerWorkflow,
+    candidate: ExplorationItem,
+) -> Path | None:
+    """Clone `candidate.code_workspace_path` into `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
+    if not candidate.code_workspace_path:
+        return None
+    src = Path(candidate.code_workspace_path).expanduser()
+    if not src.is_dir() or src.is_symlink():
+        return None
+    workflow.checkpoint.verification_count += 1
+    seq = workflow.checkpoint.verification_count
+    cid = candidate.exploration_id or "node"
+    dest = (workflow.workspaces_directory / f"{seq}-verify-node-{cid}").resolve()
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    await asyncio.to_thread(provision_workspace_checkout, src.resolve(), dest)
+    return dest
 
 
 async def run_standalone_verifier_turn(
@@ -317,26 +342,6 @@ async def run_readonly_publication_audit(
         ),
         retry_prompt=f"Complete your audit and submit via `{PublicationCheck.tool_name}`.",
     )
-
-
-async def provision_verification_workspace(
-    workflow: SidecarCheckerWorkflow,
-    candidate: ExplorationItem,
-) -> Path | None:
-    """Clone `candidate.code_workspace_path` into `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
-    if not candidate.code_workspace_path:
-        return None
-    src = Path(candidate.code_workspace_path).expanduser()
-    if not src.is_dir() or src.is_symlink():
-        return None
-    workflow.checkpoint.verification_count += 1
-    seq = workflow.checkpoint.verification_count
-    cid = candidate.exploration_id or "node"
-    dest = (workflow.workspaces_directory / f"{seq}-verify-node-{cid}").resolve()
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    await asyncio.to_thread(provision_workspace_checkout, src.resolve(), dest)
-    return dest
 
 
 def record_standalone_audit_item(

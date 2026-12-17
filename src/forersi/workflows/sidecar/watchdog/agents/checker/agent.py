@@ -96,6 +96,11 @@ class CheckerAgent(BaseAgent):
                 self.workflow.render_role_prompt("checker/check_intervention.j2", context),
             ]
         )
+        has_primary_records = bool(
+            staged_kb_dir is not None
+            or target_context.get("all_transcript_paths")
+            or (target_session_dir / "explorations" / "lineage.sqlite3").is_file()
+        )
         return await self.ask(
             prompt,
             InterventionCheckDecision,
@@ -103,8 +108,11 @@ class CheckerAgent(BaseAgent):
             validate=lambda item: validate_intervention_check(
                 staged_kb_dir=staged_kb_dir,
                 decision=item,
+                target_dir=target_session_dir,
+                require_primary_inspection=has_primary_records,
             ),
             retry_prompt=(
-                f"Complete your independent intervention audit and submit via `{InterventionCheckDecision.tool_name}`."
+                "Inspect underlying primary target/staged files directly (recording them in "
+                f"`inspected_primary_paths`) and submit `{InterventionCheckDecision.tool_name}`."
             ),
         )

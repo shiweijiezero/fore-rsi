@@ -31,8 +31,12 @@ from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.knowledge_trees import validate_knowledge_tree
 
 __all__ = [
+    "BANNED_DOC_BUZZWORD_RE",
+    "INLINE_CODE_SPAN_RE",
     "CraftAuditReport",
     "audit_fore_rsi_craft",
+    "missing_cited_surface_tokens",
+    "resolve_candidate_git_base",
 ]
 
 ALLOWED_FRAMEWORK_PRIVATE_METHODS: frozenset[str] = frozenset(
@@ -75,24 +79,42 @@ EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
 )
 MAX_AGENTS_MD_BYTES = 23_500
 MIN_EMBEDDED_PYTHON_SCRIPT_LINES = 25
+NUMERIC_CAP_NAME_RE = re.compile(
+    r"(?i)(?:^|_)(?:max|min|limit|cap|ceiling|timeout|ttl|retention|retry|retries|rounds|days|weeks)(?:_|$)"
+    r"|(?:^|_)(?:wait|cooldown|backoff|window|duration)_(?:seconds|ms|minutes|hours|days)$"
+)
 
 
 @dataclass(frozen=True, slots=True)
 class CraftAuditReport:
-    """Deterministic format and repository-hygiene violations across inspected files."""
+    """Deterministic format/hygiene violations and AST-extracted diff review surfaces."""
 
     root_directory: str
     inspected_paths: tuple[str, ...]
     hard_violations: tuple[str, ...]
+    added_cli_surfaces: tuple[str, ...] = ()
+    added_numeric_cap_constants: tuple[str, ...] = ()
 
     def format_markdown_summary(self) -> str:
-        """Render a concise summary of deterministic hygiene violations for CLI and validator errors."""
+        """Render a concise summary of deterministic hygiene violations and diff surfaces."""
         lines: list[str] = [
             f"Inspected files: {len(self.inspected_paths)} | "
             f"Hard violations: {len(self.hard_violations)}"
         ]
         for violation in self.hard_violations[:30]:
             lines.append(f"  - [VIOLATION] {violation}")
+        if self.added_cli_surfaces:
+            lines.append(
+                f"  - [SURFACE AUDIT] Added CLI surfaces requiring zero-ceremony & crash-safe "
+                f"live-state justification ({len(self.added_cli_surfaces)}): "
+                f"{', '.join(self.added_cli_surfaces[:20])}"
+            )
+        if self.added_numeric_cap_constants:
+            lines.append(
+                f"  - [SURFACE AUDIT] Added numeric cap/duration constants requiring causal-bound "
+                f"(non-heuristic) justification ({len(self.added_numeric_cap_constants)}): "
+                f"{', '.join(self.added_numeric_cap_constants[:20])}"
+            )
         return "\n".join(lines)
 
 
@@ -248,11 +270,322 @@ def audit_fore_rsi_craft(
                 f"`{rel_path}` is missing `// SPDX-License-Identifier: Apache-2.0` header."
             )
 
+    added_cli_surfaces, added_numeric_cap_constants = (
+        extract_added_review_surfaces(resolved_root, git_base=git_base)
+        if is_fore_rsi_repo
+        else ((), ())
+    )
     return CraftAuditReport(
         root_directory=str(resolved_root),
         inspected_paths=tuple(inspected_rel_paths),
         hard_violations=tuple(hard_violations),
+        added_cli_surfaces=added_cli_surfaces,
+        added_numeric_cap_constants=added_numeric_cap_constants,
     )
+
+
+def resolve_candidate_git_base(
+    worktree_root: Path,
+    repository_root: Path | None = None,
+) -> str | None:
+    """Return the Git base commit comparing `worktree_root` against `#0` (`repository_root`)."""
+    resolved_worktree = worktree_root.expanduser().resolve()
+    if not (resolved_worktree / ".git").exists():
+        return None
+    if repository_root is not None:
+        resolved_repo = repository_root.expanduser().resolve()
+        if resolved_repo != resolved_worktree and (resolved_repo / ".git").exists():
+            repo_head = subprocess.run(
+                ["git", "-C", str(resolved_repo), "rev-parse", "--verify", "HEAD"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            if repo_head.returncode == 0 and repo_head.stdout.strip():
+                base_ref = repo_head.stdout.strip()
+                merge_base = subprocess.run(
+                    ["git", "-C", str(resolved_worktree), "merge-base", "HEAD", base_ref],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                if merge_base.returncode == 0 and merge_base.stdout.strip():
+                    return merge_base.stdout.strip()
+                return base_ref
+    return "HEAD"
+
+
+def missing_cited_surface_tokens(
+    surface_entries: Sequence[str],
+    review_text: str,
+) -> list[str]:
+    """Return entries from `surface_entries` whose surface token is absent from `review_text`."""
+    missing: list[str] = []
+    for entry in surface_entries:
+        parts = entry.split(":", 2)
+        if len(parts) < 3:
+            continue
+        token = parts[2].split("=", 1)[0].strip()
+        if token and token not in review_text:
+            missing.append(entry)
+    return missing
+
+
+def extract_added_review_surfaces(
+    root_directory: Path,
+    *,
+    git_base: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract newly added CLI subcommands/flags and numeric cap/duration constants vs `git_base`."""
+    if not (root_directory / ".git").exists():
+        return (), ()
+    base_ref = git_base or "HEAD"
+    changed_python_files = [
+        path
+        for path in discover_git_changed_paths(root_directory, git_base=base_ref)
+        if path.suffix == ".py"
+        and path.is_relative_to(root_directory)
+        and path.relative_to(root_directory).as_posix().startswith("src/forersi/")
+    ]
+    if not changed_python_files:
+        return (), ()
+
+    added_cli: list[str] = []
+    added_caps: list[str] = []
+    for file_path in changed_python_files:
+        rel_path = file_path.relative_to(root_directory).as_posix()
+        try:
+            current_source = file_path.read_text(encoding="utf-8")
+            current_tree = ast.parse(current_source)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+
+        baseline_source = read_git_file_at_ref(root_directory, base_ref, rel_path)
+        baseline_tree: ast.Module | None = None
+        if baseline_source is not None:
+            try:
+                baseline_tree = ast.parse(baseline_source)
+            except SyntaxError:
+                baseline_tree = None
+
+        current_cli = collect_module_cli_surfaces(rel_path, current_tree)
+        baseline_cli = (
+            set(collect_module_cli_surfaces(rel_path, baseline_tree).keys())
+            if baseline_tree is not None
+            else set()
+        )
+        for cli_token, lineno in current_cli.items():
+            if cli_token not in baseline_cli:
+                added_cli.append(f"{rel_path}:{lineno}:{cli_token}")
+
+        current_caps = collect_module_numeric_caps(current_tree)
+        baseline_caps = (
+            collect_module_numeric_caps(baseline_tree) if baseline_tree is not None else {}
+        )
+        for cap_name, (rendered_value, lineno) in current_caps.items():
+            prior_entry = baseline_caps.get(cap_name)
+            if prior_entry is None or prior_entry[0] != rendered_value:
+                added_caps.append(f"{rel_path}:{lineno}:{cap_name}={rendered_value}")
+
+    return tuple(dict.fromkeys(added_cli)), tuple(dict.fromkeys(added_caps))
+
+
+def read_git_file_at_ref(
+    root_directory: Path,
+    base_ref: str,
+    rel_path: str,
+) -> str | None:
+    """Read `rel_path` from Git object `<base_ref>:<rel_path>`, returning `None` when new."""
+    completed = subprocess.run(
+        ["git", "-C", str(root_directory), "show", f"{base_ref}:{rel_path}"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def collect_module_cli_surfaces(
+    rel_path: str,
+    tree: ast.Module,
+) -> dict[str, int]:
+    """Return `{surface_token: lineno}` for CLI subcommands and `--flags` declared in `tree`."""
+    surfaces: dict[str, int] = {}
+    if rel_path == "src/forersi/config.py":
+        for top_node in tree.body:
+            if isinstance(top_node, ast.ClassDef) and top_node.name in {
+                "Config",
+                "WorkflowConfig",
+            }:
+                for statement in top_node.body:
+                    if (
+                        isinstance(statement, ast.AnnAssign)
+                        and isinstance(statement.target, ast.Name)
+                        and not statement.target.id.isupper()
+                        and statement.target.id not in {"session_action", "workflow"}
+                        and not statement.target.id.startswith("model_")
+                        and "ClassVar" not in ast.unparse(statement.annotation)
+                    ):
+                        flag_name = extract_tyro_flag_name(
+                            statement.target.id, statement.annotation
+                        )
+                        surfaces.setdefault(flag_name, statement.lineno)
+    if rel_path.startswith("src/forersi/cli/"):
+        for statement in tree.body:
+            for target_name, value_node, lineno in iter_named_assignments(statement):
+                if target_name == "SESSION_ACTIONS" and value_node is not None:
+                    collection_node = (
+                        value_node.args[0]
+                        if isinstance(value_node, ast.Call)
+                        and isinstance(value_node.func, ast.Name)
+                        and value_node.func.id in {"frozenset", "set", "tuple", "list"}
+                        and value_node.args
+                        else value_node
+                    )
+                    if isinstance(collection_node, (ast.Set, ast.Tuple, ast.List)):
+                        for element in collection_node.elts:
+                            if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                                surfaces.setdefault(element.value, element.lineno or lineno)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"
+            ):
+                for arg in node.args:
+                    if (
+                        isinstance(arg, ast.Constant)
+                        and isinstance(arg.value, str)
+                        and arg.value.startswith("--")
+                    ):
+                        surfaces.setdefault(arg.value, arg.lineno)
+    return surfaces
+
+
+def extract_tyro_flag_name(field_name: str, annotation: ast.expr) -> str:
+    """Resolve `--<flag>` for a `Config` / `WorkflowConfig` `tyro` field annotation."""
+    for child in ast.walk(annotation):
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Name)
+            and child.func.id == "arg"
+        ):
+            for keyword in child.keywords:
+                if (
+                    keyword.arg == "name"
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                    and keyword.value.value.strip()
+                ):
+                    return f"--{keyword.value.value.strip().lstrip('-')}"
+    return f"--{field_name.replace('_', '-')}"
+
+
+def collect_module_numeric_caps(
+    tree: ast.Module,
+) -> dict[str, tuple[str, int]]:
+    """Return `{constant_name: (unparsed_value, lineno)}` for module/class numeric bounds in `tree`."""
+    caps: dict[str, tuple[str, int]] = {}
+    scope_prefixes: list[tuple[str, list[ast.stmt]]] = [("", tree.body)]
+    for top_node in tree.body:
+        if isinstance(top_node, ast.ClassDef):
+            scope_prefixes.append((f"{top_node.name}.", top_node.body))
+    for prefix, body in scope_prefixes:
+        for statement in body:
+            for target_name, value_node, lineno in iter_named_assignments(statement):
+                if value_node is None or not is_numeric_limit_expression(value_node):
+                    continue
+                if NUMERIC_CAP_NAME_RE.search(
+                    target_name
+                ) or expression_uses_calendar_day_multiplier(value_node):
+                    rendered_value = " ".join(ast.unparse(value_node).split())
+                    qualified_name = (
+                        f"{prefix}{target_name}" if not target_name.isupper() else target_name
+                    )
+                    caps[qualified_name] = (rendered_value, lineno)
+    return caps
+
+
+def iter_named_assignments(
+    statement: ast.stmt,
+) -> list[tuple[str, ast.expr | None, int]]:
+    """Yield `(identifier, value_expr, lineno)` pairs for simple module/class assignments."""
+    if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+        return [(statement.target.id, statement.value, statement.lineno)]
+    if isinstance(statement, ast.Assign):
+        return [
+            (target.id, statement.value, statement.lineno)
+            for target in statement.targets
+            if isinstance(target, ast.Name)
+        ]
+    return []
+
+
+def is_numeric_limit_expression(value_node: ast.expr) -> bool:
+    """Return `True` when `value_node` evaluates a numeric scalar/timedelta bound (not str/bool/collection)."""
+    if isinstance(value_node, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
+        return False
+    if isinstance(value_node, ast.Constant):
+        return isinstance(value_node.value, (int, float)) and not isinstance(value_node.value, bool)
+    has_number = any(
+        isinstance(child, ast.Constant)
+        and isinstance(child.value, (int, float))
+        and not isinstance(child.value, bool)
+        for child in ast.walk(value_node)
+    )
+    if not has_number:
+        return False
+    if isinstance(value_node, (ast.BinOp, ast.UnaryOp)):
+        return True
+    if isinstance(value_node, ast.Call):
+        func_name = (
+            value_node.func.id
+            if isinstance(value_node.func, ast.Name)
+            else value_node.func.attr
+            if isinstance(value_node.func, ast.Attribute)
+            else ""
+        )
+        return func_name in {"timedelta", "int", "float", "max", "min"}
+    return False
+
+
+def expression_uses_calendar_day_multiplier(value_node: ast.expr) -> bool:
+    """Return `True` when `value_node` multiplies by `86400` or constructs `timedelta(days=/weeks=)`."""
+    for child in ast.walk(value_node):
+        if (
+            isinstance(child, ast.Constant)
+            and isinstance(child.value, (int, float))
+            and not isinstance(child.value, bool)
+            and child.value in (86400, 86400.0)
+        ):
+            return True
+        if isinstance(child, ast.Call):
+            func_name = (
+                child.func.id
+                if isinstance(child.func, ast.Name)
+                else child.func.attr
+                if isinstance(child.func, ast.Attribute)
+                else ""
+            )
+            if func_name == "timedelta" and any(
+                keyword.arg in {"days", "weeks"} for keyword in child.keywords
+            ):
+                return True
+    return False
 
 
 def discover_git_changed_paths(root_directory: Path, git_base: str | None = None) -> list[Path]:

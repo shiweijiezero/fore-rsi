@@ -15,10 +15,15 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     coordinator_transcript_paths,
+    operator_intent_digest,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    resolve_candidate_git_base,
+)
 
 from .tools import (
     BlankSlateDesignPlan,
@@ -134,12 +139,12 @@ class MaintainerAgent(BaseAgent):
     ) -> MaintenanceTurnDecision:
         """Execute all sequential steps of one repository consolidation or PR review cycle."""
         intent_path = operator_intent_file_path(self.workflow.session_directory)
-        intent_mtime_ns = intent_path.stat().st_mtime_ns if intent_path.is_file() else 0
+        intent_digest = operator_intent_digest(intent_path)
         started_steering_revision = int(self.workflow.checkpoint.steering_revision)
         cycle_signature: list[object] = [
             int(revision.revision_number),
             feedback or "",
-            intent_mtime_ns,
+            intent_digest,
             started_steering_revision,
         ]
         cycle = self.workflow.start_resumable_cycle(
@@ -277,8 +282,20 @@ class MaintainerAgent(BaseAgent):
                 implementation_dump = implementation.model_dump()
 
                 worktree_root = resolve_active_maintainer_worktree(self)
+                baseline_repo_root = (
+                    Path(self.workflow.checkpoint.repository_root).expanduser().resolve()
+                    if self.workflow.checkpoint.repository_root
+                    else None
+                )
+                surface_probe = audit_fore_rsi_craft(
+                    worktree_root,
+                    target_paths=implementation.touched_or_reviewed_files or None,
+                    git_base=resolve_candidate_git_base(worktree_root, baseline_repo_root),
+                )
                 worktree_context = {
                     "active_worktree_path": str(worktree_root),
+                    "added_cli_surfaces": surface_probe.added_cli_surfaces,
+                    "added_numeric_cap_constants": surface_probe.added_numeric_cap_constants,
                 }
 
                 self.workflow.checkpoint.current_stage = "module_architecture_audit"

@@ -18,6 +18,7 @@ from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     iter_jsonl_dicts,
     lookup_cached_member,
+    merge_codex_rollout_files,
     stat_sig,
     store_cached_member,
 )
@@ -99,20 +100,18 @@ def collect_single_codex_member(
     from forersi.agent_runtimes.saved_transcript import collect_mirrored_codex_thread_ids
 
     entry = codex_dir / f"{member_stem}.id"
-    parent_list = [p for p in member_record_files(session_dir, entry) if p.suffix == ".jsonl"]
-    parent_rollouts = set(parent_list)
-    subagent_list = [
-        p
-        for p in member_subagent_files(session_dir, entry)
-        if p.suffix == ".jsonl" and p not in parent_rollouts
+    native_parents = [p for p in member_record_files(session_dir, entry) if p.suffix == ".jsonl"]
+    native_subagents = [
+        p for p in member_subagent_files(session_dir, entry) if p.suffix == ".jsonl"
     ]
+    mirrored_parents: list[Path] = []
+    mirrored_subagents: list[Path] = []
     mirrored_sessions_dir = codex_dir / "sessions"
     if mirrored_sessions_dir.is_dir():
         for thread_id in collect_mirrored_codex_thread_ids(entry):
-            for match in sorted(mirrored_sessions_dir.rglob(f"rollout-*{thread_id}*.jsonl")):
-                if match not in parent_rollouts:
-                    parent_list.append(match)
-                    parent_rollouts.add(match)
+            mirrored_parents.extend(
+                sorted(mirrored_sessions_dir.rglob(f"rollout-*{thread_id}*.jsonl"))
+            )
         for subagent_ids_file in (
             codex_dir / f"{member_stem}.subagent-ids",
             *sorted(codex_dir.glob(f"{member_stem}.scope-*.subagent-ids")),
@@ -124,11 +123,19 @@ def collect_single_codex_member(
                     ).splitlines():
                         clean_sub_id = raw_sub_id.strip()
                         if clean_sub_id:
-                            for match in sorted(
-                                mirrored_sessions_dir.rglob(f"rollout-*{clean_sub_id}*.jsonl")
-                            ):
-                                if match not in parent_rollouts and match not in subagent_list:
-                                    subagent_list.append(match)
+                            mirrored_subagents.extend(
+                                sorted(
+                                    mirrored_sessions_dir.rglob(f"rollout-*{clean_sub_id}*.jsonl")
+                                )
+                            )
+    parent_list = merge_codex_rollout_files(native_parents, mirrored_parents)
+    parent_rollouts = set(parent_list)
+    parent_logical_names = {p.name.removesuffix(".zst") for p in parent_list}
+    subagent_list = [
+        p
+        for p in merge_codex_rollout_files(native_subagents, mirrored_subagents)
+        if p not in parent_rollouts and p.name.removesuffix(".zst") not in parent_logical_names
+    ]
     rollouts = [*parent_list, *subagent_list]
     if not rollouts:
         return None

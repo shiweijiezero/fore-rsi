@@ -14,7 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    missing_cited_surface_tokens,
+    resolve_candidate_git_base,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -42,6 +46,14 @@ class Pass1FunctionalReview(BaseModel):
             "True when (in `evolve` mode) the problem is real, reachable, synthesizes complementary `--reference` wins, "
             "and is solved at the single owning boundary, or (in `audit`/`review_pr` mode) `Maintainer` evaluated the target's motivation, trajectories, and root causes accurately."
         )
+    )
+    zero_ceremony_ux_and_crash_safe_state: bool = Field(
+        default=True,
+        description=(
+            "True when no gratuitous CLI subcommands, flags, or bundle formats (`export`/`import`/`--archive`) "
+            "were added where existing commands + continuously self-contained crash-safe live on-disk state "
+            "+ natural name/path inputs suffice."
+        ),
     )
     complete_modules_read: list[str] = Field(
         default_factory=list,
@@ -93,6 +105,13 @@ class Pass2ArchitectureAndAgnosticismReview(BaseModel):
             "True when (in `evolve` mode) single-owner directory placement, overlay assimilation, `validate_knowledge_tree`, "
             "and blank-slate subtraction hold, or (in `audit`/`review_pr` mode) `Maintainer`'s report audited architectural/directory issues accurately."
         )
+    )
+    no_arbitrary_caps_or_magic_ceilings: bool = Field(
+        default=True,
+        description=(
+            "True when zero arbitrary heuristic round, retry, word, or calendar ceilings (such as fixed `8 days` "
+            "or `N rounds` cutoffs) were introduced as substitutes for causal state, event, or provider-driven termination."
+        ),
     )
     optimization_task_agnostic: bool = Field(
         description=(
@@ -167,25 +186,6 @@ class MaintenanceCheckDecision(BaseModel):
     )
 
 
-def resolve_existing_audit_paths(
-    raw_paths: list[str],
-    *,
-    base_directory: Path | None = None,
-) -> list[str]:
-    """Return existing resolved disk paths from `raw_paths`."""
-    verified_paths: list[str] = []
-    for raw_path in raw_paths:
-        cleaned = raw_path.strip()
-        if not cleaned:
-            continue
-        candidate_path = Path(cleaned).expanduser()
-        if not candidate_path.is_absolute() and base_directory is not None:
-            candidate_path = base_directory / candidate_path
-        if candidate_path.exists():
-            verified_paths.append(str(candidate_path.resolve()))
-    return verified_paths
-
-
 def validate_pass1_functional_review(
     workflow: ForersiMaintainWorkflow,
     review: Pass1FunctionalReview,
@@ -215,6 +215,34 @@ def validate_pass1_functional_review(
     cleaned_defects = [
         defect.strip() for defect in review.pass1_defects if defect and defect.strip()
     ]
+    if (
+        workflow.checkpoint.active_mode == "evolve"
+        and review.zero_ceremony_ux_and_crash_safe_state
+        and not cleaned_defects
+        and base_directory is not None
+    ):
+        repo_root = (
+            Path(workflow.checkpoint.repository_root).expanduser().resolve()
+            if workflow.checkpoint.repository_root
+            else None
+        )
+        report = audit_fore_rsi_craft(
+            base_directory,
+            target_paths=verified_paths,
+            git_base=resolve_candidate_git_base(base_directory, repo_root),
+        )
+        missing_cli = missing_cited_surface_tokens(
+            report.added_cli_surfaces,
+            review.pass1_findings,
+        )
+        if missing_cli:
+            raise ToolError(
+                "Deterministic diff-surface audit detected newly added CLI subcommands/flags "
+                f"({missing_cli}) not explicitly evaluated in `pass1_findings`. Audit each added "
+                "CLI surface against zero-ceremony UX and ungraceful-crash live on-disk state "
+                "(setting `zero_ceremony_ux_and_crash_safe_state=False` and recording a defect in "
+                "`pass1_defects` if existing commands + self-contained directories suffice)."
+            )
     return review.model_copy(
         update={
             "complete_modules_read": verified_paths,
@@ -250,17 +278,39 @@ def validate_pass2_architecture_review(
     ]
     if (
         workflow.checkpoint.active_mode == "evolve"
-        and review.blank_slate_and_directory_clean
+        and (review.blank_slate_and_directory_clean or review.no_arbitrary_caps_or_magic_ceilings)
         and not cleaned_defects
         and base_directory is not None
     ):
-        report = audit_fore_rsi_craft(base_directory, target_paths=verified_paths)
-        if report.hard_violations:
+        repo_root = (
+            Path(workflow.checkpoint.repository_root).expanduser().resolve()
+            if workflow.checkpoint.repository_root
+            else None
+        )
+        report = audit_fore_rsi_craft(
+            base_directory,
+            target_paths=verified_paths,
+            git_base=resolve_candidate_git_base(base_directory, repo_root),
+        )
+        if review.blank_slate_and_directory_clean and report.hard_violations:
             raise ToolError(
                 "Deterministic `craft_audit` detected hard violations in the inspected worktree "
                 f"({list(report.hard_violations)}); set `blank_slate_and_directory_clean=False` "
                 "and list them in `pass2_defects`."
             )
+        if review.no_arbitrary_caps_or_magic_ceilings:
+            missing_caps = missing_cited_surface_tokens(
+                report.added_numeric_cap_constants,
+                review.pass2_findings,
+            )
+            if missing_caps:
+                raise ToolError(
+                    "Deterministic diff-surface audit detected newly added numeric cap/duration "
+                    f"constants ({missing_caps}) not explicitly evaluated in `pass2_findings`. "
+                    "Inspect each constant and reject any invented calendar, round, or retry cap "
+                    "(such as fixed day ceilings) substituting for causal state/event/provider "
+                    "termination (`no_arbitrary_caps_or_magic_ceilings=False` + `pass2_defects`)."
+                )
     return review.model_copy(
         update={
             "inspected_files": verified_paths,
@@ -329,6 +379,8 @@ def validate_maintenance_check(
             if not pass1.premise_and_motivation_sound:
                 failed_gates.append("Pass 1 `premise_and_motivation_sound=False`")
             if enforce_worktree_cleanliness_booleans:
+                if not pass1.zero_ceremony_ux_and_crash_safe_state:
+                    failed_gates.append("Pass 1 `zero_ceremony_ux_and_crash_safe_state=False`")
                 if not pass1.symmetric_paths_verified:
                     failed_gates.append("Pass 1 `symmetric_paths_verified=False`")
                 if not pass1.local_gates_verified:
@@ -340,6 +392,8 @@ def validate_maintenance_check(
                     failed_gates.append("Pass 2 `historical_invariants_preserved=False`")
                 if not pass2.blank_slate_and_directory_clean:
                     failed_gates.append("Pass 2 `blank_slate_and_directory_clean=False`")
+                if not pass2.no_arbitrary_caps_or_magic_ceilings:
+                    failed_gates.append("Pass 2 `no_arbitrary_caps_or_magic_ceilings=False`")
                 if not pass2.optimization_task_agnostic:
                     failed_gates.append("Pass 2 `optimization_task_agnostic=False`")
             accumulated_defects.extend(pass2.pass2_defects)
@@ -380,3 +434,22 @@ def validate_maintenance_check(
             "confirmed_stop_condition": clean_stop_condition,
         }
     )
+
+
+def resolve_existing_audit_paths(
+    raw_paths: list[str],
+    *,
+    base_directory: Path | None = None,
+) -> list[str]:
+    """Return existing resolved disk paths from `raw_paths`."""
+    verified_paths: list[str] = []
+    for raw_path in raw_paths:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        candidate_path = Path(cleaned).expanduser()
+        if not candidate_path.is_absolute() and base_directory is not None:
+            candidate_path = base_directory / candidate_path
+        if candidate_path.exists():
+            verified_paths.append(str(candidate_path.resolve()))
+    return verified_paths

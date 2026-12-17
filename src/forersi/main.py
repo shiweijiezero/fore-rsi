@@ -52,9 +52,14 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     config.output_dir = resolve_project_path(config.output_dir)
     config.cache_dir = resolve_project_path(config.cache_dir)
+    explicit_output_dir = "--output-dir" in supplied_option_names(arguments)
 
-    if config.session_action in ("list", "stop", "delete", "export", "import"):
-        await dispatch_local_session_action(config, name)
+    if config.session_action in ("list", "stop", "delete"):
+        await dispatch_local_session_action(
+            config,
+            name,
+            explicit_output_dir=explicit_output_dir,
+        )
         return
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
@@ -70,6 +75,11 @@ async def main(args: Sequence[str] | None = None) -> None:
         maybe_handoff_to_gpu_terminal,
         nested_forersi_blocked,
     )
+    from forersi.workflow_runtimes.session_portability import (
+        ResolvedSessionTarget,
+        inspect_cli_session_target,
+        materialize_cli_session_target,
+    )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     if not config.detach:
@@ -78,15 +88,61 @@ async def main(args: Sequence[str] | None = None) -> None:
         if nested_forersi_blocked():
             raise SystemExit("forersi: Nested ForeRSI sessions are disabled by default.")
 
+    project_output_dir = config.output_dir
+    try:
+        inspected_target: ResolvedSessionTarget = await asyncio.to_thread(
+            inspect_cli_session_target,
+            config.session,
+            project_output_dir,
+            explicit_output_dir=explicit_output_dir,
+            allow_new_directory=config.session_action in (None, "run"),
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        usage_error(str(error))
+
+    validate_session_launch_state(
+        config,
+        arguments,
+        name=inspected_target.session_name,
+        record=WorkflowRunner.session_record_path(
+            inspected_target.output_dir,
+            inspected_target.session_name,
+        ),
+        saved=inspected_target.saved_record_exists,
+        reference_output_dir=project_output_dir,
+        explicit_output_dir=explicit_output_dir,
+    )
+
+    if not config.detach and (
+        handed_off := maybe_handoff_to_gpu_terminal(
+            inspected_target.session_name,
+            tuple(arguments),
+        )
+    ):
+        print(handed_off)
+        return
+
+    try:
+        name, config.output_dir = await asyncio.to_thread(
+            materialize_cli_session_target,
+            inspected_target,
+            cache_dir=config.cache_dir,
+        )
+        if not inspected_target.saved_record_exists and config.workflow.references:
+            resolved_references = await asyncio.to_thread(
+                WorkflowRunner.resolve_reference_sessions,
+                config.workflow.references,
+                project_output_dir,
+                cache_dir=config.cache_dir,
+                explicit_output_dir=explicit_output_dir,
+            )
+            config.workflow.references = tuple(str(ref.directory) for ref in resolved_references)
+    except (OSError, ValueError, RuntimeError) as error:
+        usage_error(str(error))
     config.session = name
     config.output_dir = resolve_session_storage(name, config.output_dir)
     record = WorkflowRunner.session_record_path(config.output_dir, name)
     saved = record.is_file()
-    validate_session_launch_state(config, arguments, name=name, record=record, saved=saved)
-
-    if not config.detach and (handed_off := maybe_handoff_to_gpu_terminal(name, tuple(arguments))):
-        print(handed_off)
-        return
 
     terminal = TuiRunner(name)
     try:
@@ -132,9 +188,14 @@ async def main(args: Sequence[str] | None = None) -> None:
                 raise
 
 
-async def dispatch_local_session_action(config: Config, name: str) -> None:
-    """Execute non-interactive local `list`, `stop`, `delete`, `export`, or `import` commands."""
-    # Lazy-import session storage and archive modules so non-session flags avoid loading SQLite/tarfile.
+async def dispatch_local_session_action(
+    config: Config,
+    name: str,
+    *,
+    explicit_output_dir: bool = False,
+) -> None:
+    """Execute non-interactive local `list`, `stop`, or `delete` commands."""
+    # Lazy-import session storage modules so non-session flags avoid loading SQLite.
     from forersi.logging import setup_logging
     from forersi.sessions.manager import (
         delete_session,
@@ -142,48 +203,27 @@ async def dispatch_local_session_action(config: Config, name: str) -> None:
         session_startup,
         stop_session,
     )
+    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
 
     setup_logging(config.logging)
     if config.session_action == "list":
         await list_sessions(config.output_dir)
         return
-    if config.session_action in ("stop", "delete"):
-        try:
-            with session_startup(name):
-                command = stop_session if config.session_action == "stop" else delete_session
-                await command(name, config.output_dir)
-        except (ValueError, RuntimeError) as error:
-            raise SystemExit(f"forersi: {error}") from None
-        return
-
-    # Import archive portability helpers only when executing `export` or `import`.
-    from forersi.workflow_runtimes.session_portability import (
-        export_session_archive,
-        import_session_archive,
-    )
-
     try:
-        if config.session_action == "export":
-            archive_dest = await asyncio.to_thread(
-                export_session_archive,
-                name,
-                config.output_dir,
-                archive_path=config.archive,
-            )
-            print(f"exported session {name} -> {archive_dest}")
-        else:
-            assert config.archive is not None
-            imported_name, imported_dir = await asyncio.to_thread(
-                import_session_archive,
-                config.archive,
-                config.output_dir,
-                session_name=config.session,
-                cache_dir=config.cache_dir,
-            )
-            print(
-                f"imported session {imported_name} -> {imported_dir} "
-                f"(continue with 'forersi resume --session {imported_name}')"
-            )
+        inspected_action_target = await asyncio.to_thread(
+            inspect_cli_session_target,
+            config.session,
+            config.output_dir,
+            explicit_output_dir=explicit_output_dir,
+            bind_storage=False,
+        )
+        name = inspected_action_target.session_name
+        config.output_dir = inspected_action_target.output_dir
+        config.session = name
+        honor_binding = not inspected_action_target.explicit_directory
+        with session_startup(name):
+            command = stop_session if config.session_action == "stop" else delete_session
+            await command(name, config.output_dir, honor_binding=honor_binding)
     except (OSError, ValueError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
@@ -195,6 +235,8 @@ def validate_session_launch_state(
     name: str,
     record: Path,
     saved: bool,
+    reference_output_dir: Path | None = None,
+    explicit_output_dir: bool = False,
 ) -> None:
     """Verify existing vs new session invariants before allocating terminal or host processes."""
     # Lazy-import `WorkflowRunner` after `parse_args` fast-exit paths.
@@ -214,7 +256,11 @@ def validate_session_launch_state(
     if saved and config.session_action is None:
         try:
             conflicts = WorkflowRunner.conflicting_new_session_options(
-                record, config.workflow, supplied_option_names(arguments)
+                record,
+                config.workflow,
+                supplied_option_names(arguments),
+                reference_output_dir=reference_output_dir,
+                explicit_output_dir=explicit_output_dir,
             )
         except (OSError, ValueError, KeyError, TypeError) as error:
             usage_error(str(error))

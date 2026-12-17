@@ -11,15 +11,20 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
+from forersi.agent_runtimes.usage_store import is_unrebased_session_copy
 from forersi.utils.paths import remove_directory_tree
 
 __all__ = [
     "AGY_BRAIN_STORES",
     "agy_member_conversations_dir",
     "bind_agy_member_conversations",
+    "can_use_native_agy_brain",
     "is_link_or_junction",
     "link_directory",
+    "mirror_agy_brain_logs",
+    "read_agy_foreign_host_ids",
     "remove_agy_brain_entry",
+    "snapshot_agy_member_conversations",
 ]
 
 AGY_BRAIN_STORES: tuple[str, ...] = ("antigravity-cli", "antigravity")
@@ -99,6 +104,8 @@ def bind_agy_member_conversations(
                         ):
                             os.rename(native, owned)
                             link_directory(native, owned)
+                        else:
+                            mirror_agy_brain_logs(native, owned)
                         continue
                     if not owned.exists():
                         shutil.move(str(native), str(owned))
@@ -133,6 +140,118 @@ def bind_agy_member_conversations(
 def agy_member_conversations_dir(member_id_file: Path) -> Path:
     """Return `<session>/runtime/harnesses/agy/conversations/<member_stem>` owning `<uuid>/` trees."""
     return member_id_file.parent / "conversations" / member_id_file.stem
+
+
+def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
+    """Non-destructively mirror `transcript*.jsonl` from an unlinked `native_brain` into `owned_brain`."""
+    native_logs = native_brain / ".system_generated" / "logs"
+    if not native_logs.is_dir():
+        return
+    owned_logs = owned_brain / ".system_generated" / "logs"
+    with suppress(OSError):
+        owned_logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for log_file in sorted(native_logs.glob("transcript*.jsonl")):
+            if log_file.is_symlink() or not log_file.is_file():
+                continue
+            target_log = owned_logs / log_file.name
+            source_stat = log_file.stat()
+            if target_log.is_file():
+                target_stat = target_log.stat()
+                if (
+                    target_stat.st_size >= source_stat.st_size
+                    and target_stat.st_mtime_ns >= source_stat.st_mtime_ns
+                ):
+                    continue
+            shutil.copy2(log_file, target_log)
+
+
+def snapshot_agy_member_conversations(
+    member_id_file: Path,
+    *conversation_ids: str | None,
+) -> None:
+    """Mirror unlinked native `brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
+    from .usage import discover_agy_descendant_ids, read_agy_member_ids
+
+    agy_dir = member_id_file.parent
+    member_stem = member_id_file.stem
+    active_id, history_ids = read_agy_member_ids(member_id_file)
+    scope_ids: list[str] = []
+    with suppress(OSError):
+        for scope_file in sorted(agy_dir.glob(f"{member_stem}.scope-*.id")):
+            if scope_file.is_file():
+                raw_scope = scope_file.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_scope:
+                    scope_ids.append(raw_scope)
+    seeds: list[str] = [
+        *(cid for cid in conversation_ids if isinstance(cid, str) and cid.strip()),
+        *([active_id] if active_id else []),
+        *history_ids,
+        *scope_ids,
+    ]
+    normalized_roots: list[str] = []
+    for raw in seeds:
+        with suppress(ValueError):
+            cid = str(UUID(raw.strip()))
+            if cid not in normalized_roots:
+                normalized_roots.append(cid)
+    if not normalized_roots:
+        return
+    all_ids = list(normalized_roots)
+    for sub_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
+        with suppress(ValueError):
+            norm_sub = str(UUID(sub_id))
+            if norm_sub not in all_ids:
+                all_ids.append(norm_sub)
+    member_conv_root = agy_member_conversations_dir(member_id_file)
+    native_root = Path.home() / ".gemini"
+    for cid in all_ids:
+        owned = member_conv_root / cid
+        for store in AGY_BRAIN_STORES:
+            native = native_root / store / "brain" / cid
+            if (
+                is_link_or_junction(native)
+                or not native.is_dir()
+                or not can_use_native_agy_brain(cid, native, agy_dir=agy_dir)
+            ):
+                continue
+            mirror_agy_brain_logs(native, owned)
+
+
+def read_agy_foreign_host_ids(agy_directory: Path) -> set[str]:
+    """Read host-owned `conversation_id`s recorded during same-machine session relocation."""
+    marker_file = agy_directory / ".foreign-host-ids"
+    if not marker_file.is_file():
+        return set()
+    try:
+        return {
+            line.strip()
+            for line in marker_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+    except OSError:
+        return set()
+
+
+def can_use_native_agy_brain(
+    conversation_id: str,
+    native_brain: Path,
+    *,
+    agy_dir: Path | None,
+) -> bool:
+    """Return whether `native_brain` belongs to `agy_dir` rather than another session on this host."""
+    if agy_dir is None:
+        return True
+    resolved_agy_dir = agy_dir.resolve()
+    if conversation_id in read_agy_foreign_host_ids(resolved_agy_dir):
+        return False
+    if is_link_or_junction(native_brain):
+        try:
+            resolved_target = native_brain.resolve(strict=True)
+        except OSError:
+            return False
+        return resolved_target.is_relative_to(resolved_agy_dir)
+    session_root = resolved_agy_dir.parent.parent.parent
+    return not is_unrebased_session_copy(session_root)
 
 
 def is_link_or_junction(path: Path) -> bool:

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from forersi.reporting.task_report import write_task_report
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
@@ -20,7 +21,7 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME, KnowledgeBase
 from forersi.workflow_runtimes.knowledge_trees import (
     KnowledgeTreeDiff,
     diff_knowledge_trees,
@@ -28,6 +29,7 @@ from forersi.workflow_runtimes.knowledge_trees import (
 )
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
@@ -41,15 +43,9 @@ if TYPE_CHECKING:
     from ..workflow import SidecarWatchdogWorkflow
 
 __all__ = [
-    "IDLE_SLOT_STARVATION_SECONDS",
-    "INITIAL_WAVE_WATCHDOG_SECONDS",
-    "MIN_WATCHDOG_COOLDOWN_SECONDS",
-    "WAVE_ONE_WATCHDOG_SECONDS",
     "apply_verified_intervention",
-    "publish_target_watchdog_report",
+    "execute_watchdog_decision",
     "run_watchdog_sidecar_subflow",
-    "target_pool_audit_signature",
-    "wait_for_next_watchdog_trigger",
 ]
 
 MIN_WATCHDOG_COOLDOWN_SECONDS = 180.0
@@ -62,11 +58,12 @@ async def run_watchdog_sidecar_subflow(
     workflow: SidecarWatchdogWorkflow,
     workspace_id: str,
 ) -> None:
-    """Drive zero-idle-token wakeups, 4-step `Auditor` reviews, and blind-checked interventions.
+    """Drive zero-idle-token wakeups, 5-step `Auditor` reviews, and blind-checked interventions.
 
     Oversight loop:
         `wait_for_next_watchdog_trigger` (zero LLM tokens on zero-change ticks)
-            --> `auditor.run_audit_turn` (Step 1 evidence -> Step 2 dynamics -> [Step 3 excavation] -> Step 4 action)
+            --> `auditor.run_audit_turn` (Step 1 contract/evidence -> Step 2 SOTA/ceiling -> Step 3 dynamics
+                                          -> [Step 4 excavation] -> Step 5 action)
             --> `execute_watchdog_decision`:
                   +-- `action='observe'`   --> publish `<target>/watchdog/` report + deliver `nudges` / `requested_directions`
                   +-- `action='intervene'` --> blind `Checker.review_intervention`:
@@ -240,6 +237,255 @@ async def run_watchdog_sidecar_subflow(
 
         workflow.save_checkpoint()
         workflow.request_report_refresh()
+
+
+async def execute_watchdog_decision(
+    workflow: SidecarWatchdogWorkflow,
+    *,
+    revision: TaskRevision,
+    auditor: AuditorAgent,
+    target_dir: Path,
+    draft_report_path: Path,
+    decision: WatchdogAuditDecision,
+    tree_diff: KnowledgeTreeDiff | None,
+    target_context: dict[str, object],
+    workspace_id: str,
+) -> tuple[str, ...]:
+    """Commit a direct `'observe'` pulse or run blind `Checker` verification on `'intervene'`.
+
+    Settlement flow:
+        `decision.action`:
+          +-- `observe` ----> publish report + deliver nudges/directions without waking `Checker`
+          +-- `intervene` --> blind `Checker` audit -> apply verified invalidations/quotas/directions or revert KB
+    """
+    if decision.action == "observe":
+        published_report, published_sequence = publish_target_watchdog_report(
+            target_dir=target_dir,
+            auditor_name=auditor.agent_name,
+            review_number=auditor.review_number,
+            draft_report_path=draft_report_path,
+        )
+        deliver_requested_directions_to_target(
+            workflow,
+            decision.requested_directions,
+        )
+        await deliver_nudges_to_target(
+            workflow,
+            auditor=auditor,
+            revision=revision,
+            target_dir=target_dir,
+            published_report=published_report,
+            published_sequence=published_sequence,
+            nudges=decision.nudges,
+        )
+        return ()
+
+    # High-impact `action == "intervene"` MUST pass blind `Checker` verification first.
+    staged_kb_dir: Path | None = None
+    target_kb_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
+    staged_candidate = None
+    prior_candidate_status = "exploring"
+    if decision.staged_knowledge_candidate_id:
+        staged_candidate = workflow.exploration_pool.get(decision.staged_knowledge_candidate_id)
+        prior_candidate_status = (
+            staged_candidate.status
+            if staged_candidate.status != "pending_confirmation"
+            else "exploring"
+        )
+        staged_kb_dir = workflow.item_knowledge_dir(staged_candidate)
+        if tree_diff is None and staged_kb_dir is not None:
+            compare_base = valid_target_knowledge_compare_base(target_kb_dir)
+            tree_diff = diff_knowledge_trees(compare_base, staged_kb_dir)
+        workflow.exploration_pool.update(
+            decision.staged_knowledge_candidate_id,
+            status="pending_confirmation",
+            experiment_summary=tree_diff.compact_badge() if tree_diff else None,
+            analysis_summary=decision.summary,
+        )
+
+    try:
+        checker, verdict = await workflow.run_resilient_checker_turn(
+            workspace_id,
+            lambda active_checker: active_checker.review_intervention(
+                revision=revision,
+                target_session_dir=target_dir,
+                draft_report_path=draft_report_path,
+                decision=decision,
+                staged_kb_dir=staged_kb_dir,
+                target_kb_dir=target_kb_dir,
+                tree_diff=tree_diff,
+                target_context=target_context,
+            ),
+            retry_delay_seconds=15.0,
+        )
+    except BaseException:
+        if staged_candidate is not None and staged_candidate.exploration_id is not None:
+            workflow.exploration_pool.update(
+                staged_candidate.exploration_id,
+                status=prior_candidate_status,
+            )
+        raise
+    assert isinstance(verdict, InterventionCheckDecision)
+    if not verdict.approved:
+        if staged_candidate is not None and staged_candidate.exploration_id is not None:
+            workflow.exploration_pool.append_record(
+                staged_candidate.exploration_id,
+                f"## Checker Rejected Intervention (`{checker.agent_name}`)\n\n{verdict.summary}",
+            )
+            workflow.exploration_pool.update(staged_candidate.exploration_id, status="exploring")
+        workflow.checkpoint.pending_feedback = (
+            f"Checker rejected intervention review #{auditor.review_number}:\n{verdict.summary}\n"
+            "Revise the intervention against primary evidence or submit `action='observe'` if no "
+            "high-impact mutation is warranted."
+        )
+        return ("checker_rework_intervention",)
+
+    await apply_verified_intervention(
+        workflow,
+        revision=revision,
+        auditor=auditor,
+        checker=checker,
+        verdict=verdict,
+        target_dir=target_dir,
+        draft_report_path=draft_report_path,
+        decision=decision,
+        staged_kb_dir=staged_kb_dir,
+        target_kb_dir=target_kb_dir,
+    )
+    return ()
+
+
+async def apply_verified_intervention(
+    workflow: SidecarWatchdogWorkflow,
+    *,
+    revision: TaskRevision,
+    auditor: AuditorAgent,
+    checker: CheckerAgent,
+    verdict: InterventionCheckDecision,
+    target_dir: Path,
+    draft_report_path: Path,
+    decision: WatchdogAuditDecision,
+    staged_kb_dir: Path | None,
+    target_kb_dir: Path,
+) -> None:
+    """Atomically apply a `Checker`-approved intervention onto `<target_session>` and `attached_parent`."""
+    published_report, published_sequence = publish_target_watchdog_report(
+        target_dir=target_dir,
+        auditor_name=auditor.agent_name,
+        review_number=auditor.review_number,
+        draft_report_path=draft_report_path,
+        checker_note=f"\n\n---\nVerified by `{checker.agent_name}`: {verdict.summary}\n",
+    )
+
+    if decision.staged_knowledge_candidate_id and staged_kb_dir is not None:
+        mirror_knowledge_tree(staged_kb_dir, target_kb_dir)
+        mirror_knowledge_tree(
+            staged_kb_dir,
+            workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
+        )
+        checker_model, _ = checker.agent_runtime.model_selection()
+        workflow.exploration_pool.update(
+            decision.staged_knowledge_candidate_id,
+            status="mature",
+            analysis_summary=decision.summary,
+            checker_name=checker.agent_name,
+            checker_model=checker_model,
+        )
+        workflow.exploration_pool.append_record(
+            decision.staged_knowledge_candidate_id,
+            f"## Checker Approved & Mirrored (`{checker.agent_name}`)\n\n"
+            f"Mirrored verified knowledge tree to `{target_kb_dir}`.\n\n{verdict.summary}",
+        )
+        if workflow.checkpoint.active_candidate_id == decision.staged_knowledge_candidate_id:
+            workflow.checkpoint.active_candidate_id = None
+
+    target_report_dirty = bool(decision.staged_knowledge_candidate_id)
+    parent = workflow.attached_parent
+    if parent is not None:
+        target_pool = parent.exploration_pool
+    elif (target_dir / "explorations" / "lineage.sqlite3").is_file():
+        target_pool = ExplorationPool(target_dir)
+    else:
+        target_pool = None
+
+    if target_pool is not None:
+        demoted_broadcast_ids: set[str] = set()
+        for demotion in decision.demote_mature_nodes:
+            if target_pool.demote_mature_item(demotion.exploration_item_id, demotion.reason):
+                target_report_dirty = True
+                demoted_broadcast_ids.add(demotion.exploration_item_id)
+                if parent is not None:
+                    demote_hook = getattr(parent, "broadcast_demoted_node_notice", None)
+                    if callable(demote_hook):
+                        demote_hook(
+                            demotion.exploration_item_id,
+                            demotion.reason,
+                            cause="watchdog_demotion",
+                        )
+
+        for invalidation in decision.invalidate_measurements:
+            prior_status: str | None = None
+            with suppress(FileNotFoundError, KeyError):
+                prior_status = target_pool.get(invalidation.exploration_item_id).status
+            affected = target_pool.invalidate_measurements(
+                invalidation.exploration_item_id,
+                invalidation.reason,
+                conditions=invalidation.conditions,
+            )
+            if affected:
+                target_report_dirty = True
+            if (
+                affected
+                and parent is not None
+                and invalidation.exploration_item_id not in demoted_broadcast_ids
+            ):
+                after_status = target_pool.get(invalidation.exploration_item_id).status
+                if prior_status == "mature" and after_status == "retired":
+                    demote_hook = getattr(parent, "broadcast_demoted_node_notice", None)
+                    if callable(demote_hook):
+                        demote_hook(invalidation.exploration_item_id, invalidation.reason)
+
+    if parent is not None:
+        experiment_subflow = getattr(parent, "experiments", None)
+        if experiment_subflow is not None:
+            for cancel in decision.cancel_queued_experiments:
+                experiment_subflow.cancel_queued_experiment(
+                    cancel.exploration_item_id,
+                    cancel.reason,
+                )
+
+        if (
+            decision.role_quotas
+            or decision.role_allocations
+            or decision.experiment_resource_units is not None
+        ):
+            rebalance_hook = getattr(parent, "apply_watchdog_rebalance", None)
+            if callable(rebalance_hook):
+                with suppress(ValueError):
+                    await rebalance_hook(
+                        reviewed_revision=parent.task.current_task,
+                        role_quotas=decision.role_quotas,
+                        role_allocations=decision.role_allocations,
+                        experiment_resource_units=decision.experiment_resource_units,
+                    )
+
+        deliver_requested_directions_to_target(
+            workflow,
+            decision.requested_directions,
+        )
+        parent.request_report_refresh()
+    elif target_report_dirty and target_pool is not None:
+        await asyncio.to_thread(refresh_standalone_target_report, target_dir, target_pool)
+
+    await deliver_nudges_to_target(
+        workflow,
+        auditor=auditor,
+        revision=revision,
+        target_dir=target_dir,
+        published_report=published_report,
+        published_sequence=published_sequence,
+        nudges=decision.nudges,
+    )
 
 
 async def wait_for_next_watchdog_trigger(
@@ -434,252 +680,28 @@ async def wait_for_next_watchdog_trigger(
             and elapsed_since_actual_review >= IDLE_SLOT_STARVATION_SECONDS
         ):
             return (
-                "Compute slots sat idle while active Explorers ran with zero exploration-pool state changes — "
-                "inspect live worker transcripts, sub-goal diversity, and fast screen dispatch.",
+                "Execution slots remained idle while active Explorers ran with zero exploration-pool state changes: "
+                "inspect live worker transcripts to verify whether Explorers are making genuine deep "
+                "algorithmic/mathematical progress (protect deep work without rushing) or stalled on "
+                "environment friction, missing sub-objective coverage, or duplicate collisions.",
             )
         if (
             has_leased_units or has_running_workers
         ) and elapsed_since_actual_review >= stall_horizon:
             return (
                 "Long stall horizon elapsed while workers or leased experiments remained active "
-                "with zero exploration-pool state changes — inspect live worker transcripts and "
+                "with zero exploration-pool state changes: inspect live worker transcripts and "
                 "host processes for silent script hangs or stalls.",
             )
 
     return ()
 
 
-async def execute_watchdog_decision(
-    workflow: SidecarWatchdogWorkflow,
-    *,
-    revision: TaskRevision,
-    auditor: AuditorAgent,
-    target_dir: Path,
-    draft_report_path: Path,
-    decision: WatchdogAuditDecision,
-    tree_diff: KnowledgeTreeDiff | None,
-    target_context: dict[str, object],
-    workspace_id: str,
-) -> tuple[str, ...]:
-    """Commit a direct `'observe'` pulse or run blind `Checker` verification on `'intervene'`.
-
-    Settlement flow:
-        `decision.action`:
-          +-- `observe` ----> publish report + deliver nudges/directions without waking `Checker`
-          +-- `intervene` --> blind `Checker` audit -> apply verified invalidations/quotas/directions or revert KB
-    """
-    if decision.action == "observe":
-        published_report, published_sequence = publish_target_watchdog_report(
-            target_dir=target_dir,
-            auditor_name=auditor.agent_name,
-            review_number=auditor.review_number,
-            draft_report_path=draft_report_path,
-        )
-        deliver_requested_directions_to_target(
-            workflow,
-            decision.requested_directions,
-        )
-        await deliver_nudges_to_target(
-            workflow,
-            auditor=auditor,
-            revision=revision,
-            target_dir=target_dir,
-            published_report=published_report,
-            published_sequence=published_sequence,
-            nudges=decision.nudges,
-        )
-        return ()
-
-    # High-impact `action == "intervene"` MUST pass blind `Checker` verification first.
-    staged_kb_dir: Path | None = None
-    target_kb_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
-    staged_candidate = None
-    prior_candidate_status = "exploring"
-    if decision.staged_knowledge_candidate_id:
-        staged_candidate = workflow.exploration_pool.get(decision.staged_knowledge_candidate_id)
-        prior_candidate_status = (
-            staged_candidate.status
-            if staged_candidate.status != "pending_confirmation"
-            else "exploring"
-        )
-        staged_kb_dir = workflow.item_knowledge_dir(staged_candidate)
-        if tree_diff is None and staged_kb_dir is not None:
-            compare_base = valid_target_knowledge_compare_base(target_kb_dir)
-            tree_diff = diff_knowledge_trees(compare_base, staged_kb_dir)
-        workflow.exploration_pool.update(
-            decision.staged_knowledge_candidate_id,
-            status="pending_confirmation",
-            experiment_summary=tree_diff.compact_badge() if tree_diff else None,
-            analysis_summary=decision.summary,
-        )
-
-    try:
-        checker, verdict = await workflow.run_resilient_checker_turn(
-            workspace_id,
-            lambda active_checker: active_checker.review_intervention(
-                revision=revision,
-                target_session_dir=target_dir,
-                draft_report_path=draft_report_path,
-                decision=decision,
-                staged_kb_dir=staged_kb_dir,
-                target_kb_dir=target_kb_dir,
-                tree_diff=tree_diff,
-                target_context=target_context,
-            ),
-            retry_delay_seconds=15.0,
-        )
-    except BaseException:
-        if staged_candidate is not None and staged_candidate.exploration_id is not None:
-            workflow.exploration_pool.update(
-                staged_candidate.exploration_id,
-                status=prior_candidate_status,
-            )
-        raise
-    assert isinstance(verdict, InterventionCheckDecision)
-    if not verdict.approved:
-        if staged_candidate is not None and staged_candidate.exploration_id is not None:
-            workflow.exploration_pool.append_record(
-                staged_candidate.exploration_id,
-                f"## Checker Rejected Intervention (`{checker.agent_name}`)\n\n{verdict.summary}",
-            )
-            workflow.exploration_pool.update(staged_candidate.exploration_id, status="exploring")
-        workflow.checkpoint.pending_feedback = (
-            f"Checker rejected intervention review #{auditor.review_number}:\n{verdict.summary}\n"
-            "Revise the intervention against primary evidence or submit `action='observe'` if no "
-            "high-impact mutation is warranted."
-        )
-        return ("checker_rework_intervention",)
-
-    await apply_verified_intervention(
-        workflow,
-        revision=revision,
-        auditor=auditor,
-        checker=checker,
-        verdict=verdict,
-        target_dir=target_dir,
-        draft_report_path=draft_report_path,
-        decision=decision,
-        staged_kb_dir=staged_kb_dir,
-        target_kb_dir=target_kb_dir,
-    )
-    return ()
-
-
-async def apply_verified_intervention(
-    workflow: SidecarWatchdogWorkflow,
-    *,
-    revision: TaskRevision,
-    auditor: AuditorAgent,
-    checker: CheckerAgent,
-    verdict: InterventionCheckDecision,
-    target_dir: Path,
-    draft_report_path: Path,
-    decision: WatchdogAuditDecision,
-    staged_kb_dir: Path | None,
-    target_kb_dir: Path,
-) -> None:
-    """Atomically apply a `Checker`-approved intervention onto `<target_session>` and `attached_parent`."""
-    published_report, published_sequence = publish_target_watchdog_report(
-        target_dir=target_dir,
-        auditor_name=auditor.agent_name,
-        review_number=auditor.review_number,
-        draft_report_path=draft_report_path,
-        checker_note=f"\n\n---\nVerified by `{checker.agent_name}`: {verdict.summary}\n",
-    )
-
-    if decision.staged_knowledge_candidate_id and staged_kb_dir is not None:
-        mirror_knowledge_tree(staged_kb_dir, target_kb_dir)
-        mirror_knowledge_tree(
-            staged_kb_dir,
-            workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
-        )
-        checker_model, _ = checker.agent_runtime.model_selection()
-        workflow.exploration_pool.update(
-            decision.staged_knowledge_candidate_id,
-            status="mature",
-            analysis_summary=decision.summary,
-            checker_name=checker.agent_name,
-            checker_model=checker_model,
-        )
-        workflow.exploration_pool.append_record(
-            decision.staged_knowledge_candidate_id,
-            f"## Checker Approved & Mirrored (`{checker.agent_name}`)\n\n"
-            f"Mirrored verified knowledge tree to `{target_kb_dir}`.\n\n{verdict.summary}",
-        )
-        if workflow.checkpoint.active_candidate_id == decision.staged_knowledge_candidate_id:
-            workflow.checkpoint.active_candidate_id = None
-
-    parent = workflow.attached_parent
-    if parent is not None:
-        target_pool = parent.exploration_pool
-    elif (target_dir / "explorations" / "lineage.sqlite3").is_file():
-        target_pool = ExplorationPool(target_dir)
-    else:
-        target_pool = None
-
-    if target_pool is not None:
-        for invalidation in decision.invalidate_measurements:
-            prior_status: str | None = None
-            with suppress(FileNotFoundError, KeyError):
-                prior_status = target_pool.get(invalidation.exploration_item_id).status
-            affected = target_pool.invalidate_measurements(
-                invalidation.exploration_item_id,
-                invalidation.reason,
-                conditions=invalidation.conditions,
-            )
-            if affected and parent is not None:
-                after_status = target_pool.get(invalidation.exploration_item_id).status
-                if prior_status == "mature" and after_status == "retired":
-                    demote_hook = getattr(parent, "broadcast_demoted_node_notice", None)
-                    if callable(demote_hook):
-                        demote_hook(invalidation.exploration_item_id, invalidation.reason)
-
-    if parent is not None:
-        experiment_subflow = getattr(parent, "experiments", None)
-        if experiment_subflow is not None:
-            for cancel in decision.cancel_queued_experiments:
-                experiment_subflow.cancel_queued_experiment(
-                    cancel.exploration_item_id,
-                    cancel.reason,
-                )
-
-        if (
-            decision.role_quotas
-            or decision.role_allocations
-            or decision.experiment_resource_units is not None
-        ):
-            rebalance_hook = getattr(parent, "apply_watchdog_rebalance", None)
-            if callable(rebalance_hook):
-                with suppress(ValueError):
-                    await rebalance_hook(
-                        reviewed_revision=parent.task.current_task,
-                        role_quotas=decision.role_quotas,
-                        role_allocations=decision.role_allocations,
-                        experiment_resource_units=decision.experiment_resource_units,
-                    )
-
-        deliver_requested_directions_to_target(
-            workflow,
-            decision.requested_directions,
-        )
-        parent.request_report_refresh()
-
-    await deliver_nudges_to_target(
-        workflow,
-        auditor=auditor,
-        revision=revision,
-        target_dir=target_dir,
-        published_report=published_report,
-        published_sequence=published_sequence,
-        nudges=decision.nudges,
-    )
-
-
 def deliver_requested_directions_to_target(
     workflow: SidecarWatchdogWorkflow,
     requested_directions: list[str],
 ) -> None:
-    """Enqueue non-duplicate `requested_directions` onto `attached_parent.exploration` and wake slots."""
+    """Prioritize fresh Watchdog Brain `requested_directions` at the front of `attached_parent.exploration`."""
     if not requested_directions:
         return
     parent = workflow.attached_parent
@@ -688,9 +710,10 @@ def deliver_requested_directions_to_target(
     exploration_subflow = getattr(parent, "exploration", None)
     if exploration_subflow is None:
         return
-    for direction in requested_directions:
-        if direction not in exploration_subflow.requested_directions:
-            exploration_subflow.requested_directions.append(direction)
+    for direction in reversed(requested_directions):
+        if direction in exploration_subflow.requested_directions:
+            exploration_subflow.requested_directions.remove(direction)
+        exploration_subflow.requested_directions.appendleft(direction)
     exploration_subflow.clear_idle_search_states()
     exploration_subflow.wake_dispatcher()
 
@@ -747,7 +770,10 @@ async def deliver_nudges_to_target(
         return
 
     target_docs = SharedDocs(target_dir)
-    for target_member, text in nudges.items():
+    for raw_member, text in nudges.items():
+        target_member = raw_member.strip().strip("'\"`").strip()
+        if not target_member or not text.strip():
+            continue
         with suppress(OSError, ValueError):
             target_docs.append_message(
                 sender=f"sidecar-watchdog/{auditor.agent_name}",
@@ -769,3 +795,22 @@ def target_pool_audit_signature(pool: ExplorationPool) -> tuple[tuple[object, ..
         )
         for item in pool.list()
     )
+
+
+def refresh_standalone_target_report(target_dir: Path, target_pool: ExplorationPool) -> None:
+    """Regenerate `<target_dir>/report.md` and `frontier_brief.md` after standalone interventions."""
+    target_task = Task(target_dir, auto_start_clock=False)
+    current_revision = target_task.current_task
+    goal = (
+        current_revision.task_submission.goal
+        if current_revision is not None
+        else f"Session {target_dir.name}"
+    )
+    outcome = target_task.stop_reason
+    with suppress(OSError, RuntimeError, ValueError):
+        write_task_report(
+            target_pool,
+            goal,
+            outcome=outcome,
+            knowledge_base=KnowledgeBase(target_dir),
+        )

@@ -77,7 +77,7 @@ def bind_session_transcript(member: Path, native: Path) -> None:
         raise ValueError(f"Claude changed the transcript location for session {conversation}.")
 
     native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if native.exists() and not native.is_symlink() and not owned.exists():
+    if native.exists() and not native.is_symlink():
         owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.move(str(native), str(owned))
     try:

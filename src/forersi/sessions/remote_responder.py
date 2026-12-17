@@ -184,7 +184,10 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
         return
 
     if mode == "resume_and_stream":
-        _, effective_state, _ = reconcile_remote_workflow_record(read_json_dictionary(record_file))
+        _, effective_state, _ = reconcile_remote_workflow_record(
+            read_json_dictionary(record_file),
+            session_directory=session_directory,
+        )
         if effective_state != "running":
             completed = subprocess.run(
                 build_remote_forersi_cli_command(
@@ -628,7 +631,8 @@ def build_file_signature(
                 parts.extend([wal_stat.st_mtime_ns, wal_stat.st_size])
     elif is_workflow_record_relative_parts(relative_parts):
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(full_path)
+            read_json_dictionary(full_path),
+            session_directory=full_path.parent.parent,
         )
         parts.extend(
             [
@@ -652,7 +656,10 @@ def read_syncable_file_bytes(
             raw_record = read_json_dictionary(full_path)
             if not raw_record:
                 return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
-            reconciled_record, _, _ = reconcile_remote_workflow_record(raw_record)
+            reconciled_record, _, _ = reconcile_remote_workflow_record(
+                raw_record,
+                session_directory=full_path.parent.parent,
+            )
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
@@ -690,6 +697,7 @@ def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
         return False
     return not (
         file_name in EXCLUDED_FILE_NAMES
+        or (file_name.startswith("workflow.") and file_name.endswith(".log"))
         or file_name.startswith(".")
         or file_name.endswith(EXCLUDED_SUFFIXES)
     )
@@ -715,7 +723,8 @@ def handle_remote_control_command(
     if command_kind == "stop_request":
         stop_mode = "finish" if command_message.get("mode") == "finish" else "pause"
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(record_file)
+            read_json_dictionary(record_file),
+            session_directory=target_workflow_dir,
         )
         if stop_mode == "finish" and effective_state != "running" and not standby_live:
             finalized = subprocess.run(
@@ -753,7 +762,10 @@ def handle_remote_control_command(
                 target_workflow_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode()
             )
     elif command_kind == "resume_request":
-        _, _, standby_live = reconcile_remote_workflow_record(read_json_dictionary(record_file))
+        _, _, standby_live = reconcile_remote_workflow_record(
+            read_json_dictionary(record_file),
+            session_directory=target_workflow_dir,
+        )
         if standby_live:
             write_atomic_remote_bytes(
                 target_workflow_dir / "runtime" / ".resume-request", b"resume\n"
@@ -848,7 +860,10 @@ def apply_remote_workflow_preferences(
     with suppress(OSError):
         prior_stat = record_file.stat()
     parsed_record = read_json_dictionary(record_file)
-    _, effective_state, _ = reconcile_remote_workflow_record(parsed_record)
+    _, effective_state, _ = reconcile_remote_workflow_record(
+        parsed_record,
+        session_directory=record_file.parent.parent,
+    )
     auto_resume_changed = False
     changed = False
     if parsed_record:
@@ -878,7 +893,7 @@ def apply_remote_workflow_preferences(
                 json.dumps(parsed_record, indent=2, ensure_ascii=False) + "\n"
             ).encode("utf-8")
             write_atomic_remote_bytes(record_file, encoded_record)
-            if prior_stat is not None:
+            if prior_stat is not None and effective_state != "running":
                 with suppress(OSError):
                     os.utime(record_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
 
@@ -908,19 +923,67 @@ def apply_remote_workflow_preferences(
             )
 
 
+def is_remote_relocated_session_directory(
+    session_directory: Path,
+    raw_record: Mapping[str, object],
+) -> bool:
+    """Return whether `session_directory` on the remote host is an unrebased copy or relocated folder."""
+    resolved = session_directory.resolve()
+    current_hostname = (
+        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+    )
+    probe_roots = (
+        (resolved, resolved.parent.parent)
+        if resolved.parent.name == "subworkflows"
+        else (resolved,)
+    )
+    has_marker = False
+    for root in probe_roots:
+        marker_data = read_json_dictionary(root / "runtime" / ".host-location.json")
+        if marker_data and isinstance(marker_data.get("host_location"), str):
+            has_marker = True
+            if marker_data["host_location"] != f"{current_hostname}:{root}":
+                return True
+    if resolved.parent.name != "subworkflows":
+        saved_name = raw_record.get("session_name")
+        if isinstance(saved_name, str) and saved_name and saved_name != resolved.name:
+            return True
+    if has_marker:
+        return False
+    working_dir = raw_record.get("working_directory")
+    return bool(
+        isinstance(working_dir, str)
+        and working_dir.strip()
+        and not Path(working_dir).expanduser().is_dir()
+    )
+
+
 def reconcile_remote_workflow_record(
     raw_record: Mapping[str, object],
+    *,
+    session_directory: Path | None = None,
 ) -> tuple[dict[str, object], str, bool]:
-    """Reconcile `state` and `standby_live` against actual remote host PIDs."""
+    """Reconcile `state` and `standby_live` against actual remote host PIDs and directory ownership."""
     reconciled = dict(raw_record)
     raw_state = str(reconciled.get("state") or "")
-    host_alive = is_remote_process_alive(
-        reconciled.get("pid"), reconciled.get("process_created_at")
+    relocated = session_directory is not None and is_remote_relocated_session_directory(
+        session_directory, reconciled
     )
-    effective_state = "interrupted" if (raw_state == "running" and not host_alive) else raw_state
-    standby_live = is_remote_process_alive(
-        reconciled.get("standby_pid"), reconciled.get("standby_created_at")
-    )
+    if relocated:
+        if session_directory is not None and session_directory.parent.name != "subworkflows":
+            reconciled["session_name"] = session_directory.name
+        effective_state = "stopped" if raw_state == "running" else raw_state
+        standby_live = False
+    else:
+        host_alive = is_remote_process_alive(
+            reconciled.get("pid"), reconciled.get("process_created_at")
+        )
+        effective_state = (
+            "interrupted" if (raw_state == "running" and not host_alive) else raw_state
+        )
+        standby_live = is_remote_process_alive(
+            reconciled.get("standby_pid"), reconciled.get("standby_created_at")
+        )
     if raw_state:
         reconciled["state"] = effective_state
     reconciled["remote_standby_live"] = standby_live
@@ -1014,9 +1077,12 @@ def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str
             record_data = read_json_dictionary(child_directory / "runtime" / "workflow.json")
             if not record_data:
                 continue
-            name = str(record_data.get("session_name") or child_directory.name)
+            name = child_directory.name
             if name not in workflows or bindings.get(name) == root_directory:
-                _, reconciled_state, standby_live = reconcile_remote_workflow_record(record_data)
+                _, reconciled_state, standby_live = reconcile_remote_workflow_record(
+                    record_data,
+                    session_directory=child_directory,
+                )
                 workflow_state = reconciled_state or "—"
                 remote_status = (
                     "standby"

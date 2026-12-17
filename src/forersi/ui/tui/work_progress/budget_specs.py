@@ -252,13 +252,13 @@ def build_interactive_login_script(
     normalized_harness = normalize_budget_harness_key(harness_key)
     badge = display_harness_badge(normalized_harness)
     banner_msg = (
-        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回「工作进展」。\n"
+        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回工作进展。\n"
         if is_zh
         else f"── Account Sign-In / Switch ({badge}) ──\n"
         "Press Ctrl+C anytime to cancel and return automatically to Work progress.\n"
     )
     done_msg = (
-        "\n✓ 已完成登录，按回车返回「工作进展」…"
+        "\n✓ 已完成登录，按回车返回工作进展…"
         if is_zh
         else "\n✓ Sign-in finished. Press Enter to return to Work progress…"
     )
@@ -360,7 +360,7 @@ async def main() -> None:
         if not cancelled and (not term_session or return_code != 0):
             prompt_msg = (
                 (
-                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回「工作进展」…"
+                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回工作进展…"
                     if {is_zh!r}
                     else f"\\n! Sign-in exited with code {{return_code}}. Press Enter to return to Work progress…"
                 )
