@@ -20484,6 +20484,40 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(
                 f"Expected stale-baseline re-measurement to emit `baseline_revised` bounce even after checkpoint restore, got {stale_outcome!r}"
             )
+        # Verify Watchdog measurement invalidation on a parked candidate returns `candidate_revised`
+        # instead of dispatching a metric-invalidated node straight to Checker as a stepping stone.
+        cand_snap_before = fast_wf.exploration.item_measurements_snapshot(fast_cand_id)
+        cand_adopted_before = tuple(fast_wf.exploration_pool.get(fast_cand_id).adopted_conditions)
+        inv_cand_id = fast_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Invalidated Deferred Candidate",
+                description="Parked then invalidated by Watchdog",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                explorer_name="explorer-1",
+                measurements=list(fast_wf.exploration_pool.get(fast_cand_id).measurements),
+                adopted_conditions=["c16"],
+            ),
+            task_revision_number=1,
+            record_entry="## Invalidated candidate\n",
+        )
+        assert inv_cand_id is not None
+        fast_wf.exploration_pool.invalidate_measurements(inv_cand_id, "Benchmark parity mismatch.")
+        inv_outcome = await fast_wf.exploration.review_publication_or_finish(
+            fast_slot,
+            inv_cand_id,
+            "Stale pre-invalidation publish=True claim.",
+            publish=True,
+            is_finish=False,
+            next_round=NewExplorationRound(),
+            baseline_snapshot=fast_wf.exploration.baseline_measurements_snapshot(),
+            candidate_measurements_snapshot=cand_snap_before,
+            candidate_adopted_conditions=cand_adopted_before,
+        )
+        if not isinstance(inv_outcome, tuple) or inv_outcome[0] != "candidate_revised":
+            raise AssertionError(
+                f"Expected invalidated parked candidate to bounce with `candidate_revised`, got {inv_outcome!r}"
+            )
         # Under `--max-attempts 1`, a stale-baseline bounce must NOT consume `finish_review_attempts`
         # or abort `#1` — `conclude_item` must give Explorer a clean re-conclude turn against settled `#0`.
         fast_slot.enter_publication_review(
@@ -21211,6 +21245,175 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(
                 f"Expected `elastic_slots=False` to block over-cap spawn for pending_baseline_publications: "
                 f"spawned={cap_spawned}, slots={list(cap_wf.exploration.slots)}"
+            )
+
+        # Verify `pending_baseline_publications` does NOT starve when ALL quota slots are parked on
+        # `awaiting_experiment_id` (`working_slots == []`), and waking an existing dormant slot over
+        # quota succeeds without masking `claim_conclude`.
+        cap_s1.item_id = None
+        cap_s1.stage = "select_direction"
+        cap_s1.awaiting_experiment_id = cap_exp_id
+        if (
+            not cap_wf.exploration.wake_idle_search_slots()
+            or cap_s2.awaiting_experiment_id is not None
+        ):
+            raise AssertionError(
+                "Expected `wake_idle_search_slots` to wake the author's `awaiting_experiment_id` slot "
+                "when all quota slots are parked and a deferred publication is ready."
+            )
+        # Verify standalone `CheckerAgent.audit_publication_batch` surfaces `<sidecar>/shared/operator_intent.md`
+        # and `operator_feedback` across candidate conversation resets, and `record_standalone_audit_item`
+        # allocates monotonic IDs cleanly across resume and multiple revisions (no `FileExistsError`).
+        from forersi.workflows.sidecar.checker.agents.checker import (
+            CheckerAgent,
+            PublicationCandidateSpec,
+        )
+        from forersi.workflows.sidecar.checker.agents.checker.tools import (
+            PublicationCheck,
+            PublicationVerdict,
+        )
+        from forersi.workflows.sidecar.checker.subflows.checker_subflow import (
+            record_standalone_audit_item,
+        )
+        from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+
+        sa_checker_wf = SidecarCheckerWorkflow(
+            WorkflowConfig(),
+            sess.parent / "standalone-checker-intent-probe",
+            cache_directory=cache,
+        )
+        sa_intent_file = sa_checker_wf.session_directory / "shared" / "operator_intent.md"
+        write_private_text(sa_intent_file, "# Operator Intent\nCheck holdout parity strictly.\n")
+        sa_group = sa_checker_wf.workgroups.ensure("checkers")
+        sa_checker = CheckerAgent(
+            "checker-1",
+            sa_group,
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=sa_checker_wf,
+        )
+        captured_sa_prompts: list[str] = []
+
+        async def fake_sa_reset() -> None:
+            return None
+
+        async def fake_sa_ask(prompt_text: str, *_a: Any, **_kw: Any) -> PublicationCheck:
+            captured_sa_prompts.append(prompt_text)
+            return PublicationCheck(
+                verdicts=[
+                    PublicationVerdict(
+                        exploration_item_id="0",
+                        approved=True,
+                        made_progress=True,
+                        independent_reconstruction="Verified #0.",
+                        adversarial_probe_attempted="Checked #0.",
+                        inspected_primary_paths=["engine.py"],
+                        reason="Clean.",
+                    )
+                ]
+            )
+
+        sa_checker.reset_conversation = fake_sa_reset  # type: ignore[method-assign]
+        sa_checker.ask = fake_sa_ask  # type: ignore[method-assign]
+        fast_rev = fast_wf.task.current_task
+        assert fast_rev is not None
+        await sa_checker.audit_publication_batch(
+            target_session_dir=fast_wf.session_directory,
+            target_pool=fast_wf.exploration_pool,
+            revision=fast_rev,
+            specs=(
+                PublicationCandidateSpec(
+                    item_id="0",
+                    publish=True,
+                    is_finish=False,
+                    is_baseline=True,
+                    conclusion="Base.",
+                ),
+            ),
+            conversation_records={},
+            enforce_workspace_fingerprint=False,
+            operator_feedback="Verify edge case X.",
+        )
+        if (
+            not captured_sa_prompts
+            or str(sa_intent_file.resolve()) not in captured_sa_prompts[0]
+            or "Verify edge case X." not in captured_sa_prompts[0]
+        ):
+            raise AssertionError(
+                "Expected standalone `audit_publication_batch` to include sidecar `operator_intent.md` "
+                f"and `operator_feedback`: {captured_sa_prompts!r}"
+            )
+        sa_checker_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Standalone baseline",
+                description="Baseline",
+                status="mature",
+                parent_exploration_ids=[],
+            ),
+            task_revision_number=1,
+        )
+        first_audit_id = record_standalone_audit_item(
+            sa_checker_wf,
+            revision_number=1,
+            source_tag=f"{fast_wf.session_directory.name} #0",
+            candidate=fast_wf.exploration_pool.get("0"),
+            approved=True,
+            summary="Clean rev 1.",
+            checker_name="checker-1",
+            checker_model="gpt-5.4",
+        )
+        second_audit_id = record_standalone_audit_item(
+            sa_checker_wf,
+            revision_number=2,
+            source_tag=f"{fast_wf.session_directory.name} #0",
+            candidate=fast_wf.exploration_pool.get("0"),
+            approved=True,
+            summary="Clean rev 2.",
+            checker_name="checker-1",
+            checker_model="gpt-5.4",
+        )
+        if first_audit_id == second_audit_id:
+            raise AssertionError(
+                f"Expected monotonic standalone audit IDs across revisions, got {first_audit_id!r} vs {second_audit_id!r}"
+            )
+        from mcp.server.mcpserver.exceptions import ToolError as CheckerToolError
+
+        from forersi.workflows.sidecar.checker.agents.checker.tools import (
+            validate_publication_check,
+        )
+
+        report_only_blocked = False
+        try:
+            validate_publication_check(
+                target_pool=fast_wf.exploration_pool,
+                target_revision=fast_rev,
+                active_specs=(
+                    PublicationCandidateSpec(
+                        item_id="0",
+                        publish=True,
+                        is_finish=False,
+                        is_baseline=True,
+                        conclusion="Base.",
+                    ),
+                ),
+                submission=PublicationCheck(
+                    verdicts=[
+                        PublicationVerdict(
+                            exploration_item_id="0",
+                            approved=True,
+                            made_progress=True,
+                            inspected_primary_paths=["record.md", "experiment_report.md"],
+                            reason="Only read summaries.",
+                        )
+                    ]
+                ),
+                enforce_workspace_fingerprint=False,
+            )
+        except CheckerToolError:
+            report_only_blocked = True
+        if not report_only_blocked:
+            raise AssertionError(
+                "Expected `validate_publication_check` to reject report-only `inspected_primary_paths` (#185 invariant)."
             )
 
         # Exercise `AttachedCheckerSidecar` failover + author-model family exclusion + Git worktree cleanup:

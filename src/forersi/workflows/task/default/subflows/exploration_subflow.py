@@ -592,6 +592,16 @@ class ExplorationSubflow(ExplorerPoolBase):
                         if deferred_pub.baseline_snapshot is not None
                         else None
                     ),
+                    candidate_measurements_snapshot=(
+                        tuple(deferred_pub.candidate_measurements_snapshot)
+                        if deferred_pub.candidate_measurements_snapshot is not None
+                        else None
+                    ),
+                    candidate_adopted_conditions=(
+                        tuple(deferred_pub.candidate_adopted_conditions)
+                        if deferred_pub.candidate_adopted_conditions is not None
+                        else None
+                    ),
                 )
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, deferred_pub.item_id)
@@ -718,6 +728,16 @@ class ExplorationSubflow(ExplorerPoolBase):
                     baseline_snapshot=(
                         tuple(deferred_pub.baseline_snapshot)
                         if deferred_pub.baseline_snapshot is not None
+                        else None
+                    ),
+                    candidate_measurements_snapshot=(
+                        tuple(deferred_pub.candidate_measurements_snapshot)
+                        if deferred_pub.candidate_measurements_snapshot is not None
+                        else None
+                    ),
+                    candidate_adopted_conditions=(
+                        tuple(deferred_pub.candidate_adopted_conditions)
+                        if deferred_pub.candidate_adopted_conditions is not None
                         else None
                     ),
                 )
@@ -1084,6 +1104,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 is_finish=slot.continuation_is_finish,
                 next_round=next_round,
                 baseline_snapshot=slot.continuation_baseline_snapshot,
+                candidate_measurements_snapshot=slot.continuation_candidate_measurements_snapshot,
+                candidate_adopted_conditions=slot.continuation_candidate_adopted_conditions,
             )
             if not isinstance(outcome, tuple):
                 slot.finish_review_attempts = 0
@@ -1206,6 +1228,12 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 return resolved_next
 
+            cand_measurements_snapshot = (
+                None if is_baseline else self.item_measurements_snapshot(exploration_item_id)
+            )
+            cand_adopted_snapshot = (
+                None if is_baseline else tuple(pool.get(exploration_item_id).adopted_conditions)
+            )
             outcome = await self.review_publication_or_finish(
                 slot,
                 exploration_item_id,
@@ -1214,6 +1242,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 is_finish=(action == "finish"),
                 next_round=next_round,
                 baseline_snapshot=baseline_snapshot,
+                candidate_measurements_snapshot=cand_measurements_snapshot,
+                candidate_adopted_conditions=cand_adopted_snapshot,
             )
             if isinstance(outcome, tuple):
                 if outcome[0] == "rejected":
@@ -1242,7 +1272,9 @@ class ExplorationSubflow(ExplorerPoolBase):
         is_finish: bool,
         next_round: NewExplorationRound,
         baseline_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None,
-    ) -> RoundDecision | tuple[Literal["rejected", "baseline_revised"], str]:
+        candidate_measurements_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None,
+        candidate_adopted_conditions: tuple[str, ...] | None = None,
+    ) -> RoundDecision | tuple[Literal["rejected", "baseline_revised", "candidate_revised"], str]:
         """Verify `publish=True` or `action='finish'` via `AttachedCheckerSidecar.review_publication`."""
         is_baseline = exploration_item_id == BASELINE_ID
         explorer = slot.explorer
@@ -1256,8 +1288,31 @@ class ExplorationSubflow(ExplorerPoolBase):
             publish=publish,
             is_finish=is_finish,
             baseline_snapshot=baseline_snapshot,
+            candidate_measurements_snapshot=candidate_measurements_snapshot,
+            candidate_adopted_conditions=candidate_adopted_conditions,
         )
         self.workflow.save_checkpoint()
+        if not is_baseline and (
+            (
+                candidate_measurements_snapshot is not None
+                and self.item_measurements_snapshot(exploration_item_id)
+                != candidate_measurements_snapshot
+            )
+            or (
+                candidate_adopted_conditions is not None
+                and tuple(pool.get(exploration_item_id).adopted_conditions)
+                != candidate_adopted_conditions
+            )
+        ):
+            reason = (
+                f"Candidate #{exploration_item_id}'s measurements or adopted_conditions changed "
+                "after your draft conclusion (e.g., invalidated while parked); re-check its "
+                "current measurements and record before resubmitting."
+            )
+            pool.append_record(
+                exploration_item_id, f"\n**Candidate measurements revised:** {reason}\n"
+            )
+            return ("candidate_revised", reason)
         if self.needs_settled_baseline_for_publication(
             exploration_item_id,
             publish=publish,
@@ -1273,6 +1328,16 @@ class ExplorationSubflow(ExplorerPoolBase):
                         required_parent_exploration_id=next_round.required_parent_exploration_id,
                         baseline_snapshot=(
                             list(baseline_snapshot) if baseline_snapshot is not None else None
+                        ),
+                        candidate_measurements_snapshot=(
+                            list(candidate_measurements_snapshot)
+                            if candidate_measurements_snapshot is not None
+                            else None
+                        ),
+                        candidate_adopted_conditions=(
+                            list(candidate_adopted_conditions)
+                            if candidate_adopted_conditions is not None
+                            else None
                         ),
                     )
                 )

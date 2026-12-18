@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -53,8 +55,7 @@ __all__ = [
 ]
 
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
-FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
-FAST_APPROVAL_DRIFT_STREAK = 3
+REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
 
 
 class AttachedCheckerSidecar:
@@ -93,10 +94,8 @@ class AttachedCheckerSidecar:
         self.sync_lock = asyncio.Lock()
         self.pool_condition = asyncio.Condition()
         self.busy_checkers: set[CheckerAgent] = set()
-        self.drift_lock = asyncio.Lock()
         self.synced_revision_number: int = -1
         self.synced_prompts_dirs: tuple[Path, ...] = ()
-        self.consecutive_fast_approvals: int = 0
         self.closing = False
 
     async def ensure_started(self) -> SidecarCheckerWorkflow:
@@ -358,9 +357,8 @@ class AttachedCheckerSidecar:
             invoke=run_isolated_checker_attempt,
         )
         elapsed_seconds = monotonic() - turn_started
-        await self.check_fast_approval_drift(
+        self.record_publication_review_telemetry(
             sub_wf,
-            revision=revision,
             checker=active_checker,
             specs=specs,
             results_by_id=results_by_id,
@@ -586,78 +584,55 @@ class AttachedCheckerSidecar:
                 ).add(share)
             self.parent.refresh_from_subworkflow_usage()
 
-    async def check_fast_approval_drift(
+    def record_publication_review_telemetry(
         self,
         sub_wf: SidecarCheckerWorkflow,
         *,
-        revision: TaskRevision,
         checker: CheckerAgent,
         specs: Sequence[PublicationCandidateSpec],
         results_by_id: dict[str, dict[str, Any]],
         elapsed_seconds: float,
     ) -> None:
-        """Detect consecutive rubber-stamp approvals and run a meta-challenge on `Checker`'s own transcript."""
+        """Record factual blind-review durations under `sidecar-checker/runtime/` for causal Watchdog audits."""
         promotable_specs = [
             spec for spec in specs if not spec.is_baseline and (spec.publish or spec.is_finish)
         ]
         if not promotable_specs:
             return
-        any_rejected = any(
-            not (results_by_id.get(spec.item_id) or {}).get("approved") for spec in promotable_specs
-        )
-        should_challenge = False
-        async with self.drift_lock:
-            if any_rejected or elapsed_seconds >= FAST_APPROVAL_SECONDS_THRESHOLD:
-                self.consecutive_fast_approvals = 0
-            else:
-                self.consecutive_fast_approvals += len(promotable_specs)
-                if self.consecutive_fast_approvals >= FAST_APPROVAL_DRIFT_STREAK:
-                    self.consecutive_fast_approvals = 0
-                    should_challenge = True
-        if not should_challenge:
-            return
-        transcripts = tuple(checker.agent_runtime.conversation_files())
-        if not transcripts:
-            return
-        logger.warning(
-            "Checker fast-approval drift detected ({} consecutive promotions under {:.0f}s); "
-            "running meta-challenge on {}.",
-            FAST_APPROVAL_DRIFT_STREAK,
-            FAST_APPROVAL_SECONDS_THRESHOLD,
+        approved_ids = [
+            spec.item_id
+            for spec in promotable_specs
+            if (results_by_id.get(spec.item_id) or {}).get("approved")
+        ]
+        rejected_ids = [
+            spec.item_id
+            for spec in promotable_specs
+            if not (results_by_id.get(spec.item_id) or {}).get("approved")
+        ]
+        logger.info(
+            "Checker {} audited {} in {:.1f}s (approved={}, rejected={}).",
             checker.get_full_name(),
+            [spec.item_id for spec in promotable_specs],
+            elapsed_seconds,
+            approved_ids,
+            rejected_ids,
         )
-        node_ids = tuple(spec.item_id for spec in promotable_specs)
-        with suppress(Exception):
-            checker_family = agent_model_family(checker)
-            _, meta = await self.run_distinct_checker_turn(
-                sub_wf,
-                prefer_exclude_family=checker_family,
-                node_ids=node_ids,
-                invoke=lambda peer_checker: peer_checker.challenge_member(
-                    target_session_dir=self.parent.session_directory,
-                    revision=revision,
-                    target_member=checker.get_full_name(),
-                    trigger_reason=(
-                        f"Checker fast-approval drift ({FAST_APPROVAL_DRIFT_STREAK} consecutive "
-                        f"promotions under {int(FAST_APPROVAL_SECONDS_THRESHOLD)}s)"
-                    ),
-                    transcript_paths=transcripts,
-                    topics=("oversight", "eval"),
-                ),
-            )
-            if meta.questions:
-                joined_questions = " | ".join(meta.questions)
-                logger.warning(
-                    "Checker meta-challenge flagged potential rubber-stamp drift: {}",
-                    joined_questions,
-                )
-                request_wd = getattr(self.parent, "request_watchdog_review", None)
-                if callable(request_wd):
-                    request_wd(
-                        f"Checker fast-approval drift ({FAST_APPROVAL_DRIFT_STREAK} consecutive "
-                        f"promotions under {int(FAST_APPROVAL_SECONDS_THRESHOLD)}s); peer "
-                        f"meta-challenge flagged: {joined_questions}"
-                    )
+        telemetry_path = (
+            sub_wf.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / REVIEW_DURATIONS_FILENAME
+        )
+        record = {
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+            "checker": checker.get_full_name(),
+            "node_ids": [spec.item_id for spec in promotable_specs],
+            "approved_ids": approved_ids,
+            "rejected_ids": rejected_ids,
+            "elapsed_seconds": round(max(0.0, elapsed_seconds), 2),
+            "transcript_paths": [str(p) for p in checker.agent_runtime.conversation_files()],
+        }
+        with suppress(OSError):
+            telemetry_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with telemetry_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
         """Return active parent/overlay prompt directories for `checker/` overrides."""

@@ -99,13 +99,24 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             task_revision_number=revision.revision_number,
         )
 
+    completed_by_source = {
+        item.reused_from: item.status
+        for item in workflow.exploration_pool.list()
+        if item.task_revision_number == revision.revision_number and item.reused_from
+    }
     approved_count = 0
     rejected_count = 0
-    for idx, cand in enumerate(candidates, start=1):
+    for cand in candidates:
         if workflow.shutting_down or workflow.task.should_stop:
             break
         assert cand.exploration_id is not None
-        audit_id = str(idx)
+        source_tag = f"{target_dir.name} #{cand.exploration_id}"
+        if source_tag in completed_by_source:
+            if completed_by_source[source_tag] == "mature":
+                approved_count += 1
+            else:
+                rejected_count += 1
+            continue
         spec = PublicationCandidateSpec(
             item_id=cand.exploration_id,
             publish=True,
@@ -114,11 +125,17 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             conclusion=cand.analysis_summary or cand.description,
         )
 
+        pending_feedback = workflow.checkpoint.pending_feedback
+        if pending_feedback is not None:
+            workflow.checkpoint.pending_feedback = None
+            workflow.save_checkpoint()
+
         async def run_isolated_standalone_attempt(
             active_checker: CheckerAgent,
             *,
             bound_cand: ExplorationItem = cand,
             bound_spec: PublicationCandidateSpec = spec,
+            bound_feedback: str | None = pending_feedback,
         ):
             verify_dir = (
                 await provision_verification_workspace(workflow, bound_cand)
@@ -137,16 +154,26 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
                     ),
                     conversation_records=mapped_convs,
                     enforce_workspace_fingerprint=False,
+                    operator_feedback=bound_feedback,
                 )
             finally:
                 if verify_dir is not None:
                     await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
-        checker, submission = await workflow.run_resilient_checker_turn(
-            workspace_id,
-            run_isolated_standalone_attempt,
-            retry_delay_seconds=15.0,
-        )
+        try:
+            checker, submission = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                run_isolated_standalone_attempt,
+                retry_delay_seconds=15.0,
+            )
+        except BaseException:
+            if pending_feedback:
+                existing = workflow.checkpoint.pending_feedback
+                workflow.checkpoint.pending_feedback = (
+                    f"{pending_feedback}\n\n{existing}" if existing else pending_feedback
+                )
+                workflow.save_checkpoint()
+            raise
         verdict = submission.verdicts[0]
         checker_model, _ = checker.agent_runtime.model_selection()
         if verdict.approved:
@@ -156,7 +183,7 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
         record_standalone_audit_item(
             workflow,
             revision_number=revision.revision_number,
-            audit_id=audit_id,
+            source_tag=source_tag,
             candidate=cand,
             approved=verdict.approved,
             summary=verdict.reason,
@@ -201,18 +228,18 @@ def record_standalone_audit_item(
     workflow: SidecarCheckerWorkflow,
     *,
     revision_number: int,
-    audit_id: str,
+    source_tag: str,
     candidate: ExplorationItem,
     approved: bool,
     summary: str,
     checker_name: str,
     checker_model: str | None,
-) -> None:
+) -> str:
     """Record one standalone verification verdict in `SidecarCheckerWorkflow.exploration_pool`."""
     pool = workflow.exploration_pool
-    pool.add(
+    audit_id = pool.add(
         ExplorationItem(
-            exploration_id=audit_id,
+            exploration_id=None,
             name=f"Audit target #{candidate.exploration_id}: {candidate.name}",
             description=candidate.description,
             status="mature" if approved else "retired",
@@ -220,9 +247,14 @@ def record_standalone_audit_item(
             analysis_summary=summary,
             checker_name=checker_name,
             checker_model=checker_model,
+            reused_from=source_tag,
         ),
         task_revision_number=revision_number,
     )
-    pool.append_record(audit_id, f"## Verification Verdict (`approved={approved}`)\n\n{summary}")
+    pool.append_record(
+        audit_id,
+        f"## Verification Verdict (`approved={approved}`)\n\n{summary}",
+    )
     workflow.save_checkpoint()
     workflow.request_report_refresh()
+    return audit_id

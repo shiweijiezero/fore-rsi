@@ -122,7 +122,6 @@ class CheckerAgent(BaseAgent):
                 "baseline_kb_dir": baseline_kb_dir,
                 "tree_diff": tree_diff,
                 "record_path": record_path,
-                "analysis_summary": decision.analysis_summary,
                 "sync_target_dir": sync_target,
                 "stop_conditions": stop_conditions,
                 "confirmed_stop_condition": decision.confirmed_stop_condition,

@@ -162,10 +162,17 @@ class CheckerAgent(BaseAgent):
         await self.reset_conversation()
         self.active_node_ids = ("0",)
         try:
+            intent_candidates = (
+                (target_session_dir / "shared" / "operator_intent.md").resolve(),
+                (self.workflow.session_directory / "shared" / "operator_intent.md").resolve(),
+            )
+            operator_intent_paths = list(dict.fromkeys(p for p in intent_candidates if p.is_file()))
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
                 "target_session_dir": target_session_dir.resolve(),
+                "operator_intent_path": operator_intent_paths[0] if operator_intent_paths else None,
+                "operator_intent_paths": operator_intent_paths,
                 "plan_summary": plan_summary,
                 "reference_sessions": tuple(reference_sessions),
                 "tool": ReferenceCheckDecision.tool_name,
@@ -209,6 +216,7 @@ class CheckerAgent(BaseAgent):
         conversation_records: Mapping[str, tuple[str, Sequence[Path]]] | None = None,
         validate_conclusion_fn: ConclusionValidator | None = None,
         enforce_workspace_fingerprint: bool = True,
+        operator_feedback: str | None = None,
     ) -> PublicationCheck:
         """Run one fresh-context blind audit over `specs` and return the validated `PublicationCheck`."""
         self.sync_accessible_directories()
@@ -245,7 +253,11 @@ class CheckerAgent(BaseAgent):
             target_shared = (target_session_dir / "shared").resolve()
             target_profile = target_shared / "target_profile.md"
             runbook_path = target_shared / "experiment_runbook.md"
-            operator_intent = target_shared / "operator_intent.md"
+            intent_candidates = (
+                (target_shared / "operator_intent.md").resolve(),
+                (self.workflow.session_directory / "shared" / "operator_intent.md").resolve(),
+            )
+            operator_intent_paths = list(dict.fromkeys(p for p in intent_candidates if p.is_file()))
             principle_paths = [
                 str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
             ]
@@ -259,7 +271,13 @@ class CheckerAgent(BaseAgent):
                 "has_finish_claim": any(spec.is_finish for spec in specs),
                 "target_profile_path": target_profile if target_profile.is_file() else None,
                 "runbook_path": runbook_path if runbook_path.is_file() else None,
-                "operator_intent_path": operator_intent if operator_intent.is_file() else None,
+                "operator_intent_path": operator_intent_paths[0] if operator_intent_paths else None,
+                "operator_intent_paths": operator_intent_paths,
+                "operator_feedback": (
+                    operator_feedback.strip()
+                    if operator_feedback and operator_feedback.strip()
+                    else None
+                ),
                 "principle_paths": principle_paths,
                 "conversation_records": dict(conversation_records or {}),
                 "pool_items": target_pool.list(),
@@ -340,16 +358,30 @@ class CheckerAgent(BaseAgent):
         validate_conclusion_fn: ConclusionValidator | None = None,
     ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
         """Run a fresh-context blind audit on `specs` (with isolated probe checkouts) and commit verdicts."""
-        checked = await self.audit_publication_batch(
-            target_session_dir=target_session_dir,
-            target_pool=target_pool,
-            revision=revision,
-            specs=specs,
-            verification_workspaces=verification_workspaces,
-            conversation_records=conversation_records,
-            validate_conclusion_fn=validate_conclusion_fn,
-            enforce_workspace_fingerprint=True,
-        )
+        pending_feedback = self.workflow.checkpoint.pending_feedback
+        if pending_feedback is not None:
+            self.workflow.checkpoint.pending_feedback = None
+            self.workflow.save_checkpoint()
+        try:
+            checked = await self.audit_publication_batch(
+                target_session_dir=target_session_dir,
+                target_pool=target_pool,
+                revision=revision,
+                specs=specs,
+                verification_workspaces=verification_workspaces,
+                conversation_records=conversation_records,
+                validate_conclusion_fn=validate_conclusion_fn,
+                enforce_workspace_fingerprint=True,
+                operator_feedback=pending_feedback,
+            )
+        except BaseException:
+            if pending_feedback:
+                existing = self.workflow.checkpoint.pending_feedback
+                self.workflow.checkpoint.pending_feedback = (
+                    f"{pending_feedback}\n\n{existing}" if existing else pending_feedback
+                )
+                self.workflow.save_checkpoint()
+            raise
         checker_model, _ = self.agent_runtime.model_selection()
         return commit_publication_check(
             target_pool=target_pool,

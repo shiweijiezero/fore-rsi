@@ -121,6 +121,8 @@ class ExplorerSlot:
     continuation_publish: bool = False
     continuation_is_finish: bool = False
     continuation_baseline_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None
+    continuation_candidate_measurements_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None
+    continuation_candidate_adopted_conditions: tuple[str, ...] | None = None
 
     dormant: bool = False
     awaiting_experiment_id: str | None = None
@@ -157,6 +159,8 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.continuation_baseline_snapshot = None
+        self.continuation_candidate_measurements_snapshot = None
+        self.continuation_candidate_adopted_conditions = None
         self.working_focus = None
 
     def enter_implement(
@@ -173,6 +177,8 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.continuation_baseline_snapshot = None
+        self.continuation_candidate_measurements_snapshot = None
+        self.continuation_candidate_adopted_conditions = None
 
     def enter_conclude(
         self,
@@ -185,6 +191,8 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.continuation_baseline_snapshot = None
+        self.continuation_candidate_measurements_snapshot = None
+        self.continuation_candidate_adopted_conditions = None
 
     def enter_publication_review(
         self,
@@ -195,6 +203,8 @@ class ExplorerSlot:
         publish: bool,
         is_finish: bool,
         baseline_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None,
+        candidate_measurements_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None,
+        candidate_adopted_conditions: tuple[str, ...] | None = None,
     ) -> None:
         """Record a pending `AttachedCheckerSidecar.review_publication` request for resumability."""
         self.stage = "review_publication"
@@ -204,6 +214,8 @@ class ExplorerSlot:
         self.continuation_publish = publish
         self.continuation_is_finish = is_finish
         self.continuation_baseline_snapshot = baseline_snapshot
+        self.continuation_candidate_measurements_snapshot = candidate_measurements_snapshot
+        self.continuation_candidate_adopted_conditions = candidate_adopted_conditions
 
     def reset_round_counters(self) -> None:
         """Clear per-node review and abort counters without erasing cross-node unadopted streaks."""
@@ -240,6 +252,16 @@ class ExplorerSlot:
             if cp.continuation_baseline_snapshot is not None
             else None
         )
+        self.continuation_candidate_measurements_snapshot = (
+            tuple(cp.continuation_candidate_measurements_snapshot)
+            if cp.continuation_candidate_measurements_snapshot is not None
+            else None
+        )
+        self.continuation_candidate_adopted_conditions = (
+            tuple(cp.continuation_candidate_adopted_conditions)
+            if cp.continuation_candidate_adopted_conditions is not None
+            else None
+        )
         self.finish_review_attempts = cp.finish_review_attempts
         self.rounds_without_progress = cp.rounds_without_progress
 
@@ -268,6 +290,16 @@ class ExplorerSlot:
             continuation_baseline_snapshot=(
                 list(self.continuation_baseline_snapshot)
                 if self.continuation_baseline_snapshot is not None
+                else None
+            ),
+            continuation_candidate_measurements_snapshot=(
+                list(self.continuation_candidate_measurements_snapshot)
+                if self.continuation_candidate_measurements_snapshot is not None
+                else None
+            ),
+            continuation_candidate_adopted_conditions=(
+                list(self.continuation_candidate_adopted_conditions)
+                if self.continuation_candidate_adopted_conditions is not None
                 else None
             ),
         )
@@ -637,22 +669,18 @@ class ExplorerPoolBase:
             claim_pub = self.next_claimable_baseline_publication_id(
                 cand_name, excluded_ids=claimed_pub_ids
             )
-            claim_conclude = (
-                None
-                if claim_pub is not None
-                else self.next_claimable_conclusion_id(cand_name, excluded_ids=claimed_conclude_ids)
+            claim_conclude = self.next_claimable_conclusion_id(
+                cand_name, excluded_ids=claimed_conclude_ids
             )
             for_conclude = claim_pub is not None or claim_conclude is not None
             if over_quota and not for_conclude:
                 break
-            if (
-                claim_conclude is None
-                and max_total_slots is not None
-                and (
-                    occupied_slots >= max_total_slots
-                    or (dormant_match_idx is None and len(self.slots) >= max_total_slots)
-                )
-            ):
+            at_slot_cap = max_total_slots is not None and (
+                occupied_slots >= max_total_slots
+                or (dormant_match_idx is None and len(self.slots) >= max_total_slots)
+            )
+            can_wake_dormant_for_pub = claim_pub is not None and dormant_match_idx is not None
+            if at_slot_cap and claim_conclude is None and not can_wake_dormant_for_pub:
                 break
             claim_impl = (
                 None
@@ -1320,6 +1348,26 @@ class ExplorerPoolBase:
             slot.waiting_on_backpressure = False
             slot.idle_search_state = None
             woke_any = True
+
+        # If every Explorer slot is parked on `awaiting_experiment_id` (`working_slots == []` and
+        # no free dormant slot exists), wake one parked slot (preferring the deferred item's author)
+        # so ready `pending_baseline_publications` never starve under `elastic_slots=False`.
+        if not any(s.is_working_slot() for s in self.slots.values()) and not any(
+            s.dormant and s.awaiting_experiment_id is None for s in self.slots.values()
+        ):
+            for slot in ordered_slots:
+                if slot.awaiting_experiment_id is None:
+                    continue
+                claim_pub = self.next_claimable_baseline_publication_id(
+                    slot.explorer_name, excluded_ids=claimed_pub_ids
+                )
+                if claim_pub is not None:
+                    slot.awaiting_experiment_id = None
+                    slot.dormant = False
+                    claimed_pub_ids.add(claim_pub)
+                    slot.begin_round(NewExplorationRound())
+                    woke_any = True
+                    break
         return woke_any
 
     def clear_idle_search_states(self) -> None:
@@ -1399,13 +1447,19 @@ class ExplorerPoolBase:
             and any(m.status != "failed" for m in baseline.measurements)
         )
 
-    def baseline_measurements_snapshot(self) -> tuple[tuple[str, str, str, float | None], ...]:
-        """Return `#0`'s current measurement signature to detect re-measurement during parallel conclusions."""
+    def item_measurements_snapshot(
+        self, item_id: str
+    ) -> tuple[tuple[str, str, str, float | None], ...]:
+        """Return `item_id`'s current measurement signature to detect re-measurement or invalidation."""
         try:
-            baseline = self.workflow.exploration_pool.get(BASELINE_ID)
+            item = self.workflow.exploration_pool.get(item_id)
         except (FileNotFoundError, KeyError):
             return ()
-        return tuple((m.condition, m.metric, m.status, m.value) for m in baseline.measurements)
+        return tuple((m.condition, m.metric, m.status, m.value) for m in item.measurements)
+
+    def baseline_measurements_snapshot(self) -> tuple[tuple[str, str, str, float | None], ...]:
+        """Return `#0`'s current measurement signature to detect re-measurement during parallel conclusions."""
+        return self.item_measurements_snapshot(BASELINE_ID)
 
     def can_conclude_item(self, exploration_item_id: str) -> bool:
         """Return False only when a candidate with valid metrics waits for `#0`'s measurements."""
@@ -1526,6 +1580,8 @@ class ExplorerPoolBase:
                                 cp.continuation_publish = False
                                 cp.continuation_is_finish = False
                                 cp.continuation_baseline_snapshot = None
+                                cp.continuation_candidate_measurements_snapshot = None
+                                cp.continuation_candidate_adopted_conditions = None
                     cp.completed_stages = len(item.prior_stage_durations)
             reconciled_slots.append(cp)
 
