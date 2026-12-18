@@ -1150,7 +1150,7 @@ html[lang="zh-CN"] .hero-title {
   margin-right: 6px;
 }
 
-/* Single-Row Native Coding Agent CLI Compatibility Band */
+/* Single-Row Native Agent CLI Compatibility Band */
 .cli-band {
   border-top: 1px solid var(--rail);
   background: var(--surface);
@@ -1176,10 +1176,6 @@ html[lang="zh-CN"] .hero-title {
   border-top: 1px solid var(--rail);
   background: var(--bg);
   scroll-margin-top: 72px;
-}
-
-.section.band-paper-alt {
-  background: var(--bg-alt);
 }
 
 .section.band-obsidian {
@@ -1503,71 +1499,6 @@ html[lang="zh-CN"] .hero-title {
 
 .vs-bad i { color: #f87171; }
 .vs-good i { color: var(--obs-emerald); }
-
-/* Three-Layer RSI Cards with Concise Code & Metric Artifacts */
-.tiers-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 18px;
-}
-
-.tier-card {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 24px 24px 22px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 18px;
-  transition: border-color 0.16s ease, box-shadow 0.2s ease;
-}
-
-.tier-card:hover {
-  border-color: var(--line-strong);
-  box-shadow: 0 10px 26px -14px rgba(20, 20, 19, 0.14);
-}
-
-.layer-kicker {
-  display: block;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  color: var(--brand);
-  margin-bottom: 7px;
-}
-
-.tier-card h3 {
-  margin: 0 0 7px;
-  font-family: var(--display);
-  font-size: 17px;
-  line-height: 1.28;
-  font-weight: 720;
-  letter-spacing: -0.015em;
-  color: var(--ink);
-}
-
-.tier-card p {
-  margin: 0;
-  font-size: 13.5px;
-  color: var(--ink-2);
-  line-height: 1.58;
-}
-
-.tier-artifact {
-  margin: 0;
-  padding: 12px 13px;
-  border-radius: 8px;
-  background: #14171f;
-  color: #e6e8ee;
-  font-size: 11.4px;
-  line-height: 1.62;
-  overflow-x: auto;
-}
-
-.ta-dim { color: #7e889d; }
-.ta-pos { color: #34d399; font-weight: 600; }
-.ta-hi { color: #93c5fd; font-weight: 600; }
 
 /* Native CLI Compatibility Grid */
 .cli-four-grid {
@@ -2161,7 +2092,6 @@ html[lang="zh-CN"] .hero-title {
 }
 
 @media (max-width: 1024px) {
-  .tiers-grid,
   .qs-layout,
   .traj-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -2418,9 +2348,5 @@ html[lang="zh-CN"] .hero-title {
   .wt-detail,
   .tui-detail {
     padding: 11px 12px 13px !important;
-  }
-  .tier-artifact {
-    font-size: 10.4px;
-    padding: 11px 12px;
   }
 }

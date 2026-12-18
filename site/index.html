@@ -8,8 +8,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ForeRSI | Recursive Self-Improvement for Agent Teams</title>
-  <meta name="description" content="ForeRSI organizes coding agents into Agent Teams for parallel branch exploration, real experiments, and self-evolving workflows.">
-  <meta name="keywords" content="RSI, recursive self-improvement, self-improving agents, agent teams, multi-agent, coding agents, workflow evolution, LLM inference, AI research, developer tools">
+  <meta name="description" content="ForeRSI organizes Agent Teams for parallel branch exploration, real experiments, and self-evolving workflows.">
+  <meta name="keywords" content="RSI, recursive self-improvement, self-improving agents, agent teams, multi-agent, AI agents, workflow evolution, LLM inference, AI research, developer tools">
   <link rel="canonical" href="https://shiweijiezero.github.io/fore-rsi/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://shiweijiezero.github.io/fore-rsi/">
@@ -41,7 +41,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
       <nav class="nav" aria-label="Primary">
         <a href="#results" data-i18n="navWhy">Results</a>
-        <a href="#how-it-works" data-i18n="navHow">3-Layer RSI</a>
         <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
         <a href="./docs/" id="nav-docs" data-i18n="navDocs">Documentation</a>
       </nav>
@@ -68,10 +67,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           <div class="hero-lead">
             <p class="hero-eyebrow mono" data-i18n="heroEyebrow">The best user of AI is AI itself</p>
             <h1 class="hero-title" id="hero-title">
-              Recursive self-improvement<br class="desk-br" /> for coding agent teams
+              Recursive self-improvement<br class="desk-br" /> for agent teams
             </h1>
             <p class="hero-desc" data-i18n="heroDesc">
-              Coding agents explore ideas in parallel, verify gains through experiments, and evolve their own workflows.
+              Agent teams explore ideas in parallel, verify gains through experiments, and evolve their own workflows.
             </p>
           </div>
 
@@ -224,10 +223,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       </div>
     </section>
 
-    <!-- Single-Row Native Coding Agent CLI Compatibility Bar -->
-    <section class="cli-band" aria-label="Supported coding agent CLIs">
+    <!-- Single-Row Native Agent CLI Compatibility Bar -->
+    <section class="cli-band" aria-label="Supported agent CLIs">
       <div class="frame-inner cli-band-inner">
-        <span class="cli-band-label" data-i18n="beTitle">Works natively with your local coding agent CLIs</span>
+        <span class="cli-band-label" data-i18n="beTitle">Works natively with your local agent CLIs</span>
         <div class="cli-four-grid">
           <div class="cli-tile compact">
             <div class="cli-brand-row">
@@ -422,58 +421,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       </div>
     </section>
 
-    <!-- How ForeRSI Works: Three-Layer Architecture with Concise Artifacts -->
-    <section class="section" id="how-it-works">
-      <div class="frame-inner">
-        <div class="section-intro">
-          <h2 data-i18n="howTitle">Three-layer recursive self-improvement</h2>
-          <p data-i18n="howDesc">
-            Task solutions, workflows, and the core runtime all improve through real experiments.
-          </p>
-        </div>
-
-        <div class="tiers-grid">
-          <article class="tier-card">
-            <div>
-              <span class="layer-kicker mono" data-i18n="l1Badge">01 Task Layer</span>
-              <h3 data-i18n="l1Title">Solve engineering &amp; research tasks</h3>
-              <p data-i18n="l1Body">Explore independent approaches in parallel, verify with real benchmarks and blind review, and keep winning branches.</p>
-            </div>
-            <pre class="tier-artifact mono"><code><span class="ta-dim"># Task progression</span>
-#0  baseline    67.7 tok/s
-#1  mtp-step   112.8 tok/s  <span class="ta-pos">+66.6%</span>
-#5  trunk      134.7 tok/s  <span class="ta-pos">+98.9%</span></code></pre>
-          </article>
-
-          <article class="tier-card">
-            <div>
-              <span class="layer-kicker mono" data-i18n="l2Badge">02 Workflow Layer</span>
-              <h3 data-i18n="l2Title">Diagnose runs &amp; evolve workflows</h3>
-              <p data-i18n="l2Body">Turn recurring run bottlenecks into cleaner, faster workflows validated on real tasks and saved for reuse.</p>
-            </div>
-            <pre class="tier-artifact mono"><code><span class="ta-dim"># Workflow evolution</span>
-<span class="ta-pos">+ verify_sample_parity(baseline, report)</span>
-<span class="ta-pos">+ warm_probe_gate(candidate)</span>
-<span class="ta-hi">✓ validated &amp; promoted for reuse</span></code></pre>
-          </article>
-
-          <article class="tier-card">
-            <div>
-              <span class="layer-kicker mono" data-i18n="l3Badge">03 Infrastructure Layer</span>
-              <h3 data-i18n="l3Title">Co-evolve runtime with human review</h3>
-              <p data-i18n="l3Body">Promote proven cross-domain capabilities into core scheduling, remote viewing, and terminal foundations with human review.</p>
-            </div>
-            <pre class="tier-artifact mono"><code><span class="ta-dim"># Shared runtime CLI</span>
-$ forersi --ssh gpu-box --session run-1
-$ forersi resume --session ./copied-run
-<span class="ta-hi">✓ isolated branches, auto-resume, TUI</span></code></pre>
-          </article>
-        </div>
-      </div>
-    </section>
-
     <!-- Quickstart, Documentation Links, and Horizontal Citation Surface -->
-    <section class="section band-paper-alt" id="quickstart">
+    <section class="section" id="quickstart">
       <div class="frame-inner">
         <div class="qs-layout">
           <div class="qs-copy">
@@ -610,14 +559,14 @@ $ forersi resume --session ./copied-run
       <div>
         <img src="assets/forersi-light.png" alt="ForeRSI" class="footer-logo">
         <p class="footer-tagline" data-i18n="footTagline">
-          Open-source recursive self-improvement framework for coding agent teams.
+          Open-source recursive self-improvement framework for agent teams.
         </p>
       </div>
 
       <div class="footer-col">
         <h4 data-i18n="footColArch">Overview</h4>
         <a href="#workbench" data-i18n="tuiWp">Work progress</a>
-        <a href="#how-it-works" data-i18n="navHow">3-Layer RSI</a>
+        <a href="#results" data-i18n="navWhy">Results</a>
         <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
       </div>
 
