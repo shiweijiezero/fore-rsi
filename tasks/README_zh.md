@@ -2,12 +2,11 @@
 
 [English](README.md) | 简体中文
 
-可直接传给 `--task` 运行的任务模板。安装 `forersi` 后可在任意干净目录直接运行内置本地 CPU 房价预测示例（`--task house-prices-cpu_zh`，无需克隆仓库、无需 GPU 或注册网页）；GPU 环境可复制并按实际硬件与路径调整推理优化或工作流演进模板。
+可直接传给 `--task` 运行的任务模板。安装 `forersi` 后可在任意目录直接运行内置本地 CPU 房价预测示例（`--task house-prices-cpu_zh`，无需克隆仓库、无需 GPU 或注册网页）；GPU 环境可复制并按实际硬件与路径调整推理优化或工作流演进模板。
 
 ## 启动方式
 
 ```bash
-mkdir -p house-prices && cd house-prices
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu_zh

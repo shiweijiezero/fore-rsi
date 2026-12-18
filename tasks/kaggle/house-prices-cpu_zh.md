@@ -6,16 +6,15 @@
 
 ## 启动会话
 
-在任意干净的工作目录中直接启动内置示例任务即可（请勿在 `fore-rsi` 源码仓库目录内启动，以免候选工作区混入无关源码；可按需附加 `--harness claude`、`--harness codex`、`--harness pi` 或 `--harness agy` 指定后端 CLI）：
+在任意目录直接启动内置示例任务即可（可按需附加 `--harness claude`、`--harness codex`、`--harness pi` 或 `--harness agy` 指定后端 CLI）：
 
 ```bash
-mkdir -p house-prices && cd house-prices
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu_zh
 ```
 
-在干净工作目录中直接传入本地任务文件的完整路径（例如 `--task /path/to/fore-rsi/tasks/kaggle/house-prices-cpu_zh.md`）同样可用；ForeRSI 会自动将任务文件与随附的 `data/` 数据目录快照到会话内部。
+ForeRSI 会自动在独立的会话级工作目录中运行内置示例任务，并将任务文件与随附的 `data/` 数据目录快照到会话内部。直接传入本地任务文件的完整路径（例如 `--task /path/to/house-prices-cpu_zh.md`）同样可用。
 
 ## 任务要求
 
@@ -32,7 +31,7 @@ forersi --session house-prices \
 
 ## 评测命令
 
-在 `#0` 建立独立的表格建模工作区（仅包含 `train_and_eval.py` 与冻结切分配置，如中位数/众数填充 + One-Hot + `log1p(Sale_Price)` 上的 `Ridge` 回归，不复制启动目录下的无关文件）。在 `#0` 将本任务文件旁的 `data/ames_housing.csv.gz` 解析为绝对路径 `DATA_PATH`（记入 `shared/experiment_runbook.md` 或只读存放于 `shared/` 下），随后在各候选工作区通过该绝对路径运行评测：
+在 `#0` 建立独立的表格建模工作区（先执行 `git init` 初始化独立仓库，仅包含 `train_and_eval.py` 与冻结切分配置，如中位数/众数填充 + One-Hot + `log1p(Sale_Price)` 上的 `Ridge` 回归，不复制启动目录下的无关文件）。在 `#0` 将本任务文件旁的 `data/ames_housing.csv.gz` 解析为绝对路径 `DATA_PATH`（记入 `shared/experiment_runbook.md` 或只读存放于 `shared/` 下），随后在各候选工作区通过该绝对路径运行评测：
 
 ```bash
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
@@ -48,6 +47,6 @@ python train_and_eval.py \
 <details>
 <summary>可选：生成 Kaggle 竞赛提交文件 submission.csv</summary>
 
-如需向 Kaggle [House Prices: Advanced Regression Techniques](https://www.kaggle.com/competitions/house-prices-advanced-regression-techniques) 提交榜单结果，可将 Kaggle 的 `train.csv`（`1,460` 行，主键 `Id`，目标列 `SalePrice`）与 `test.csv`（`1,459` 行）放入候选工作区之外的绝对路径目录，随后在 Coordinator 对话窗格指示切换至该目录、以 `SalePrice` 为目标并将预测输出至 `"$ARTIFACTS_DIR/submission.csv"`（`Id,SalePrice`，共 `1,459` 行）及 `<session_dir>/best_submission.csv`。
+如需向 Kaggle [House Prices: Advanced Regression Techniques](https://www.kaggle.com/competitions/house-prices-advanced-regression-techniques) 提交榜单结果，可将 Kaggle 的 `train.csv`（`1,460` 行，主键 `Id`，目标列 `SalePrice`）与 `test.csv`（`1,459` 行）放入候选工作区之外的绝对路径目录，随后在 Coordinator 对话窗格指示切换至该目录、以 `SalePrice` 为目标并将预测输出至 `"$ARTIFACTS_DIR/submission.csv"`（`Id,SalePrice`，共 `1,459` 行）及 `<session_dir>/best_submission.csv`。注意 Kaggle 原始 CSV 也会把真正缺失的数值列（如 `LotFrontage`、`MasVnrArea`、`GarageYrBlt`）写作字面量 `"NA"`，使用 `keep_default_na=False` 读取时需通过 `pd.to_numeric(..., errors="coerce")` 将数值列转为浮点缺失值。
 
 </details>

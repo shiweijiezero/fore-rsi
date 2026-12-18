@@ -115,7 +115,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open any clean working directory (for example `mkdir house-prices && cd house-prices`) and run the built-in CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task on any laptop with no GPU, no repository clone, and no website signup required:
+Run the built-in CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task directly from any directory on any laptop with no GPU, no repository clone, and no website signup required:
 
 ```bash
 forersi --session house-prices \

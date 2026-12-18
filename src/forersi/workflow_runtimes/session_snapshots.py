@@ -40,7 +40,7 @@ from forersi.workflow_runtimes.session_location import (
     is_inside,
     resolve_local_workflow_spec_dir,
 )
-from forersi.workflow_runtimes.starter_tasks import builtin_task_data_dir
+from forersi.workflow_runtimes.starter_tasks import builtin_task_data_files
 
 __all__ = [
     "snapshot_active_workflow_overlay",
@@ -287,20 +287,18 @@ def snapshot_portable_harness_storage(session_directory: Path) -> None:
 
 
 def snapshot_builtin_task_data(source_task: Path, target_data_dir: Path) -> None:
-    """Copy bundled starter-task `data/` files into `<session>/runtime/task/data/` idempotently.
+    """Copy declared packaged starter-task `data/` files into `<session>/runtime/task/data/` idempotently.
 
-    Scoped strictly to packaged built-in starter tasks (`builtin_task_data_dir`) so arbitrary user
-    `--task` directories are never copied, and skips files whose contents already match on disk.
+    Scoped strictly to declared packaged starter files (`builtin_task_data_files`) so arbitrary
+    user `data/` files are never copied, and skips files whose contents already match on disk.
     """
-    source_data_dir = builtin_task_data_dir(source_task)
-    if source_data_dir is None:
+    packaged_files = builtin_task_data_files(source_task)
+    if not packaged_files:
         return
     with suppress(OSError):
         resolved_target = target_data_dir.resolve()
-        if source_data_dir == resolved_target:
-            return
-        for child in sorted(source_data_dir.iterdir()):
-            if child.is_symlink() or not child.is_file():
+        for child in packaged_files:
+            if child.parent.resolve() == resolved_target:
                 continue
             destination = target_data_dir / child.name
             source_bytes = child.read_bytes()

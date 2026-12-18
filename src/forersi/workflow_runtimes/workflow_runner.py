@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     is_directory_usable_for_cache,
     is_foreign_os_path,
+    is_inside,
     is_relocated_session_directory,
     rebase_session_internal_path,
     rebase_task_file_path,
@@ -537,13 +538,21 @@ class WorkflowRunner:
             saved_resolved: Path | None = None
             saved_builtin: str | None = None
             if isinstance(saved_task, str) and saved_task:
-                saved_builtin = builtin_task_name_for_path(saved_task)
                 rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
                 candidate_task = Path(rebased_internal_task).expanduser()
-                if candidate_task.is_file():
+                if candidate_task.is_file() and (
+                    not relocated_copy or is_inside(candidate_task, session_root)
+                ):
                     saved_resolved = candidate_task.resolve()
                 else:
-                    saved_resolved = rebase_task_file_path(saved_task, session_root=session_root)
+                    saved_resolved = rebase_task_file_path(
+                        saved_task,
+                        session_root=session_root,
+                        prefer_portable=relocated_copy,
+                    )
+                saved_builtin = builtin_task_name_for_path(
+                    saved_resolved if saved_resolved is not None else saved_task
+                )
             requested_resolved = (
                 resolve_task_path(requested.task) or requested.task.expanduser().resolve()
                 if requested.task is not None
@@ -567,9 +576,17 @@ class WorkflowRunner:
                 and requested_resolved.is_file()
             ):
                 with suppress(OSError, UnicodeError):
-                    same_portable_content = saved_resolved.read_text(
-                        encoding="utf-8"
-                    ) == requested_resolved.read_text(encoding="utf-8")
+                    saved_text = (
+                        saved_resolved.read_text(encoding="utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                    requested_text = (
+                        requested_resolved.read_text(encoding="utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                    same_portable_content = saved_text == requested_text
             if (
                 requested_resolved != saved_resolved
                 and not same_builtin

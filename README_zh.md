@@ -115,7 +115,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-打开任意干净的工作目录（例如先执行 `mkdir house-prices && cd house-prices`），即可在普通笔记本 CPU 上直接运行内置的[房价回归预测（本地 CPU）](tasks/kaggle/house-prices-cpu_zh.md)示例任务，无需 GPU、无需克隆仓库，也无需注册网页或手动下载数据：
+在普通笔记本 CPU 上从任意目录直接运行内置的[房价回归预测（本地 CPU）](tasks/kaggle/house-prices-cpu_zh.md)示例任务，无需 GPU、无需克隆仓库，也无需注册网页或手动下载数据：
 
 ```bash
 forersi --session house-prices \

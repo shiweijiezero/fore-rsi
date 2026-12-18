@@ -8726,10 +8726,14 @@ def verify_builtin_starter_tasks() -> None:
     from forersi.cli.parser import parse_args
     from forersi.config import WorkflowConfig
     from forersi.utils.paths import remove_directory_tree, write_private_text
+    from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
     from forersi.workflow_runtimes.session_snapshots import snapshot_portable_session_assets
     from forersi.workflow_runtimes.starter_tasks import (
         available_builtin_task_names,
         builtin_task_data_dir,
+        builtin_task_data_files,
+        builtin_task_name_for_path,
+        prepare_builtin_starter_working_directory,
         resolve_task_path,
     )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -8895,6 +8899,134 @@ def verify_builtin_starter_tasks() -> None:
         if mismatch_conflicts != ["--task"]:
             raise AssertionError(
                 f"Expected `['--task']` conflict switching EN to ZH starter, got: {mismatch_conflicts}"
+            )
+
+        # Verify a modified local file ending in `tasks/kaggle/house-prices-cpu.md` is NEVER
+        # classified as built-in, never copies local `data/*`, and rejects `--task house-prices-cpu`
+        # even after session relocation.
+        custom_project = clean_directory / "user-project"
+        custom_suffix_task = custom_project / "tasks" / "kaggle" / "house-prices-cpu.md"
+        custom_suffix_data = custom_project / "tasks" / "kaggle" / "data"
+        custom_suffix_data.mkdir(parents=True, exist_ok=True)
+        write_private_text(custom_suffix_task, "# Custom modified local house-prices task\n")
+        (custom_suffix_data / "private.bin").write_bytes(b"do-not-copy")
+        if builtin_task_name_for_path(custom_suffix_task) is not None:
+            raise AssertionError(
+                "Modified local `tasks/kaggle/house-prices-cpu.md` was misclassified as built-in."
+            )
+        if (
+            builtin_task_data_dir(custom_suffix_task) is not None
+            or builtin_task_data_files(custom_suffix_task)
+        ):
+            raise AssertionError(
+                "Modified local `tasks/kaggle/house-prices-cpu.md` exposed a built-in data dir."
+            )
+        suffix_session = clean_directory / "outputs" / "suffix-custom-session"
+        snapshot_portable_session_assets(suffix_session, task_path=custom_suffix_task)
+        if (suffix_session / "runtime" / "task" / "data").exists():
+            raise AssertionError(
+                "Modified local `tasks/kaggle/house-prices-cpu.md` copied user `data/` into session."
+            )
+        suffix_record = suffix_session / "runtime" / "workflow.json"
+        write_private_text(
+            suffix_record,
+            json.dumps(
+                {
+                    "session_name": "suffix-custom-session",
+                    "workflow_name": "task-default",
+                    "harness": "pi",
+                    "task": str(custom_suffix_task),
+                }
+            )
+            + "\n",
+        )
+        suffix_conflicts = WorkflowRunner.conflicting_new_session_options(
+            suffix_record,
+            WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu")),
+            {"--task"},
+        )
+        if suffix_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict opening custom suffix task with built-in name, got: {suffix_conflicts}"
+            )
+        builtin_vs_suffix_conflicts = WorkflowRunner.conflicting_new_session_options(
+            record_path,
+            WorkflowConfig(workflow_name="task-default", task=custom_suffix_task),
+            {"--task"},
+        )
+        if builtin_vs_suffix_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict opening built-in session with modified local copy, got: {builtin_vs_suffix_conflicts}"
+            )
+        relocated_suffix_session = clean_directory / "relocated-outputs" / "suffix-custom-session"
+        shutil.copytree(suffix_session, relocated_suffix_session)
+        relocated_suffix_record = relocated_suffix_session / "runtime" / "workflow.json"
+        relocated_suffix_conflicts = WorkflowRunner.conflicting_new_session_options(
+            relocated_suffix_record,
+            WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu")),
+            {"--task"},
+        )
+        if relocated_suffix_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict on relocated custom suffix session, got: {relocated_suffix_conflicts}"
+            )
+
+        # Verify built-in starter working directory stops upward Git discovery inside an enclosing
+        # repository (such as `fore-rsi` with `AGENTS.md`/`CLAUDE.md`) and rebases on relocation.
+        enclosing_repo = clean_directory / "enclosing-forersi-repo"
+        enclosing_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "-q"],
+            cwd=str(enclosing_repo),
+            check=True,
+            capture_output=True,
+        )
+        write_private_text(enclosing_repo / "AGENTS.md", "# Enclosing repo guide\n")
+        write_private_text(enclosing_repo / "CLAUDE.md", "@AGENTS.md\n")
+        nested_session = enclosing_repo / "outputs" / "nested-starter"
+        starter_cwd = prepare_builtin_starter_working_directory(nested_session)
+        if not (starter_cwd / ".git").exists():
+            raise AssertionError(f"Expected empty Git boundary inside {starter_cwd}")
+        git_top = subprocess.run(
+            ["git", "-C", str(starter_cwd), "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if Path(git_top).resolve() != starter_cwd.resolve():
+            raise AssertionError(
+                f"Starter working directory leaked parent Git root: {git_top!r} != {starter_cwd}"
+            )
+        snapshot_portable_session_assets(nested_session, task_path=task_en)
+        nested_record = nested_session / "runtime" / "workflow.json"
+        write_private_text(
+            nested_record,
+            json.dumps(
+                {
+                    "session_name": "nested-starter",
+                    "state": "stopped",
+                    "workflow_name": "task-default",
+                    "harness": "pi",
+                    "task": str(task_en),
+                    "working_directory": str(starter_cwd),
+                }
+            )
+            + "\n",
+        )
+        relocated_nested = clean_directory / "moved-outputs" / "nested-starter"
+        shutil.copytree(nested_session, relocated_nested)
+        rebase_relocated_session_directory(
+            relocated_nested,
+            output_dir=relocated_nested.parent,
+            cache_dir=clean_directory / "moved-cache",
+        )
+        rebased_record = json.loads(
+            (relocated_nested / "runtime" / "workflow.json").read_text(encoding="utf-8")
+        )
+        expected_rebased_wd = (relocated_nested / "runtime" / "starter_cwd").resolve()
+        if Path(str(rebased_record.get("working_directory") or "")).resolve() != expected_rebased_wd:
+            raise AssertionError(
+                f"Expected rebased starter working_directory {expected_rebased_wd}, got: {rebased_record.get('working_directory')}"
             )
     finally:
         os.chdir(previous_cwd)

@@ -2,12 +2,11 @@
 
 English | [简体中文](README_zh.md)
 
-Ready-to-run task definitions for `--task`. Start in any clean directory with the built-in CPU-only House Prices starter task (`--task house-prices-cpu`, no repository clone, GPU, or website signup required), or copy and adapt the GPU inference and workflow evolution templates to your cluster.
+Ready-to-run task definitions for `--task`. Start from any directory with the built-in CPU-only House Prices starter task (`--task house-prices-cpu`, no repository clone, GPU, or website signup required), or copy and adapt the GPU inference and workflow evolution templates to your cluster.
 
 ## Run a task
 
 ```bash
-mkdir -p house-prices && cd house-prices
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu

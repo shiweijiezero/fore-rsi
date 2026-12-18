@@ -6,16 +6,15 @@ Optimize feature engineering and tabular regression on a laptop CPU in 10 minute
 
 ## Launch
 
-Open any clean working directory (avoid launching inside the `fore-rsi` repository checkout so candidate workspaces stay small and isolated) and launch the built-in starter task directly (add `--harness claude`, `--harness codex`, `--harness pi`, or `--harness agy` to select your preferred CLI backend):
+Run the built-in starter task directly from any directory (add `--harness claude`, `--harness codex`, `--harness pi`, or `--harness agy` to select your preferred CLI backend):
 
 ```bash
-mkdir -p house-prices && cd house-prices
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu
 ```
 
-Passing an explicit path to a local task file (for example `--task /path/to/fore-rsi/tasks/kaggle/house-prices-cpu.md` from a clean directory) also works; ForeRSI snapshots the task file and its bundled `data/` directory into the session automatically.
+ForeRSI runs built-in starter tasks in an isolated per-session working directory and snapshots the task file and its bundled `data/` directory into the session automatically. Passing an explicit path to a local copy of this task file (for example `--task /path/to/house-prices-cpu.md`) also works.
 
 ## Task requirements
 
@@ -32,7 +31,7 @@ Passing an explicit path to a local task file (for example `--task /path/to/fore
 
 ## Evaluation
 
-Create a clean standalone tabular workspace for baseline `#0` (containing `train_and_eval.py`, e.g. median/mode imputation + one-hot encoding + `Ridge` on `log1p(Sale_Price)`, without copying unrelated files from the launch directory). Resolve `data/ames_housing.csv.gz` alongside this task file to an absolute `DATA_PATH` once on `#0` (recording it in `shared/experiment_runbook.md` or staging a read-only copy under `shared/`), then evaluate each candidate from its workspace using that absolute path:
+Create a clean standalone tabular workspace for baseline `#0` (initialized with `git init` and containing `train_and_eval.py`, e.g. median/mode imputation + one-hot encoding + `Ridge` on `log1p(Sale_Price)`, without copying unrelated files from the launch directory). Resolve `data/ames_housing.csv.gz` alongside this task file to an absolute `DATA_PATH` once on `#0` (recording it in `shared/experiment_runbook.md` or staging a read-only copy under `shared/`), then evaluate each candidate from its workspace using that absolute path:
 
 ```bash
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
@@ -48,6 +47,6 @@ python train_and_eval.py \
 <details>
 <summary>Optional: generate a Kaggle competition submission.csv</summary>
 
-If you also want to submit to Kaggle's [House Prices: Advanced Regression Techniques](https://www.kaggle.com/competitions/house-prices-advanced-regression-techniques) competition, download Kaggle's `train.csv` (`1,460` rows, `Id`, `SalePrice`) and `test.csv` (`1,459` rows) into an absolute directory outside candidate workspaces, then instruct the Coordinator in chat to switch to that directory, target `SalePrice`, and write `submission.csv` (`Id,SalePrice`, `1,459` rows) under `"$ARTIFACTS_DIR/submission.csv"` and `<session_dir>/best_submission.csv`.
+If you also want to submit to Kaggle's [House Prices: Advanced Regression Techniques](https://www.kaggle.com/competitions/house-prices-advanced-regression-techniques) competition, download Kaggle's `train.csv` (`1,460` rows, `Id`, `SalePrice`) and `test.csv` (`1,459` rows) into an absolute directory outside candidate workspaces, then instruct the Coordinator in chat to switch to that directory, target `SalePrice`, and write `submission.csv` (`Id,SalePrice`, `1,459` rows) under `"$ARTIFACTS_DIR/submission.csv"` and `<session_dir>/best_submission.csv`. Note that raw Kaggle CSVs also encode genuinely missing numeric cells (such as `LotFrontage`, `MasVnrArea`, and `GarageYrBlt`) as literal `"NA"`, so coerce numeric columns with `pd.to_numeric(..., errors="coerce")` when reading with `keep_default_na=False`.
 
 </details>
