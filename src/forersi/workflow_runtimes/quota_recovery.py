@@ -20,10 +20,12 @@ recovers automatically across three symmetric execution modes without burning id
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -613,43 +615,87 @@ def should_recover_unexpected_host_death(
     return True
 
 
-def session_crash_progress_signature(session_directory: Path) -> list[list[int | str]]:
-    """Capture a causal persisted-progress fingerprint so crash counters reset only on real forward progress."""
+def session_crash_progress_signature(session_directory: Path) -> list[list[str]]:
+    """Capture a semantic persisted-progress fingerprint so crash counters reset only on real forward progress.
+
+    Deliberately excludes volatile wall-clock fields (`runtime/usage.json`'s `active_seconds`),
+    startup `session_progress` updates, and raw file `mtime_ns` values so repeated crash-restarts
+    on a resumed session with prior turns still trip `MAX_ZERO_PROGRESS_HOST_RECOVERIES`.
+    """
     # Break import cycle with exploration_pool -> workflow_runtimes.
     from forersi.workflow_runtimes.exploration_pool import (
         EXPLORATION_DB_FILENAME,
         EXPLORATIONS_DIR_NAME,
     )
 
+    fingerprint: list[list[str]] = []
+
     lineage_database = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    tracked_files = [
-        lineage_database,
-        Path(f"{lineage_database}-wal"),
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json",
-    ]
+    if lineage_database.is_file():
+        lineage_digest = hash_exploration_lineage_progress(lineage_database)
+        if lineage_digest is not None:
+            fingerprint.append(["explorations/lineage.sqlite3", lineage_digest])
+
+    usage_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
+    if usage_path.is_file():
+        usage_digest = hash_semantic_usage_progress(usage_path)
+        if usage_digest is not None:
+            fingerprint.append(["runtime/usage.json", usage_digest])
+
     task_directory = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task"
     if task_directory.is_dir():
         with suppress(OSError):
-            tracked_files.extend(
-                sorted(
-                    entry
-                    for entry in task_directory.iterdir()
-                    if entry.name.startswith("revision_") and entry.name.endswith(".json")
-                )
-            )
-    fingerprint: list[list[int | str]] = []
-    for tracked in tracked_files:
-        with suppress(OSError):
-            if tracked.is_file():
-                stat = tracked.stat()
-                fingerprint.append(
-                    [
-                        tracked.relative_to(session_directory).as_posix(),
-                        int(stat.st_mtime_ns),
-                        int(stat.st_size),
-                    ]
-                )
+            for entry in sorted(task_directory.iterdir()):
+                if entry.name.startswith("revision_") and entry.name.endswith(".json") and entry.is_file():
+                    with suppress(OSError):
+                        digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+                        fingerprint.append(
+                            [entry.relative_to(session_directory).as_posix(), digest]
+                        )
     return fingerprint
+
+
+def hash_exploration_lineage_progress(lineage_database: Path) -> str | None:
+    """Return a SHA-256 digest of semantic `explorations` rows, ignoring WAL mtimes and `session_progress`."""
+    try:
+        connection = sqlite3.connect(str(lineage_database), timeout=1.0)
+        try:
+            rows = connection.execute(
+                """
+                SELECT exploration_id, task_revision_number, status, evaluation_step,
+                       measurements, adopted_conditions, experiment_summary, branch_stop_reason
+                FROM explorations
+                ORDER BY exploration_id
+                """
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        with suppress(OSError):
+            return hashlib.sha256(lineage_database.read_bytes()).hexdigest()
+        return None
+    payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def hash_semantic_usage_progress(usage_path: Path) -> str | None:
+    """Return a SHA-256 digest of token/turn/experiment usage, excluding volatile `active_seconds`."""
+    try:
+        raw_usage = json.loads(usage_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw_usage, dict):
+        return None
+    semantic_payload = {
+        key: value for key, value in raw_usage.items() if key != "active_seconds"
+    }
+    encoded = json.dumps(
+        semantic_payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def quota_reset_remaining_seconds(

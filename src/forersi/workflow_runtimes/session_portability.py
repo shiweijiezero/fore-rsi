@@ -675,7 +675,12 @@ def rebase_workflow_record_references(
             rebased_references.append({"name": reference_name, "directory": resolved_sibling_text})
             if resolved_sibling_text != reference_dir:
                 references_changed = True
-        elif reference_dir and not is_foreign_reference and candidate_reference_dir.is_dir():
+        elif (
+            reference_dir
+            and not is_foreign_reference
+            and candidate_reference_dir.is_dir()
+            and candidate_reference_dir.resolve() != session_root
+        ):
             rebased_references.append(
                 {"name": reference_name, "directory": str(candidate_reference_dir.resolve())}
             )

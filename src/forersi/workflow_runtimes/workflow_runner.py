@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.loader import (
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     is_directory_usable_for_cache,
+    is_foreign_os_path,
     is_relocated_session_directory,
     rebase_session_internal_path,
     rebase_task_file_path,
@@ -122,6 +123,7 @@ class WorkflowRunner:
             self.reference_sessions = parse_saved_reference_sessions(
                 record.get("references"),
                 output_dir=output_dir,
+                session_root=self.session_dir.resolve(),
             )
             if (
                 isinstance(saved_working_dir := record.get("working_directory"), str)
@@ -742,6 +744,7 @@ class WorkflowRunner:
             for ref in parse_saved_reference_sessions(
                 record.get("references"),
                 output_dir=session_root.parent,
+                session_root=session_root,
             )
         )
         merged = WorkflowConfig(
@@ -1378,6 +1381,7 @@ def parse_saved_reference_sessions(
     """Parse persisted `references` entries from `runtime/workflow.json` into live `ReferenceSession`s."""
     if not isinstance(raw, list):
         return ()
+    resolved_session_root = session_root.resolve() if session_root is not None else None
     parsed: list[ReferenceSession] = []
     for entry in raw:
         if not isinstance(entry, dict):
@@ -1386,26 +1390,40 @@ def parse_saved_reference_sessions(
         directory = entry.get("directory")
         if isinstance(name, str) and name and isinstance(directory, str) and directory:
             sibling_dir = (output_dir / name).resolve() if output_dir is not None else None
-            resolved_dir = Path(directory).expanduser().resolve()
+            resolved_dir = (
+                None if is_foreign_os_path(directory) else Path(directory).expanduser().resolve()
+            )
             if (
                 prefer_sibling
                 and sibling_dir is not None
                 and sibling_dir.is_dir()
-                and sibling_dir != session_root
+                and sibling_dir != resolved_session_root
             ):
                 parsed.append(ReferenceSession(name=name, directory=sibling_dir))
-            elif resolved_dir.is_dir():
+            elif (
+                resolved_dir is not None
+                and resolved_dir.is_dir()
+                and resolved_dir != resolved_session_root
+            ):
                 parsed.append(ReferenceSession(name=name, directory=resolved_dir))
-            elif sibling_dir is not None and sibling_dir.is_dir() and sibling_dir != session_root:
+            elif (
+                sibling_dir is not None
+                and sibling_dir.is_dir()
+                and sibling_dir != resolved_session_root
+            ):
                 parsed.append(ReferenceSession(name=name, directory=sibling_dir))
             else:
                 # Break import cycle with sessions.manager -> workflow_runner.
                 from forersi.sessions.manager import resolve_session_storage
 
-                fallback_root = output_dir if output_dir is not None else resolved_dir.parent
+                fallback_root = (
+                    output_dir
+                    if output_dir is not None
+                    else (resolved_dir.parent if resolved_dir is not None else Path.cwd())
+                )
                 with suppress(OSError, sqlite3.Error):
                     bound_root = resolve_session_storage(name, fallback_root).resolve()
                     bound_dir = (bound_root / name).resolve()
-                    if bound_dir.is_dir():
+                    if bound_dir.is_dir() and bound_dir != resolved_session_root:
                         parsed.append(ReferenceSession(name=name, directory=bound_dir))
     return tuple(parsed)

@@ -100,12 +100,34 @@ FIND_MUTATION_FLAG_RE = re.compile(
 )
 GIT_OUTPUT_FLAG_RE = re.compile(r"(?:^|\s)(?:-o|--output)(?:=|\s|$)")
 GIT_HEAD_MUTATION_RE = re.compile(
-    r"\bgit\b.*\b(?:commit|reset|checkout|switch|merge|rebase|cherry-pick|revert|pull|am|update-ref|branch\s+-[fM])\b",
-    re.IGNORECASE,
+    r"\bgit\b.*\b(?:commit|reset|checkout|switch|merge|rebase|cherry-pick|revert|pull|am|update-ref|branch\s+(?:-[fM]|--force))\b",
+    re.IGNORECASE | re.DOTALL,
 )
-SHELL_CD_TARGET_RE = re.compile(r"(?:^|[;&|(\s])(?:cd|pushd)\s+(?:--?\s+)?([^\s;&|)]+)")
-SHELL_BARE_CD_RE = re.compile(r"(?:^|[;&|(])\s*cd\s*(?:$|[;&|)])")
-GIT_DASH_C_TARGET_RE = re.compile(r"\bgit\s+-C\s+([^\s;&|)]+)", re.IGNORECASE)
+GIT_HEAD_MUTATION_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "commit",
+        "reset",
+        "checkout",
+        "switch",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "revert",
+        "pull",
+        "am",
+        "update-ref",
+    }
+)
+GIT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-c",
+        "--namespace",
+        "--super-prefix",
+        "--exec-path",
+        "--config-env",
+    }
+)
+SHELL_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 TOP_LEVEL_MUTABLE_BUCKETS: frozenset[str] = frozenset(
     {
         "shared",
@@ -306,13 +328,15 @@ def path_referenced_in_write_payloads(
             if (
                 cwd_direct_patterns
                 and resolved_cwd is not None
-                and not payload_targets_directory_away_from_cwd(
+                and payload_matches_cwd_external_patterns(
                     payload,
                     combined_haystack,
-                    resolved_cwd,
+                    path_text=path_text,
+                    resolved_target=resolved_target,
+                    resolved_cwd=resolved_cwd,
+                    cwd_direct_patterns=cwd_direct_patterns,
                     case_insensitive=case_insensitive,
                 )
-                and any(pattern.search(combined_haystack) for pattern in cwd_direct_patterns)
             ):
                 return True
             for root_patterns, member_patterns in paired_root_patterns:
@@ -358,18 +382,16 @@ def git_head_mutated_in_write_payloads(
         combined = "\n".join(decoded_strings)
         if not GIT_HEAD_MUTATION_RE.search(combined):
             continue
-        haystack = combined.lower() if case_insensitive else combined
-        if (
-            cwd_is_root
-            and resolved_cwd is not None
-            and not payload_targets_directory_away_from_cwd(
-                payload,
-                haystack,
-                resolved_cwd,
-                case_insensitive=case_insensitive,
-                check_git_dash_c=True,
-            )
-        ) or any(pattern.search(haystack) for pattern in root_patterns):
+        shell_text = extract_payload_shell_text(payload, combined)
+        if shell_text is None:
+            continue
+        if shell_mutates_git_head_for_root(
+            shell_text,
+            resolved_root=resolved_root,
+            resolved_cwd=resolved_cwd,
+            root_patterns=root_patterns,
+            case_insensitive=case_insensitive,
+        ):
             return True
     return False
 
@@ -618,47 +640,418 @@ def collect_cwd_external_direct_patterns(
     return tuple(patterns)
 
 
-def payload_targets_directory_away_from_cwd(
-    payload: str,
-    combined_haystack: str,
-    resolved_cwd: Path,
-    *,
-    case_insensitive: bool,
-    check_git_dash_c: bool = False,
-) -> bool:
-    """Return `True` when a shell payload redirects working directory (`cd`/`pushd`/`git -C`) away from `resolved_cwd`."""
-    normalized_cwd = str(resolved_cwd).replace("\\", "/").rstrip("/")
-    if case_insensitive:
-        normalized_cwd = normalized_cwd.lower()
-
-    shell_text = combined_haystack
+def extract_payload_shell_text(payload: str, fallback_text: str) -> str | None:
+    """Return shell command text for shell/raw payloads, or `None` for structured non-shell write calls."""
     try:
         parsed_payload = json.loads(payload)
     except ValueError:
-        parsed_payload = None
+        return fallback_text
     if isinstance(parsed_payload, dict):
         extracted = extract_shell_command_text(parsed_payload)
-        if not extracted:
-            # Non-shell structured write tool call (e.g. `edit_file` prose mentioning `cd docs`).
-            return False
-        shell_text = extracted.lower() if case_insensitive else extracted
+        return extracted or None
+    return fallback_text
 
-    if SHELL_BARE_CD_RE.search(shell_text):
-        return True
-    patterns: tuple[re.Pattern[str], ...] = (
-        (SHELL_CD_TARGET_RE, GIT_DASH_C_TARGET_RE) if check_git_dash_c else (SHELL_CD_TARGET_RE,)
-    )
-    for pattern in patterns:
-        for match in pattern.finditer(shell_text):
-            raw_destination = match.group(1).strip("\"'").replace("\\", "/").rstrip("/")
-            if case_insensitive:
-                raw_destination = raw_destination.lower()
-            if not raw_destination or raw_destination in {".", "./"}:
+
+def normalize_directory_key(directory: Path, *, case_insensitive: bool) -> str:
+    """Normalize a resolved directory path for slash- and case-consistent comparison."""
+    normalized = str(directory).replace("\\", "/").rstrip("/")
+    return normalized.lower() if case_insensitive else normalized
+
+
+def resolve_shell_directory_token(raw_target: str, current_dir: Path | None) -> Path | None:
+    """Resolve a `cd`/`pushd`/`git -C` target path relative to `current_dir`."""
+    cleaned = raw_target.strip()
+    if not cleaned or cleaned == "-":
+        return None
+    if cleaned in {".", "./"}:
+        return current_dir
+    if cleaned == "~" or cleaned.startswith(("~/", "~\\")):
+        with suppress(OSError, RuntimeError):
+            return Path(cleaned).expanduser().resolve()
+        return None
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        with suppress(OSError):
+            return candidate.resolve()
+        return None
+    if current_dir is None:
+        return None
+    with suppress(OSError):
+        return (current_dir / candidate).resolve()
+    return None
+
+
+def nearest_git_repository_root(directory: Path) -> Path:
+    """Walk upward to the nearest `.git` entry so nested worktrees do not attribute to parent repos."""
+    probe = directory
+    if not probe.exists():
+        return directory
+    for candidate in (probe, *probe.parents):
+        if (candidate / ".git").exists():
+            return candidate.resolve()
+    return directory
+
+
+def split_shell_command_events(
+    command_text: str,
+) -> list[tuple[str, list[str], str]]:
+    """Split a shell command string into quote-aware segment and subshell boundary events.
+
+    Preserves quoted/escaped paths with spaces (`"/Users/alice/My Project"`, `My\\ Project`)
+    without mangling Windows backslash paths (`C:\\Users\\alice\\repo`).
+    """
+    events: list[tuple[str, list[str], str]] = []
+    tokens: list[str] = []
+    current_token: list[str] = []
+    segment_chars: list[str] = []
+    quote_char: str | None = None
+    index = 0
+    length = len(command_text)
+
+    def flush_token() -> None:
+        if current_token:
+            tokens.append("".join(current_token))
+            current_token.clear()
+
+    def flush_segment() -> None:
+        flush_token()
+        raw_segment = "".join(segment_chars).strip()
+        segment_chars.clear()
+        if not tokens:
+            return
+        segment_tokens = list(tokens)
+        tokens.clear()
+        unwrapped_script = extract_nested_shell_script(segment_tokens)
+        if unwrapped_script:
+            events.append(("enter_subshell", [], ""))
+            events.extend(split_shell_command_events(unwrapped_script))
+            events.append(("exit_subshell", [], ""))
+            return
+        events.append(("segment", segment_tokens, raw_segment))
+
+    while index < length:
+        character = command_text[index]
+        if quote_char is not None:
+            segment_chars.append(character)
+            if quote_char == '"' and character == "\\" and index + 1 < length:
+                next_char = command_text[index + 1]
+                if next_char in {'"', "\\", "$", "`"}:
+                    current_token.append(next_char)
+                    segment_chars.append(next_char)
+                    index += 2
+                    continue
+            if character == quote_char:
+                quote_char = None
+            else:
+                current_token.append(character)
+            index += 1
+            continue
+
+        if character in {"'", '"'}:
+            quote_char = character
+            segment_chars.append(character)
+            index += 1
+            continue
+
+        if character == "\\" and index + 1 < length:
+            next_char = command_text[index + 1]
+            if next_char in {" ", "\t", '"', "'", ";", "&", "|", "(", ")", "<", ">", "\\"}:
+                current_token.append(next_char)
+                segment_chars.append(character)
+                segment_chars.append(next_char)
+                index += 2
                 continue
-            if raw_destination == normalized_cwd:
+            current_token.append(character)
+            segment_chars.append(character)
+            index += 1
+            continue
+
+        if character in {";", "\n", "\r"}:
+            flush_segment()
+            index += 1
+            continue
+        if character in {"&", "|"}:
+            flush_segment()
+            if index + 1 < length and command_text[index + 1] == character:
+                index += 2
+            else:
+                index += 1
+            continue
+        if character == "(":
+            flush_segment()
+            events.append(("enter_subshell", [], ""))
+            index += 1
+            continue
+        if character == ")":
+            flush_segment()
+            events.append(("exit_subshell", [], ""))
+            index += 1
+            continue
+        if character.isspace():
+            flush_token()
+            segment_chars.append(character)
+            index += 1
+            continue
+
+        current_token.append(character)
+        segment_chars.append(character)
+        index += 1
+
+    flush_segment()
+    return events
+
+
+def extract_nested_shell_script(tokens: Sequence[str]) -> str:
+    """Return inner script text when a segment invokes `sh`/`bash`/`zsh`/`cmd` with `-c`/`/c`."""
+    start = skip_shell_command_prefixes(tokens)
+    if start >= len(tokens):
+        return ""
+    executable = Path(tokens[start]).name.lower()
+    if executable not in {"sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe"}:
+        return ""
+    for index in range(start + 1, len(tokens) - 1):
+        if tokens[index] in {"-c", "-lc", "-cl", "/c", "/C"}:
+            return tokens[index + 1]
+    return ""
+
+
+def skip_shell_command_prefixes(tokens: Sequence[str]) -> int:
+    """Return index of the actual executable after leading env assignments and wrapper builtins."""
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if SHELL_ENV_ASSIGNMENT_RE.match(token):
+            index += 1
+            continue
+        lowered = token.lower()
+        if lowered in {"builtin", "command", "env", "nohup", "time"}:
+            index += 1
+            continue
+        break
+    return index
+
+
+def apply_shell_directory_change(
+    tokens: Sequence[str],
+    current_dir: Path | None,
+    directory_stack: list[Path | None],
+) -> tuple[bool, Path | None]:
+    """Apply `cd`/`pushd`/`popd` to `current_dir` and return `(handled, updated_dir)`."""
+    start = skip_shell_command_prefixes(tokens)
+    if start >= len(tokens):
+        return False, current_dir
+    command = tokens[start].lower()
+    arguments = tokens[start + 1 :]
+    if command == "cd":
+        target = ""
+        flag_done = False
+        for argument in arguments:
+            if not flag_done and argument == "--":
+                flag_done = True
                 continue
-            return True
+            if not flag_done and argument in {"-L", "-P", "-e", "-@"}:
+                continue
+            target = argument
+            break
+        if not target:
+            with suppress(OSError, RuntimeError):
+                return True, Path.home().resolve()
+            return True, None
+        return True, resolve_shell_directory_token(target, current_dir)
+    if command == "pushd":
+        target = next((arg for arg in arguments if arg != "--" and not arg.startswith("-")), "")
+        if not target:
+            return True, None
+        directory_stack.append(current_dir)
+        return True, resolve_shell_directory_token(target, current_dir)
+    if command == "popd":
+        if directory_stack:
+            return True, directory_stack.pop()
+        return True, None
+    return False, current_dir
+
+
+def payload_matches_cwd_external_patterns(
+    payload: str,
+    combined_haystack: str,
+    *,
+    path_text: str,
+    resolved_target: Path,
+    resolved_cwd: Path,
+    cwd_direct_patterns: Sequence[re.Pattern[str]],
+    case_insensitive: bool,
+) -> bool:
+    """Return `True` when a write or shell segment executes against `resolved_cwd` and references `path_text`."""
+    shell_text = extract_payload_shell_text(payload, combined_haystack)
+    if shell_text is None:
+        return any(pattern.search(combined_haystack) for pattern in cwd_direct_patterns)
+
+    cwd_key = normalize_directory_key(resolved_cwd, case_insensitive=case_insensitive)
+    candidate_path = Path(path_text)
+    current_dir: Path | None = resolved_cwd
+    directory_stack: list[Path | None] = []
+    subshell_stack: list[tuple[Path | None, list[Path | None]]] = []
+
+    for event_kind, tokens, raw_segment in split_shell_command_events(shell_text):
+        if event_kind == "enter_subshell":
+            subshell_stack.append((current_dir, list(directory_stack)))
+            continue
+        if event_kind == "exit_subshell":
+            if subshell_stack:
+                current_dir, directory_stack = subshell_stack.pop()
+            continue
+        handled, current_dir = apply_shell_directory_change(tokens, current_dir, directory_stack)
+        if handled or current_dir is None:
+            continue
+        segment_haystack = "\n".join((*tokens, raw_segment))
+        if case_insensitive:
+            segment_haystack = segment_haystack.lower()
+        if normalize_directory_key(current_dir, case_insensitive=case_insensitive) == cwd_key:
+            if any(pattern.search(segment_haystack) for pattern in cwd_direct_patterns):
+                return True
+            continue
+        if current_dir.is_relative_to(resolved_cwd) and not current_dir.is_relative_to(
+            resolved_target
+        ):
+            with suppress(ValueError):
+                sub_rel = candidate_path.relative_to(current_dir).as_posix()
+                if sub_rel and sub_rel != ".":
+                    sub_pattern = compile_boundary_path_pattern(
+                        sub_rel, case_insensitive=case_insensitive
+                    )
+                    if sub_pattern.search(segment_haystack):
+                        return True
+                    sub_parts = [part for part in sub_rel.split("/") if part]
+                    for depth in range(1, len(sub_parts)):
+                        ancestor_pattern = compile_boundary_path_pattern(
+                            "/".join(sub_parts[:depth]),
+                            case_insensitive=case_insensitive,
+                            allow_trailing_slash=True,
+                        )
+                        if ancestor_pattern.search(segment_haystack):
+                            return True
     return False
+
+
+def shell_mutates_git_head_for_root(
+    shell_text: str,
+    *,
+    resolved_root: Path,
+    resolved_cwd: Path | None,
+    root_patterns: Sequence[re.Pattern[str]],
+    case_insensitive: bool,
+) -> bool:
+    """Walk shell segments with per-command `cd` and `git -C` scoping to detect `HEAD` mutations on `resolved_root`."""
+    root_key = normalize_directory_key(resolved_root, case_insensitive=case_insensitive)
+    current_dir: Path | None = resolved_cwd
+    directory_stack: list[Path | None] = []
+    subshell_stack: list[tuple[Path | None, list[Path | None]]] = []
+
+    for event_kind, tokens, raw_segment in split_shell_command_events(shell_text):
+        if event_kind == "enter_subshell":
+            subshell_stack.append((current_dir, list(directory_stack)))
+            continue
+        if event_kind == "exit_subshell":
+            if subshell_stack:
+                current_dir, directory_stack = subshell_stack.pop()
+            continue
+        handled, current_dir = apply_shell_directory_change(tokens, current_dir, directory_stack)
+        if handled:
+            continue
+        mutation_target = inspect_git_head_mutation_segment(tokens, current_dir)
+        if mutation_target is None:
+            continue
+        effective_dir, has_explicit_target = mutation_target
+        if effective_dir is not None:
+            git_repo_root = nearest_git_repository_root(effective_dir)
+            if (
+                normalize_directory_key(git_repo_root, case_insensitive=case_insensitive)
+                == root_key
+            ):
+                return True
+            continue
+        if not has_explicit_target:
+            segment_haystack = "\n".join((*tokens, raw_segment))
+            if case_insensitive:
+                segment_haystack = segment_haystack.lower()
+            if any(pattern.search(segment_haystack) for pattern in root_patterns):
+                return True
+    return False
+
+
+def inspect_git_head_mutation_segment(
+    tokens: Sequence[str],
+    current_dir: Path | None,
+) -> tuple[Path | None, bool] | None:
+    """Return `(effective_git_dir, has_explicit_target)` if `tokens` is a `HEAD`-mutating `git` command."""
+    start = skip_shell_command_prefixes(tokens)
+    if start >= len(tokens):
+        return None
+    executable = Path(tokens[start]).name.lower()
+    if executable not in {"git", "git.exe"}:
+        return None
+
+    effective_dir: Path | None = current_dir
+    has_explicit_target = False
+    index = start + 1
+    subcommand = ""
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "-C" and index + 1 < len(tokens):
+            effective_dir = resolve_shell_directory_token(tokens[index + 1], effective_dir)
+            has_explicit_target = True
+            index += 2
+            continue
+        if token.startswith("-C") and len(token) > 2:
+            effective_dir = resolve_shell_directory_token(token[2:], effective_dir)
+            has_explicit_target = True
+            index += 1
+            continue
+        if token == "--work-tree" and index + 1 < len(tokens):
+            effective_dir = resolve_shell_directory_token(tokens[index + 1], effective_dir)
+            has_explicit_target = True
+            index += 2
+            continue
+        if token.startswith("--work-tree="):
+            effective_dir = resolve_shell_directory_token(
+                token.split("=", 1)[1], effective_dir
+            )
+            has_explicit_target = True
+            index += 1
+            continue
+        if token == "--git-dir" and index + 1 < len(tokens):
+            git_dir = resolve_shell_directory_token(tokens[index + 1], effective_dir)
+            effective_dir = (
+                git_dir.parent if git_dir is not None and git_dir.name == ".git" else git_dir
+            )
+            has_explicit_target = True
+            index += 2
+            continue
+        if token.startswith("--git-dir="):
+            git_dir = resolve_shell_directory_token(token.split("=", 1)[1], effective_dir)
+            effective_dir = (
+                git_dir.parent if git_dir is not None and git_dir.name == ".git" else git_dir
+            )
+            has_explicit_target = True
+            index += 1
+            continue
+        if token in GIT_VALUE_FLAGS and index + 1 < len(tokens):
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        subcommand = token.lower()
+        index += 1
+        break
+
+    if not subcommand:
+        return None
+    if subcommand in GIT_HEAD_MUTATION_SUBCOMMANDS:
+        return effective_dir, has_explicit_target
+    if subcommand == "branch" and any(arg in {"-f", "--force", "-M"} for arg in tokens[index:]):
+        return effective_dir, has_explicit_target
+    return None
 
 
 def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:

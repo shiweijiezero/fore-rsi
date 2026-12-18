@@ -116,14 +116,14 @@ def collect_single_agy_member(
     history_file = entry.with_suffix(".history-ids")
     cost_file = entry.with_suffix(".cost.json")
 
-    conv_id, history_cids = read_agy_member_ids(entry)
-    if not conv_id and not history_cids:
+    active_conversation_id, history_conversation_ids = read_agy_member_ids(entry)
+    if not active_conversation_id and not history_conversation_ids:
         return None
 
     acp_cost_usd = read_acp_usd_cost(cost_file)
     root_conversation_ids = tuple(
         conversation_id
-        for conversation_id in dict.fromkeys((*history_cids, conv_id))
+        for conversation_id in dict.fromkeys((*history_conversation_ids, active_conversation_id))
         if conversation_id
     )
     root_sources = [
@@ -192,12 +192,16 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
     if not id_file.is_file():
         return 0
     try:
-        conv_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
+        conversation_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return 0
     if (
-        not conv_id
-        or (transcript_path := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem))
+        not conversation_id
+        or (
+            transcript_path := find_agy_transcript(
+                conversation_id, agy_dir=agy_dir, member_stem=stem
+            )
+        )
         is None
     ):
         return 0

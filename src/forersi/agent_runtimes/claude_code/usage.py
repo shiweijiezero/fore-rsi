@@ -144,8 +144,8 @@ def collect_single_claude_member(
                     with suppress(OSError):
                         if link_path.stat().st_size > existing_root.stat().st_size:
                             root_by_name[link_path.name] = link_path
-            if isinstance(conv_id := binding.get("id"), str) and conv_id:
-                live_subagent_dirs.append(link_path.parent / conv_id / "subagents")
+            if isinstance(conversation_id := binding.get("id"), str) and conversation_id:
+                live_subagent_dirs.append(link_path.parent / conversation_id / "subagents")
     root_transcripts = list(root_by_name.values())
     if not root_transcripts:
         return None

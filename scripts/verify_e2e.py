@@ -22857,8 +22857,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         "Expected causal crash-recovery circuit breaker to reset once `runtime/usage.json` advanced."
                     )
                 # Exhaust 3 zero-progress recoveries again, then verify an uncheckpointed SQLite
-                # WAL write (`explorations/lineage.sqlite3-wal`) resets the circuit breaker.
-                for _ in range(2):
+                # WAL commit in `explorations/lineage.sqlite3` resets the circuit breaker.
+                crash_probe_pool = ExplorationPool(crash_probe_dir)
+                # First probe after creating the empty schema counts as the new baseline.
+                for _ in range(3):
                     should_recover_unexpected_host_death(
                         crash_probe_dir,
                         expected_pid=999_999_991,
@@ -22872,18 +22874,30 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     raise AssertionError(
                         "Expected 4th consecutive zero-progress crash to trip circuit breaker before WAL update."
                     )
-                write_private_text(
-                    crash_probe_dir / "explorations" / "lineage.sqlite3-wal",
-                    "wal-commit-frame-1\n",
-                )
-                if not should_recover_unexpected_host_death(
-                    crash_probe_dir,
-                    expected_pid=999_999_991,
-                    expected_created_at=12345.0,
-                ):
-                    raise AssertionError(
-                        "Expected causal crash-recovery circuit breaker to reset on uncheckpointed `explorations/lineage.sqlite3-wal` progress."
+                # Hold a read connection open so the new exploration row stays in `-wal` uncheckpointed.
+                wal_pin_conn = sqlite3.connect(str(crash_probe_pool.database_path))
+                try:
+                    wal_pin_conn.execute("BEGIN")
+                    wal_pin_conn.execute("SELECT count(*) FROM explorations").fetchone()
+                    crash_probe_pool.add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Baseline",
+                            description="WAL progress check",
+                            status="mature",
+                        ),
+                        task_revision_number=1,
                     )
+                    if not should_recover_unexpected_host_death(
+                        crash_probe_dir,
+                        expected_pid=999_999_991,
+                        expected_created_at=12345.0,
+                    ):
+                        raise AssertionError(
+                            "Expected causal crash-recovery circuit breaker to reset on uncheckpointed `explorations/lineage.sqlite3-wal` progress."
+                        )
+                finally:
+                    wal_pin_conn.close()
 
                 import psutil
 
@@ -27492,6 +27506,266 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                         "DELETE FROM sessions WHERE session_name = ?",
                                         (bound_ref_name,),
                                     )
+
+                            # Regression: Resumed session with prior usage must NOT reset the
+                            # zero-progress crash circuit breaker (`MAX_ZERO_PROGRESS_HOST_RECOVERIES`)
+                            # when startup rewrites `runtime/usage.json` (`active_seconds`) or
+                            # `lineage.sqlite3` `session_progress` without real forward progress.
+                            from forersi.agent_runtimes.usage import (
+                                SessionUsageSummary,
+                                TokenUsage,
+                                save_session_usage,
+                            )
+                            from forersi.workflow_runtimes.quota_recovery import (
+                                should_recover_unexpected_host_death,
+                            )
+
+                            crash_cap_sess = port_root / "crash-cap-resumed-sess"
+                            crash_cap_pool = ExplorationPool(crash_cap_sess)
+                            write_private_text(
+                                crash_cap_sess / "runtime" / "task" / "revision_1.json",
+                                json.dumps({"revision_number": 1, "goal": "bench"}) + "\n",
+                            )
+                            write_private_text(
+                                crash_cap_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "crash-cap-resumed-sess",
+                                        "workflow_name": "task-default",
+                                        "state": "running",
+                                        "pid": 999991,
+                                        "process_created_at": 1700000001.0,
+                                        "auto_resume_on_quota_reset": True,
+                                    }
+                                )
+                                + "\n",
+                            )
+                            base_usage = TokenUsage(input_tokens=500, output_tokens=100, turns=2)
+                            save_session_usage(
+                                crash_cap_sess,
+                                SessionUsageSummary(total=base_usage, active_seconds=10.0),
+                            )
+                            crash_decisions: list[bool] = []
+                            for crash_attempt in range(4):
+                                save_session_usage(
+                                    crash_cap_sess,
+                                    SessionUsageSummary(
+                                        total=base_usage,
+                                        active_seconds=float(20 + crash_attempt * 15),
+                                    ),
+                                )
+                                crash_cap_pool.set_explorer_slots(crash_attempt, 2)
+                                crash_decisions.append(
+                                    should_recover_unexpected_host_death(
+                                        crash_cap_sess,
+                                        expected_pid=999991,
+                                        expected_created_at=1700000001.0,
+                                    )
+                                )
+                            if crash_decisions != [True, True, True, False]:
+                                raise AssertionError(
+                                    f"Expected repeated zero-progress resumed crashes (with active_seconds/session_progress churn) to trip circuit breaker at 3: {crash_decisions!r}"
+                                )
+                            save_session_usage(
+                                crash_cap_sess,
+                                SessionUsageSummary(
+                                    total=TokenUsage(input_tokens=900, output_tokens=200, turns=3),
+                                    active_seconds=120.0,
+                                ),
+                            )
+                            if not should_recover_unexpected_host_death(
+                                crash_cap_sess,
+                                expected_pid=999991,
+                                expected_created_at=1700000001.0,
+                            ):
+                                raise AssertionError(
+                                    "Expected genuine new LLM turn usage to reset crash-loop circuit breaker."
+                                )
+
+                            # Regression: Relocated session renamed to match one of its own prior
+                            # `--reference` names (with foreign Windows/POSIX path or self-bound index)
+                            # must NEVER self-mount via `WorkflowRunner.__init__` or `resolve_saved_config`.
+                            self_ref_outputs = port_root / "renamed-ref-outputs"
+                            renamed_ref_name = f"run-ref-{uuid4().hex[:8]}"
+                            renamed_ref_sess = self_ref_outputs / renamed_ref_name
+                            write_private_text(
+                                renamed_ref_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "original-run-2",
+                                        "workflow_name": "task-default",
+                                        "workflow_spec": "task-default",
+                                        "references": [
+                                            {
+                                                "name": renamed_ref_name,
+                                                "directory": f"C:\\machine1\\outputs\\{renamed_ref_name}",
+                                            },
+                                            {
+                                                "name": renamed_ref_name,
+                                                "directory": f"/machine1/outputs/{renamed_ref_name}",
+                                            },
+                                            {
+                                                "name": renamed_ref_name,
+                                                "directory": str(renamed_ref_sess.resolve()),
+                                            },
+                                        ],
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            bind_session_storage(renamed_ref_name, self_ref_outputs)
+                            try:
+                                rebase_relocated_session_directory(
+                                    renamed_ref_sess,
+                                    output_dir=self_ref_outputs,
+                                )
+                                _, _, resolved_renamed_cfg, _ = WorkflowRunner.resolve_saved_config(
+                                    renamed_ref_sess / "runtime" / "workflow.json",
+                                    WorkflowConfig(workflow_name="task-default"),
+                                    set(),
+                                )
+                                from forersi.workflows.task.default.workflow import (
+                                    TaskDefaultWorkflow,
+                                )
+
+                                renamed_runner = WorkflowRunner(
+                                    TaskDefaultWorkflow,
+                                    WorkflowConfig(workflow_name="task-default"),
+                                    renamed_ref_name,
+                                    self_ref_outputs,
+                                    resume=True,
+                                )
+                                if (
+                                    resolved_renamed_cfg.references
+                                    or renamed_runner.reference_sessions
+                                ):
+                                    raise AssertionError(
+                                        f"Expected renamed relocated session matching prior `--reference` name never to self-mount: "
+                                        f"cfg_refs={resolved_renamed_cfg.references!r}, runner_refs={renamed_runner.reference_sessions!r}"
+                                    )
+                            finally:
+                                from forersi.sessions.manager import open_session_index
+
+                                with open_session_index() as cleanup_idx:
+                                    cleanup_idx.execute(
+                                        "DELETE FROM sessions WHERE session_name = ?",
+                                        (renamed_ref_name,),
+                                    )
+
+                            # Regression: Watchdog shell attribution must handle workspace paths
+                            # containing spaces (`cd "/.../My External Project"`, `git -C "/.../My External Project"`)
+                            # and compound `git -C /other/repo status && git commit` pipelines cleanly.
+                            spaced_ext_repo = port_root / "My External Project"
+                            spaced_ext_app = spaced_ext_repo / "app.py"
+                            spaced_ext_sub_file = spaced_ext_repo / "src" / "forersi" / "mod.py"
+                            spaced_ext_sess = spaced_ext_repo / "outputs" / "spaced-sess"
+                            write_private_text(spaced_ext_app, "APP = 1\n")
+                            write_private_text(spaced_ext_sub_file, "SUB = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(spaced_ext_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            saved_cwd_for_spaced = Path.cwd()
+                            try:
+                                os.chdir(spaced_ext_repo)
+                                spaced_repo_str = str(spaced_ext_repo.resolve())
+                                spaced_cd_edit = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'cd "{spaced_repo_str}" && echo bad > app.py',
+                                    }
+                                )
+                                spaced_sub_rm = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "cd src && rm -rf forersi",
+                                    }
+                                )
+                                spaced_cd_session_away = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'cd "{spaced_repo_str}/outputs/spaced-sess/shared" && echo x > app.py',
+                                    }
+                                )
+                                spaced_subshell_restore = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "(cd outputs/spaced-sess/shared && echo x > app.py) && echo y > app.py",
+                                    }
+                                )
+                                spaced_git_dash_c = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'git -C "{spaced_repo_str}" commit --allow-empty -m x',
+                                    }
+                                )
+                                compound_git_pipeline = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "git -C /other/repo status && git commit --allow-empty -m bad",
+                                    }
+                                )
+                                other_git_dash_c = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "git -C /other/repo commit --allow-empty -m other",
+                                    }
+                                )
+                                spaced_git_force_branch = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'git -C "{spaced_repo_str}" branch --force main HEAD',
+                                    }
+                                )
+                                if (
+                                    not path_referenced_in_write_payloads(
+                                        str(spaced_ext_app.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_cd_edit,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(spaced_ext_sub_file.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_sub_rm,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or path_referenced_in_write_payloads(
+                                        str(spaced_ext_app.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_cd_session_away,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(spaced_ext_app.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_subshell_restore,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (spaced_git_dash_c,),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (compound_git_pipeline,),
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (other_git_dash_c,),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (spaced_git_force_branch,),
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected Watchdog shell attribution to handle spaced paths, subshell `cd`, and compound `git -C` pipelines accurately."
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_spaced)
 
                             # Regression: Same-path cross-host copy (different `host_name`, identical
                             # directory path) must filter external repos from `manifest.json`, reject

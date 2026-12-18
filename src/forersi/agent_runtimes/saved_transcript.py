@@ -586,15 +586,15 @@ def list_saved_member_transcript_files(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            root_cids: list[str] = []
+            root_conversation_ids: list[str] = []
             history_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-ids"
             )
             if history_path.is_file():
                 for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
                     conversation_id = line.strip()
-                    if conversation_id and conversation_id not in root_cids:
-                        root_cids.append(conversation_id)
+                    if conversation_id and conversation_id not in root_conversation_ids:
+                        root_conversation_ids.append(conversation_id)
             for meta in (
                 id_path,
                 *(
@@ -605,18 +605,20 @@ def list_saved_member_transcript_files(
             ):
                 if meta.is_file():
                     conversation_id = meta.read_text(encoding="utf-8", errors="replace").strip()
-                    if conversation_id and conversation_id not in root_cids:
-                        root_cids.append(conversation_id)
-            if root_cids:
-                for conversation_id in root_cids:
+                    if conversation_id and conversation_id not in root_conversation_ids:
+                        root_conversation_ids.append(conversation_id)
+            if root_conversation_ids:
+                for conversation_id in root_conversation_ids:
                     if transcript_path := find_agy_transcript(
                         conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                     ):
                         add_path(transcript_path)
             else:
-                conv_dir = agy_member_conversations_dir(id_path)
-                if conv_dir.is_dir():
-                    for match in sorted(conv_dir.glob("*/.system_generated/logs/transcript.jsonl")):
+                conversations_directory = agy_member_conversations_dir(id_path)
+                if conversations_directory.is_dir():
+                    for match in sorted(
+                        conversations_directory.glob("*/.system_generated/logs/transcript.jsonl")
+                    ):
                         add_path(match)
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
@@ -630,9 +632,9 @@ def list_saved_member_transcript_files(
             claude_dir = session_file.parent
             claude_by_name: OrderedDict[str, Path] = OrderedDict()
             claude_candidates: list[Path] = []
-            proj_dir = claude_dir / "projects" / "agents" / session_file.stem
-            if proj_dir.is_dir():
-                claude_candidates.extend(sorted(proj_dir.glob("*.jsonl")))
+            project_directory = claude_dir / "projects" / "agents" / session_file.stem
+            if project_directory.is_dir():
+                claude_candidates.extend(sorted(project_directory.glob("*.jsonl")))
             for meta_file in (
                 session_file,
                 *(
