@@ -23,6 +23,14 @@ window.FORERSI_SITE_COPY = {
     liveOn: "Live",
     livePaused: "Paused",
     liveResume: "Resume live",
+    wtProgressLabel: "Live walkthrough playback progress",
+    closeLabel: "Close",
+    a11yInstallMethods: "Install method",
+    a11yScenarioTabs: "Example sessions",
+    a11yWtViews: "Walkthrough views",
+    a11yWpViews: "Workspace views",
+    a11yDetailViews: "Session details",
+    a11yQsTabs: "Quickstart commands",
     vCh1: "1. Launch",
     vCh2: "2. Parallel branches",
     vCh3: "3. Trunk merge",
@@ -68,7 +76,7 @@ window.FORERSI_SITE_COPY = {
     trqB3: "#38 Unified IR optimization",
     trInspect: "Inspect graph ↑",
     trCurve: "Progress curve ↑",
-    tr2Tag: "Ames Housing / CPU",
+    tr2Tag: "Kaggle / House Prices (CPU)",
     tr2Title: "Holdout error log\u2011RMSE",
     tr2Delta: "-21.9%",
     tr2Sub: "0.1462 → 0.1142",
@@ -82,7 +90,7 @@ window.FORERSI_SITE_COPY = {
     beTitle: "Works natively with your local agent CLIs",
     qsTitle: "Start your first run",
     qsDesc:
-      "Try the bundled CPU task locally with no GPU, or point ForeRSI at your own repository; detach anytime.",
+      "Try the Kaggle House Prices task locally on CPU, or point ForeRSI at your own repository; detach anytime.",
     d1Title: "User Guide",
     d1Desc: "Workflow choice, task specs, live steering & reports.",
     d2Title: "Workflows & SDK",
@@ -90,8 +98,8 @@ window.FORERSI_SITE_COPY = {
     d3Title: "CLI Reference",
     d3Desc: "Commands, per-role model flags & session states.",
     d4Title: "Example Tasks",
-    d4Desc: "Bundled CPU ML, SGLang GPU inference & workflow RSI.",
-    qCpu: "House Prices (CPU)",
+    d4Desc: "Kaggle CPU ML, SGLang GPU inference & workflow RSI.",
+    qCpu: "Kaggle House Prices",
     qInf: "SGLang Inference",
     qRsi: "Workflow RSI",
     qSess: "SSH & Migration",
@@ -124,13 +132,16 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on the bundled public Ames Housing dataset with no GPU or signup:",
+        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on Kaggle House Prices:",
         code:
-`# Clone for bundled tasks & public dataset, then launch on CPU
-git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
-cd fore-rsi
+`# Download dataset & launch Kaggle House Prices session
+mkdir -p data/house-prices
+kaggle competitions download \\
+  -c house-prices-advanced-regression-techniques \\
+  -p data/house-prices
+unzip -o data/house-prices/*.zip -d data/house-prices
 
-forersi --session house-prices \\
+forersi --session kaggle-house-prices \\
   --workflow task-default \\
   --task tasks/kaggle/house-prices-cpu.md`,
       },
@@ -185,6 +196,14 @@ forersi stop --session sglang-throughput`,
     liveOn: "实时演示",
     livePaused: "已暂停",
     liveResume: "继续演示",
+    wtProgressLabel: "实时演示播放进度",
+    closeLabel: "关闭",
+    a11yInstallMethods: "安装方式",
+    a11yScenarioTabs: "示例会话",
+    a11yWtViews: "演示视图",
+    a11yWpViews: "工作区视图",
+    a11yDetailViews: "会话详情",
+    a11yQsTabs: "快速开始命令",
     vCh1: "1. 启动会话",
     vCh2: "2. 并行探索",
     vCh3: "3. 主干合流",
@@ -230,7 +249,7 @@ forersi stop --session sglang-throughput`,
     trqB3: "#38 中间表示统一优化",
     trInspect: "查看探索图 ↑",
     trCurve: "查看曲线 ↑",
-    tr2Tag: "Ames 房价 / 本地 CPU",
+    tr2Tag: "Kaggle / 房价预测 (CPU)",
     tr2Title: "留出集误差 log\u2011RMSE",
     tr2Delta: "-21.9%",
     tr2Sub: "0.1462 → 0.1142",
@@ -244,7 +263,7 @@ forersi stop --session sglang-throughput`,
     beTitle: "直接复用本机已有的 Agent CLI",
     qsTitle: "几分钟跑通第一次演进",
     qsDesc:
-      "用内置本地 CPU 任务直接上手，或指向你自己的代码库启动，随时可退至后台。",
+      "在本地 CPU 运行 Kaggle 房价预测示例任务，或直接指向你自己的代码库启动，随时可退至后台。",
     d1Title: "用户指南",
     d1Desc: "工作流选型、任务编写、运行调控与报告解读。",
     d2Title: "工作流与 Python SDK",
@@ -252,8 +271,8 @@ forersi stop --session sglang-throughput`,
     d3Title: "CLI 参考",
     d3Desc: "命令行参数、角色模型混搭与会话目录结构。",
     d4Title: "示例任务模板",
-    d4Desc: "内置本地 CPU 建模、SGLang 推理优化与工作流演进模板。",
-    qCpu: "本地 CPU 房价预测",
+    d4Desc: "Kaggle 建模、SGLang 推理优化与工作流演进模板。",
+    qCpu: "Kaggle 房价预测",
     qInf: "SGLang 推理优化",
     qRsi: "工作流演进",
     qSess: "SSH 与跨机迁移",
@@ -286,13 +305,16 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "直接基于随仓库内置的公开 Ames 房价数据集在本地 CPU 跑通特征探索、防泄漏审查与模型融合，无需 GPU 或注册网页：",
+        summary: "在本地环境运行 Kaggle 房价预测的多分支特征探索、防泄漏审查与模型融合：",
         code:
-`# 克隆仓库获取内置任务与公开数据，直接在本机 CPU 启动
-git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
-cd fore-rsi
+`# 下载数据并启动 Kaggle 房价预测任务会话
+mkdir -p data/house-prices
+kaggle competitions download \\
+  -c house-prices-advanced-regression-techniques \\
+  -p data/house-prices
+unzip -o data/house-prices/*.zip -d data/house-prices
 
-forersi --session house-prices \\
+forersi --session kaggle-house-prices \\
   --workflow task-default \\
   --task tasks/kaggle/house-prices-cpu_zh.md`,
       },
@@ -458,6 +480,24 @@ window.FORERSI_SCENARIOS = [
     summary: {
       en: "workflow: task-inference / $112.60 (294.0M tok)",
       zh: "工作流: task-inference / $112.60 (294.0M Token)",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput.md",
+        logs: [
+          "✓ Session attached: outputs/sglang-throughput (2×A100, isolated worktrees)",
+          "✓ Verified #5 unified trunk: c16 P95 67.7 → 134.7 tok/s (+98.9%), GSM8K PASS",
+          "● Active branch #3 running StudyChat c16 on gpu-slot-0 (switch back to Work progress to inspect graph)",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput_zh.md",
+        logs: [
+          "✓ 已连接会话：outputs/sglang-throughput（2×A100，隔离工作区）",
+          "✓ 主干 #5 已复核：并发 16 P95 从 67.7 提升至 134.7 tok/s（+98.9%），GSM8K 通过",
+          "● 分支 #3 正在 gpu-slot-0 运行 StudyChat 并发 16 评测（切回工作进展可查看探索图）",
+        ],
+      },
     },
     defaultNode: "5",
     goal: {
@@ -697,6 +737,24 @@ window.FORERSI_SCENARIOS = [
       en: "workflow: task-default / Official overall score 1.00 → 33.58×",
       zh: "工作流: task-default / 官方综合得分 1.00 → 33.58×",
     },
+    terminal: {
+      en: {
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        logs: [
+          "✓ Session completed: 50+ branches explored under salted holdout verification",
+          "✓ Checker blocked approximate gate drops (#14) to preserve algebraic exactness",
+          "✓ Final trunk #38 verified at 33.58× official overall score (report saved in outputs/quantum-v2/report.md)",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        logs: [
+          "✓ 会话已完成：在严格加盐留出集校验下完成 50+ 分支探索",
+          "✓ Checker 拦截破坏精确等价的近似删门提交（#14）",
+          "✓ 最终主干 #38 官方综合得分 33.58×（完整报告见 outputs/quantum-v2/report.md）",
+        ],
+      },
+    },
     defaultNode: "38",
     goal: {
       en: "Goal: Maximize official overall compilation score across fault-tolerant quantum benchmarks on Kaggle Google Quantum AI under strict salted holdout verification.",
@@ -896,6 +954,24 @@ window.FORERSI_SCENARIOS = [
     summary: {
       en: "workflow: task-default / CPU-only (4 threads) / Est. cost $3.40",
       zh: "工作流: task-default / 本机 4 核 CPU / 估算成本 $3.40",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session kaggle-house-prices \\\n  --workflow task-default \\\n  --task tasks/kaggle/house-prices-cpu.md",
+        logs: [
+          "✓ Frozen 80/20 holdout & 5-fold stratified split initialized on local 4-thread CPU",
+          "✓ Checker rejected #2 pre-split target encoding (fold leakage blocked before merge)",
+          "✓ Trunk #4 verified: holdout log-RMSE 0.1462 → 0.1142 (-21.9%), exported best_submission.csv",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session kaggle-house-prices \\\n  --workflow task-default \\\n  --task tasks/kaggle/house-prices-cpu_zh.md",
+        logs: [
+          "✓ 已在本机 4 线程 CPU 冻结 80/20 留出集与 5 折分层索引",
+          "✓ Checker 拦截 #2 切分前目标编码（跨折泄漏在合流前被阻断）",
+          "✓ 主干 #4 留出集误差 0.1462 → 0.1142（-21.9%），已导出 best_submission.csv",
+        ],
+      },
     },
     defaultNode: "4",
     goal: {
@@ -1099,6 +1175,24 @@ window.FORERSI_SCENARIOS = [
     summary: {
       en: "workflow: rsi-default / 1.9× cycle speedup",
       zh: "工作流: rsi-default / 单轮提速 1.9×",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session rsi-inference \\\n  --workflow rsi-default \\\n  --reference sglang-throughput \\\n  --task tasks/rsi-default/rsi-inference.md",
+        logs: [
+          "✓ Audited prior sglang-throughput trajectory & registered baseline workflow #0",
+          "✓ Retired verbose prompt checklist (#1); promoted Python validation hooks & warm harness (#2)",
+          "✓ Validated reusable workflow #3 on live inner run (load via forersi --workflow ./workspaces/3-refined-inference)",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session rsi-inference \\\n  --workflow rsi-default \\\n  --reference sglang-throughput \\\n  --task tasks/rsi-default/rsi-inference_zh.md",
+        logs: [
+          "✓ 已复盘 sglang-throughput 前序轨迹并登记起始工作流 #0",
+          "✓ 归档冗长提示词清单（#1），推进 Python 校验钩子与共享热环境（#2）",
+          "✓ 候选工作流 #3 经真实内层任务验证通过（可通过 forersi --workflow ./workspaces/3-refined-inference 复用）",
+        ],
+      },
     },
     defaultNode: "3",
     goal: {

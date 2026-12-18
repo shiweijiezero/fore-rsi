@@ -35,11 +35,16 @@
       .replace(/"/g, "&quot;");
   }
 
+  const flashTimers = new WeakMap();
+
   function flashButton(btn, activeText, idleText) {
+    const prevTimer = flashTimers.get(btn);
+    if (prevTimer) window.clearTimeout(prevTimer);
     btn.textContent = activeText;
-    setTimeout(function () {
+    flashTimers.set(btn, window.setTimeout(function () {
+      flashTimers.delete(btn);
       btn.textContent = idleText;
-    }, 1400);
+    }, 1400));
   }
 
   /* 1. Code Block Copy & Copy Full Markdown */

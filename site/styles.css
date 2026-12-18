@@ -611,7 +611,10 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .video-stage[hidden],
-.tui-window[hidden] {
+.tui-window[hidden],
+.wt-layer[hidden],
+.tui-wp-panel[hidden],
+.tui-term-panel[hidden] {
   display: none !important;
 }
 
@@ -827,6 +830,12 @@ html[lang="zh-CN"] .hero-title {
 
 button.sb-nav {
   cursor: pointer;
+  transition: background-color 0.14s, color 0.14s;
+}
+
+button.sb-nav:hover {
+  background: rgba(20, 20, 19, 0.045);
+  color: var(--ink);
 }
 
 .sb-nav.active {
@@ -883,6 +892,24 @@ button.sb-nav {
   flex-direction: column;
   min-width: 0;
   max-width: 100%;
+}
+
+.tui-wp-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tui-term-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 604px;
+  background: #ffffff;
 }
 
 .tui-masthead {
@@ -1893,7 +1920,7 @@ button.sb-nav {
   gap: 8px;
 }
 
-.footer-col h4 {
+.footer-col h3 {
   margin: 0 0 4px;
   font-size: 13px;
   font-weight: 650;
@@ -1964,6 +1991,11 @@ button.sb-nav {
 
 .wt-active-ring {
   animation: nodeActivePulse 1.4s ease-in-out infinite;
+}
+
+.video-stage.is-paused .wt-active-ring,
+.video-stage.is-paused .svg-edge-pulse {
+  animation-play-state: paused;
 }
 
 .svg-edge-pulse {
@@ -2093,9 +2125,11 @@ button.sb-nav {
   .live-toggle {
     align-self: flex-end;
   }
-  .wt-live-window,
-  .wt-main {
+  .wt-live-window {
     min-height: 0;
+  }
+  .wt-main {
+    min-height: 460px;
   }
   .wt-term-box {
     padding: 22px 18px;
