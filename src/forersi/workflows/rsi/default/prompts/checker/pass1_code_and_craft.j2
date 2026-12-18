@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Blind RSI Checker Pass 1/3 (Candidate Workflow Code, Prompt Volume & Task-Agnostic Craft) for task revision {{ revision }} (`{{ task_file }}`).
+Blind RSI Checker Pass 1/2 (Candidate Workflow Code, Prompt Volume & Task-Agnostic Craft) for task revision {{ revision }} (`{{ task_file }}`).
 - Audit target: `{{ "session finish" if (is_finish is defined and is_finish) else (("candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
 {% if baseline_path is defined and baseline_path %}- Baseline `#0` workflow directory: `{{ baseline_path }}`
 {% endif %}{% if inherited_prompt_directories is defined and inherited_prompt_directories %}- Inherited built-in parent prompt directories: `{{ inherited_prompt_directories | list | tojson }}`

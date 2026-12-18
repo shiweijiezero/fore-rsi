@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
@@ -133,6 +133,16 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_checkpoint_fields(cls, data: object) -> object:
+        """Ignore retired fields written by earlier `task-default` releases."""
+        if isinstance(data, dict) and "watchdog_audit_in_progress" in data:
+            cleaned = dict(data)
+            cleaned.pop("watchdog_audit_in_progress", None)
+            return cleaned
+        return data
+
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     baseline_settled: bool = False
@@ -143,7 +153,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     watchdog_wake_settled_target: int | None = None
     watchdog_last_review_elapsed_seconds: float | None = None
     watchdog_foundation_audited: bool = False
-    watchdog_audit_in_progress: bool = False
     settled_since_watchdog: int = 0
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
@@ -154,6 +163,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_continuation_parents: list[str] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
     experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
+    experiment_calibration_history: list[dict[str, object]] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)

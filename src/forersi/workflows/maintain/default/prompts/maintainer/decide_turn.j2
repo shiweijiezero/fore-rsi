@@ -5,13 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Stage 3: Cycle settlement (`mode={{ mode | default("evolve") }}`, `scope={{ scope | default("major_structural") }}`).
 - Active candidate: `{{ (active_candidate_id | default(none)) or "none" }}` | worktree: `{{ (active_worktree_path | default(none)) or "(none)" }}`
-- Local gates passed: `{{ all_local_gates_passed | default(false) }}` | unresolved defects: `{{ (unresolved_defects | default([])) | length }}`
+- Local verification passed: `{{ local_verification_passed | default(false) }}` | unresolved defects: `{{ (unresolved_defects | default([])) | length }}`
 - Optional review note path: `{{ review_path }}`
 {% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | join("`, `") }}`
 {% endif %}
 
 Choose the action via `{{ tool }}`:
 - `promote_candidate`: hand `#candidate_id` to fresh zero-poisoning blind `Checker` (set `finalize_session=true` when this candidate completes the task).
-- `continue_iteration`: keep iterating if defects or failing gates remain.
+- `continue_iteration`: keep iterating if defects or failing checks remain.
 - `retire_candidate`: archive patch and discard a falsified candidate worktree.
 - `finish`: conclude once a verified `mature` candidate already satisfies the task.

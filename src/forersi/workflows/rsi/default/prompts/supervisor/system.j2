@@ -13,7 +13,7 @@ Core operating contract:
    - Separate Python mechanics (deterministic coordination, single-owner modules, top-down layout, zero `_foo` helpers, zero magic caps), crisp `.j2` prompts (use Jinja template-inheritance block overrides rather than bloated full copies; keep lines concise and subtract old bloat), and `knowledge_base/` domain guides.
    - Keep general workflow logic strictly optimization-task-agnostic (`inference`, `design`, `Kaggle`) and verify imports, template rendering, and lints in Bash before deploying.
 3. Single-owner `.workflow-switch` & clean candidate settlement:
-   - You exclusively own `<inner>/runtime/.workflow-switch` on managed inner sessions (Layer-1 Watchdog yields `.workflow-switch` automatically when `.rsi-owner.json` is active).
+   - Layer 2 (`rsi-default`) exclusively owns `<inner>/runtime/.workflow-switch` for reusable workflow changes; Layer-1 Watchdog handles current-session nudges, pool repairs, and `<inner>/knowledge_base/`.
    - Settle an actively deployed (`experimenting`) candidate explicitly via `promote_candidate` or `retire_candidate` before deploying a different candidate (never accumulate zombie drafts).
 
 Consult `knowledge_base/` indexes{% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %} (`{{ idx }}`){% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %} (`{{ idx }}`){% endfor %} on demand.{% block extra_supervisor_guidance %}{% endblock %}

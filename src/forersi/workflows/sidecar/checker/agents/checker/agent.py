@@ -120,7 +120,7 @@ class CheckerAgent(BaseAgent):
         artifact_paths: Sequence[Path | str] = (),
         topics: Sequence[PrincipleTopic] = ("eval", "oversight"),
     ) -> SocraticChallengeDecision:
-        """Run a fresh-context Mode-A Socratic challenge passing strictly on-disk file paths."""
+        """Run a fresh-context Socratic challenge passing strictly on-disk file paths."""
         self.sync_accessible_directories()
         await self.reset_conversation()
         intent_path = (target_session_dir / "shared" / "operator_intent.md").resolve()
@@ -198,7 +198,7 @@ class CheckerAgent(BaseAgent):
         finally:
             self.active_node_ids = ()
 
-    async def review_publication_batch(
+    async def audit_publication_batch(
         self,
         *,
         target_session_dir: Path,
@@ -208,8 +208,9 @@ class CheckerAgent(BaseAgent):
         verification_workspaces: Mapping[str, Path | None] | None = None,
         conversation_records: Mapping[str, tuple[str, Sequence[Path]]] | None = None,
         validate_conclusion_fn: ConclusionValidator | None = None,
-    ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
-        """Run a fresh-context blind audit on `specs` (with isolated probe checkouts) and commit verdicts."""
+        enforce_workspace_fingerprint: bool = True,
+    ) -> PublicationCheck:
+        """Run one fresh-context blind audit over `specs` and return the validated `PublicationCheck`."""
         self.sync_accessible_directories()
         await self.reset_conversation()
         self.active_node_ids = tuple(spec.item_id for spec in specs)
@@ -281,57 +282,82 @@ class CheckerAgent(BaseAgent):
 
             async def validate_batch(submission: PublicationCheck) -> PublicationCheck:
                 current_fingerprints: dict[str, str | None] = {}
-                for verdict in submission.verdicts:
-                    cid = normalize_item_id(verdict.exploration_item_id)
-                    spec = spec_by_id.get(cid)
-                    if (
-                        spec is None
-                        or not verdict.approved
-                        or spec.is_baseline
-                        or not (spec.publish or spec.is_finish)
-                    ):
-                        continue
-                    item = target_pool.get(cid)
-                    if (
-                        item.code_workspace_path
-                        and (
-                            item.verified_workspace_fingerprint is not None
-                            or item.submitted_workspace_fingerprint is not None
-                        )
-                        and Path(item.code_workspace_path).is_dir()
-                    ):
-                        current_fingerprints[cid] = await asyncio.to_thread(
-                            compute_workspace_fingerprint,
-                            Path(item.code_workspace_path),
-                        )
+                if enforce_workspace_fingerprint:
+                    for verdict in submission.verdicts:
+                        cid = normalize_item_id(verdict.exploration_item_id)
+                        spec = spec_by_id.get(cid)
+                        if (
+                            spec is None
+                            or not verdict.approved
+                            or spec.is_baseline
+                            or not (spec.publish or spec.is_finish)
+                        ):
+                            continue
+                        item = target_pool.get(cid)
+                        if (
+                            item.code_workspace_path
+                            and (
+                                item.verified_workspace_fingerprint is not None
+                                or item.submitted_workspace_fingerprint is not None
+                            )
+                            and Path(item.code_workspace_path).is_dir()
+                        ):
+                            current_fingerprints[cid] = await asyncio.to_thread(
+                                compute_workspace_fingerprint,
+                                Path(item.code_workspace_path),
+                            )
                 return validate_publication_check(
                     target_pool=target_pool,
                     target_revision=revision,
                     active_specs=specs,
                     submission=submission,
                     validate_conclusion_fn=validate_conclusion_fn,
+                    enforce_workspace_fingerprint=enforce_workspace_fingerprint,
                     current_fingerprints=current_fingerprints,
                 )
 
-            checked = await self.ask(
+            return await self.ask(
                 prompt,
                 PublicationCheck,
                 step="check_publication",
                 validate=validate_batch,
                 retry_prompt=(
-                    f"Complete your independent audit for all batch items and submit via `{PublicationCheck.tool_name}`."
+                    f"Complete your independent audit and submit via `{PublicationCheck.tool_name}`."
                 ),
-            )
-            checker_model, _ = self.agent_runtime.model_selection()
-            return commit_publication_check(
-                target_pool=target_pool,
-                active_specs=specs,
-                checker_name=self.agent_name,
-                checker_model=checker_model,
-                submission=checked,
             )
         finally:
             self.active_node_ids = ()
+
+    async def review_publication_batch(
+        self,
+        *,
+        target_session_dir: Path,
+        target_pool: ExplorationPool,
+        revision: TaskRevision,
+        specs: Sequence[PublicationCandidateSpec],
+        verification_workspaces: Mapping[str, Path | None] | None = None,
+        conversation_records: Mapping[str, tuple[str, Sequence[Path]]] | None = None,
+        validate_conclusion_fn: ConclusionValidator | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
+        """Run a fresh-context blind audit on `specs` (with isolated probe checkouts) and commit verdicts."""
+        checked = await self.audit_publication_batch(
+            target_session_dir=target_session_dir,
+            target_pool=target_pool,
+            revision=revision,
+            specs=specs,
+            verification_workspaces=verification_workspaces,
+            conversation_records=conversation_records,
+            validate_conclusion_fn=validate_conclusion_fn,
+            enforce_workspace_fingerprint=True,
+        )
+        checker_model, _ = self.agent_runtime.model_selection()
+        return commit_publication_check(
+            target_pool=target_pool,
+            active_specs=specs,
+            checker_name=self.agent_name,
+            checker_model=checker_model,
+            submission=checked,
+        )
 
 
 def describe_workspace_verification(item: ExplorationItem) -> dict[str, object] | None:

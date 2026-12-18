@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Adaptive 3-stage `Maintainer` + Mode-A challenge + 2-pass blind `Checker` subflow."""
+"""Adaptive 3-stage `Maintainer` + pre-edit challenge + 2-pass blind `Checker` subflow."""
 
 from __future__ import annotations
 
@@ -49,8 +49,8 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
         `ensure_maintainer_member`
             --> `maintainer.run_maintenance_cycle`:
                   Stage 1 `ScopeAndDesignPlan`
-                  +-- `major_structural` / `review_pr` --> fresh cross-family `Checker` challenge (paths only)
-                  --> Stage 2 `WorktreeExecutionAndAudit` (isolated worktree, subtraction, local gates)
+                  +-- `major_structural` edit (non-`review_pr`) --> fresh cross-family `Checker` challenge (paths only)
+                  --> Stage 2 `WorktreeExecutionAndAudit` (isolated worktree, subtraction, `scripts/verify_local.py`)
                   --> Stage 3 `MaintenanceTurnDecision`
             --> `execute_maintenance_decision`:
                   +-- `continue_iteration` --> next cycle immediately
@@ -237,7 +237,6 @@ async def execute_maintenance_decision(
             outcome="retired",
             rationale=decision.analysis_summary,
         )
-        workflow.checkpoint.verification_receipts.pop(decision.candidate_id, None)
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
         return False, ("candidate_retired_continue",)
@@ -322,7 +321,6 @@ async def execute_maintenance_decision(
             rationale=decision.analysis_summary,
             invariant_note=verdict.reason,
         )
-        workflow.checkpoint.verification_receipts.pop(decision.candidate_id, None)
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
@@ -372,19 +370,12 @@ async def run_blind_maintenance_checker(
     checker: CheckerAgent | None = None,
 ) -> tuple[CheckerAgent, MaintenanceCheckDecision]:
     """Run `CheckerAgent.review_maintenance_submission` with transient retry and quota failover."""
-    raw_receipt = (
-        workflow.checkpoint.verification_receipts.get(candidate.exploration_id)
-        if candidate is not None and candidate.exploration_id is not None
-        else None
-    )
-    receipt_path = Path(raw_receipt).expanduser().resolve() if raw_receipt else None
     return await workflow.run_resilient_checker_turn(
         workspace_id,
         lambda active_checker: active_checker.review_maintenance_submission(
             revision,
             decision=decision,
             candidate=candidate,
-            verification_receipt_path=receipt_path,
         ),
         explicit_checker=checker,
         retry_delay_seconds=20.0,

@@ -7,9 +7,9 @@
 2-role verification team (`Coordinator`, `Checker`) and serves as both:
 1. Companion verification sidecar attached to `TaskDefaultWorkflow` / `TaskInferenceWorkflow` under
    `<session>/subworkflows/sidecar-checker/` (`AttachedCheckerSidecar`):
-   - `--reference` adoption, `#0` baseline, and Mode-A Socratic challenges run in 1 blind
+   - `--reference` adoption, `#0` baseline, and pre-edit Socratic challenges run in 1 blind
      cross-family `Checker` turn.
-   - Candidate `#1+` (`publish=True` or `is_finish=True`) runs in 1 dedicated solo (`batch=1`)
+   - Candidate `#1+` (`publish=True` or `is_finish=True`) runs in 1 dedicated independent
      cold-start cross-family blind `Checker` turn with an isolated
      `<sidecar>/workspaces/<n>-verify-node-<id>/` checkout provisioned directly for adversarial,
      holdout, and workload-parity probes (cleaned up on turn exit).

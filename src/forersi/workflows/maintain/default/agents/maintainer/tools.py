@@ -19,6 +19,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationSubmission,
 )
+from forersi.workflow_runtimes.hygiene import (
+    check_workflow_hygiene,
+    find_stray_build_artifacts,
+)
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -26,11 +30,6 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     resolve_git_common_dir,
 )
-from forersi.workflows.maintain.craft_audit import (
-    audit_fore_rsi_craft,
-    find_stray_build_artifacts,
-)
-from forersi.workflows.maintain.gate import verify_receipt_matches_tree
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -110,7 +109,7 @@ class ScopeAndDesignPlan(BaseModel):
     )
     verification_plan: list[str] = Field(
         default_factory=list,
-        description="Concrete local checks (`maintain_gate.py verify`, `pre-commit`, Rust/wheel/E2E commands) to run.",
+        description="Concrete local checks (`scripts/verify_local.py`, `pre-commit`, Rust/wheel/E2E commands) to run.",
     )
     requires_new_worktree_execution: bool = Field(
         default=True,
@@ -143,12 +142,8 @@ class WorktreeExecutionAndAudit(BaseModel):
         default_factory=list,
         description="Actual local check commands executed inside the candidate worktree.",
     )
-    verification_receipt_path: str | None = Field(
-        default=None,
-        description="Optional path to the JSON receipt produced by `scripts/maintain_gate.py verify --receipt ...`.",
-    )
-    all_local_gates_passed: bool = Field(
-        description="True only when every required lint, 3-OS typecheck, craft audit, packaging, and E2E check passed."
+    local_verification_passed: bool = Field(
+        description="True only when every required lint, 3-OS typecheck, repo hygiene, packaging, and E2E check passed."
     )
     remote_pr_action_taken: str | None = Field(
         default=None,
@@ -420,7 +415,7 @@ def validate_worktree_execution_and_audit(
     maintainer: MaintainerAgent,
     report: WorktreeExecutionAndAudit,
 ) -> WorktreeExecutionAndAudit:
-    """Verify Stage-2 candidate worktree edits, craft audit, verification receipt, and PR auth."""
+    """Verify Stage-2 candidate worktree edits, mechanical hygiene, clean tree, and PR auth."""
     workflow = maintainer.workflow
     candidate_id = report.candidate_id.strip().lstrip("#")
     if candidate_id == BASELINE_ID:
@@ -477,33 +472,23 @@ def validate_worktree_execution_and_audit(
             ),
             *cleaned_deleted,
         ]
-        craft_report = audit_fore_rsi_craft(
+        hygiene_report = check_workflow_hygiene(
             worktree_base,
             target_paths=cleaned_touched or cleaned_modules,
             expected_deleted_paths=deleted_targets,
         )
-        if craft_report.hard_violations:
+        if hygiene_report.violations:
             raise ToolError(
-                "Deterministic `craft_audit` failed with hard violations "
-                f"{list(craft_report.hard_violations)}; fix them in place inside `{worktree_base}`."
+                "Mechanical hygiene checks failed "
+                f"{list(hygiene_report.violations)}; fix them in place inside `{worktree_base}`."
             )
-    if active_mode == "evolve" and report.all_local_gates_passed:
+    if active_mode == "evolve" and report.local_verification_passed:
         stray_artifacts = find_stray_build_artifacts(worktree_base)
         if stray_artifacts:
             raise ToolError(
                 "Remove temporary packaging/build artifacts before submitting green verification "
                 f"({stray_artifacts})."
             )
-    cleaned_receipt: str | None = None
-    if report.verification_receipt_path and report.verification_receipt_path.strip():
-        receipt_candidate = Path(report.verification_receipt_path.strip()).expanduser()
-        if not receipt_candidate.is_absolute():
-            receipt_candidate = (worktree_base / receipt_candidate).resolve()
-        if active_mode == "evolve" and report.all_local_gates_passed:
-            matched, message = verify_receipt_matches_tree(worktree_base, receipt_candidate)
-            if not matched:
-                raise ToolError(message)
-        cleaned_receipt = str(receipt_candidate)
 
     if not workflow.checkpoint.allow_remote_pr_actions:
         unauthorized_command = next(
@@ -524,7 +509,6 @@ def validate_worktree_execution_and_audit(
             "deleted_paths": cleaned_deleted,
             "complete_modules_read": cleaned_modules,
             "commands_executed": cleaned_commands,
-            "verification_receipt_path": cleaned_receipt,
             "unresolved_defects": cleaned_defects,
         }
     )
@@ -557,10 +541,10 @@ def commit_maintenance_turn(
             )
             if active_mode == "evolve":
                 execution = maintainer.current_execution
-                if execution is not None and not execution.all_local_gates_passed:
+                if execution is not None and not execution.local_verification_passed:
                     raise ToolError(
                         "Cannot promote candidate to `mature` in `evolve` mode while "
-                        "`all_local_gates_passed` is False; fix local checks or use `continue_iteration`."
+                        "`local_verification_passed` is False; fix local checks or use `continue_iteration`."
                     )
                 if execution is not None and execution.unresolved_defects:
                     raise ToolError(
@@ -580,17 +564,17 @@ def commit_maintenance_turn(
                         ),
                         *(execution.deleted_paths if execution is not None else ()),
                     ]
-                    craft_report = audit_fore_rsi_craft(
+                    hygiene_report = check_workflow_hygiene(
                         worktree_path,
                         target_paths=(
                             execution.touched_or_reviewed_files if execution is not None else None
                         ),
                         expected_deleted_paths=deleted_targets,
                     )
-                    if craft_report.hard_violations:
+                    if hygiene_report.violations:
                         raise ToolError(
-                            "Cannot promote candidate in `evolve` mode; `craft_audit` violations "
-                            f"remain: {list(craft_report.hard_violations)}"
+                            "Cannot promote candidate in `evolve` mode; mechanical hygiene "
+                            f"violations remain: {list(hygiene_report.violations)}"
                         )
                     stray_artifacts = find_stray_build_artifacts(worktree_path)
                     if stray_artifacts:

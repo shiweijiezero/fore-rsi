@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
+from forersi.workflow_runtimes.task_pool_workflow import append_decision_ledger_entry
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import (
     provision_workspace_from_parent,
@@ -1101,16 +1102,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                     self.mark_baseline_settled()
                 return "task_stopped"
 
-            slot.concluding_item = True
             baseline_snapshot = None if is_baseline else self.baseline_measurements_snapshot()
-            if self.workflow.checker_sidecar is not None:
-                self.workflow.checker_sidecar.notify_concluder_progress()
-            try:
-                decision = await explorer.conclude_exploration(exploration_item_id, feedback)
-            finally:
-                slot.concluding_item = False
-                if self.workflow.checker_sidecar is not None:
-                    self.workflow.checker_sidecar.notify_concluder_progress()
+            decision = await explorer.conclude_exploration(exploration_item_id, feedback)
 
             if decision is None:
                 self.finalize_aborted_item(
@@ -1144,12 +1137,17 @@ class ExplorationSubflow(ExplorerPoolBase):
             next_round = NewExplorationRound(required_parent_exploration_id=required_parent)
 
             # Routine non-published conclusions self-retire directly, EXCEPT high-spend (>20m)
-            # zero-measurement abandonments get one brief cross-family Mode-A Socratic check first.
+            # zero-measurement abandonments get one brief cross-family Socratic check first.
             if not is_baseline and not publish and action != "finish":
                 item_snapshot = pool.get(exploration_item_id)
+                started_at = (
+                    item_snapshot.started_at_seconds
+                    if item_snapshot.started_at_seconds is not None
+                    else slot.round_started_at
+                )
                 elapsed_node_s = (
-                    max(0.0, self.workflow.task.elapsed_seconds - slot.round_started_at)
-                    if slot.round_started_at is not None
+                    max(0.0, self.workflow.task.elapsed_seconds - started_at)
+                    if started_at is not None
                     else 0.0
                 )
                 if (
@@ -1188,6 +1186,13 @@ class ExplorationSubflow(ExplorerPoolBase):
                     exploration_item_id,
                     record_entry=f"\n**Retired after Explorer self-check:** {conclusion}\n",
                     status="retired",
+                )
+                append_decision_ledger_entry(
+                    self.workflow.session_directory,
+                    candidate_id=exploration_item_id,
+                    title=item_snapshot.name,
+                    outcome="retired",
+                    rationale=conclusion,
                 )
                 slot.consecutive_aborted_rounds = 0
                 slot.rounds_without_progress += 1
@@ -1336,11 +1341,20 @@ class ExplorationSubflow(ExplorerPoolBase):
             if followup_lines:
                 followup_block = f"\n\n**Non-blocking follow-up notes:**\n{followup_lines}\n"
         record_note = f"\n**{label}:** {reason}\n{followup_block}"
-        current_status = pool.get(exploration_item_id).status
+        settled_item = pool.get(exploration_item_id)
+        current_status = settled_item.status
         if is_baseline:
             if current_status != "mature":
                 pool.append_record(BASELINE_ID, record_note)
                 pool.update(BASELINE_ID, status="mature")
+            append_decision_ledger_entry(
+                self.workflow.session_directory,
+                candidate_id=BASELINE_ID,
+                title=settled_item.name,
+                outcome="promoted",
+                rationale=conclusion,
+                invariant_note=reason,
+            )
             settle_baseline(self, exclude=explorer)
         else:
             if current_status not in ("mature", "retired"):
@@ -1349,6 +1363,14 @@ class ExplorationSubflow(ExplorerPoolBase):
                     record_entry=record_note,
                     status="mature" if publish else "retired",
                 )
+            append_decision_ledger_entry(
+                self.workflow.session_directory,
+                candidate_id=exploration_item_id,
+                title=settled_item.name,
+                outcome="promoted" if publish else "retired",
+                rationale=conclusion,
+                invariant_note=reason,
+            )
             if publish or made_progress:
                 slot.rounds_without_progress = 0
             else:

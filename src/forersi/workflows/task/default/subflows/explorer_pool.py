@@ -127,7 +127,6 @@ class ExplorerSlot:
     idle_search_state: SearchState | None = None
     waiting_on_backpressure: bool = False
     proposing_direction: bool = False
-    concluding_item: bool = False
     active_llm_step: bool = False
     working_focus: str | None = None
     finish_review_attempts: int = 0
@@ -641,9 +640,7 @@ class ExplorerPoolBase:
             claim_conclude = (
                 None
                 if claim_pub is not None
-                else self.next_claimable_conclusion_id(
-                    cand_name, excluded_ids=claimed_conclude_ids
-                )
+                else self.next_claimable_conclusion_id(cand_name, excluded_ids=claimed_conclude_ids)
             )
             for_conclude = claim_pub is not None or claim_conclude is not None
             if over_quota and not for_conclude:
@@ -1431,10 +1428,6 @@ class ExplorerPoolBase:
             slot.item_id == BASELINE_ID and not slot.dormant and slot.idle_search_state is None
             for slot in self.slots.values()
         )
-
-    def has_active_concluders(self) -> bool:
-        """Return True while any active Explorer slot is executing `conclude_exploration`."""
-        return any(not slot.dormant and slot.concluding_item for slot in self.slots.values())
 
     def restore_from_checkpoint(self, checkpoint: TaskDefaultWorkflowCheckpoint) -> None:
         """Restore `explorers` pool slots, async experiments, and `ready_to_conclude` on resume."""

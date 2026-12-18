@@ -9,7 +9,7 @@ English | [简体中文](code-review_zh.md)
 
 This guide defines the shared review standard for ForeRSI across both self-review (before committing or opening a pull request) and reviewing incoming pull requests, for human contributors and AI coding agents alike. Every review runs top-down from first principles to verification so effort never goes into polishing line-level details inside a flawed premise or bloated scope.
 
-## Pass 0: First-Principles Premise and Scope Gate
+## Pass 0: First-Principles Premise and Scope Check
 
 Run Pass 0 before inspecting line-level implementation details, whether evaluating your own draft or another contributor's pull request:
 
@@ -42,7 +42,7 @@ Once Pass 0 confirms that the premise, state ownership, and scope are sound, rev
 
 ### Pass 4: End-to-End Verification and Zero-Poisoning Blind Check
 
-- Run formatting, static analysis, cross-platform type checking, `craft_audit --strict`, clean-room wheel packaging, and end-to-end verification ([docs/ci-cd.md](ci-cd.md)), inspecting raw command outputs and removing temporary build directories afterward.
+- Run `uv run --no-sync python scripts/verify_local.py` (formatting, static analysis, cross-platform type checking, repo hygiene, clean-room wheel packaging, and isolated end-to-end verification; see [docs/ci-cd.md](ci-cd.md)), inspecting raw command outputs and confirming zero leftover temporary build directories.
 - On major cross-module, workflow, or UI changes, run a fresh-context read-only blind review that receives only the raw user goal (or raw pull request diff), workspace path, and base Git reference, with zero author rationale or feature checklists smuggled into the prompt.
 - Whenever any pass uncovers a defect, treat it as a signal to search repository-wide for sibling occurrences of the same defect class, fix them together, and re-verify cleanly.
 

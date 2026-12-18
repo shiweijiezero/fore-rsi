@@ -3,15 +3,16 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Watchdog Review #{{ review_number }}: Step 5/5 (Plane 5: Direct Repairs, Standard Codification & Action Settlement) for revision {{ revision }} (`{{ task_file }}`).
-- Target session root: `{{ target_session_dir }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`, `allow_workflow_switch={{ (allow_workflow_switch | default(true)) | tojson }}`)
+Watchdog Review #{{ review_number }}: Final Step (Staged Repairs, Guidance & Action Settlement) for revision {{ revision }} (`{{ task_file }}`).
+- Target session root (read-only during review): `{{ target_session_dir }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`)
+- Isolated staging root (write file edits ONLY here): `{{ staging_root }}`
+  - Staged `shared/`: `{{ staged_shared_dir }}`
+  - Staged `knowledge_base/`: `{{ staged_knowledge_base_dir }}`
 - Draft report path: `{{ draft_report_path }}` | State card: `{{ state_card_path | default("(none)") }}`
 {% if live_queues is defined and live_queues %}- Live queue telemetry: `{{ live_queues | tojson }}`
-{% endif %}{% if target_context is defined and target_context %}- Target context: `{{ target_context | tojson }}`
-{% endif %}{% set _inacc = inaccurate_node_ids | default(evidence.inaccurate_node_ids if evidence is defined and evidence and evidence.inaccurate_node_ids is defined else []) %}{% set _taint = tainted_mature_node_ids | default(evidence.tainted_mature_node_ids if evidence is defined and evidence and evidence.tainted_mature_node_ids is defined else []) %}{% if _inacc or _taint %}- Step-1 integrity targets: `inaccurate_node_ids={{ _inacc | tojson }}`, `tainted_mature_node_ids={{ _taint | tojson }}`
-{% endif %}{% set _paradigms = high_ceiling_paradigms | default(ceiling.high_ceiling_paradigms_to_inject if ceiling is defined and ceiling and ceiling.high_ceiling_paradigms_to_inject is defined else []) %}{% if _paradigms %}- Step-2 high-ceiling paradigms: `{{ _paradigms | tojson }}`
-{% endif %}{% set _unstaffed = unstaffed_or_neglected_objectives | default(diagnosis.unstaffed_or_neglected_objectives if diagnosis is defined and diagnosis and diagnosis.unstaffed_or_neglected_objectives is defined else []) %}{% set _unmerged = unmerged_leader_ids | default(diagnosis.unmerged_leader_ids if diagnosis is defined and diagnosis and diagnosis.unmerged_leader_ids is defined else []) %}{% set _shallow = stagnating_in_shallow_tweaks | default(diagnosis.stagnating_in_shallow_tweaks if diagnosis is defined and diagnosis and diagnosis.stagnating_in_shallow_tweaks is defined else false) %}{% if _unstaffed or _unmerged or _shallow %}- Step-3 flags: `unstaffed={{ _unstaffed | tojson }}`, `unmerged={{ _unmerged | tojson }}`, `shallow={{ _shallow | tojson }}`
-{% endif %}{% set _planned = planned_actions | default(excavation.planned_actions if excavation is defined and excavation and excavation.planned_actions is defined else []) %}{% if _planned %}- Step-4 planned actions: `{{ _planned | tojson }}`
+{% endif %}{% if (inaccurate_node_ids is defined and inaccurate_node_ids) or (tainted_mature_node_ids is defined and tainted_mature_node_ids) %}- Step-1 integrity targets: `inaccurate_node_ids={{ (inaccurate_node_ids | default([])) | tojson }}`, `tainted_mature_node_ids={{ (tainted_mature_node_ids | default([])) | tojson }}`
+{% endif %}{% if (unstaffed_or_neglected_objectives is defined and unstaffed_or_neglected_objectives) or (unmerged_leader_ids is defined and unmerged_leader_ids) or (stagnating_in_shallow_tweaks is defined and stagnating_in_shallow_tweaks) %}- Portfolio flags: `unstaffed={{ (unstaffed_or_neglected_objectives | default([])) | tojson }}`, `unmerged={{ (unmerged_leader_ids | default([])) | tojson }}`, `shallow={{ (stagnating_in_shallow_tweaks | default(false)) | tojson }}`
+{% endif %}{% if planned_actions is defined and planned_actions %}- Excavation planned actions: `{{ planned_actions | tojson }}`
 {% endif %}{% if feedback is defined and feedback %}
 `Checker` or operator feedback:
 {{ feedback }}
@@ -19,10 +20,9 @@ Watchdog Review #{{ review_number }}: Step 5/5 (Plane 5: Direct Repairs, Standar
 
 {% include "principles/core_principles.j2" %}
 
-Step 5 execution rules:
-- Codify recurring contract or `Checker` rules in `{{ target_session_dir }}/shared/operator_intent.md`.
-- Repair broken `shared/` scripts, `target_profile.md`, `experiment_runbook.md`, unleased workspaces, and contradictory `<target_session>/knowledge_base/` entries (single session KB writer; bold-free and buzzword-free) directly on disk and list all touched files in `modified_paths` (`action='intervene'`).
-- Touch `runtime/.workflow-switch` ONLY when `allow_workflow_switch` is `true` (when `false`, Layer-2 `rsi-default` exclusively owns `.workflow-switch`).
-- Write a crisp plain-language review to `{{ draft_report_path }}` opening with a 3-bullet 10-second takeaway (progress vs ceiling, dominant drag, concrete directive/repair).
-- Convert findings into action: use `action='intervene'` whenever modifying files (`modified_paths`), invalidating measurements (`invalidate_measurements`), demoting tainted nodes (`demote_mature_nodes`), cancelling duplicate queue entries, or rebalancing quotas; use `action='observe'` for observational reviews, plain `<workgroup>/<agent>` `nudges`, and prioritized `requested_directions`.
+Settlement rules:
+- Write any edits to `operator_intent.md`, `target_profile.md`, `experiment_runbook.md`, `shared/` scripts, or `<target_session>/knowledge_base/` articles & `index.md` STRICTLY inside `{{ staging_root }}/` (`shared/...` or `knowledge_base/...`). Never edit files directly inside `{{ target_session_dir }}/` — the runtime automatically diffs `{{ staging_root }}/` and atomically commits approved edits after blind `Checker` verification.
+- Never write `runtime/.workflow-switch` (owned exclusively by Layer-2 `rsi-default`) and never edit candidate `workspaces/` directly (steer Explorers via `nudges`/`requested_directions` or demote/invalidate broken nodes).
+- Write a crisp plain-language review to `{{ draft_report_path }}` opening with a 3-bullet 10-second takeaway (progress, dominant drag, concrete directive/repair). Keep reviews and `knowledge_base/` entries bold-free and written in everyday language.
+- Submit `action='intervene'` whenever you staged file changes under `{{ staging_root }}/` or request `invalidate_measurements`, `demote_mature_nodes`, `cancel_queued_experiments`, or quota/resource rebalancing; submit `action='observe'` for observational reviews, plain `<workgroup>/<agent>` `nudges`, and prioritized `requested_directions`.
 - Set `next_review_after_seconds` and `wake_after_settled_nodes`, then call `{{ tool }}(action='observe' | 'intervene', ...)`.

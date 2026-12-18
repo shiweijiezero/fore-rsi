@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Independent cross-family `CheckerAgent` executing Mode-A Socratic challenges and Mode-B 2-pass blind reviews."""
+"""Independent cross-family `CheckerAgent` executing pre-edit Socratic challenges and 2-pass blind reviews."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     coordinator_transcript_paths,
+    decision_ledger_file_path,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -42,19 +43,19 @@ __all__ = ["CheckerAgent"]
 
 
 class CheckerAgent(BaseAgent):
-    """Independent cross-family reviewer running Mode-A Socratic challenges and Mode-B blind reviews.
+    """Independent cross-family reviewer running pre-edit Socratic challenges and 2-pass blind reviews.
 
-    Mode A (`challenge_before_edit`, fresh context, file paths only):
+    Pre-edit challenge (`challenge_before_edit`, fresh context, file paths only):
         `reset_conversation` --> `principles/socratic_challenge.j2` --> `ask(SocraticChallengeDecision)`
                              --> `0..3` premise questions (`[]` = zero interruption)
 
-    Mode B (`review_maintenance_submission`, fresh context, zero author narrative in `evolve` mode):
+    Final blind review (`review_maintenance_submission`, fresh context, zero author narrative in `evolve` mode):
         `reset_conversation`
             --> Pass 1 `checker/pass1_technical.j2`
                 --> `ask(BlindTechnicalReview)` (Pass-0 premise, independent reconstruction,
                                                  adversarial probe, complete module reads, symmetry, subtraction)
             --> Pass 2 `checker/pass2_verdict.j2`
-                --> `ask(MaintenanceCheckDecision)` (craft/docs/gates/PR auth + blocking vs followup split)
+                --> `ask(MaintenanceCheckDecision)` (craft/docs/verification/PR auth + blocking vs followup split)
     """
 
     role_name = "Checker"
@@ -72,7 +73,7 @@ class CheckerAgent(BaseAgent):
         *,
         workflow: ForersiMaintainWorkflow,
     ) -> None:
-        """Register Mode-A challenge and Mode-B 2-pass blind review schemas."""
+        """Register pre-edit challenge and 2-pass blind review schemas."""
         self.workflow = workflow
         self.active_candidate_id: str | None = None
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
@@ -99,7 +100,7 @@ class CheckerAgent(BaseAgent):
         transcript_paths: Sequence[Path],
         artifact_paths: Sequence[Path],
     ) -> SocraticChallengeDecision:
-        """Run a brief fresh-context Mode-A Socratic challenge passing strictly file paths."""
+        """Run a brief fresh-context pre-edit Socratic challenge passing strictly file paths."""
         await self.reset_conversation()
         repository_root = Path(
             self.workflow.checkpoint.repository_root or str(Path.cwd())
@@ -139,7 +140,6 @@ class CheckerAgent(BaseAgent):
         *,
         decision: MaintenanceTurnDecision,
         candidate: ExplorationItem | None,
-        verification_receipt_path: Path | None = None,
     ) -> MaintenanceCheckDecision:
         """Execute a fresh-context 2-pass zero-poisoning blind review on `candidate` or `finish`."""
         await self.reset_conversation()
@@ -159,6 +159,15 @@ class CheckerAgent(BaseAgent):
             ).resolve()
             audit_base = candidate_worktree or resolved_repository_root
             intent_path = operator_intent_file_path(self.workflow.session_directory)
+            decision_ledger = decision_ledger_file_path(self.workflow.session_directory)
+            graduation_paths = [
+                str(grad_path)
+                for ref in self.workflow.reference_sessions
+                for candidate_name in ("upstream_graduation.md", "decision_ledger.md")
+                if (grad_path := (ref.directory / "shared" / candidate_name)).is_file()
+            ]
+            if decision_ledger.is_file():
+                graduation_paths.append(str(decision_ledger))
             principle_paths = [
                 str(path)
                 for path in resolve_principle_paths(
@@ -172,6 +181,7 @@ class CheckerAgent(BaseAgent):
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
                 "operator_intent_path": intent_path if intent_path.is_file() else None,
+                "graduation_paths": graduation_paths,
                 "coordinator_transcript_paths": coordinator_transcript_paths(
                     self.workflow.session_directory
                 ),
@@ -180,11 +190,6 @@ class CheckerAgent(BaseAgent):
                 "is_finish": decision.action == "finish",
                 "candidate": candidate,
                 "report_path": decision.report_path if is_readonly_report_mode else None,
-                "verification_receipt_path": (
-                    str(verification_receipt_path)
-                    if verification_receipt_path is not None and verification_receipt_path.is_file()
-                    else None
-                ),
                 "confirmed_stop_condition": decision.confirmed_stop_condition,
                 "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
                 "repository_root": str(resolved_repository_root),
@@ -229,7 +234,6 @@ class CheckerAgent(BaseAgent):
                     "candidate": candidate,
                     "repository_root": str(resolved_repository_root),
                     "allow_remote_pr_actions": self.workflow.checkpoint.allow_remote_pr_actions,
-                    "verification_receipt_path": base_context["verification_receipt_path"],
                     "confirmed_stop_condition": decision.confirmed_stop_condition,
                     "stop_conditions": base_context["stop_conditions"],
                     "pass1_blocking_defects": pass1.blocking_defects,
@@ -240,18 +244,17 @@ class CheckerAgent(BaseAgent):
             return await self.ask(
                 pass2_prompt,
                 MaintenanceCheckDecision,
-                step="pass2_craft_gates_and_verdict",
+                step="pass2_craft_and_verdict",
                 validate=lambda item: validate_maintenance_check(
                     self.workflow,
                     item,
                     pass1=pass1,
                     base_directory=audit_base,
                     inspected_paths=pass1.complete_modules_read,
-                    verification_receipt_path=verification_receipt_path,
                 ),
                 retry_prompt=(
-                    "Verify code craft, bilingual docs, local gates, and PR authorization, then "
-                    f"submit your verdict via `{MaintenanceCheckDecision.tool_name}`."
+                    "Verify code quality, bilingual docs, real local checks, and PR authorization, "
+                    f"then submit your verdict via `{MaintenanceCheckDecision.tool_name}`."
                 ),
             )
         finally:

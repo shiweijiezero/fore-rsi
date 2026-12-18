@@ -7,7 +7,7 @@ Supervision Design Step (Principle-Guided Blank-Slate Workflow Design) for task 
 - Baseline `#0` directory: `{{ baseline_path }}` | Candidate workspaces: `{{ workspaces_directory }}`
 {% if state_card_path is defined and state_card_path %}- Cycle state card: `{{ state_card_path }}`
 {% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Decision rationale ledger: `{{ decision_ledger_path }}`
-{% endif %}{% if diagnosis is defined and diagnosis and diagnosis.target_bottleneck_summary is defined and diagnosis.target_bottleneck_summary %}- Target bottleneck mechanism: {{ diagnosis.target_bottleneck_summary }}
+{% endif %}{% if review is defined and review and review.target_bottleneck_summary is defined and review.target_bottleneck_summary %}- Target bottleneck mechanism: {{ review.target_bottleneck_summary }}
 {% endif %}{% if excavation is defined and excavation and excavation.unified_fix_surfaces is defined and excavation.unified_fix_surfaces %}- Unified fix surfaces: `{{ excavation.unified_fix_surfaces | tojson }}`
 {% endif %}
 
@@ -18,6 +18,6 @@ Design rules (verify target `.py`/`.j2` files and historical WHY directly on dis
 2. `three_way_ownership_plan`:
    - Workflow Python: deterministic coordination, single-owner cohesive modules under `agents/<role>/` and `subflows/`, top-down layout, complete unabbreviated names (zero `_foo`), ASCII flow docstrings, symmetric `run/attach/resume/standby/.workflow-switch`.
    - Crisp `.j2` prompts: prefer minimal Jinja template-inheritance block overrides over full-file copies; keep lines concise and subtract redundant prose so total prompt bytes stay lean.
-   - Autonomous self-repair & `knowledge_base/`: empower workers to upgrade `shared/` scripts while keeping domain guides in `knowledge_base/`.
-3. `optimization_task_agnostic_check`: confirm general rules hold cleanly across `inference`, `design`, and `Kaggle` at 100+ agent scale.
+   - Autonomous self-repair & `knowledge_base/`: let workers upgrade `shared/` scripts while keeping reusable domain guides in `knowledge_base/`.
+3. `is_structural_change` & `optimization_task_agnostic_check`: set `is_structural_change=true` for Python, multi-role, lifecycle, or cross-module edits (triggers a pre-edit cross-family Socratic check) and `false` for narrow prompt wording or knowledge-base fixes; confirm general rules hold cleanly across `inference`, `design`, and `Kaggle`.
 4. `superseded_rules_or_shims_to_delete` & `forward_simulation_and_verification_plan`: list deletions, simulate multi-hour incentives, specify Bash verification commands, and submit `{{ step_tool }}`.

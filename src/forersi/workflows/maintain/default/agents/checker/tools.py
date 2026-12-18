@@ -14,14 +14,12 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
-from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflows.maintain.craft_audit import (
-    audit_fore_rsi_craft,
-    discover_git_changed_paths,
+from forersi.workflow_runtimes.hygiene import (
+    check_workflow_hygiene,
     find_stray_build_artifacts,
 )
-from forersi.workflows.maintain.gate import verify_receipt_matches_tree
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
+from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -48,7 +46,7 @@ class BlindTechnicalReview(BaseModel):
     )
     zero_ceremony_ux: bool = Field(
         default=True,
-        description="True when no unnecessary CLI commands, flags, or archive ceremonies were added.",
+        description="True when no unnecessary CLI commands, flags, or ceremonies were added.",
     )
     independent_reconstruction: RequiredText = Field(
         description="Independent reconstruction from raw diff and full files of what changed and why it works."
@@ -83,7 +81,7 @@ class BlindTechnicalReview(BaseModel):
 
 
 class MaintenanceCheckDecision(BaseModel):
-    """Pass-2 final blind verdict covering craft, bilingual docs, local verification gates, and PR auth."""
+    """Pass-2 final blind verdict covering code quality, bilingual docs, local verification, and PR auth."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_maintenance_check"
@@ -91,20 +89,20 @@ class MaintenanceCheckDecision(BaseModel):
     approved: bool = Field(
         description=(
             "True only when Pass 1 and Pass 2 recorded zero `blocking_defects`, PR authorization holds, "
-            "and (in `evolve` mode) craft, docs, and local verification gates pass."
+            "and (in `evolve` mode) style, docs, and real local verification checks pass."
         )
     )
     checks_executed: list[str] = Field(
         default_factory=list,
-        description="Concrete `rg`, `craft_audit`, or verification commands checked in Pass 2.",
+        description="Concrete `rg`, `scripts/verify_local.py`, `pre-commit`, or test commands run directly in Pass 2.",
     )
     code_style_and_docs_clean: bool = Field(
         default=True,
         description="True when naming, top-down layout, SPDX/docstrings, UI copy, and bold-free EN/ZH docs hold.",
     )
-    local_gates_verified: bool = Field(
+    local_verification_passed: bool = Field(
         default=True,
-        description="True when local lint, 3-OS typecheck, packaging, E2E, and worktree cleanliness hold.",
+        description="True when real local lint, 3-OS typecheck, packaging, E2E, and worktree cleanliness hold.",
     )
     blocking_defects: list[str] = Field(
         default_factory=list,
@@ -129,7 +127,7 @@ def validate_blind_technical_review(
     *,
     base_directory: Path | None = None,
 ) -> BlindTechnicalReview:
-    """Require Pass 1 to read complete modified/owning modules on disk and pass craft hygiene."""
+    """Require Pass 1 to read complete modified/owning modules on disk."""
     verified_paths = resolve_existing_audit_paths(
         review.complete_modules_read,
         base_directory=base_directory,
@@ -182,9 +180,8 @@ def validate_maintenance_check(
     pass1: BlindTechnicalReview | None = None,
     base_directory: Path | None = None,
     inspected_paths: Sequence[str] = (),
-    verification_receipt_path: Path | None = None,
 ) -> MaintenanceCheckDecision:
-    """Enforce zero blocking defects, clean worktree, deterministic craft checks, and stop conditions."""
+    """Enforce zero blocking defects, clean worktree, mechanical hygiene, and stop conditions."""
     cleaned_checks = [
         check.strip() for check in decision.checks_executed if check and check.strip()
     ]
@@ -194,42 +191,42 @@ def validate_maintenance_check(
     if decision.approved:
         active_mode = workflow.checkpoint.active_mode
         enforce_worktree_cleanliness = active_mode == "evolve"
-        failed_gates: list[str] = []
+        failed_checks: list[str] = []
         accumulated_blocking: list[str] = list(cleaned_blocking)
 
         if pass1 is not None:
             if not pass1.premise_and_scope_sound:
-                failed_gates.append("Pass 1 `premise_and_scope_sound=False`")
+                failed_checks.append("Pass 1 `premise_and_scope_sound=False`")
             if enforce_worktree_cleanliness:
                 if not pass1.zero_ceremony_ux:
-                    failed_gates.append("Pass 1 `zero_ceremony_ux=False`")
+                    failed_checks.append("Pass 1 `zero_ceremony_ux=False`")
                 if not pass1.historical_and_symmetry_verified:
-                    failed_gates.append("Pass 1 `historical_and_symmetry_verified=False`")
+                    failed_checks.append("Pass 1 `historical_and_symmetry_verified=False`")
                 if not pass1.blank_slate_and_agnostic_verified:
-                    failed_gates.append("Pass 1 `blank_slate_and_agnostic_verified=False`")
+                    failed_checks.append("Pass 1 `blank_slate_and_agnostic_verified=False`")
             accumulated_blocking.extend(pass1.blocking_defects)
 
         if enforce_worktree_cleanliness:
             if not decision.code_style_and_docs_clean:
-                failed_gates.append("Pass 2 `code_style_and_docs_clean=False`")
-            if not decision.local_gates_verified:
-                failed_gates.append("Pass 2 `local_gates_verified=False`")
+                failed_checks.append("Pass 2 `code_style_and_docs_clean=False`")
+            if not decision.local_verification_passed:
+                failed_checks.append("Pass 2 `local_verification_passed=False`")
 
-        if failed_gates or accumulated_blocking:
+        if failed_checks or accumulated_blocking:
             raise ToolError(
-                "Cannot approve (`approved=True`) while blocking defects or failed gates exist "
-                f"(failed_gates={failed_gates}, blocking_defects={accumulated_blocking}). Set "
+                "Cannot approve (`approved=True`) while blocking defects or failed checks exist "
+                f"(failed={failed_checks}, blocking_defects={accumulated_blocking}). Set "
                 "`approved=False` and return actionable rework instructions."
             )
         if enforce_worktree_cleanliness and base_directory is not None:
-            craft_report = audit_fore_rsi_craft(
+            hygiene_report = check_workflow_hygiene(
                 base_directory,
                 target_paths=list(inspected_paths) if inspected_paths else None,
             )
-            if craft_report.hard_violations:
+            if hygiene_report.violations:
                 raise ToolError(
-                    "Deterministic `craft_audit` detected hard violations "
-                    f"({list(craft_report.hard_violations)}); set `approved=False`."
+                    "Mechanical hygiene checks failed "
+                    f"({list(hygiene_report.violations)}); set `approved=False`."
                 )
             stray_artifacts = find_stray_build_artifacts(base_directory)
             if stray_artifacts:
@@ -237,14 +234,6 @@ def validate_maintenance_check(
                     "Cannot approve while temporary packaging/build artifacts remain in "
                     f"`{base_directory}` ({stray_artifacts}); bounce back to `Maintainer`."
                 )
-            if verification_receipt_path is not None:
-                matched, message = verify_receipt_matches_tree(
-                    base_directory, verification_receipt_path
-                )
-                if not matched:
-                    raise ToolError(
-                        f"Cannot approve with stale/invalid verification receipt: {message}"
-                    )
 
     clean_stop_condition = (
         decision.confirmed_stop_condition.strip()
@@ -272,6 +261,40 @@ def validate_maintenance_check(
             "confirmed_stop_condition": clean_stop_condition,
         }
     )
+
+
+def discover_git_changed_paths(root_directory: Path, git_base: str | None = None) -> list[Path]:
+    """Return existing modified, added, or untracked files under `root_directory` via `git`."""
+    discovered: set[Path] = set()
+    commands: list[list[str]] = []
+    if git_base:
+        commands.append(["git", "-C", str(root_directory), "diff", "--name-only", git_base])
+    commands.extend(
+        [
+            ["git", "-C", str(root_directory), "diff", "--name-only", "HEAD"],
+            ["git", "-C", str(root_directory), "ls-files", "--others", "--exclude-standard"],
+        ]
+    )
+    for command in commands:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        if completed.returncode != 0:
+            continue
+        for raw_line in completed.stdout.splitlines():
+            cleaned = raw_line.strip()
+            if cleaned:
+                candidate = (root_directory / cleaned).resolve()
+                if candidate.is_file():
+                    discovered.add(candidate)
+    return sorted(discovered)
 
 
 def resolve_candidate_base_revision(

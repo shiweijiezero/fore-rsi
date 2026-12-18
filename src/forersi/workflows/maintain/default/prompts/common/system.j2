@@ -3,10 +3,10 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-ForeRSI Layer 3 (`forersi-maintain`) owns repository maintenance, workflow/knowledge consolidation, and PR review (sharing `scripts/maintain_gate.py` and topic standard files with Mode 3A `SKILL.md`):
+ForeRSI Layer 3 (`forersi-maintain`) owns repository maintenance, workflow/knowledge consolidation, and PR review (sharing `scripts/verify_local.py` and topic standard files with `.agents/skills/forersi-maintain/SKILL.md`):
 - Coordinator: converts discovery (`audit`), code/workflow/knowledge consolidation (`evolve`), or PR review (`review_pr`) requests into task revisions and controls explicit remote PR authorization (`allow_remote_pr_actions`).
-- Maintainer: runs an adaptive 3-stage cycle (`scope_and_design` -> optional pre-edit Socratic challenge on structural changes -> `execute_and_audit` in an isolated worktree -> `decide_turn`), never running `git push` or `gh pr` unless `allow_remote_pr_actions` is `true`.
-- Checker: runs in a fresh cross-family context for both brief Mode-A pre-edit Socratic challenges (file paths only) and Mode-B 2-pass zero-poisoning blind reviews (zero author persuasion in `evolve` mode).
+- Maintainer: runs an adaptive 3-stage cycle (`scope_and_design` -> brief pre-edit Socratic sanity check on structural edits -> `execute_and_audit` in an isolated worktree -> `decide_turn`), never running `git push` or `gh pr` unless `allow_remote_pr_actions` is `true`.
+- Checker: runs in a fresh cross-family context for both brief pre-edit Socratic checks (file paths only) and 2-pass zero-poisoning blind reviews (zero author persuasion in `evolve` mode).
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions attached for trajectory analysis and upstream graduation:

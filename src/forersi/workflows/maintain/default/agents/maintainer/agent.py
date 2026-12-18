@@ -54,12 +54,12 @@ class MaintainerAgent(BaseAgent):
     Adaptive 3-stage state machine per cycle:
         Stage 1 `maintainer/scope_and_design.j2`
             --> `ask(ScopeAndDesignPlan)` (archaeology, canary sweep, scope, 3-route design)
-            +-- `major_structural` or `review_pr` (when editing):
-                  --> optional 10s fresh cross-family `Checker` Socratic challenge (file paths only)
+            +-- `major_structural` edit (non-`review_pr`):
+                  --> brief fresh cross-family `Checker` Socratic challenge (file paths only)
         [when `requires_new_worktree_execution=True`]
             --> Stage 2 `maintainer/execute_and_audit.j2`
                 --> `create_maintenance_candidate` + blank-slate edit/delete + full-module
-                    subtraction + `maintain_gate.py verify` / local checks
+                    subtraction + `scripts/verify_local.py`
                 --> `ask(WorktreeExecutionAndAudit)`
         Stage 3 `maintainer/decide_turn.j2`
             --> `ask(MaintenanceTurnDecision)` (`continue_iteration` / `retire_candidate` /
@@ -206,18 +206,11 @@ class MaintainerAgent(BaseAgent):
                 plan_artifact_path,
                 json.dumps(plan.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
             )
-            suggested_receipt_path = (
-                self.workflow.session_directory
-                / self.workflow.config.RUNTIME_DIR_NAME
-                / self.workflow.config.WORKFLOW_RUNTIME_DIR_NAME
-                / f"verify_receipt_cycle_{self.review_number}.json"
-            ).resolve()
             cycle.write_state_card(
                 [
                     f"# Layer-3 Cycle #{self.review_number} State Card",
                     f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
                     f"- Plan artifact: `{plan_artifact_path}`",
-                    f"- Suggested out-of-worktree receipt path: `{suggested_receipt_path}`",
                     f"- Planned deletions: {plan.superseded_paths_to_delete[:6]}",
                 ]
             )
@@ -226,7 +219,8 @@ class MaintainerAgent(BaseAgent):
             if (
                 pre_edit_challenge is not None
                 and plan.requires_new_worktree_execution
-                and (plan.scope == "major_structural" or plan.mode == "review_pr")
+                and plan.scope == "major_structural"
+                and plan.mode != "review_pr"
             ):
                 cached_note = cycle.saved_cycle.get("pre_edit_challenge")
                 if isinstance(cached_note, str):
@@ -251,7 +245,6 @@ class MaintainerAgent(BaseAgent):
                         "repository_root": plan.repository_root,
                         "allow_remote_pr_actions": self.workflow.checkpoint.allow_remote_pr_actions,
                         "plan_artifact_path": str(plan_artifact_path),
-                        "suggested_receipt_path": str(suggested_receipt_path),
                         "superseded_paths_to_delete": plan.superseded_paths_to_delete,
                         "verification_plan": plan.verification_plan,
                         "pre_edit_challenge": challenge_note,
@@ -268,16 +261,10 @@ class MaintainerAgent(BaseAgent):
                     ),
                 )
                 self.current_execution = execution
-                if execution.verification_receipt_path:
-                    self.workflow.checkpoint.verification_receipts[execution.candidate_id] = (
-                        execution.verification_receipt_path
-                    )
-                    self.workflow.save_checkpoint()
                 cycle.write_state_card(
                     [
                         f"# Layer-3 Cycle #{self.review_number} State Card",
-                        f"- Candidate: `#{execution.candidate_id}` | gates_passed={execution.all_local_gates_passed} | unresolved={len(execution.unresolved_defects)}",
-                        f"- Verification receipt: `{execution.verification_receipt_path or 'none'}`",
+                        f"- Candidate: `#{execution.candidate_id}` | local_verified={execution.local_verification_passed} | unresolved={len(execution.unresolved_defects)}",
                         f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
                     ]
                 )
@@ -296,8 +283,8 @@ class MaintainerAgent(BaseAgent):
                         else self.active_candidate_id
                     ),
                     "active_worktree_path": str(resolve_active_maintainer_worktree(self)),
-                    "all_local_gates_passed": (
-                        self.current_execution.all_local_gates_passed
+                    "local_verification_passed": (
+                        self.current_execution.local_verification_passed
                         if self.current_execution is not None
                         else None
                     ),

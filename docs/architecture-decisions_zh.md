@@ -22,7 +22,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 持续自包含的防崩会话目录，拒绝 `export`/`import` 额外命令（`#198`）：额外归档子命令增加上手负担并导致状态漂移。会话目录在磁盘上天然自包含、可任意搬移，借助 `.host-location.json` 兼容 `--ssh` 与搬移后路径恢复，并保留 Windows 盘符语义。
 - 面向多天无人值守，禁止拍脑袋上限（`#198`）：固定轮数、重试上限或日历天数截断（如 `8 天`）会误杀正常的深度推导。只能由显式预算、停止条件、人工操作或一手物理反证来终止。
-- Watchdog 直接修复权配快照回滚，并与第二层清晰划分 `.workflow-switch`（`#198`）：纯建议型 Watchdog 无法及时修好故障脚本，而无护栏修改又会弄坏运行现场。Watchdog 在快照回滚和盲审 `Checker` 保护下直接修 `shared/`、`knowledge_base/` 与未租用工作区；一旦外层挂接了第二层 `rsi-default`，`.workflow-switch` 由 Supervisor 独占以消除双写冲突。
+- Watchdog 隔离暂存提交与第一层/第二层清晰分工：早期直接改写运行中目标目录再做事后回滚，引发了数千行归因与锁文件复杂度，且在队友并发写入时频繁出错。现在 Watchdog 仅在 `<sidecar>/runtime/workflow/staging/review-<N>/{shared,knowledge_base}/` 隔离暂存区编辑，经盲审 `Checker` 确认后带 SHA-256 并发冲突检测原子提交；一旦驳回或中断，现场目录分毫未动。第一层 Watchdog 专注队友提醒、当前会话 `shared/` 与探索池纠偏以及唯一写入 `<session>/knowledge_base/`，第二层 `rsi-default` 独占可复用工作流代码与 `.workflow-switch`，两层互补共存且无锁冲突，`SessionMonitor` 仅在 Watchdog 产生已验收干预（`interventions.json`）时唤醒第二层而不被常规 `observe` 打扰。
 - 跨后端按需容灾与三系统兼容（`#169`、`#187`、`#189`）：未显式开启绝不私自探测其他后端；全链路保持 UTF-8、无引号钩子、`CREATE_NO_WINDOW`、Job Objects 以及 Windows `WinError 5/32` 原子替换重试。
 
 ## 第三层工程规范与审查

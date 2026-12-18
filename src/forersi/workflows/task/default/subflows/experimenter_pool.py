@@ -98,6 +98,7 @@ class ExperimenterPoolBase:
     cleanup_in_progress: bool
     last_cleanup_attempt_at: float
     consecutive_team_failures: int
+    calibration_history: list[dict[str, object]]
     dispatch_requested: asyncio.Event
     tracking_changed: asyncio.Event
 
@@ -887,6 +888,10 @@ class ExperimenterPoolBase:
             ):
                 snapshots[item_id] = entry.hint.model_copy(deep=True)
         return snapshots
+
+    def snapshot_calibration_history(self) -> list[dict[str, object]]:
+        """Serialize recent Experimenter prediction-calibration rows for `checkpoint.json`."""
+        return [dict(row) for row in self.calibration_history[-12:]]
 
     def has_runnable_team_work(self) -> bool:
         """Return True when any team entry is queued, launching, running, or awaiting cleanup."""

@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.session_monitor import summarize_session_agent_conversations
 from forersi.workflow_runtimes.task import Task, TaskRevision
@@ -18,15 +17,11 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     remove_provisioned_workspace,
 )
-from forersi.workflows.principles import resolve_principle_paths
 
 from ..agents.checker import (
     CheckerAgent,
     PublicationCandidateSpec,
-    describe_workspace_verification,
-    resolve_parent_workspaces,
 )
-from ..agents.checker.tools import PublicationCheck, validate_publication_check
 
 if TYPE_CHECKING:
     from ..workflow import SidecarCheckerWorkflow
@@ -131,14 +126,17 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
                 else None
             )
             try:
-                return await run_readonly_publication_audit(
-                    active_checker,
-                    target_dir=target_dir,
+                assert isinstance(target_revision, TaskRevision)
+                return await active_checker.audit_publication_batch(
+                    target_session_dir=target_dir,
                     target_pool=target_pool,
-                    target_revision=target_revision,
-                    spec=bound_spec,
-                    verification_workspace=verify_dir,
+                    revision=target_revision,
+                    specs=(bound_spec,),
+                    verification_workspaces=(
+                        {bound_spec.item_id: verify_dir} if verify_dir is not None else None
+                    ),
                     conversation_records=mapped_convs,
+                    enforce_workspace_fingerprint=False,
                 )
             finally:
                 if verify_dir is not None:
@@ -197,91 +195,6 @@ async def provision_verification_workspace(
         await asyncio.to_thread(remove_provisioned_workspace, destination_workspace)
         return None
     return destination_workspace
-
-
-async def run_readonly_publication_audit(
-    checker: CheckerAgent,
-    *,
-    target_dir: Path,
-    target_pool: ExplorationPool,
-    target_revision: object,
-    spec: PublicationCandidateSpec,
-    verification_workspace: Path | None = None,
-    conversation_records: dict[str, tuple[str, tuple[Path, ...]]],
-):
-    """Run blind `Checker` publication verification without mutating a read-only `--reference` DB."""
-    assert isinstance(target_revision, TaskRevision)
-    await checker.reset_conversation()
-    item = target_pool.get(spec.item_id)
-    item_dir = target_pool.item_directory(spec.item_id, item.name)
-    record_path = (item_dir / item.exploration_record_path).resolve()
-    artifacts_dir = (item_dir / "artifacts").resolve()
-    target_shared = (target_dir / "shared").resolve()
-    target_profile = target_shared / "target_profile.md"
-    runbook_path = target_shared / "experiment_runbook.md"
-    context = {
-        "revision": target_revision.revision_number,
-        "task_file": target_revision.revision_file_path.resolve(),
-        "target_session_dir": target_dir.resolve(),
-        "exploration_database": target_pool.database_path.resolve(),
-        "candidates": [
-            {
-                "spec": spec,
-                "item": item,
-                "record_path": record_path,
-                "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
-                "verification_workspace": (
-                    verification_workspace.resolve() if verification_workspace is not None else None
-                ),
-                "parent_workspaces": resolve_parent_workspaces(target_pool, item),
-                "workspace_verification": await asyncio.to_thread(
-                    describe_workspace_verification, item
-                ),
-                "comparison_catalog": target_pool.comparison_catalog(),
-            }
-        ],
-        "stop_conditions": tuple(target_revision.task_submission.constraints.stop_conditions),
-        "has_finish_claim": spec.is_finish,
-        "target_profile_path": target_profile if target_profile.is_file() else None,
-        "runbook_path": runbook_path if runbook_path.is_file() else None,
-        "operator_intent_path": (
-            intent_p
-            if (intent_p := (target_dir / "shared" / "operator_intent.md").resolve()).is_file()
-            else None
-        ),
-        "principle_paths": [
-            str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
-        ],
-        "conversation_records": conversation_records,
-        "pool_items": target_pool.list(),
-        "tool": PublicationCheck.tool_name,
-    }
-    prompt = merge_prompts(
-        [
-            checker.workflow.render_role_prompt(
-                "common/user.j2",
-                {
-                    "viewer_workgroup": checker.workgroup.workgroup_name,
-                    "viewer_member": checker.get_full_name(),
-                    "include_shared_messages": False,
-                },
-            ),
-            checker.workflow.render_role_prompt("checker/check_publication.j2", context),
-        ]
-    )
-    return await checker.ask(
-        prompt,
-        PublicationCheck,
-        step="check_publication",
-        validate=lambda submission: validate_publication_check(
-            target_pool=target_pool,
-            target_revision=target_revision,
-            active_specs=(spec,),
-            submission=submission,
-            enforce_workspace_fingerprint=False,
-        ),
-        retry_prompt=f"Complete your audit and submit via `{PublicationCheck.tool_name}`.",
-    )
 
 
 def record_standalone_audit_item(

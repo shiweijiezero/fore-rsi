@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared workflow-neutral Mode-A Socratic challenge contract across all ForeRSI layers.
+"""Shared workflow-neutral pre-edit Socratic challenge contract across all ForeRSI layers.
 
 Provides a single Pydantic schema (`SocraticChallengeDecision`), pure file-path-only prompt
 context builder (`build_challenge_prompt_context`), deterministic validation
@@ -35,7 +35,7 @@ SOCRATIC_CHALLENGE_TEMPLATE = "principles/socratic_challenge.j2"
 
 
 class SocraticChallengeDecision(BaseModel):
-    """Structured submission for a fresh-context Mode-A Socratic challenge turn."""
+    """Structured submission for a fresh-context pre-edit Socratic challenge turn."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_socratic_challenge"

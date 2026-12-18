@@ -3,12 +3,12 @@
 
 """Built-in `forersi-maintain` workflow for Layer-3 ForeRSI repository maintenance and blind PR review.
 
-`ForersiMaintainWorkflow` (`--workflow forersi-maintain`, Mode 3B sharing `maintain/gate.py` and
-standalone topic standards with Mode 3A `.agents/skills/forersi-maintain/SKILL.md`) consolidates
+`ForersiMaintainWorkflow` (`--workflow forersi-maintain`, sharing `scripts/verify_local.py` and
+standalone topic standards with `.agents/skills/forersi-maintain/SKILL.md`) consolidates
 `--reference` discoveries or user requests inside isolated Git worktrees using an adaptive 3-stage
 `Maintainer` flow, a brief fresh-context pre-edit Socratic `Checker` challenge on structural edits,
-explicit authorization gates before any remote `git push` / GitHub PR action, and a mandatory
-2-pass zero-poisoning blind `Checker` review.
+explicit authorization checks before any remote `git push` / GitHub PR action, and a 2-pass
+zero-poisoning blind `Checker` review.
 """
 
 from __future__ import annotations
@@ -54,13 +54,13 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
         Coordinator (`global`)     --> `submit_task` (`Maintainer` + `Checker`, `allow_remote_pr_actions=False`)
             --> [Adaptive 3-Stage Maintainer Loop (`Maintainer`)]
                   Stage 1 (`ScopeAndDesignPlan`): `git log -S/-L`, `--reference` evidence, 3-route comparison, & protected invariants
-                  +-- structural / major scope --> Mode-A Socratic challenge (`Checker`, file paths only)
-                  Stage 2 (`WorktreeExecutionAndAudit`): isolated worktree edit, full-module cleanup, & `maintain_gate verify` receipt
+                  +-- `major_structural` edit --> pre-edit Socratic challenge (`Checker`, file paths only)
+                  Stage 2 (`WorktreeExecutionAndAudit`): isolated worktree edit, full-module cleanup, & `scripts/verify_local.py`
                   Stage 3 (`MaintenanceTurnDecision`): `promote_candidate` / `retire_candidate` / `finish` -----+
                                                                                                                 v
             <-- [Two-Pass Zero-Poisoning Blind Audit (`Checker`, fresh context)] <------------------------------+
-                  Pass 1 (`BlindTechnicalReview`): blind reconstruction, git-history invariants, adversarial probe, `craft_audit`
-                  Pass 2 (`MaintenanceCheckDecision`): receipt match, PR auth boundary, & deterministic zero-defect verdict
+                  Pass 1 (`BlindTechnicalReview`): blind reconstruction, git-history invariants, adversarial probe
+                  Pass 2 (`MaintenanceCheckDecision`): hygiene, local verification, PR auth boundary & final verdict
     """
 
     workflow_name = "forersi-maintain"

@@ -6,10 +6,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -17,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage import collect_single_member_usage, normalize_short_harness
 from forersi.agent_runtimes.usage_store import TokenUsage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -54,34 +53,21 @@ __all__ = [
 ]
 
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
-MAX_PUBLICATION_BATCH_SIZE = 4
-BATCH_COALESCE_WINDOW_SECONDS = 2.0
 FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
 FAST_APPROVAL_DRIFT_STREAK = 3
-
-
-@dataclass(slots=True)
-class PendingPublicationRequest:
-    """One candidate awaiting isolated blind cross-family `Checker` verification."""
-
-    author: BaseAgent
-    spec: PublicationCandidateSpec
-    future: asyncio.Future[tuple[dict[str, Any] | None, bool]] = field(
-        default_factory=lambda: asyncio.get_running_loop().create_future()
-    )
 
 
 class AttachedCheckerSidecar:
     """Mount and drive `SidecarCheckerWorkflow` under `<session>/subworkflows/sidecar-checker/`.
 
-    Verification pipeline:
-        `review_reference_adoption` / `#0` `review_publication` / Mode-A `challenge_member`
-            --> 1-step fresh-context blind cross-family `Checker` review
+    Verification pipeline (supports concurrent blind `Checker` turns up to configured `Checker` quota):
+        `review_reference_adoption` / `#0` `review_publication` / Socratic `challenge_member`
+            --> 1-step fresh-context blind cross-family `Checker` turn
         candidate `#1+` `review_publication` (`publish=True` or `is_finish=True`)
-            --> dedicated solo (`batch=1`) fresh-context cross-family blind `Checker` turn with an
-                isolated `<sidecar>/workspaces/<n>-verify-node-<id>/` checkout provisioned directly
-                for adversarial, holdout, and workload-parity probes (cleaned up on turn exit)
-            --> two-phase `stage_task_stop` / `commit_publication_check` / `apply_task_stop`
+            --> dedicated fresh-context cross-family blind `Checker` turn with an isolated
+                `<sidecar>/workspaces/<n>-verify-node-<id>/` checkout provisioned directly for
+                adversarial, holdout, and workload-parity probes (cleaned up on turn exit)
+            --> two-phase `commit_publication_check` / `confirm_stop_condition`
     """
 
     def __init__(
@@ -92,34 +78,26 @@ class AttachedCheckerSidecar:
         parent_prompts_getter: Callable[[], Sequence[Path]] | None = None,
         conversation_records_getter: Callable[[], dict[str, tuple[str, tuple[Path, ...]]]]
         | None = None,
-        active_concluders_checker: Callable[[], bool] | None = None,
         validate_conclusion_fn: ConclusionValidator | None = None,
     ) -> None:
-        """Bind `parent` task workflow hooks and initialize lazy sidecar runner state."""
+        """Bind `parent` task workflow hooks and initialize lazy concurrent sidecar state."""
         self.parent = parent
         self.workspace_id = workspace_id
         self.parent_prompts_getter = parent_prompts_getter
         self.conversation_records_getter = conversation_records_getter
-        self.active_concluders_checker = active_concluders_checker
         self.validate_conclusion_fn = validate_conclusion_fn
 
         self.subworkflow: SidecarCheckerWorkflow | None = None
         self.runner_task: asyncio.Task[SubworkflowResult] | None = None
         self.start_lock = asyncio.Lock()
-        self.checker_lock = asyncio.Lock()
-
-        self.pending_publications: deque[PendingPublicationRequest] = deque()
-        self.batch_event = asyncio.Event()
-        self.concluder_progress_event = asyncio.Event()
-        self.batch_worker_task: asyncio.Task[None] | None = None
+        self.sync_lock = asyncio.Lock()
+        self.pool_condition = asyncio.Condition()
+        self.busy_checkers: set[CheckerAgent] = set()
+        self.drift_lock = asyncio.Lock()
         self.synced_revision_number: int = -1
         self.synced_prompts_dirs: tuple[Path, ...] = ()
         self.consecutive_fast_approvals: int = 0
         self.closing = False
-
-    def notify_concluder_progress(self) -> None:
-        """Wake the batch coalescer immediately when a sibling Explorer finishes concluding."""
-        self.concluder_progress_event.set()
 
     async def ensure_started(self) -> SidecarCheckerWorkflow:
         """Lazily launch `<session>/subworkflows/sidecar-checker/` on first verification demand."""
@@ -179,98 +157,91 @@ class AttachedCheckerSidecar:
             assert self.subworkflow is not None
             self.synced_revision_number = revision.revision_number
             self.synced_prompts_dirs = prompts_dirs
-            if self.batch_worker_task is None or self.batch_worker_task.done():
-                self.batch_worker_task = asyncio.create_task(self.run_publication_batch_worker())
             return self.subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:
         """Synchronize `TaskRevision`, role allocations, and overlay prompt directories onto `subworkflow`."""
-        sub_wf = self.subworkflow
-        if sub_wf is None or sub_wf.shutting_down or self.closing:
-            return
-        sub_wf.agent_scheduler.exhausted_models.update(self.parent.agent_scheduler.exhausted_models)
-        active_rev = revision or self.parent.task.current_task
-        if active_rev is None:
-            return
-        prompts_dirs = self.resolve_parent_prompts()
-        prompts_changed = prompts_dirs != self.synced_prompts_dirs
-        if prompts_changed:
-            sub_wf.parent_prompts_dirs = prompts_dirs
-            self.synced_prompts_dirs = prompts_dirs
-            for member in (
-                *sub_wf.agent_scheduler.active_agents,
-                *sub_wf.agent_scheduler.dormant_agents,
-            ):
-                if isinstance(member, CheckerAgent) and member.state != AgentState.RUNNING:
-                    member.refresh_system_prompt()
-
-        if active_rev.revision_number != self.synced_revision_number:
-            new_sub = build_checker_sidecar_submission(self.parent, active_rev)
-            sub_wf.cached_standby_targets = self.parent.cached_standby_targets
-            effective_roles = await sub_wf.with_standby_harness_allocations(
-                sub_wf.effective_team_roles(new_sub.agent_team.roles),
-                constraints=active_rev.task_submission.constraints,
+        async with self.sync_lock:
+            sub_wf = self.subworkflow
+            if sub_wf is None or sub_wf.shutting_down or self.closing:
+                return
+            sub_wf.agent_scheduler.exhausted_models.update(
+                self.parent.agent_scheduler.exhausted_models
             )
-            async with sub_wf.agent_scheduler.role_quota_update(
-                effective_roles,
-                context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
-                auto_compact_percent=new_sub.agent_team.effective_auto_compact_percent,
-                elastic_slots=new_sub.agent_team.elastic_slots,
-            ):
-                sub_wf.task.publish_task(new_sub)
-            self.synced_revision_number = active_rev.revision_number
-            await self.reconcile_idle_members()
+            active_rev = revision or self.parent.task.current_task
+            if active_rev is None:
+                return
+            prompts_dirs = self.resolve_parent_prompts()
+            if prompts_dirs != self.synced_prompts_dirs:
+                sub_wf.parent_prompts_dirs = prompts_dirs
+                self.synced_prompts_dirs = prompts_dirs
+                for member in (
+                    *sub_wf.agent_scheduler.active_agents,
+                    *sub_wf.agent_scheduler.dormant_agents,
+                ):
+                    if isinstance(member, CheckerAgent) and member not in self.busy_checkers:
+                        member.refresh_system_prompt()
+
+            if active_rev.revision_number != self.synced_revision_number:
+                new_sub = build_checker_sidecar_submission(self.parent, active_rev)
+                sub_wf.cached_standby_targets = self.parent.cached_standby_targets
+                effective_roles = await sub_wf.with_standby_harness_allocations(
+                    sub_wf.effective_team_roles(new_sub.agent_team.roles),
+                    constraints=active_rev.task_submission.constraints,
+                )
+                async with sub_wf.agent_scheduler.role_quota_update(
+                    effective_roles,
+                    context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
+                    auto_compact_percent=new_sub.agent_team.effective_auto_compact_percent,
+                    elastic_slots=new_sub.agent_team.elastic_slots,
+                ):
+                    sub_wf.task.publish_task(new_sub)
+                self.synced_revision_number = active_rev.revision_number
+                await self.reconcile_idle_members()
 
     async def reconcile_idle_members(self) -> None:
         """Close idle `Checker` members whose model/config no longer matches active quota."""
         sub_wf = self.subworkflow
         if sub_wf is None or sub_wf.shutting_down:
             return
-        revision = self.parent.task.current_task
-        if revision is not None and revision.revision_number != self.synced_revision_number:
-            await self.sync_with_parent(revision)
-            return
-        group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
-        if (
-            group is not None
-            and group.agents
-            and not any(m.state == AgentState.RUNNING for m in group.agents.values())
-            and not sub_wf.agent_scheduler.can_reuse_workgroup(group)
-        ):
-            await group.close_members()
+        async with self.pool_condition:
+            group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
+            if group is None:
+                return
+            for member in list(group.members_of_role(CheckerAgent)):
+                if (
+                    member not in self.busy_checkers
+                    and member.state != AgentState.RUNNING
+                    and not sub_wf.agent_scheduler.can_keep_slot_agent(member)
+                ):
+                    await group.discard_member(member)
+            self.pool_condition.notify_all()
 
     async def review_reference_adoption(
         self,
         explorer: BaseAgent,
         plan_summary: str,
     ) -> tuple[bool, str, str, str | None]:
-        """Run a fast 1-step blind `Checker` audit on a `--reference` adoption plan.
-
-        Returns `(approved, reason, checker_name, checker_model)`.
-        """
+        """Run a fast 1-step blind `Checker` audit on a `--reference` adoption plan."""
         sub_wf = await self.ensure_started()
         revision = self.parent.task.current_task
         assert revision is not None
         author_family = agent_model_family(explorer)
 
-        async with self.checker_lock:
-            usage_before = sub_wf.collect_usage().total
-            try:
-                checker, verdict = await self.run_distinct_checker_turn(
-                    sub_wf,
-                    prefer_exclude_family=author_family,
-                    invoke=lambda active_checker: active_checker.review_reference_adoption(
-                        target_session_dir=self.parent.session_directory,
-                        revision=revision,
-                        plan_summary=plan_summary,
-                        reference_sessions=self.parent.reference_sessions,
-                    ),
-                )
-            finally:
-                self.attribute_sidecar_delta(sub_wf, usage_before, (BASELINE_ID,))
-            checker_model, _ = checker.agent_runtime.model_selection()
-            approved, reason = verdict
-            return approved, reason, checker.agent_name, checker_model
+        checker, verdict = await self.run_distinct_checker_turn(
+            sub_wf,
+            prefer_exclude_family=author_family,
+            node_ids=(BASELINE_ID,),
+            invoke=lambda active_checker: active_checker.review_reference_adoption(
+                target_session_dir=self.parent.session_directory,
+                revision=revision,
+                plan_summary=plan_summary,
+                reference_sessions=self.parent.reference_sessions,
+            ),
+        )
+        checker_model, _ = checker.agent_runtime.model_selection()
+        approved, reason = verdict
+        return approved, reason, checker.agent_name, checker_model
 
     async def challenge_member(
         self,
@@ -283,7 +254,7 @@ class AttachedCheckerSidecar:
         topics: Sequence[PrincipleTopic] = ("eval", "oversight"),
         node_ids: Sequence[str] = (),
     ) -> str | None:
-        """Run a brief fresh cross-family Mode-A Socratic challenge using strictly file paths."""
+        """Run a brief fresh cross-family Socratic challenge using strictly file paths."""
         if self.parent.task.should_stop or self.parent.shutting_down or self.closing:
             return None
         sub_wf = await self.ensure_started()
@@ -294,28 +265,24 @@ class AttachedCheckerSidecar:
         effective_transcripts = list(transcript_paths)
         if not effective_transcripts and target_agent is not None:
             effective_transcripts.extend(target_agent.agent_runtime.conversation_files())
-        async with self.checker_lock:
-            usage_before = sub_wf.collect_usage().total
-            try:
-                checker, challenge = await self.run_distinct_checker_turn(
-                    sub_wf,
-                    prefer_exclude_family=target_family,
-                    invoke=lambda active_checker: active_checker.challenge_member(
-                        target_session_dir=self.parent.session_directory,
-                        revision=revision,
-                        target_member=target_member,
-                        trigger_reason=trigger_reason,
-                        transcript_paths=effective_transcripts,
-                        artifact_paths=artifact_paths,
-                        topics=topics,
-                    ),
-                )
-            finally:
-                self.attribute_sidecar_delta(sub_wf, usage_before, node_ids)
-            return format_challenge_injection(
-                challenge,
-                challenger_label=checker.agent_name,
-            )
+        checker, challenge = await self.run_distinct_checker_turn(
+            sub_wf,
+            prefer_exclude_family=target_family,
+            node_ids=node_ids,
+            invoke=lambda active_checker: active_checker.challenge_member(
+                target_session_dir=self.parent.session_directory,
+                revision=revision,
+                target_member=target_member,
+                trigger_reason=trigger_reason,
+                transcript_paths=effective_transcripts,
+                artifact_paths=artifact_paths,
+                topics=topics,
+            ),
+        )
+        return format_challenge_injection(
+            challenge,
+            challenger_label=checker.agent_name,
+        )
 
     async def review_publication(
         self,
@@ -327,41 +294,115 @@ class AttachedCheckerSidecar:
         is_finish: bool = False,
     ) -> tuple[dict[str, Any] | None, bool]:
         """Verify `item_id` in 1 fresh cross-family blind `Checker` turn (with isolated workspace for `#1+`)."""
-        if self.parent.task.should_stop or self.parent.shutting_down:
+        if self.parent.task.should_stop or self.parent.shutting_down or self.closing:
             return None, False
 
-        await self.ensure_started()
-        is_baseline = item_id == BASELINE_ID
+        sub_wf = await self.ensure_started()
+        revision = self.parent.task.current_task
+        if revision is None or self.parent.task.should_stop or self.closing:
+            return None, False
 
-        req = PendingPublicationRequest(
-            author=explorer,
-            spec=PublicationCandidateSpec(
-                item_id=item_id,
-                publish=publish,
-                is_finish=is_finish,
-                is_baseline=is_baseline,
-                conclusion=conclusion,
-            ),
+        await self.sync_with_parent(revision)
+        spec = PublicationCandidateSpec(
+            item_id=item_id,
+            publish=publish,
+            is_finish=is_finish,
+            is_baseline=(item_id == BASELINE_ID),
+            conclusion=conclusion,
         )
-        self.pending_publications.append(req)
-        self.batch_event.set()
-        return await req.future
+        specs = (spec,)
+        author_family: str | None = None
+        with suppress(FileNotFoundError, KeyError):
+            candidate_model = self.parent.exploration_pool.get(item_id).explorer_model
+            if candidate_model:
+                inferred = infer_model_family("", candidate_model)
+                if inferred != "unknown":
+                    author_family = inferred
+        if author_family is None:
+            author_family = agent_model_family(explorer)
+
+        conv_records = (
+            self.conversation_records_getter()
+            if self.conversation_records_getter is not None
+            else {}
+        )
+        turn_started = monotonic()
+
+        async def run_isolated_checker_attempt(
+            active_checker: CheckerAgent,
+        ) -> tuple[dict[str, dict[str, Any]], Any]:
+            verify_dirs: dict[str, Path] = {}
+            try:
+                if not spec.is_baseline and (spec.publish or spec.is_finish):
+                    candidate = self.parent.exploration_pool.get(spec.item_id)
+                    verify_dir = await provision_verification_workspace(sub_wf, candidate)
+                    if verify_dir is not None:
+                        verify_dirs[spec.item_id] = verify_dir
+                return await active_checker.review_publication_batch(
+                    target_session_dir=self.parent.session_directory,
+                    target_pool=self.parent.exploration_pool,
+                    revision=revision,
+                    specs=specs,
+                    verification_workspaces=verify_dirs,
+                    conversation_records=conv_records,
+                    validate_conclusion_fn=self.validate_conclusion_fn,
+                )
+            finally:
+                for verify_dir in verify_dirs.values():
+                    await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+
+        active_checker, (results_by_id, stop_conf) = await self.run_distinct_checker_turn(
+            sub_wf,
+            prefer_exclude_family=author_family,
+            node_ids=(item_id,),
+            invoke=run_isolated_checker_attempt,
+        )
+        elapsed_seconds = monotonic() - turn_started
+        await self.check_fast_approval_drift(
+            sub_wf,
+            revision=revision,
+            checker=active_checker,
+            specs=specs,
+            results_by_id=results_by_id,
+            elapsed_seconds=elapsed_seconds,
+        )
+
+        stopped_by_checker = False
+        if stop_conf is not None:
+            verdict_row = results_by_id.get(spec.item_id)
+            if verdict_row is not None and verdict_row.get("approved"):
+                made_prog = bool(verdict_row.get("made_progress"))
+                label = (
+                    "Published mature"
+                    if spec.publish
+                    else ("Progress" if made_prog else "No new progress")
+                )
+                if spec.is_baseline:
+                    self.parent.exploration_pool.append_record(
+                        BASELINE_ID,
+                        f"\n**{label}:** {verdict_row['reason']}\n",
+                    )
+                    self.parent.exploration_pool.update(BASELINE_ID, status="mature")
+                else:
+                    self.parent.exploration_pool.update(
+                        spec.item_id,
+                        record_entry=f"\n**{label}:** {verdict_row['reason']}\n",
+                        status="mature" if spec.publish else "retired",
+                    )
+            stopped_by_checker = self.parent.task.confirm_stop_condition(
+                revision,
+                stop_conf.stop_condition,
+                stop_conf.reason,
+            )
+
+        sub_wf.save_checkpoint()
+        return results_by_id.get(spec.item_id), stopped_by_checker
 
     async def close(self) -> None:
-        """Drain or cancel pending review futures and stop the resident `SidecarCheckerWorkflow` cleanly."""
+        """Wake waiting callers and stop the resident `SidecarCheckerWorkflow` cleanly."""
         self.closing = True
-        self.batch_event.set()
-        self.concluder_progress_event.set()
-        while self.pending_publications:
-            req = self.pending_publications.popleft()
-            if not req.future.done():
-                req.future.set_result((None, False))
-        if self.batch_worker_task is not None:
-            if not self.batch_worker_task.done():
-                self.batch_worker_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await self.batch_worker_task
-            self.batch_worker_task = None
+        async with self.pool_condition:
+            self.pool_condition.notify_all()
         if self.subworkflow is not None:
             # Mark resident sidecar STOPPED (never terminal COMPLETED) so `forersi resume`
             # always reuses `subworkflows/sidecar-checker/` in place without spawning `-2/-3`.
@@ -374,178 +415,104 @@ class AttachedCheckerSidecar:
         self.subworkflow = None
 
     # ------------------------------------------------------------------
-    # Internal isolated blind Checker batch dispatch and failover
+    # Concurrent Checker pool acquisition, usage attribution, and failover
     # ------------------------------------------------------------------
 
-    async def run_publication_batch_worker(self) -> None:
-        """Dispatch dedicated solo `publish=True`/`is_finish=True` audits and coalesce routine batches."""
-        while not self.closing and not self.parent.shutting_down:
-            if not self.pending_publications:
-                self.batch_event.clear()
-                if self.pending_publications or self.closing:
-                    continue
-                await self.batch_event.wait()
-                continue
-
-            front_spec = self.pending_publications[0].spec
-            front_is_high_risk = not front_spec.is_baseline and (
-                front_spec.publish or front_spec.is_finish
-            )
-            if (
-                not front_is_high_risk
-                and len(self.pending_publications) < MAX_PUBLICATION_BATCH_SIZE
-                and self.active_concluders_checker is not None
-                and self.active_concluders_checker()
-            ):
-                self.concluder_progress_event.clear()
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        self.concluder_progress_event.wait(),
-                        timeout=BATCH_COALESCE_WINDOW_SECONDS,
-                    )
-
-            batch: list[PendingPublicationRequest] = []
-            seen_item_ids: set[str] = set()
-            while self.pending_publications and len(batch) < MAX_PUBLICATION_BATCH_SIZE:
-                head = self.pending_publications[0]
-                if head.spec.item_id in seen_item_ids:
-                    break
-                # Keep high-risk `mature` promotion or `finish` claims strictly dedicated (`batch=1`)
-                # so blind Checker gives full code-and-artifact scrutiny to every frontier promotion.
-                is_high_risk = not head.spec.is_baseline and (
-                    head.spec.publish or head.spec.is_finish
-                )
-                if batch and is_high_risk:
-                    break
-                seen_item_ids.add(head.spec.item_id)
-                batch.append(self.pending_publications.popleft())
-                if is_high_risk:
-                    break
-            if not batch:
-                continue
-
-            await self.execute_publication_batch(batch)
-
-    async def execute_publication_batch(
+    async def acquire_checker_member(
         self,
-        batch: Sequence[PendingPublicationRequest],
-    ) -> None:
-        """Run blind cross-family `Checker` review on `batch` with two-phase `TaskStop` commit."""
-        sub_wf = self.subworkflow
-        revision = self.parent.task.current_task
-        if sub_wf is None or revision is None or self.parent.task.should_stop or self.closing:
-            for req in batch:
-                if not req.future.done():
-                    req.future.set_result((None, False))
-            return
+        sub_wf: SidecarCheckerWorkflow,
+        *,
+        prefer_exclude_family: str | None,
+    ) -> CheckerAgent:
+        """Acquire an idle `CheckerAgent` or spawn one up to `Checker` quota, preferring cross-family."""
+        async with self.pool_condition:
+            while True:
+                if self.closing or self.parent.shutting_down or sub_wf.shutting_down:
+                    raise asyncio.CancelledError("`sidecar-checker` is closing.")
+                group = sub_wf.workgroups.ensure(sub_wf.checker_workgroup_name)
+                await group.reactivate_members(sub_wf)
+                for member in list(group.members_of_role(CheckerAgent)):
+                    if (
+                        member not in self.busy_checkers
+                        and member.state != AgentState.RUNNING
+                        and not sub_wf.agent_scheduler.can_keep_slot_agent(member)
+                    ):
+                        await group.discard_member(member)
 
-        async with self.checker_lock:
-            await self.sync_with_parent(revision)
-            specs = tuple(req.spec for req in batch)
-            node_ids = tuple(req.spec.item_id for req in batch)
-            author_family: str | None = None
-            for req in batch:
-                with suppress(FileNotFoundError, KeyError):
-                    candidate_model = self.parent.exploration_pool.get(
-                        req.spec.item_id
-                    ).explorer_model
-                    if candidate_model:
-                        inferred = infer_model_family("", candidate_model)
-                        if inferred != "unknown":
-                            author_family = inferred
-                            break
-                if (fam := agent_model_family(req.author)) is not None:
-                    author_family = fam
-                    break
-            conv_records = (
-                self.conversation_records_getter()
-                if self.conversation_records_getter is not None
-                else {}
-            )
-            usage_before = sub_wf.collect_usage().total
-            turn_started = monotonic()
-
-            async def run_isolated_checker_attempt(
-                active_checker: CheckerAgent,
-            ) -> tuple[dict[str, dict[str, Any]], Any]:
-                verify_dirs: dict[str, Path] = {}
-                try:
-                    for spec in specs:
-                        if not spec.is_baseline and (spec.publish or spec.is_finish):
-                            candidate = self.parent.exploration_pool.get(spec.item_id)
-                            verify_dir = await provision_verification_workspace(sub_wf, candidate)
-                            if verify_dir is not None:
-                                verify_dirs[spec.item_id] = verify_dir
-                    return await active_checker.review_publication_batch(
-                        target_session_dir=self.parent.session_directory,
-                        target_pool=self.parent.exploration_pool,
-                        revision=revision,
-                        specs=specs,
-                        verification_workspaces=verify_dirs,
-                        conversation_records=conv_records,
-                        validate_conclusion_fn=self.validate_conclusion_fn,
-                    )
-                finally:
-                    for verify_dir in verify_dirs.values():
-                        await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
-
-            try:
-                active_checker, (results_by_id, stop_conf) = await self.run_distinct_checker_turn(
-                    sub_wf,
-                    prefer_exclude_family=author_family,
-                    invoke=run_isolated_checker_attempt,
+                existing = group.members_of_role(CheckerAgent)
+                idle = [member for member in existing if member not in self.busy_checkers]
+                quota = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
+                has_spawn_capacity = quota == "unlimited" or len(existing) < int(quota)
+                has_alt_family = (
+                    prefer_exclude_family is not None
+                    and has_alternative_checker_family(sub_wf, prefer_exclude_family)
                 )
-            except BaseException as exc:
-                for req in batch:
-                    if not req.future.done():
-                        req.future.set_exception(exc)
-                return
-            finally:
-                self.attribute_sidecar_delta(sub_wf, usage_before, node_ids)
-            elapsed_seconds = monotonic() - turn_started
-            await self.check_fast_approval_drift(
-                sub_wf,
-                revision=revision,
-                checker=active_checker,
-                specs=specs,
-                results_by_id=results_by_id,
-                elapsed_seconds=elapsed_seconds,
-            )
 
-            stopped_by_checker = False
-            if stop_conf is not None:
-                for spec in specs:
-                    verdict_row = results_by_id.get(spec.item_id)
-                    if verdict_row is None or not verdict_row.get("approved"):
-                        continue
-                    made_prog = bool(verdict_row.get("made_progress"))
-                    label = (
-                        "Published mature"
-                        if spec.publish
-                        else ("Progress" if made_prog else "No new progress")
+                chosen: CheckerAgent | None = None
+                if prefer_exclude_family is not None:
+                    chosen = next(
+                        (
+                            member
+                            for member in idle
+                            if agent_model_family(member) != prefer_exclude_family
+                        ),
+                        None,
                     )
-                    if spec.is_baseline:
-                        self.parent.exploration_pool.append_record(
-                            BASELINE_ID,
-                            f"\n**{label}:** {verdict_row['reason']}\n",
+                elif idle:
+                    chosen = idle[0]
+
+                if chosen is None and has_spawn_capacity:
+                    saved_name = sub_wf.checkpoint.checker_name if not existing else None
+                    chosen = await sub_wf.agent_scheduler.create_agent(
+                        agent_class=CheckerAgent,
+                        workgroup=group,
+                        workflow=sub_wf,
+                        workspace_id="",
+                        is_entry_agent=False,
+                        saved_agent_name=saved_name,
+                        preferred_exclude_family=prefer_exclude_family,
+                    )
+                    if sub_wf.checkpoint.checker_name is None:
+                        sub_wf.checkpoint.checker_name = chosen.agent_name
+
+                if chosen is None and idle:
+                    candidate = idle[0]
+                    if (
+                        prefer_exclude_family is not None
+                        and agent_model_family(candidate) == prefer_exclude_family
+                        and has_alt_family
+                    ):
+                        await group.discard_member(candidate)
+                        saved_name = (
+                            sub_wf.checkpoint.checker_name
+                            if not group.members_of_role(CheckerAgent)
+                            else None
                         )
-                        self.parent.exploration_pool.update(BASELINE_ID, status="mature")
+                        chosen = await sub_wf.agent_scheduler.create_agent(
+                            agent_class=CheckerAgent,
+                            workgroup=group,
+                            workflow=sub_wf,
+                            workspace_id="",
+                            is_entry_agent=False,
+                            saved_agent_name=saved_name,
+                            preferred_exclude_family=prefer_exclude_family,
+                        )
+                        if sub_wf.checkpoint.checker_name is None:
+                            sub_wf.checkpoint.checker_name = chosen.agent_name
                     else:
-                        self.parent.exploration_pool.update(
-                            spec.item_id,
-                            record_entry=f"\n**{label}:** {verdict_row['reason']}\n",
-                            status="mature" if spec.publish else "retired",
-                        )
-                stopped_by_checker = self.parent.task.confirm_stop_condition(
-                    revision,
-                    stop_conf.stop_condition,
-                    stop_conf.reason,
-                )
+                        chosen = candidate
 
-            sub_wf.save_checkpoint()
-            for req in batch:
-                if not req.future.done():
-                    req.future.set_result((results_by_id.get(req.spec.item_id), stopped_by_checker))
+                if chosen is not None:
+                    self.busy_checkers.add(chosen)
+                    return chosen
+
+                await self.pool_condition.wait()
+
+    async def release_checker_member(self, checker: CheckerAgent) -> None:
+        """Release `checker` back to the idle pool and wake queued callers."""
+        async with self.pool_condition:
+            self.busy_checkers.discard(checker)
+            self.pool_condition.notify_all()
 
     async def run_distinct_checker_turn[VerdictT](
         self,
@@ -553,15 +520,16 @@ class AttachedCheckerSidecar:
         *,
         prefer_exclude_family: str | None,
         invoke: Callable[[CheckerAgent], Any],
+        node_ids: Sequence[str] = (),
     ) -> tuple[CheckerAgent, VerdictT]:
-        """Acquire a blind `CheckerAgent` (preferring a family distinct from `prefer_exclude_family`) and invoke it."""
+        """Acquire a blind `CheckerAgent` (preferring cross-family), attribute usage, and run `invoke`."""
         transient_failures = 0
         while True:
-            checker = await ensure_distinct_checker_member(
+            checker = await self.acquire_checker_member(
                 sub_wf,
-                "",
                 prefer_exclude_family=prefer_exclude_family,
             )
+            usage_before = member_usage_snapshot(sub_wf, checker)
             try:
                 verdict = await invoke(checker)
                 return checker, verdict
@@ -584,6 +552,9 @@ class AttachedCheckerSidecar:
                     required_roles=(CheckerAgent,),
                 ):
                     raise
+            finally:
+                self.attribute_checker_delta(sub_wf, checker, usage_before, node_ids)
+                await self.release_checker_member(checker)
 
     def propagate_exhausted_model(self, error: AgentQuotaExhaustedError) -> None:
         """Mirror depleted `(harness, model)` keys onto `parent.agent_scheduler` for unified tracking."""
@@ -593,18 +564,19 @@ class AttachedCheckerSidecar:
                 (canonical_harness_name(cfg.harness), cfg.model)
             )
 
-    def attribute_sidecar_delta(
+    def attribute_checker_delta(
         self,
         sub_wf: SidecarCheckerWorkflow,
+        checker: CheckerAgent,
         usage_before: TokenUsage,
         node_ids: Sequence[str],
     ) -> None:
-        """Fold `sub_wf`'s turn token/USD delta across `node_ids` in `parent.by_node_usage`."""
+        """Fold `checker`'s exact per-member turn delta across `node_ids` in `parent.by_node_usage`."""
         clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
         if not clean_ids or self.parent.storage_abandoned:
             return
         with suppress(OSError, ValueError):
-            delta = sub_wf.collect_usage().total.subtract(usage_before)
+            delta = member_usage_snapshot(sub_wf, checker).subtract(usage_before)
             if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
                 return
             self.parent.ensure_node_usage_loaded()
@@ -633,13 +605,17 @@ class AttachedCheckerSidecar:
         any_rejected = any(
             not (results_by_id.get(spec.item_id) or {}).get("approved") for spec in promotable_specs
         )
-        if any_rejected or elapsed_seconds >= FAST_APPROVAL_SECONDS_THRESHOLD:
-            self.consecutive_fast_approvals = 0
+        should_challenge = False
+        async with self.drift_lock:
+            if any_rejected or elapsed_seconds >= FAST_APPROVAL_SECONDS_THRESHOLD:
+                self.consecutive_fast_approvals = 0
+            else:
+                self.consecutive_fast_approvals += len(promotable_specs)
+                if self.consecutive_fast_approvals >= FAST_APPROVAL_DRIFT_STREAK:
+                    self.consecutive_fast_approvals = 0
+                    should_challenge = True
+        if not should_challenge:
             return
-        self.consecutive_fast_approvals += len(promotable_specs)
-        if self.consecutive_fast_approvals < FAST_APPROVAL_DRIFT_STREAK:
-            return
-        self.consecutive_fast_approvals = 0
         transcripts = tuple(checker.agent_runtime.conversation_files())
         if not transcripts:
             return
@@ -650,11 +626,13 @@ class AttachedCheckerSidecar:
             FAST_APPROVAL_SECONDS_THRESHOLD,
             checker.get_full_name(),
         )
+        node_ids = tuple(spec.item_id for spec in promotable_specs)
         with suppress(Exception):
             checker_family = agent_model_family(checker)
             _, meta = await self.run_distinct_checker_turn(
                 sub_wf,
                 prefer_exclude_family=checker_family,
+                node_ids=node_ids,
                 invoke=lambda peer_checker: peer_checker.challenge_member(
                     target_session_dir=self.parent.session_directory,
                     revision=revision,
@@ -728,41 +706,17 @@ def build_checker_sidecar_submission(
     )
 
 
-async def ensure_distinct_checker_member(
-    sub_wf: SidecarCheckerWorkflow,
-    workspace_id: str,
-    *,
-    prefer_exclude_family: str | None,
-) -> CheckerAgent:
-    """Ensure a healthy `CheckerAgent` in `checkers`, rotating idle single-family matches when diverse quota exists."""
-    group = sub_wf.workgroups.ensure(sub_wf.checker_workgroup_name)
-    await group.reactivate_members(sub_wf)
-    if group.agents and not sub_wf.agent_scheduler.can_reuse_workgroup(group):
-        await group.close_members()
-
-    existing = group.members_of_role(CheckerAgent)
-    if existing:
-        current = existing[0]
-        if (
-            prefer_exclude_family is not None
-            and agent_model_family(current) == prefer_exclude_family
-            and has_alternative_checker_family(sub_wf, prefer_exclude_family)
-        ):
-            await group.close_members()
-        else:
-            return current
-
-    created = await sub_wf.agent_scheduler.create_agent(
-        agent_class=CheckerAgent,
-        workgroup=group,
-        workflow=sub_wf,
-        workspace_id=workspace_id,
-        is_entry_agent=False,
-        saved_agent_name=sub_wf.checkpoint.checker_name,
-        preferred_exclude_family=prefer_exclude_family,
+def member_usage_snapshot(sub_wf: SidecarCheckerWorkflow, checker: CheckerAgent) -> TokenUsage:
+    """Read O(1) cumulative `TokenUsage` for `checker` so concurrent turns never cross-attribute."""
+    short_harness = normalize_short_harness(checker.agent_runtime.harness_name)
+    member = collect_single_member_usage(
+        sub_wf.session_directory,
+        workgroup=checker.workgroup.workgroup_name,
+        agent=checker.agent_name,
+        harness=short_harness,
+        role_names=sub_wf.agent_roles.keys(),
     )
-    sub_wf.checkpoint.checker_name = created.agent_name
-    return created
+    return member.usage if member is not None else TokenUsage()
 
 
 def has_alternative_checker_family(

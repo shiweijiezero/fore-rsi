@@ -22,4 +22,4 @@ Pre-edit cross-family Socratic challenge (address these premise questions before
 Execution rules:
 1. Refine the active candidate in place or branch from a `'mature'` workflow via `{{ create_tool }}` (settle an actively deployed `'experimenting'` candidate explicitly via `promote_candidate` or `retire_candidate` before deploying another candidate).
 2. Implement cleanly: single-owner Python modules (unabbreviated names, top-down ordering, zero `_foo`), minimal Jinja template-inheritance prompt overrides without bloating total `.j2` bytes or >900-char lines, delete every superseded rule/shim, and update `record.md`.
-3. Verify Python module loading, `.j2` rendering, and lints in Bash, deploy via `runtime/.workflow-switch` (or `forersi stop` + `resume --detach --workflow <dir>` for structural class edits), and submit `{{ step_tool }}`.
+3. Verify Python module loading, `.j2` rendering, and lints in Bash, deploy via `runtime/.workflow-switch` (or `forersi stop` + `resume --detach --workflow <dir>` / clean relaunch for structural class edits, recording `deployed_inner_session` whenever you launch or switch an inner session), and submit `{{ step_tool }}`.

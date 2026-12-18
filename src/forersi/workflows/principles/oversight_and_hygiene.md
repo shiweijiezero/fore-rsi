@@ -14,13 +14,13 @@ This reference defines how ForeRSI separates working memory, blind verification,
 - Enforce real information asymmetry on every final blind review: omit author persuasion summaries, `record.md` claims, and upstream praise summaries so `Checker` reconstructs the change independently from raw task rules, diffs, workspaces, and primary logs.
 - Separate `blocking_defects` (any item blocks approval) from `followup_notes` (non-blocking improvements permitted alongside approval) so reviewers never suppress minor observations out of fear of triggering a full rework loop.
 
-## Watchdog 5-Plane Full Coverage and Knowledge Ownership
+## Watchdog Oversight, Staging, and Cross-Layer Ownership
 
-- Cover all five operational planes without blind spots:
-  1. Entry framing, cross-family model diversity, Wave-0 runbook and lock readiness, and hardware contention.
-  2. Every active role's health and drift: `Explorer` long-step stalls, compaction amnesia, and costly zero-measurement self-retirements; `Experimenter` estimate inflation, zero-retirement queues, and unfixed `shared/` faults; `Checker` fast rubber-stamp approval drift.
-  3. True ceiling vs external SOTA, `--reference` heritage adoption, unmerged winning branches, and fast-screen speedups.
-  4. Dollar and token spend versus concrete progress, zombie processes, disk headroom, and single-writer cleanup of `<session>/knowledge_base/` contradictions.
-  5. Direct repairs in `shared/`, `operator_intent.md`, `knowledge_base/`, or unleased workspaces, plus fast incident stabilization before lengthy surveys when hardware is stalled or crashing.
-- Keep `<session>/knowledge_base/` single-writer during live runs: workers record facts in their own node records while Watchdog curates shared session knowledge; cross-session graduation into repository defaults runs through `sidecar-knowledge`.
-- Keep `.workflow-switch` single-owner: when Layer-2 `rsi-default` is attached, `Supervisor` exclusively owns `.workflow-switch`; when Layer 1 runs standalone, Watchdog retains `.workflow-switch` authority.
+- Cover the core oversight dimensions without routine bloat:
+  1. Task rules, `operator_intent.md`, baseline/workload parity, and `Checker` depth.
+  2. Active role health: `Explorer` stalls or costly zero-measurement self-retirements; `Experimenter` calibration drift or queue inflation; `Checker` fast rubber-stamp drift.
+  3. Portfolio balance, deep-work protection, multi-parent synthesis, and on-demand external SOTA/ceiling checks (Wave-1 launch or plateaus, skipped during urgent crash/stall incidents).
+  4. Resource/disk hygiene, role quotas, and single-writer `<session>/knowledge_base/` curation.
+- Stage file edits strictly in isolation: Watchdog writes edits to `shared/` and `<session>/knowledge_base/` inside `<sidecar>/runtime/workflow/staging/review-<N>/` and commits them atomically with conflict checks only after blind `Checker` approves; candidate `workspaces/` belong to Explorers.
+- Keep team messaging open to everyone (`Explorer`, `Experimenter`, `Coordinator`, `Watchdog`), while keeping `<session>/knowledge_base/` single-writer under Watchdog during live runs; cross-session graduation into repository defaults runs through `sidecar-knowledge`.
+- Keep `.workflow-switch` strictly owned by Layer-2 `rsi-default`: Layer-1 Watchdog and Layer-2 Supervisor coexist as defense in depth without touching each other's ownership boundary.

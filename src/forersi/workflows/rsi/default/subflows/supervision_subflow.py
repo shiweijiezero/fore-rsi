@@ -55,18 +55,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     Supervision loop:
         `ensure_supervisor_member` + snapshot inner session + drain queued wake reasons
             --> `supervisor.run_supervision_turn`:
-                  bootstrap `supervise.j2`, then multi-step state machine:
-                  `inspect_evidence.j2` -> `diagnose_bottlenecks.j2`
-                  -> [any issue spotted -> `excavate_deeper_issues.j2`]
+                  bootstrap `supervise.j2`, then streamlined state machine:
+                  `inspect_and_diagnose.j2` -> [any issue -> `excavate_deeper_issues.j2`]
                   -> [change required -> `plan_workflow_design.j2` -> `evolve_workflow.j2`]
                   -> `decide_turn.j2`
             --> `execute_supervision_decision`:
                   +-- `observe`           --> sleep at 0 tokens on `SessionMonitor`
                   +-- `retire_candidate`  --> archive snapshot + mark `retired` + reclaim workspace
-                  +-- `promote_candidate` --> independent `Checker.review_workflow_submission`:
-                  |                             +-- `approved=True`  --> settle `mature` (+ optional stop)
+                  +-- `promote_candidate` --> independent 2-pass `Checker`:
+                  |                             +-- `approved=True`  --> settle `mature` (+ optional `finalize_session`)
                   |                             +-- `approved=False` --> immediate `Supervisor` rework
-                  +-- `finish`            --> independent `Checker.review_workflow_submission`:
+                  +-- `finish`            --> independent 2-pass `Checker`:
                                                 +-- `approved=True`  --> `COMPLETED`
                                                 +-- `approved=False` --> immediate `Supervisor` rework
     """
@@ -245,8 +244,8 @@ async def execute_supervision_decision(
         `decision.action`:
           +-- `observe` -------------> return `(False, ())` (sleep on `SessionMonitor`)
           +-- `retire_candidate` ----> archive diff & reclaim directory -> mark `retired`
-          +-- `promote_candidate` ---> `pending_confirmation` -> 3-pass `Checker` -> `mature` or rework
-          +-- `finish` --------------> 3-pass `Checker` on settled workflow -> record stop or rework
+          +-- `promote_candidate` ---> `pending_confirmation` -> 2-pass `Checker` -> `mature` (+ optional finalize) or rework
+          +-- `finish` --------------> 2-pass `Checker` on settled workflow -> record stop or rework
     """
     if decision.action == "observe":
         return False, ()
@@ -400,12 +399,14 @@ async def execute_supervision_decision(
         workflow.write_upstream_graduation_handoff()
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
-        if verdict.confirmed_stop_condition:
-            workflow.task.confirm_stop_condition(
-                revision,
-                verdict.confirmed_stop_condition,
-                verdict.reason,
-            )
+        if verdict.confirmed_stop_condition or decision.finalize_session:
+            stop_condition = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
+            if stop_condition:
+                workflow.task.confirm_stop_condition(
+                    revision,
+                    stop_condition,
+                    verdict.reason,
+                )
             return True, ()
         if decision.continue_immediately:
             return False, ("candidate_promoted_continue",)
@@ -429,6 +430,7 @@ async def execute_supervision_decision(
         )
         return False, ("checker_finish_rejected",)
 
+    workflow.write_upstream_graduation_handoff()
     stop_condition = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
     if stop_condition:
         workflow.task.confirm_stop_condition(
@@ -504,7 +506,7 @@ def evaluate_rsi_stage_machine(
     *,
     pre_deadline_woken: bool = False,
 ) -> dict[str, object]:
-    """Deterministically detect inner health signals and select one focused step-by-step RSI stage.
+    """Compute advisory factual inner-session health signals for `Supervisor`.
 
     Stage transitions (works uniformly across scalar-metric tasks like inference/Kaggle and
     qualitative/interactive deliverable tasks like UI/product design):

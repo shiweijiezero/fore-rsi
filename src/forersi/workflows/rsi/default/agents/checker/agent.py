@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Independent 3-pass `CheckerAgent` auditing `Supervisor` `mature` promotions and `finish` requests."""
+"""Independent 2-pass `CheckerAgent` auditing `Supervisor` `mature` promotions and `finish` requests."""
 
 from __future__ import annotations
 
@@ -36,10 +36,8 @@ from forersi.workflows.principles import resolve_principle_paths
 
 from ..supervisor.tools import measure_workflow_prompt_volume
 from .tools import (
-    InnerEvidenceAndDynamicsAudit,
     WorkflowCheckDecision,
     WorkflowCodeAndCraftAudit,
-    validate_inner_evidence_and_dynamics_audit,
     validate_workflow_check,
     validate_workflow_code_and_craft_audit,
 )
@@ -52,29 +50,24 @@ __all__ = ["CheckerAgent"]
 
 
 class CheckerAgent(BaseAgent):
-    """Independent 3-pass auditor verifying candidate workflow quality and inner empirical evidence.
+    """Independent 2-pass blind reviewer verifying candidate workflow quality and inner empirical evidence.
 
     `Checker` wakes only on `promote_candidate` (`mature` settlement) and `finish`, resetting its
-    conversation before every audit and executing three focused sequential passes so neither workflow
-    code/prompt craft nor raw inner empirical evidence is skimmed:
+    conversation before every audit and executing two focused sequential passes:
 
-        `reset_conversation` (fresh independent audit context)
+        `reset_conversation` (fresh independent context)
             --> Pass 1 `checker/pass1_code_and_craft.j2`
                 --> `ask(WorkflowCodeAndCraftAudit)` (full candidate `.py`/`.j2` reads, Bash load/lint,
-                                                      three-way split, optimization-task-agnosticism, zero `_foo`/buzzwords)
-            --> Pass 2 `checker/pass2_inner_evidence.j2`
-                --> `ask(InnerEvidenceAndDynamicsAudit)` (raw inner transcripts/`artifacts/`/`lineage.sqlite3`,
-                                                          100% workload parity, real frontier velocity & synthesis)
-            --> Pass 3 `checker/check_workflow.j2`
-                --> `ask(WorkflowCheckDecision)` (deterministic cross-pass gate blocking `approved=True`
-                                                  whenever Pass 1 or Pass 2 recorded defects)
+                                                      hygiene, single-owner craft, task-agnosticism)
+            --> Pass 2 `checker/pass2_evidence_and_verdict.j2`
+                --> `ask(WorkflowCheckDecision)` (raw inner transcripts/`artifacts/`/`lineage.sqlite3`,
+                                                  workload parity, research velocity & final verdict)
     """
 
     role_name = "Checker"
     step_models = (
         SocraticChallengeDecision,
         WorkflowCodeAndCraftAudit,
-        InnerEvidenceAndDynamicsAudit,
         WorkflowCheckDecision,
     )
 
@@ -86,7 +79,7 @@ class CheckerAgent(BaseAgent):
         *,
         workflow: RsiDefaultWorkflow,
     ) -> None:
-        """Register 3-pass `Checker` MCP submissions and render Checker instructions."""
+        """Register 2-pass `Checker` MCP submissions and render Checker instructions."""
         self.workflow = workflow
         self.active_candidate_id: str | None = None
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
@@ -113,7 +106,7 @@ class CheckerAgent(BaseAgent):
         transcript_paths: Sequence[Path],
         artifact_paths: Sequence[Path],
     ) -> SocraticChallengeDecision:
-        """Run a fresh-context Mode-A Socratic challenge on Supervisor's design plan (paths only)."""
+        """Run a fresh-context pre-edit Socratic challenge on Supervisor's structural design plan."""
         await self.reset_conversation()
         outer_intent = operator_intent_file_path(self.workflow.session_directory)
         decision_ledger = decision_ledger_file_path(self.workflow.session_directory)
@@ -154,7 +147,7 @@ class CheckerAgent(BaseAgent):
         candidate: ExplorationItem | None,
         inner_snapshot: SessionSnapshot | None,
     ) -> WorkflowCheckDecision:
-        """Run a fresh-context 3-pass independent audit on `candidate` (`promote_candidate`) or `finish`."""
+        """Run a fresh-context 2-pass blind audit on `candidate` (`promote_candidate`) or `finish`."""
         await self.reset_conversation()
         self.active_candidate_id = candidate.exploration_id if candidate is not None else None
         try:
@@ -216,8 +209,6 @@ class CheckerAgent(BaseAgent):
                 if candidate_dir is not None
                 else None
             )
-            # Zero-poisoning Mode B: deliberately omit candidate `record.md`, `analysis_summary`,
-            # and `experiment_summary` so blind Checker judges raw workflow code and inner logs directly.
             base_context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
@@ -227,7 +218,7 @@ class CheckerAgent(BaseAgent):
                 "coordinator_transcript_paths": coordinator_transcript_paths(
                     self.workflow.session_directory
                 ),
-                "is_finish": decision.action == "finish",
+                "is_finish": decision.action == "finish" or decision.finalize_session,
                 "candidate": candidate,
                 "inherited_prompt_directories": tuple(inherited_prompt_directories),
                 "prompt_volume": prompt_volume,
@@ -276,61 +267,34 @@ class CheckerAgent(BaseAgent):
             )
 
             pass2_prompt = self.workflow.render_role_prompt(
-                "checker/pass2_inner_evidence.j2",
+                "checker/pass2_evidence_and_verdict.j2",
                 {
                     **base_context,
                     "inner_snapshot": inner_snapshot.to_dict()
                     if inner_snapshot is not None
                     else None,
                     "inner_context": inner_context,
-                    "pass1": {"code_and_prompt_defects": pass1.code_and_prompt_defects},
-                    "step_tool": InnerEvidenceAndDynamicsAudit.tool_name,
-                },
-            )
-            pass2 = await self.ask(
-                pass2_prompt,
-                InnerEvidenceAndDynamicsAudit,
-                step="pass2_inner_evidence_and_dynamics_audit",
-                validate=lambda item: validate_inner_evidence_and_dynamics_audit(
-                    self.workflow,
-                    item,
-                    has_inner_records=has_inner_records,
-                    inner_session_directory=inner_session_directory,
-                ),
-                retry_prompt=(
-                    f"Inspect raw inner session transcripts, artifacts, and deliverables firsthand and submit `{InnerEvidenceAndDynamicsAudit.tool_name}`."
-                ),
-            )
-
-            pass3_prompt = self.workflow.render_role_prompt(
-                "checker/check_workflow.j2",
-                {
-                    **base_context,
                     "pass1": {
                         "blank_slate_and_three_way_split_clean": pass1.blank_slate_and_three_way_split_clean,
                         "optimization_task_agnostic_and_craft_clean": pass1.optimization_task_agnostic_and_craft_clean,
                         "code_and_prompt_defects": pass1.code_and_prompt_defects,
                     },
-                    "pass2": {
-                        "evaluation_workload_parity_verified": pass2.evaluation_workload_parity_verified,
-                        "substantive_velocity_and_synthesis_verified": pass2.substantive_velocity_and_synthesis_verified,
-                        "evidence_and_dynamics_defects": pass2.evidence_and_dynamics_defects,
-                    },
                     "tool": WorkflowCheckDecision.tool_name,
                 },
             )
             return await self.ask(
-                pass3_prompt,
+                pass2_prompt,
                 WorkflowCheckDecision,
-                step="check_workflow",
+                step="pass2_inner_evidence_and_verdict",
                 validate=lambda item: validate_workflow_check(
                     self.workflow,
                     item,
                     pass1=pass1,
-                    pass2=pass2,
+                    has_inner_records=has_inner_records,
+                    inner_session_directory=inner_session_directory,
                 ),
                 retry_prompt=(
-                    f"Synthesize Pass 1 and Pass 2 consistently and submit your verdict via "
+                    f"Inspect raw inner transcripts/artifacts directly and submit your final verdict via "
                     f"`{WorkflowCheckDecision.tool_name}`."
                 ),
             )

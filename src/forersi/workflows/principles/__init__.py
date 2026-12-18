@@ -40,7 +40,6 @@ WHEEL_TOPIC_FILENAMES: dict[PrincipleTopic, str] = {
     "ui_copy": "ui_and_copy.md",
     "code_style": "code_quality.md",
     "code_review": "blind_review.md",
-    "decisions": "oversight_and_hygiene.md",
 }
 
 REPO_DOC_OVERRIDES: dict[PrincipleTopic, str] = {
@@ -57,8 +56,8 @@ def resolve_principle_paths(
 ) -> tuple[Path, ...]:
     """Return deduplicated on-disk paths for `topics`, preferring repo `docs/` when available.
 
-    Called by workflow agents, Socratic challenge builders, and `maintain_gate` bundles so every
-    layer references the exact same standalone standard files without copying prose into prompts.
+    Called by workflow agents and Socratic challenge builders so every layer references the
+    exact same standalone standard files without copying prose into prompts.
     """
     resolved_root = repository_root.expanduser().resolve() if repository_root is not None else None
     paths: list[Path] = []
@@ -69,7 +68,7 @@ def resolve_principle_paths(
             repo_doc = (resolved_root / REPO_DOC_OVERRIDES[topic]).resolve()
             if repo_doc.is_file():
                 candidate = repo_doc
-        if candidate is None:
+        if candidate is None and topic in WHEEL_TOPIC_FILENAMES:
             fallback = (PRINCIPLES_DIR / WHEEL_TOPIC_FILENAMES[topic]).resolve()
             if fallback.is_file():
                 candidate = fallback
