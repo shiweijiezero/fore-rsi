@@ -1163,50 +1163,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                 "promoting a mature milestone; audit full transcripts and code checkouts for root "
                 "causes, missing foundation stepping stones, or overstated knowledge-base bounds."
             )
-        if was_evaluated and published:
-            stalled_metrics: list[tuple[int, int, str, str, str]] = []
-            for entry in self.workflow.exploration_pool.comparison_catalog():
-                if entry.get("best_value") is None:
-                    continue
-                raw_mature = entry.get("mature_since_best")
-                raw_settled = entry.get("settled_since_best")
-                if (
-                    not isinstance(raw_mature, int)
-                    or isinstance(raw_mature, bool)
-                    or raw_mature <= 0
-                ):
-                    continue
-                settled_since = (
-                    raw_settled
-                    if isinstance(raw_settled, int) and not isinstance(raw_settled, bool)
-                    else raw_mature
-                )
-                stalled_metrics.append(
-                    (
-                        raw_mature,
-                        settled_since,
-                        str(entry.get("condition") or ""),
-                        str(entry.get("metric") or ""),
-                        str(entry.get("best_source") or "#0"),
-                    )
-                )
-            max_mature_since = max((row[0] for row in stalled_metrics), default=0)
-            if max_mature_since > 0 and max_mature_since % 4 == 0:
-                stalled_metrics.sort(key=lambda row: (row[0], row[1]), reverse=True)
-                divergent_summary = ", ".join(
-                    f"{condition}/{metric} (best {best_source}, unbeaten across "
-                    f"{settled_since} settled / {mature_since} mature)"
-                    for mature_since, settled_since, condition, metric, best_source in stalled_metrics[
-                        :3
-                    ]
-                )
-                reasons.append(
-                    f"Metric divergence detected after {max_mature_since} mature promotions "
-                    f"without advancing stalled metric(s) [{divergent_summary}]: audit whether "
-                    "secondary/proxy metrics or stepping-stone foundations are absorbing "
-                    "promotions while primary objective(s) stall, or whether evaluation budgets "
-                    "or paradigms need rebalancing."
-                )
         if reasons:
             self.settled_since_watchdog = 0
             self.probe_retirements_since_watchdog = 0

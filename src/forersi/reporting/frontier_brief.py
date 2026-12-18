@@ -192,12 +192,14 @@ def write_frontier_brief(
                     )
                 if best_val is not None and best_src is not None:
                     delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
-                    mature_clause = f"（含 {mature_since} 个成熟节点）" if mature_since > 0 else ""
-                    streak_clause = (
-                        f"，此后 {settled_since} 个结项节点未刷新{mature_clause}"
-                        if settled_since >= 3
-                        else ""
-                    )
+                    if settled_since >= 3:
+                        streak_clause = (
+                            f"，此后 {settled_since} 个结项、{mature_since} 个成熟节点未刷新"
+                            if mature_since > 0
+                            else f"，此后 {settled_since} 个结项节点未刷新"
+                        )
+                    else:
+                        streak_clause = ""
                     best_note = (
                         f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
                         + ref_clause
@@ -219,7 +221,7 @@ def write_frontier_brief(
                     )
                 if best_val is not None and best_src is not None:
                     delta_clause = f", {best_vs_base} vs baseline" if best_vs_base else ""
-                    mature_clause = f" ({mature_since} mature)" if mature_since > 0 else ""
+                    mature_clause = f", {mature_since} mature" if mature_since > 0 else ""
                     streak_clause = (
                         f", unbeaten across {settled_since} subsequent settled nodes{mature_clause}"
                         if settled_since >= 3
