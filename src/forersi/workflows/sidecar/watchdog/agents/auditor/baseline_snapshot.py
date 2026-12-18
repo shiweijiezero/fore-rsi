@@ -357,105 +357,6 @@ def detect_changed_target_mutable_files(
     )
 
 
-def attribute_target_mutable_candidates(
-    raw_candidates: set[str],
-    *,
-    baseline_snapshot: TargetMutableSnapshot,
-    resolved_target: Path,
-    head_diff_paths_by_root: dict[Path, set[str]],
-    live_active_item_ids: set[str],
-    concurrent_workers_active: bool,
-    steering_changed: bool,
-    fail_closed_orphan: bool,
-    write_payloads: tuple[str, ...],
-    has_readable_transcript: bool,
-) -> list[str]:
-    """Filter `raw_candidates` down to paths attributable to `Auditor` without clobbering concurrent writes."""
-    switch_path = str(
-        normalize_rollback_path(
-            resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
-        )
-    )
-    intent_path = str(normalize_rollback_path(resolved_target / "shared" / "operator_intent.md"))
-    settled_workspace_roots = tuple(
-        workspace_root
-        for raw_root in (
-            *baseline_snapshot.git_workspaces,
-            *baseline_snapshot.non_git_workspaces,
-        )
-        if (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
-        and workspace_root.name.split("-", 1)[0] not in live_active_item_ids
-    )
-    external_workspace_roots = tuple(
-        workspace_root
-        for raw_root in (
-            *baseline_snapshot.git_workspaces,
-            *baseline_snapshot.non_git_workspaces,
-        )
-        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
-    )
-    external_git_roots = {
-        workspace_root
-        for raw_root in baseline_snapshot.git_workspaces
-        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
-    }
-    auditor_external_head_diff_paths: set[str] = set()
-    if baseline_snapshot.has_workflow_context and has_readable_transcript:
-        for external_root in external_git_roots:
-            head_diff_paths = head_diff_paths_by_root.get(external_root)
-            if head_diff_paths and git_head_mutated_in_write_payloads(
-                external_root, write_payloads
-            ):
-                auditor_external_head_diff_paths.update(head_diff_paths)
-    source_target_directory = baseline_snapshot.source_target_directory
-
-    attributed: list[str] = []
-    for path in sorted(raw_candidates):
-        if path == intent_path and steering_changed:
-            if path_referenced_in_write_payloads(
-                path,
-                resolved_target,
-                write_payloads,
-                source_target_directory=source_target_directory,
-                external_workspace_roots=external_workspace_roots,
-            ):
-                attributed.append(path)
-            continue
-        if (
-            not Path(path).is_relative_to(resolved_target)
-            and baseline_snapshot.has_workflow_context
-            and has_readable_transcript
-        ):
-            if path in auditor_external_head_diff_paths or path_referenced_in_write_payloads(
-                path,
-                resolved_target,
-                write_payloads,
-                source_target_directory=source_target_directory,
-                external_workspace_roots=external_workspace_roots,
-            ):
-                attributed.append(path)
-            continue
-        in_settled_workspace = any(
-            Path(path).is_relative_to(workspace_root) for workspace_root in settled_workspace_roots
-        )
-        if (
-            path == switch_path
-            or (path == intent_path and not steering_changed)
-            or in_settled_workspace
-            or not concurrent_workers_active
-            or fail_closed_orphan
-            or path_referenced_in_write_payloads(
-                path,
-                resolved_target,
-                write_payloads,
-                source_target_directory=source_target_directory,
-                external_workspace_roots=external_workspace_roots,
-            )
-        ):
-            attributed.append(path)
-    return attributed
-
-
 def collect_auditor_head_reset_roots(
     baseline_snapshot: TargetMutableSnapshot | None,
     target_dir: Path,
@@ -588,6 +489,105 @@ def rollback_orphaned_watchdog_baseline(
     if rolled_back:
         record_orphan_rollback_feedback(resolved_sidecar, rolled_back)
     return rolled_back
+
+
+def attribute_target_mutable_candidates(
+    raw_candidates: set[str],
+    *,
+    baseline_snapshot: TargetMutableSnapshot,
+    resolved_target: Path,
+    head_diff_paths_by_root: dict[Path, set[str]],
+    live_active_item_ids: set[str],
+    concurrent_workers_active: bool,
+    steering_changed: bool,
+    fail_closed_orphan: bool,
+    write_payloads: tuple[str, ...],
+    has_readable_transcript: bool,
+) -> list[str]:
+    """Filter `raw_candidates` down to paths attributable to `Auditor` without clobbering concurrent writes."""
+    switch_path = str(
+        normalize_rollback_path(
+            resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
+        )
+    )
+    intent_path = str(normalize_rollback_path(resolved_target / "shared" / "operator_intent.md"))
+    settled_workspace_roots = tuple(
+        workspace_root
+        for raw_root in (
+            *baseline_snapshot.git_workspaces,
+            *baseline_snapshot.non_git_workspaces,
+        )
+        if (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+        and workspace_root.name.split("-", 1)[0] not in live_active_item_ids
+    )
+    external_workspace_roots = tuple(
+        workspace_root
+        for raw_root in (
+            *baseline_snapshot.git_workspaces,
+            *baseline_snapshot.non_git_workspaces,
+        )
+        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+    )
+    external_git_roots = {
+        workspace_root
+        for raw_root in baseline_snapshot.git_workspaces
+        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+    }
+    auditor_external_head_diff_paths: set[str] = set()
+    if baseline_snapshot.has_workflow_context and has_readable_transcript:
+        for external_root in external_git_roots:
+            head_diff_paths = head_diff_paths_by_root.get(external_root)
+            if head_diff_paths and git_head_mutated_in_write_payloads(
+                external_root, write_payloads
+            ):
+                auditor_external_head_diff_paths.update(head_diff_paths)
+    source_target_directory = baseline_snapshot.source_target_directory
+
+    attributed: list[str] = []
+    for path in sorted(raw_candidates):
+        if path == intent_path and steering_changed:
+            if path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            ):
+                attributed.append(path)
+            continue
+        if (
+            not Path(path).is_relative_to(resolved_target)
+            and baseline_snapshot.has_workflow_context
+            and has_readable_transcript
+        ):
+            if path in auditor_external_head_diff_paths or path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            ):
+                attributed.append(path)
+            continue
+        in_settled_workspace = any(
+            Path(path).is_relative_to(workspace_root) for workspace_root in settled_workspace_roots
+        )
+        if (
+            path == switch_path
+            or (path == intent_path and not steering_changed)
+            or in_settled_workspace
+            or not concurrent_workers_active
+            or fail_closed_orphan
+            or path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            )
+        ):
+            attributed.append(path)
+    return attributed
 
 
 def merge_non_auditor_digests(

@@ -59,7 +59,6 @@ __all__ = [
     "collect_reclaimed_retired_workspace_roots",
     "compute_entry_digest",
     "current_target_pool_signature",
-    "detect_git_workspace_changes",
     "has_running_target_workers",
     "load_persisted_baseline",
     "normalize_rollback_path",
@@ -582,12 +581,6 @@ def collect_current_session_digests(
             if digest is not None:
                 digests[str(resolved_entry)] = digest
     return digests
-
-
-def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> set[str]:
-    """Return paths inside `baseline_snapshot.git_workspaces` whose working tree or `HEAD` changed."""
-    changed_paths, _ = collect_git_workspace_change_sets(baseline_snapshot)
-    return changed_paths
 
 
 def collect_git_workspace_change_sets(

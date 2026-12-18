@@ -25,8 +25,8 @@ from forersi.workflow_runtimes.workspace_provisioning import is_ignored_fingerpr
 from .baseline_store import (
     SYMLINK_DIGEST_PREFIX,
     TargetMutableSnapshot,
+    collect_git_workspace_change_sets,
     compute_entry_digest,
-    detect_git_workspace_changes,
     normalize_rollback_path,
     read_git_head_commit,
     resolve_watchdog_target_path,
@@ -212,7 +212,7 @@ def expand_rollback_targets(
 
     def resolve_git_changed_paths() -> set[str]:
         if git_changed_cache[0] is None:
-            git_changed_cache[0] = detect_git_workspace_changes(baseline_snapshot)
+            git_changed_cache[0] = collect_git_workspace_change_sets(baseline_snapshot)[0]
         return git_changed_cache[0]
 
     tracked_paths = set(baseline_snapshot.digests) | deleted_git_set
