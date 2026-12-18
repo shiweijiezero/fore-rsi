@@ -101,7 +101,7 @@ window.FORERSI_SITE_COPY = {
     mmOpenDoc: "Open task template →",
     ctaTitle: "Start from a built-in template or your own repository",
     ctaDesc:
-      "Run Kaggle ML, SGLang GPU inference, or workflow RSI out of the box, or point straight at your repo.",
+      "Run bundled CPU ML, SGLang GPU inference, or workflow RSI out of the box, or point straight at your repo.",
     ctaBtn1: "Explore Example Tasks →",
     ctaBtn3: "Star on GitHub",
     beTitle: "Works natively with your local agent CLIs",
@@ -115,8 +115,8 @@ window.FORERSI_SITE_COPY = {
     d3Title: "CLI Reference",
     d3Desc: "Commands, per-role model flags & session states.",
     d4Title: "Example Tasks",
-    d4Desc: "Kaggle CPU ML, SGLang GPU inference & workflow RSI.",
-    qCpu: "Kaggle House Prices",
+    d4Desc: "Bundled CPU ML, SGLang GPU inference & workflow RSI.",
+    qCpu: "House Prices (CPU)",
     qInf: "SGLang Inference",
     qRsi: "Workflow RSI",
     qSess: "SSH & Migration",
@@ -143,16 +143,13 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on Kaggle House Prices:",
+        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on the bundled public Ames Housing dataset (no GPU or signup needed):",
         code:
-`# Download dataset & launch Kaggle House Prices session
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
+`# Clone for bundled tasks & public dataset, then launch on CPU
+git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
+cd fore-rsi
 
-forersi --session kaggle-house-prices \\
+forersi --session house-prices \\
   --workflow task-default \\
   --task tasks/kaggle/house-prices-cpu.md`,
       },
@@ -285,7 +282,7 @@ forersi stop --session sglang-throughput`,
     mmOpenDoc: "查看任务模板 →",
     ctaTitle: "从示例任务或自有代码库开始",
     ctaDesc:
-      "开箱运行 Kaggle 建模、SGLang 推理优化或工作流演进模板，也可直接指向你的代码库。",
+      "开箱运行内置本地 CPU 建模、SGLang 推理优化或工作流演进模板，也可直接指向你的代码库。",
     ctaBtn1: "浏览示例任务 →",
     ctaBtn3: "在 GitHub 点亮 Star",
     beTitle: "直接复用本机已有的 Agent CLI",
@@ -299,8 +296,8 @@ forersi stop --session sglang-throughput`,
     d3Title: "CLI 参考",
     d3Desc: "命令行参数、角色模型混搭与会话目录结构。",
     d4Title: "示例任务模板",
-    d4Desc: "Kaggle 建模、SGLang 推理优化与工作流演进模板。",
-    qCpu: "Kaggle 房价预测",
+    d4Desc: "内置本地 CPU 建模、SGLang 推理优化与工作流演进模板。",
+    qCpu: "本地 CPU 房价预测",
     qInf: "SGLang 推理优化",
     qRsi: "工作流演进",
     qSess: "SSH 与跨机迁移",
@@ -327,16 +324,13 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "在本地环境运行 Kaggle 房价预测的多分支特征探索、防泄漏审查与模型融合：",
+        summary: "直接基于随仓库内置的公开 Ames 房价数据集在本地 CPU 跑通特征探索、防泄漏审查与模型融合（无需 GPU 或注册网页）：",
         code:
-`# 下载数据并启动 Kaggle 房价预测任务会话
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
+`# 克隆仓库获取内置任务与公开数据，直接在本机 CPU 启动
+git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
+cd fore-rsi
 
-forersi --session kaggle-house-prices \\
+forersi --session house-prices \\
   --workflow task-default \\
   --task tasks/kaggle/house-prices-cpu_zh.md`,
       },
