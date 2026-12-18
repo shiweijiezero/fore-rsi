@@ -3812,6 +3812,192 @@ async def verify_submit_and_failure_reporting() -> None:
                         "Expected `AntigravityAgentRuntime` to flag `config_restart_pending` when a truly external directory is added."
                     )
 
+        # Verify blind `CheckerAgent` temporarily exposes external `modified_paths` parent dirs and
+        # `.workflow-switch` target workflow dirs to `codex` (`writable_roots`), `claude` (`--add-dir`),
+        # and `agy` (`--add-dir`), and revokes them cleanly in `finally`, while `execute_watchdog_decision`
+        # surfaces un-reverted out-of-snapshot external `modified_paths` in `pending_feedback` on Checker
+        # rejection or interrupt.
+        ext_checker_dir = wf.session_directory.parent / "ext-watchdog-custom-wf"
+        ext_checker_file = ext_checker_dir / "workflow.py"
+        ext_switch_dir = wf.session_directory.parent / "ext-watchdog-switch-target"
+        write_private_text(ext_checker_file, "WORKFLOW = 1\n")
+        ext_switch_dir.mkdir(parents=True, exist_ok=True)
+        checker_switch_file = wf.session_directory / "runtime" / ".workflow-switch"
+        write_private_text(checker_switch_file, f"{ext_switch_dir.resolve()}\n")
+        checker_draft_report = wd_wf.session_directory / "watchdog" / "draft_ext_review.md"
+        write_private_text(checker_draft_report, "# Draft intervention\n")
+        ext_decision = WatchdogAuditDecision(
+            action="intervene",
+            modified_paths=[str(ext_checker_file.resolve())],
+            summary="Testing external workflow inspection and rollback feedback.",
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            clear_pending_watchdog_baseline as clear_ext_watchdog_baseline,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            snapshot_target_mutable_files as snapshot_ext_target_mutable_files,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+            InterventionCheckDecision as ExtInterventionCheckDecision,
+        )
+
+        async def verify_external_checker_dirs(checker_harness: str) -> None:
+            probe_checker = WatchdogCheckerAgent(
+                f"checker-ext-{checker_harness}",
+                wd_wf.workgroups.ensure("checkers"),
+                AgentConfig(harness=checker_harness, model="gpt-5.4"),
+                workflow=wd_wf,
+            )
+            observed_during_review: list[tuple[bool, bool]] = []
+
+            async def stub_reset() -> None:
+                return None
+
+            async def stub_ask(
+                *_args: object, **_kwargs: object
+            ) -> ExtInterventionCheckDecision:
+                rt_probe = probe_checker.agent_runtime
+                if checker_harness == "codex":
+                    perm_args = rt_probe.permission_settings()  # type: ignore[attr-defined]
+                    observed_during_review.append(
+                        (
+                            any(str(ext_checker_dir.resolve()) in arg for arg in perm_args),
+                            any(str(ext_switch_dir.resolve()) in arg for arg in perm_args),
+                        )
+                    )
+                elif checker_harness == "claude":
+                    add_dirs = rt_probe.claude_add_dir_args()  # type: ignore[attr-defined]
+                    observed_during_review.append(
+                        (
+                            str(ext_checker_dir.resolve()) in add_dirs,
+                            str(ext_switch_dir.resolve()) in add_dirs,
+                        )
+                    )
+                else:
+                    agy_probe_cmd, _ = build_agy_headless_command(
+                        rt_probe, Path("/usr/bin/agy"), "audit"  # type: ignore[arg-type]
+                    )
+                    observed_during_review.append(
+                        (
+                            str(ext_checker_dir.resolve()) in agy_probe_cmd,
+                            str(ext_switch_dir.resolve()) in agy_probe_cmd,
+                        )
+                    )
+                return ExtInterventionCheckDecision(
+                    approved=False,
+                    inspected_primary_paths=[str(ext_checker_file.resolve())],
+                    summary="Rejected external custom workflow edit for regression check.",
+                )
+
+            probe_checker.agent_runtime.reset_conversation = stub_reset  # type: ignore[method-assign]
+            probe_checker.ask = stub_ask  # type: ignore[method-assign]
+            await probe_checker.review_intervention(
+                revision=wd_rev,
+                target_session_dir=wf.session_directory,
+                draft_report_path=checker_draft_report,
+                decision=ext_decision,
+                target_knowledge_base_dir=wf.session_directory / "knowledge_base",
+                target_context={},
+            )
+            post_review_dirs = probe_checker.agent_runtime.accessible_directories()
+            if (
+                observed_during_review != [(True, True)]
+                or ext_checker_dir.resolve() in post_review_dirs
+                or ext_switch_dir.resolve() in post_review_dirs
+            ):
+                raise AssertionError(
+                    f"Expected `{checker_harness}` blind Checker to expose external modified/switch dirs during review and revoke afterward: "
+                    f"observed={observed_during_review!r}, post={post_review_dirs!r}"
+                )
+
+        try:
+            for checker_harness in ("codex", "claude", "agy"):
+                await verify_external_checker_dirs(checker_harness)
+
+            from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+                execute_watchdog_decision,
+            )
+
+            saved_run_checker = wd_wf.run_resilient_checker_turn
+            saved_pending_feedback = wd_wf.checkpoint.pending_feedback
+            try:
+                wd_auditor.pre_turn_mutable_snapshot = snapshot_ext_target_mutable_files(
+                    wf.session_directory, workflow=wd_wf
+                )
+
+                async def reject_checker_turn(
+                    *_args: object, **_kwargs: object
+                ) -> tuple[WatchdogCheckerAgent, ExtInterventionCheckDecision]:
+                    return wd_checker, ExtInterventionCheckDecision(
+                        approved=False,
+                        inspected_primary_paths=[str(ext_checker_file.resolve())],
+                        summary="External file edit rejected.",
+                    )
+
+                wd_wf.run_resilient_checker_turn = reject_checker_turn  # type: ignore[method-assign]
+                wd_wf.checkpoint.pending_feedback = None
+                await execute_watchdog_decision(
+                    wd_wf,
+                    workspace_id="test-wd-reject-ext",
+                    auditor=wd_auditor,
+                    revision=wd_rev,
+                    target_dir=wf.session_directory,
+                    draft_report_path=checker_draft_report,
+                    decision=ext_decision,
+                    target_context={},
+                )
+                reject_feedback = wd_wf.checkpoint.pending_feedback or ""
+                if (
+                    str(ext_checker_file.resolve()) not in reject_feedback
+                    or "Un-reverted declared paths" not in reject_feedback
+                ):
+                    raise AssertionError(
+                        f"Expected rejected blind Checker feedback to surface un-reverted external path: {reject_feedback!r}"
+                    )
+
+                wd_auditor.pre_turn_mutable_snapshot = snapshot_ext_target_mutable_files(
+                    wf.session_directory, workflow=wd_wf
+                )
+
+                async def interrupt_checker_turn(*_args: object, **_kwargs: object) -> object:
+                    raise RuntimeError("Simulated Checker interruption")
+
+                wd_wf.run_resilient_checker_turn = interrupt_checker_turn  # type: ignore[method-assign]
+                wd_wf.checkpoint.pending_feedback = None
+                interrupt_raised = False
+                try:
+                    await execute_watchdog_decision(
+                        wd_wf,
+                        workspace_id="test-wd-interrupt-ext",
+                        auditor=wd_auditor,
+                        revision=wd_rev,
+                        target_dir=wf.session_directory,
+                        draft_report_path=checker_draft_report,
+                        decision=ext_decision,
+                        target_context={},
+                    )
+                except RuntimeError:
+                    interrupt_raised = True
+                interrupt_feedback = wd_wf.checkpoint.pending_feedback or ""
+                if (
+                    not interrupt_raised
+                    or str(ext_checker_file.resolve()) not in interrupt_feedback
+                    or "Un-reverted declared paths" not in interrupt_feedback
+                ):
+                    raise AssertionError(
+                        f"Expected interrupted blind Checker feedback to surface un-reverted external path: {interrupt_feedback!r}"
+                    )
+            finally:
+                wd_wf.run_resilient_checker_turn = saved_run_checker  # type: ignore[method-assign]
+                wd_wf.checkpoint.pending_feedback = saved_pending_feedback
+                wd_auditor.clear_turn_mutable_snapshot()
+                clear_ext_watchdog_baseline(wd_wf.session_directory)
+        finally:
+            checker_switch_file.unlink(missing_ok=True)
+            checker_draft_report.unlink(missing_ok=True)
+            shutil.rmtree(str(ext_checker_dir), ignore_errors=True)
+            shutil.rmtree(str(ext_switch_dir), ignore_errors=True)
+
         wd_auditor.pre_turn_mutable_snapshot = snapshot_target_mutable_files(wf.session_directory)
         target_kb_path = wf.session_directory / "knowledge_base"
         (target_kb_path / "knowledge" / "kernel").mkdir(parents=True, exist_ok=True)

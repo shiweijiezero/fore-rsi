@@ -45,7 +45,9 @@ from ..agents.auditor.baseline_snapshot import (
     rollback_uncommitted_watchdog_mutations,
 )
 from ..agents.auditor.baseline_store import (
+    TargetMutableSnapshot,
     clear_pending_watchdog_baseline,
+    normalize_rollback_path,
     resolve_watchdog_target_path,
 )
 from ..agents.auditor.rollback_engine import rollback_unapproved_watchdog_edits
@@ -306,21 +308,38 @@ async def execute_watchdog_decision(
                 workflow=workflow,
                 auditor=auditor,
             )
+            baseline_snapshot = auditor.pre_turn_mutable_snapshot
             rolled_back = rollback_unapproved_watchdog_edits(
-                auditor.pre_turn_mutable_snapshot,
+                baseline_snapshot,
                 (*attributed_changes, *decision.modified_paths),
                 target_dir,
                 allowed_concurrent_paths=attributed_changes,
                 allowed_head_reset_roots=allowed_head_reset_roots,
             )
+            unreverted = find_unreverted_modified_paths(
+                decision.modified_paths,
+                rolled_back,
+                target_dir=target_dir,
+                baseline_snapshot=baseline_snapshot,
+            )
             clear_pending_watchdog_baseline(workflow.session_directory)
             auditor.clear_turn_mutable_snapshot()
-            if rolled_back:
-                notice = (
-                    f"Blind Checker verification for review #{auditor.review_number} was interrupted "
-                    f"and its uncommitted disk edits were rolled back ({rolled_back}); re-apply "
-                    "verified repairs in Step 5 if still needed."
-                )
+            if rolled_back or unreverted:
+                notice_parts: list[str] = [
+                    f"Blind Checker verification for review #{auditor.review_number} was interrupted."
+                ]
+                if rolled_back:
+                    notice_parts.append(
+                        f"Auto-rolled back uncommitted snapshotted edits ({rolled_back}); "
+                        "re-apply verified repairs in Step 5 if still needed."
+                    )
+                if unreverted:
+                    notice_parts.append(
+                        "Un-reverted declared paths outside automatic rollback coverage remain on disk "
+                        f"({unreverted}): manually revert them before submitting `action='observe'`, "
+                        "or repair and re-submit them under `action='intervene'`."
+                    )
+                notice = " ".join(notice_parts)
                 workflow.checkpoint.pending_feedback = (
                     "\n\n".join(
                         part for part in (notice, workflow.checkpoint.pending_feedback) if part
@@ -343,21 +362,35 @@ async def execute_watchdog_decision(
             workflow=workflow,
             auditor=auditor,
         )
+        baseline_snapshot = auditor.pre_turn_mutable_snapshot
         rolled_back = rollback_unapproved_watchdog_edits(
-            auditor.pre_turn_mutable_snapshot,
+            baseline_snapshot,
             (*attributed_changes, *decision.modified_paths),
             target_dir,
             allowed_concurrent_paths=attributed_changes,
             allowed_head_reset_roots=allowed_head_reset_roots,
+        )
+        unreverted = find_unreverted_modified_paths(
+            decision.modified_paths,
+            rolled_back,
+            target_dir=target_dir,
+            baseline_snapshot=baseline_snapshot,
         )
         clear_pending_watchdog_baseline(workflow.session_directory)
         auditor.clear_turn_mutable_snapshot()
         modified_hint = (
             f" (rolled back unapproved edits on disk: {rolled_back})" if rolled_back else ""
         )
+        unreverted_block = (
+            f"\nUn-reverted declared paths outside automatic rollback coverage remain on disk ({unreverted}): "
+            "manually revert them before submitting `action='observe'`, or repair and re-submit them "
+            "under `action='intervene'`."
+            if unreverted
+            else ""
+        )
         workflow.checkpoint.pending_feedback = (
             f"Checker rejected intervention review #{auditor.review_number}{modified_hint}:\n"
-            f"{verdict.summary}\n"
+            f"{verdict.summary}{unreverted_block}\n"
             "Verify against primary evidence and re-apply corrected repairs in Step 5 or submit "
             "`action='observe'`."
         )
@@ -1083,6 +1116,50 @@ def refresh_external_baseline_snapshot_if_modified(
             with suppress(OSError):
                 snapshot_external_baseline_workspace(resolved_target, force=True)
             return
+
+
+def find_unreverted_modified_paths(
+    declared_modified_paths: Sequence[str],
+    rolled_back_paths: Sequence[str],
+    *,
+    target_dir: Path,
+    baseline_snapshot: TargetMutableSnapshot | None = None,
+) -> list[str]:
+    """Return declared `modified_paths` not covered by `rolled_back_paths` (e.g., external files)."""
+    resolved_target = target_dir.expanduser().resolve()
+    rolled_resolved = [
+        normalize_rollback_path(Path(raw_rolled))
+        for raw_rolled in rolled_back_paths
+        if raw_rolled and raw_rolled.strip()
+    ]
+    snapshotted_digests = baseline_snapshot.digests if baseline_snapshot is not None else {}
+    unreverted: list[str] = []
+    seen: set[str] = set()
+    for raw_declared in declared_modified_paths:
+        cleaned = raw_declared.strip()
+        if not cleaned:
+            continue
+        declared_path = resolve_watchdog_target_path(cleaned, target_dir=resolved_target)
+        covered = any(
+            declared_path == rolled
+            or declared_path.is_relative_to(rolled)
+            or rolled.is_relative_to(declared_path)
+            for rolled in rolled_resolved
+        )
+        if covered:
+            continue
+        declared_text = str(declared_path)
+        if (
+            declared_path.is_relative_to(resolved_target)
+            and not declared_path.exists()
+            and not declared_path.is_symlink()
+            and declared_text not in snapshotted_digests
+        ):
+            continue
+        if declared_text not in seen:
+            seen.add(declared_text)
+            unreverted.append(declared_text)
+    return unreverted
 
 
 def refresh_standalone_target_report(target_dir: Path, target_pool: ExplorationPool) -> None:
