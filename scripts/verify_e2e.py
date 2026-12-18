@@ -20794,9 +20794,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             },
                             initial=False,
                         )
-                        if partial_changed or not mirror.batch_in_progress:
+                        if (
+                            partial_changed
+                            or not mirror.batch_in_progress
+                            or (mirror.mirror_directory / "custom_notes" / "part1.json").exists()
+                        ):
                             raise AssertionError(
-                                "Expected `apply_delta_frame(batch_complete=False)` to defer batch completion and mark `batch_in_progress`."
+                                "Expected `apply_delta_frame(batch_complete=False)` to stage updates in memory without writing partial files to disk."
                             )
                         await mirror.forward_local_controls()
 
@@ -20826,12 +20830,18 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             },
                             initial=False,
                         )
-                        if mirror.batch_in_progress or not {
-                            "custom_notes/part1.json",
-                            "runtime/subworkflows.json",
-                        }.issubset(completed_changed):
+                        if (
+                            mirror.batch_in_progress
+                            or not {
+                                "custom_notes/part1.json",
+                                "runtime/subworkflows.json",
+                            }.issubset(completed_changed)
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "part1.json"
+                            ).is_file()
+                        ):
                             raise AssertionError(
-                                f"Expected final `batch_complete=True` frame to flush union of batch paths: {completed_changed!r}"
+                                f"Expected final `batch_complete=True` frame to materialize and flush union of batch paths: {completed_changed!r}"
                             )
                         mirrored_bindings = read_subworkflow_bindings(mirror.mirror_directory)
                         raw_subwf_record = json.loads(
