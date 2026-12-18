@@ -504,6 +504,11 @@ def validate_worktree_execution_and_audit(
             if not matched:
                 raise ToolError(message)
         cleaned_receipt = str(receipt_candidate)
+    elif active_mode == "evolve" and report.all_local_gates_passed:
+        raise ToolError(
+            "In `evolve` mode with `all_local_gates_passed=True`, you must run "
+            "`scripts/maintain_gate.py verify --receipt <path>` and supply `verification_receipt_path`."
+        )
 
     if not workflow.checkpoint.allow_remote_pr_actions:
         unauthorized_command = next(
@@ -597,6 +602,21 @@ def commit_maintenance_turn(
                         raise ToolError(
                             "Cannot promote candidate while temporary build artifacts remain "
                             f"({stray_artifacts}); remove them first."
+                        )
+                    raw_receipt = (
+                        execution.verification_receipt_path if execution is not None else None
+                    )
+                    if not raw_receipt or not raw_receipt.strip():
+                        raise ToolError(
+                            "Cannot promote candidate in `evolve` mode without a tree-matching "
+                            "`verification_receipt_path` from `scripts/maintain_gate.py verify --receipt <path>`."
+                        )
+                    receipt_matched, receipt_message = verify_receipt_matches_tree(
+                        worktree_path, Path(raw_receipt.strip())
+                    )
+                    if not receipt_matched:
+                        raise ToolError(
+                            f"Cannot promote candidate with stale/invalid verification receipt: {receipt_message}"
                         )
     elif decision.action == "finish":
         mature_derived = [

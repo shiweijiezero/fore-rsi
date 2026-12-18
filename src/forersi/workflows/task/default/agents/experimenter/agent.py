@@ -464,6 +464,24 @@ class ExperimenterAgent(BaseAgent):
                 ),
             ]
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.runbook_path,
+                    self.workflow.frontier_brief_path,
+                    primary.get("exploration_record_path"),
+                )
+                if isinstance(path, Path) and path.is_file()
+            ]
+            if reanchor_paths:
+                current_prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        current_prompt,
+                    ]
+                )
 
         def unsettled_ids() -> list[str]:
             owned_targets = [
@@ -634,6 +652,23 @@ class ExperimenterAgent(BaseAgent):
                 "return_tool": return_tool,
             },
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.runbook_path,
+                    self.workflow.frontier_brief_path,
+                )
+                if path.is_file()
+            ]
+            if reanchor_paths:
+                current_prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        current_prompt,
+                    ]
+                )
 
         def unsettled_due_ids() -> list[str]:
             return [

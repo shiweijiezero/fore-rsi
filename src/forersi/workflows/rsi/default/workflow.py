@@ -189,9 +189,24 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         )
 
     def after_checkpoint_restored(self) -> None:
-        """Re-bind managed inner sessions and enforce combined outer+inner usage budgets on resume."""
+        """Re-bind managed inner sessions, restore `.rsi-owner.json`, and enforce combined usage budgets."""
+        self.refresh_managed_rsi_owner_markers()
         self.sync_inner_session_candidate_bindings()
         self.refresh_combined_budget_usage()
+
+    def refresh_managed_rsi_owner_markers(self) -> None:
+        """Restore `.rsi-owner.json` for active and managed inner sessions regardless of current workflow."""
+        active_ref = self.checkpoint.active_inner_session
+        seen: set[str] = set()
+        for session_ref in (active_ref or "", *tuple(self.checkpoint.managed_inner_sessions)):
+            cleaned = session_ref.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            self.register_managed_inner_session(
+                cleaned,
+                make_active=(cleaned == active_ref),
+            )
 
     def extra_retire_cleanup(self) -> None:
         """Clear `observing_candidate_id` when retiring unfinished workflow candidates."""

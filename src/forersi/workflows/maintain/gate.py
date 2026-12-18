@@ -32,13 +32,16 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflows.maintain.craft_audit import (
+    DEFAULT_CRAFT_AUDIT_TARGETS,
     audit_fore_rsi_craft,
     discover_git_changed_paths,
     find_stray_build_artifacts,
+    resolve_default_craft_audit_targets,
 )
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 __all__ = [
+    "DEFAULT_CRAFT_AUDIT_TARGETS",
     "MaintenanceScopeClassification",
     "VerificationCommandResult",
     "VerificationReceipt",
@@ -47,6 +50,7 @@ __all__ = [
     "classify_maintenance_scope",
     "collect_file_git_history",
     "compute_worktree_tree_fingerprint",
+    "resolve_default_craft_audit_targets",
     "run_local_verification_gate",
     "run_maintain_gate_cli",
     "verify_receipt_matches_tree",
@@ -158,31 +162,6 @@ def compute_worktree_tree_fingerprint(repository_root: Path) -> tuple[str, str]:
     return head_commit, digest.hexdigest()
 
 
-DEFAULT_CRAFT_AUDIT_TARGETS: tuple[str, ...] = (
-    "src/forersi",
-    "scripts",
-    "docs",
-    "tasks",
-    ".agents",
-    "README.md",
-    "README_zh.md",
-    "CONTRIBUTING.md",
-    "CONTRIBUTING_zh.md",
-    "AGENTS.md",
-    "terminal/src/client/shell/sidebar_fore_rsi",
-)
-
-
-def resolve_craft_audit_targets(repository_root: Path) -> tuple[Path, ...]:
-    """Return existing ForeRSI-owned targets matching `.pre-commit-config.yaml` scope."""
-    targets = tuple(
-        (repository_root / rel).resolve()
-        for rel in DEFAULT_CRAFT_AUDIT_TARGETS
-        if (repository_root / rel).exists()
-    )
-    return targets or (repository_root,)
-
-
 def run_local_verification_gate(
     repository_root: Path,
     *,
@@ -209,7 +188,7 @@ def run_local_verification_gate(
     results: list[VerificationCommandResult] = []
     all_passed = True
 
-    craft_targets = resolve_craft_audit_targets(resolved_root)
+    craft_targets = resolve_default_craft_audit_targets(resolved_root)
     craft_report = audit_fore_rsi_craft(resolved_root, target_paths=craft_targets)
     craft_passed = not craft_report.hard_violations
     results.append(

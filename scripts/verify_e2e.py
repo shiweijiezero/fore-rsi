@@ -14457,6 +14457,41 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "def compute_length(session_directory: str) -> int:\n"
             "    return len(session_directory)\n",
         )
+        missing_receipt_blocked = False
+        try:
+            validate_worktree_execution_and_audit(
+                repo_maint,
+                WorktreeExecutionAndAudit(
+                    candidate_id=worktree1_candidate_id,
+                    touched_or_reviewed_files=[str(bad_mod)],
+                    complete_modules_read=[str(bad_mod)],
+                    commands_executed=["ruff check"],
+                    all_local_gates_passed=True,
+                    summary_of_evidence="Missing receipt in evolve mode.",
+                ),
+            )
+        except McpToolError:
+            missing_receipt_blocked = True
+        if not missing_receipt_blocked:
+            raise AssertionError(
+                "Expected `validate_worktree_execution_and_audit` to require `verification_receipt_path` in `evolve` mode."
+            )
+        clean_head, clean_fp = compute_worktree_tree_fingerprint(wt1_path)
+        clean_exec_receipt = receipt_file.parent / "clean_exec_receipt.json"
+        write_private_text(
+            clean_exec_receipt,
+            json.dumps(
+                {
+                    "repository_root": str(wt1_path),
+                    "head_commit": clean_head,
+                    "tree_fingerprint": clean_fp,
+                    "passed": True,
+                    "timestamp_utc": "2026-01-01T00:00:00+00:00",
+                    "stray_artifacts": [],
+                    "commands": [],
+                }
+            ),
+        )
         checked_clean_exec = validate_worktree_execution_and_audit(
             repo_maint,
             WorktreeExecutionAndAudit(
@@ -14465,12 +14500,46 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 complete_modules_read=[str(bad_mod)],
                 commands_executed=["ruff check"],
                 all_local_gates_passed=True,
+                verification_receipt_path=str(clean_exec_receipt),
                 summary_of_evidence="Clean module verified.",
             ),
         )
+        repo_maint.current_execution = checked_clean_exec.model_copy(
+            update={"verification_receipt_path": None}
+        )
+        promote_no_receipt_blocked = False
+        try:
+            commit_maintenance_turn(
+                repo_maint,
+                MaintenanceTurnDecision(
+                    action="promote_candidate",
+                    candidate_id=worktree1_candidate_id,
+                    analysis_summary="Attempted promote without receipt.",
+                ),
+            )
+        except McpToolError:
+            promote_no_receipt_blocked = True
+        if not promote_no_receipt_blocked:
+            raise AssertionError(
+                "Expected `commit_maintenance_turn` to block `promote_candidate` without a valid receipt in `evolve` mode."
+            )
+        repo_maint.current_execution = None
         bad_mod.unlink(missing_ok=True)
         if not checked_clean_exec.complete_modules_read:
             raise AssertionError("Expected clean `WorktreeExecutionAndAudit` to pass.")
+
+        # Verify `craft_audit` skips upstream `terminal/scripts/*.py` outside ForeRSI sidebar even when targeted.
+        term_script = wt1_path / "terminal" / "scripts" / "helper.py"
+        term_script.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(term_script, "def _upstream_helper() -> int:\n    return 1\n")
+        try:
+            term_audit = audit_fore_rsi_craft(wt1_path, target_paths=[wt1_path / "terminal"])
+            if term_audit.hard_violations:
+                raise AssertionError(
+                    f"Expected `audit_fore_rsi_craft` to exclude upstream `terminal/scripts/*.py`: {term_audit!r}"
+                )
+        finally:
+            shutil.rmtree(wt1_path / "terminal", ignore_errors=True)
 
         # Verify 2-pass `forersi-maintain` Checker cross-pass zero-defect enforcement, dirty-worktree
         # & committed-diff Pass-1 modified-file coverage, stray `dist/` rejection, and `followup_notes` allowance.
@@ -14488,6 +14557,28 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ),
             base_directory=wt1_path,
         )
+        checker_no_receipt_blocked = False
+        try:
+            validate_maintenance_check(
+                repo_wf,
+                MaintenanceCheckDecision(
+                    approved=True,
+                    checks_executed=["craft_audit --strict"],
+                    code_style_and_docs_clean=True,
+                    local_gates_verified=True,
+                    blocking_defects=[],
+                    reason="Attempted approval without verification receipt.",
+                ),
+                pass1=maintainer_pass1,
+                base_directory=wt1_path,
+                verification_receipt_path=None,
+            )
+        except McpToolError:
+            checker_no_receipt_blocked = True
+        if not checker_no_receipt_blocked:
+            raise AssertionError(
+                "Expected `validate_maintenance_check` to block `approved=True` without a receipt in `evolve` mode."
+            )
         approved_with_followup = validate_maintenance_check(
             repo_wf,
             MaintenanceCheckDecision(
@@ -20197,7 +20288,11 @@ async def verify_checker_pool_and_subagents() -> None:
 
             # Legacy sidecar checkpoints carrying retired `verifier_name` must still deserialize cleanly.
             legacy_cp = SidecarCheckerCheckpoint.model_validate(
-                {"verifier_name": "verifier-1", "checker_name": "checker-1", "verification_count": 2}
+                {
+                    "verifier_name": "verifier-1",
+                    "checker_name": "checker-1",
+                    "verification_count": 2,
+                }
             )
             if legacy_cp.checker_name != "checker-1" or legacy_cp.verification_count != 2:
                 raise AssertionError(
@@ -22160,7 +22255,10 @@ async def verify_checker_pool_and_subagents() -> None:
         fast_wf.exploration.restore_from_checkpoint(saved_fast_cp)
         fast_slot = fast_wf.exploration.slot("explorer-1")
         fast_slot.explorer = fast_explorer
-        if fast_wf.exploration.pop_ready_baseline_publication(preferred_explorer="explorer-1") is not None:
+        if (
+            fast_wf.exploration.pop_ready_baseline_publication(preferred_explorer="explorer-1")
+            is not None
+        ):
             raise AssertionError(
                 "Expected deferred publication to stay parked while `#0` is still active in ready_to_conclude."
             )
@@ -22217,6 +22315,40 @@ async def verify_checker_pool_and_subagents() -> None:
         if not isinstance(stale_outcome, tuple) or stale_outcome[0] != "baseline_revised":
             raise AssertionError(
                 f"Expected stale-baseline re-measurement to emit `baseline_revised` bounce even after checkpoint restore, got {stale_outcome!r}"
+            )
+        # Verify Watchdog measurement invalidation on a parked candidate returns `candidate_revised`
+        # instead of dispatching a metric-invalidated node straight to Checker as a stepping stone.
+        cand_snap_before = fast_wf.exploration.item_measurements_snapshot(fast_cand_id)
+        cand_adopted_before = tuple(fast_wf.exploration_pool.get(fast_cand_id).adopted_conditions)
+        inv_cand_id = fast_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Invalidated Deferred Candidate",
+                description="Parked then invalidated by Watchdog",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                explorer_name="explorer-1",
+                measurements=list(fast_wf.exploration_pool.get(fast_cand_id).measurements),
+                adopted_conditions=["c16"],
+            ),
+            task_revision_number=1,
+            record_entry="## Invalidated candidate\n",
+        )
+        assert inv_cand_id is not None
+        fast_wf.exploration_pool.invalidate_measurements(inv_cand_id, "Benchmark parity mismatch.")
+        inv_outcome = await fast_wf.exploration.review_publication_or_finish(
+            fast_slot,
+            inv_cand_id,
+            "Stale pre-invalidation publish=True claim.",
+            publish=True,
+            is_finish=False,
+            next_round=NewExplorationRound(),
+            baseline_snapshot=fast_wf.exploration.baseline_measurements_snapshot(),
+            candidate_measurements_snapshot=cand_snap_before,
+            candidate_adopted_conditions=cand_adopted_before,
+        )
+        if not isinstance(inv_outcome, tuple) or inv_outcome[0] != "candidate_revised":
+            raise AssertionError(
+                f"Expected invalidated parked candidate to bounce with `candidate_revised`, got {inv_outcome!r}"
             )
         # Under `--max-attempts 1`, a stale-baseline bounce must NOT consume `finish_review_attempts`
         # or abort `#1` — `conclude_item` must give Explorer a clean re-conclude turn against settled `#0`.
@@ -22357,9 +22489,7 @@ async def verify_checker_pool_and_subagents() -> None:
         fast_explorer.explore_item = fail_if_second_turn  # type: ignore[method-assign]
         async with fast_wf.agent_scheduler.role_quota_update(fast_roles):
             pass
-        fast_slot_settings = next(
-            iter(fast_wf.agent_scheduler.quotas[ExplorerAgent])
-        )
+        fast_slot_settings = next(iter(fast_wf.agent_scheduler.quotas[ExplorerAgent]))
         fast_wf.agent_scheduler.active_agents[fast_explorer] = (
             ExplorerAgent,
             fast_slot_settings,
@@ -22471,7 +22601,12 @@ async def verify_checker_pool_and_subagents() -> None:
             recon_explorer.agent_runtime.last_prompt_accepted = True
 
         async def mock_recon_settle(*r_args: Any, **r_kwargs: Any) -> None:
-            nonlocal recon_calls, recon_reg_id, recon_preserved_tools, recon_dup_rejected, recon_switched
+            nonlocal \
+                recon_calls, \
+                recon_reg_id, \
+                recon_preserved_tools, \
+                recon_dup_rejected, \
+                recon_switched
             del r_args, r_kwargs
             recon_calls += 1
             if recon_calls == 1:
@@ -22582,7 +22717,9 @@ async def verify_checker_pool_and_subagents() -> None:
         budget_wf.exploration.baseline_initialized = True
         budget_wf.exploration.baseline_settled = True
         budget_grp = budget_wf.workgroups.ensure("explorers")
-        budget_exp = SlotExplorer("explorer-1", budget_grp, AgentConfig(model="gpt-5.4"), workflow=budget_wf)
+        budget_exp = SlotExplorer(
+            "explorer-1", budget_grp, AgentConfig(model="gpt-5.4"), workflow=budget_wf
+        )
         budget_slot = budget_wf.exploration.slot("explorer-1")
         budget_slot.explorer = budget_exp
         budget_created_id: str | None = None
@@ -22649,7 +22786,9 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"awaiting={budget_slot.awaiting_experiment_id}, stage={budget_slot.stage}"
             )
         # Resume in a fresh workflow instance and confirm `ExperimentSubflow` requeues it with `screen`:
-        budget_resumed_wf = TaskDefaultWorkflow(WorkflowConfig(), budget_sess, cache_directory=cache)
+        budget_resumed_wf = TaskDefaultWorkflow(
+            WorkflowConfig(), budget_sess, cache_directory=cache
+        )
         budget_resumed_wf.exploration = ExplorationSubflow(budget_resumed_wf, "")
         budget_resumed_wf.experiments = ExperimentSubflow(budget_resumed_wf, "")
         budget_cp = load_td_checkpoint(budget_sess)
@@ -22680,7 +22819,9 @@ async def verify_checker_pool_and_subagents() -> None:
         leaked_ws_path: Path | None = None
         aborted_prop_id: str | None = None
 
-        async def non_budget_stop_propose(feedback: str | None, req_parent: str | None) -> str | None:
+        async def non_budget_stop_propose(
+            feedback: str | None, req_parent: str | None
+        ) -> str | None:
             nonlocal leaked_ws_path, aborted_prop_id
             del feedback, req_parent
             budget_exp.current_exploration_item_id = None
@@ -22776,6 +22917,7 @@ async def verify_checker_pool_and_subagents() -> None:
         )
         async with standalone_chk_wf.agent_scheduler.role_quota_update(standalone_chk_roles):
             pass
+
         class NoopStandaloneChecker(SidecarCheckerAgent):
             def __init__(self, *c_args: Any, **c_kwargs: Any) -> None:
                 super().__init__(*c_args, **c_kwargs)
@@ -22937,6 +23079,165 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"spawned={cap_spawned}, slots={list(cap_wf.exploration.slots)}"
             )
 
+        # Verify `pending_baseline_publications` does NOT starve when ALL quota slots are parked on
+        # `awaiting_experiment_id` (`working_slots == []`), and waking an existing dormant slot over
+        # quota succeeds without masking `claim_conclude`.
+        cap_s1.item_id = None
+        cap_s1.stage = "select_direction"
+        cap_s1.awaiting_experiment_id = cap_exp_id
+        if (
+            not cap_wf.exploration.wake_idle_search_slots()
+            or cap_s2.awaiting_experiment_id is not None
+        ):
+            raise AssertionError(
+                "Expected `wake_idle_search_slots` to wake the author's `awaiting_experiment_id` slot "
+                "when all quota slots are parked and a deferred publication is ready."
+            )
+        # Verify `.rsi-owner.json` is restored on `after_checkpoint_restored()` even when the managed
+        # inner session is still running built-in `task-default` (`#0`).
+        from forersi.workflows.rsi.default.workflow import (
+            RSI_OWNER_MARKER_FILENAME,
+            RsiDefaultWorkflow,
+        )
+
+        rsi_restore_outer = RsiDefaultWorkflow(
+            WorkflowConfig(),
+            sess.parent / "rsi-restore-outer",
+            cache_directory=cache,
+        )
+        rsi_restore_inner = sess.parent / "rsi-restore-inner"
+        (rsi_restore_inner / WorkflowConfig.RUNTIME_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        rsi_restore_outer.register_managed_inner_session(rsi_restore_inner.name, make_active=True)
+        owner_marker_path = (
+            rsi_restore_inner / WorkflowConfig.RUNTIME_DIR_NAME / RSI_OWNER_MARKER_FILENAME
+        )
+        if not owner_marker_path.is_file():
+            raise AssertionError(
+                "Expected `register_managed_inner_session` to write `.rsi-owner.json`."
+            )
+        rsi_restore_outer.clear_rsi_owner_markers()
+        if owner_marker_path.is_file():
+            raise AssertionError("Expected `clear_rsi_owner_markers` to remove `.rsi-owner.json`.")
+        rsi_restore_outer.after_checkpoint_restored()
+        if not owner_marker_path.is_file():
+            raise AssertionError(
+                "Expected `after_checkpoint_restored` to restore `.rsi-owner.json` for built-in `#0` inner sessions."
+            )
+
+        # Verify standalone `run_readonly_publication_audit` surfaces `<sidecar>/shared/operator_intent.md`
+        # and `operator_feedback` across candidate conversation resets.
+        from forersi.workflows.sidecar.checker.agents.checker import (
+            CheckerAgent,
+            PublicationCandidateSpec,
+        )
+        from forersi.workflows.sidecar.checker.agents.checker.tools import (
+            PublicationCheck,
+            PublicationVerdict,
+        )
+        from forersi.workflows.sidecar.checker.subflows.checker_subflow import (
+            run_readonly_publication_audit,
+        )
+        from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+
+        sa_checker_wf = SidecarCheckerWorkflow(
+            WorkflowConfig(),
+            sess.parent / "standalone-checker-intent-probe",
+            cache_directory=cache,
+        )
+        sa_intent_file = sa_checker_wf.session_directory / "shared" / "operator_intent.md"
+        write_private_text(sa_intent_file, "# Operator Intent\nCheck holdout parity strictly.\n")
+        sa_group = sa_checker_wf.workgroups.ensure("checkers")
+        sa_checker = CheckerAgent(
+            "checker-1",
+            sa_group,
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=sa_checker_wf,
+        )
+        captured_sa_prompts: list[str] = []
+
+        async def fake_sa_reset() -> None:
+            return None
+
+        async def fake_sa_ask(prompt_text: str, *_a: Any, **_kw: Any) -> PublicationCheck:
+            captured_sa_prompts.append(prompt_text)
+            return PublicationCheck(
+                verdicts=[
+                    PublicationVerdict(
+                        exploration_item_id="0",
+                        approved=True,
+                        made_progress=True,
+                        independent_reconstruction="Verified #0.",
+                        adversarial_probe_attempted="Checked #0.",
+                        inspected_primary_paths=["engine.py"],
+                        reason="Clean.",
+                    )
+                ]
+            )
+
+        sa_checker.reset_conversation = fake_sa_reset  # type: ignore[method-assign]
+        sa_checker.ask = fake_sa_ask  # type: ignore[method-assign]
+        fast_rev = fast_wf.task.current_task
+        assert fast_rev is not None
+        await run_readonly_publication_audit(
+            sa_checker,
+            target_dir=fast_wf.session_directory,
+            target_pool=fast_wf.exploration_pool,
+            target_revision=fast_rev,
+            spec=PublicationCandidateSpec(
+                item_id="0", publish=True, is_finish=False, is_baseline=True, conclusion="Base."
+            ),
+            conversation_records={},
+            operator_feedback="Verify edge case X.",
+        )
+        if (
+            not captured_sa_prompts
+            or str(sa_intent_file.resolve()) not in captured_sa_prompts[0]
+            or "Verify edge case X." not in captured_sa_prompts[0]
+        ):
+            raise AssertionError(
+                "Expected standalone `run_readonly_publication_audit` to include sidecar `operator_intent.md` "
+                f"and `operator_feedback`: {captured_sa_prompts!r}"
+            )
+        from mcp.server.mcpserver.exceptions import ToolError as CheckerToolError
+
+        from forersi.workflows.sidecar.checker.agents.checker.tools import (
+            validate_publication_check,
+        )
+
+        report_only_blocked = False
+        try:
+            validate_publication_check(
+                target_pool=fast_wf.exploration_pool,
+                target_revision=fast_rev,
+                active_specs=(
+                    PublicationCandidateSpec(
+                        item_id="0",
+                        publish=True,
+                        is_finish=False,
+                        is_baseline=True,
+                        conclusion="Base.",
+                    ),
+                ),
+                submission=PublicationCheck(
+                    verdicts=[
+                        PublicationVerdict(
+                            exploration_item_id="0",
+                            approved=True,
+                            made_progress=True,
+                            inspected_primary_paths=["record.md", "experiment_report.md"],
+                            reason="Only read summaries.",
+                        )
+                    ]
+                ),
+                enforce_workspace_fingerprint=False,
+            )
+        except CheckerToolError:
+            report_only_blocked = True
+        if not report_only_blocked:
+            raise AssertionError(
+                "Expected `validate_publication_check` to reject report-only `inspected_primary_paths` (#185 invariant)."
+            )
+
         # Exercise `AttachedCheckerSidecar` failover + author-model family exclusion + Git worktree cleanup:
         # `unified_id` is marked authored by `claude-opus-4-6` while `fast_explorer` (claiming slot)
         # runs `gpt-5.4`; Attempt 1 MUST select `gpt-5.4` Checker (excluding `anthropic`), mutate
@@ -22973,7 +23274,13 @@ async def verify_checker_pool_and_subagents() -> None:
                 validate_conclusion_fn: Any = None,
             ) -> tuple[dict[str, dict[str, Any]], Any]:
                 nonlocal failover_attempt, failover_attempt2_dirty
-                del target_session_dir, target_pool, revision, conversation_records, validate_conclusion_fn
+                del (
+                    target_session_dir,
+                    target_pool,
+                    revision,
+                    conversation_records,
+                    validate_conclusion_fn,
+                )
                 failover_attempt += 1
                 failover_models.append(self.agent_runtime.agent_config.model)
                 vdir = (verification_workspaces or {}).get(specs[0].item_id)
@@ -22982,7 +23289,9 @@ async def verify_checker_pool_and_subagents() -> None:
                 sentinel = vdir / "attempt1_mutation.tmp"
                 if failover_attempt == 1:
                     write_private_text(sentinel, "dirty from attempt 1\n")
-                    raise AgentQuotaExhaustedError("Simulated Attempt-1 Checker quota exhaustion.", agent=self)
+                    raise AgentQuotaExhaustedError(
+                        "Simulated Attempt-1 Checker quota exhaustion.", agent=self
+                    )
                 failover_attempt2_dirty = sentinel.exists()
                 return (
                     {

@@ -438,6 +438,25 @@ class ExplorerAgent(BaseAgent):
             if step in ("prepare_baseline", "select_direction", "exploration")
             else step_prompt
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.frontier_brief_path,
+                    self.workflow.target_profile_path,
+                    self.workflow.runbook_path,
+                    record_draft_path if record_draft_path.is_file() else None,
+                )
+                if path is not None and path.is_file()
+            ]
+            if reanchor_paths:
+                prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        prompt,
+                    ]
+                )
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path

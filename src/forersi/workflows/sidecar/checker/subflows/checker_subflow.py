@@ -119,11 +119,17 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             conclusion=cand.analysis_summary or cand.description,
         )
 
+        pending_feedback = workflow.checkpoint.pending_feedback
+        if pending_feedback is not None:
+            workflow.checkpoint.pending_feedback = None
+            workflow.save_checkpoint()
+
         async def run_isolated_standalone_attempt(
             active_checker: CheckerAgent,
             *,
             bound_cand: ExplorationItem = cand,
             bound_spec: PublicationCandidateSpec = spec,
+            bound_feedback: str | None = pending_feedback,
         ):
             verify_dir = (
                 await provision_verification_workspace(workflow, bound_cand)
@@ -139,16 +145,26 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
                     spec=bound_spec,
                     verification_workspace=verify_dir,
                     conversation_records=mapped_convs,
+                    operator_feedback=bound_feedback,
                 )
             finally:
                 if verify_dir is not None:
                     await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
-        checker, submission = await workflow.run_resilient_checker_turn(
-            workspace_id,
-            run_isolated_standalone_attempt,
-            retry_delay_seconds=15.0,
-        )
+        try:
+            checker, submission = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                run_isolated_standalone_attempt,
+                retry_delay_seconds=15.0,
+            )
+        except BaseException:
+            if pending_feedback:
+                existing = workflow.checkpoint.pending_feedback
+                workflow.checkpoint.pending_feedback = (
+                    f"{pending_feedback}\n\n{existing}" if existing else pending_feedback
+                )
+                workflow.save_checkpoint()
+            raise
         verdict = submission.verdicts[0]
         checker_model, _ = checker.agent_runtime.model_selection()
         if verdict.approved:
@@ -208,6 +224,7 @@ async def run_readonly_publication_audit(
     spec: PublicationCandidateSpec,
     verification_workspace: Path | None = None,
     conversation_records: dict[str, tuple[str, tuple[Path, ...]]],
+    operator_feedback: str | None = None,
 ):
     """Run blind `Checker` publication verification without mutating a read-only `--reference` DB."""
     assert isinstance(target_revision, TaskRevision)
@@ -219,6 +236,11 @@ async def run_readonly_publication_audit(
     target_shared = (target_dir / "shared").resolve()
     target_profile = target_shared / "target_profile.md"
     runbook_path = target_shared / "experiment_runbook.md"
+    intent_candidates = (
+        (target_dir / "shared" / "operator_intent.md").resolve(),
+        (checker.workflow.session_directory / "shared" / "operator_intent.md").resolve(),
+    )
+    operator_intent_paths = list(dict.fromkeys(p for p in intent_candidates if p.is_file()))
     context = {
         "revision": target_revision.revision_number,
         "task_file": target_revision.revision_file_path.resolve(),
@@ -244,11 +266,11 @@ async def run_readonly_publication_audit(
         "has_finish_claim": spec.is_finish,
         "target_profile_path": target_profile if target_profile.is_file() else None,
         "runbook_path": runbook_path if runbook_path.is_file() else None,
-        "operator_intent_path": (
-            intent_p
-            if (intent_p := (target_dir / "shared" / "operator_intent.md").resolve()).is_file()
-            else None
-        ),
+        "operator_intent_path": operator_intent_paths[0] if operator_intent_paths else None,
+        "operator_intent_paths": operator_intent_paths,
+        "operator_feedback": operator_feedback.strip()
+        if operator_feedback and operator_feedback.strip()
+        else None,
         "principle_paths": [
             str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
         ],

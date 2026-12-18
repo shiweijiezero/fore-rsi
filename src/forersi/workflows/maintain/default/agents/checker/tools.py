@@ -237,14 +237,18 @@ def validate_maintenance_check(
                     "Cannot approve while temporary packaging/build artifacts remain in "
                     f"`{base_directory}` ({stray_artifacts}); bounce back to `Maintainer`."
                 )
-            if verification_receipt_path is not None:
-                matched, message = verify_receipt_matches_tree(
-                    base_directory, verification_receipt_path
+            if verification_receipt_path is None:
+                raise ToolError(
+                    "Cannot approve in `evolve` mode without a tree-matching verification receipt "
+                    "from `scripts/maintain_gate.py verify --receipt <path>`; bounce back to `Maintainer`."
                 )
-                if not matched:
-                    raise ToolError(
-                        f"Cannot approve with stale/invalid verification receipt: {message}"
-                    )
+            matched, message = verify_receipt_matches_tree(
+                base_directory, verification_receipt_path
+            )
+            if not matched:
+                raise ToolError(
+                    f"Cannot approve with stale/invalid verification receipt: {message}"
+                )
 
     clean_stop_condition = (
         decision.confirmed_stop_condition.strip()

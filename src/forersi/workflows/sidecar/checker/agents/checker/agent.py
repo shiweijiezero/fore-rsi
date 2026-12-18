@@ -244,7 +244,11 @@ class CheckerAgent(BaseAgent):
             target_shared = (target_session_dir / "shared").resolve()
             target_profile = target_shared / "target_profile.md"
             runbook_path = target_shared / "experiment_runbook.md"
-            operator_intent = target_shared / "operator_intent.md"
+            intent_candidates = (
+                (target_shared / "operator_intent.md").resolve(),
+                (self.workflow.session_directory / "shared" / "operator_intent.md").resolve(),
+            )
+            operator_intent_paths = list(dict.fromkeys(p for p in intent_candidates if p.is_file()))
             principle_paths = [
                 str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
             ]
@@ -258,7 +262,8 @@ class CheckerAgent(BaseAgent):
                 "has_finish_claim": any(spec.is_finish for spec in specs),
                 "target_profile_path": target_profile if target_profile.is_file() else None,
                 "runbook_path": runbook_path if runbook_path.is_file() else None,
-                "operator_intent_path": operator_intent if operator_intent.is_file() else None,
+                "operator_intent_path": operator_intent_paths[0] if operator_intent_paths else None,
+                "operator_intent_paths": operator_intent_paths,
                 "principle_paths": principle_paths,
                 "conversation_records": dict(conversation_records or {}),
                 "pool_items": target_pool.list(),

@@ -62,6 +62,8 @@ class DeferredPublicationCheckpoint(BaseModel):
     is_finish: bool = False
     required_parent_exploration_id: str | None = None
     baseline_snapshot: list[BaselineMeasurementEntry] | None = None
+    candidate_measurements_snapshot: list[BaselineMeasurementEntry] | None = None
+    candidate_adopted_conditions: list[str] | None = None
 
 
 class ExperimentQueueHint(BaseModel):
@@ -109,6 +111,8 @@ class ExplorerSlotCheckpoint(BaseModel):
     continuation_publish: bool = False
     continuation_is_finish: bool = False
     continuation_baseline_snapshot: list[BaselineMeasurementEntry] | None = None
+    continuation_candidate_measurements_snapshot: list[BaselineMeasurementEntry] | None = None
+    continuation_candidate_adopted_conditions: list[str] | None = None
 
 
 class InterruptedRunCheckpoint(BaseModel):

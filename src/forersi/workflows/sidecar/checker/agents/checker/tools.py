@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -108,6 +109,13 @@ class PublicationVerdict(BaseModel):
         default="",
         description="Concrete boundary, parity, or failure probe attempted to challenge the candidate.",
     )
+    inspected_primary_paths: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Underlying candidate/parent source files, `workspace.patch`, `shared/` scripts, or raw "
+            "`artifacts/` outputs inspected directly (never `record.md` or `experiment_report.md` alone)."
+        ),
+    )
     followup_notes: list[str] = Field(
         default_factory=list,
         description="Optional non-blocking improvements permitted alongside `approved=True`.",
@@ -190,6 +198,15 @@ def validate_publication_check(
             raise ToolError(
                 f"Cannot set `invalidate_measurements=True` when approving exploration #{cid}."
             )
+        cleaned_primary_paths = [
+            path.strip() for path in verdict.inspected_primary_paths if path and path.strip()
+        ]
+        if cleaned_primary_paths and not filter_non_report_primary_paths(cleaned_primary_paths):
+            raise ToolError(
+                f"Exploration #{cid} `inspected_primary_paths` lists only derived summary reports "
+                "(`record.md`, `experiment_report.md`, `report.md`, or `frontier_brief.md`); "
+                "inspect underlying source files, `shared/` scripts, or raw `artifacts/` directly."
+            )
 
         item: ExplorationItem = target_pool.get(cid)
         raw_adopted = (
@@ -257,6 +274,7 @@ def validate_publication_check(
                 update={
                     "exploration_item_id": cid,
                     "adopted_conditions": clean_adopted,
+                    "inspected_primary_paths": cleaned_primary_paths,
                 }
             )
         )

@@ -31,11 +31,27 @@ from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.knowledge_trees import validate_knowledge_tree
 
 __all__ = [
+    "DEFAULT_CRAFT_AUDIT_TARGETS",
     "CraftAuditReport",
     "audit_fore_rsi_craft",
     "discover_git_changed_paths",
     "find_stray_build_artifacts",
+    "resolve_default_craft_audit_targets",
 ]
+
+DEFAULT_CRAFT_AUDIT_TARGETS: tuple[str, ...] = (
+    "src/forersi",
+    "scripts",
+    "docs",
+    "tasks",
+    ".agents",
+    "README.md",
+    "README_zh.md",
+    "CONTRIBUTING.md",
+    "CONTRIBUTING_zh.md",
+    "AGENTS.md",
+    "terminal/src/client/shell/sidebar_fore_rsi",
+)
 
 ALLOWED_FRAMEWORK_PRIVATE_METHODS: frozenset[str] = frozenset(
     {
@@ -319,13 +335,24 @@ def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
     return stray
 
 
+def resolve_default_craft_audit_targets(repository_root: Path) -> tuple[Path, ...]:
+    """Return existing ForeRSI-owned targets matching `.pre-commit-config.yaml` scope."""
+    resolved_root = repository_root.expanduser().resolve()
+    targets = tuple(
+        (resolved_root / rel).resolve()
+        for rel in DEFAULT_CRAFT_AUDIT_TARGETS
+        if (resolved_root / rel).exists()
+    )
+    return targets or (resolved_root,)
+
+
 def resolve_audit_targets(
     root_directory: Path,
     *,
     target_paths: Sequence[str | Path] | None,
     git_base: str | None,
 ) -> list[Path]:
-    """Resolve explicit `target_paths`, Git diff paths, or directory tree files for auditing."""
+    """Resolve explicit `target_paths`, Git diff paths, or ForeRSI-owned default targets."""
     if target_paths:
         resolved_targets: list[Path] = []
         for entry in target_paths:
@@ -336,7 +363,8 @@ def resolve_audit_targets(
                 else (root_directory / candidate).resolve()
             )
             if candidate.is_file():
-                resolved_targets.append(candidate)
+                if is_auditable_repo_file(candidate, root_directory):
+                    resolved_targets.append(candidate)
             elif candidate.is_dir():
                 for child in sorted(candidate.rglob("*")):
                     if is_auditable_repo_file(child, root_directory):
@@ -346,7 +374,14 @@ def resolve_audit_targets(
     if (root_directory / ".git").exists():
         git_paths = discover_git_changed_paths(root_directory, git_base=git_base)
         if git_paths or git_base:
-            return git_paths
+            return [path for path in git_paths if is_auditable_repo_file(path, root_directory)]
+
+    if (root_directory / "src" / "forersi").is_dir():
+        return resolve_audit_targets(
+            root_directory,
+            target_paths=resolve_default_craft_audit_targets(root_directory),
+            git_base=None,
+        )
 
     return [
         child.resolve()
@@ -356,15 +391,19 @@ def resolve_audit_targets(
 
 
 def is_auditable_repo_file(file_path: Path, root_directory: Path) -> bool:
-    """Return `True` when `file_path` is a non-excluded `.py`, `.rs`, `.j2`, or `.md` file."""
+    """Return `True` when `file_path` is a non-excluded ForeRSI-owned `.py`, `.rs`, `.j2`, or `.md` file."""
     if not file_path.is_file() or file_path.suffix not in {".py", ".rs", ".j2", ".md"}:
         return False
     if file_path.name.endswith(".local.md"):
         return False
-    if file_path.is_relative_to(root_directory) and (
-        file_path.relative_to(root_directory).as_posix().startswith("tasks/local/")
-    ):
-        return False
+    if file_path.is_relative_to(root_directory):
+        rel_posix = file_path.relative_to(root_directory).as_posix()
+        if rel_posix.startswith("tasks/local/"):
+            return False
+        if rel_posix.startswith("terminal/") and not rel_posix.startswith(
+            "terminal/src/client/shell/sidebar_fore_rsi/"
+        ):
+            return False
     return not any(part in EXCLUDED_WALK_DIRECTORIES for part in file_path.parts)
 
 
