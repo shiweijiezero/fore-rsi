@@ -17,7 +17,6 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.process import process_create_time
 
 __all__ = [
-    "WATCHDOG_AUDIT_ACTIVE_FILENAME",
     "clear_watchdog_audit_active_marker",
     "reconcile_watchdog_audit_marker",
     "write_watchdog_audit_active_marker",

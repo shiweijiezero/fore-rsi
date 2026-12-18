@@ -605,12 +605,13 @@ def read_remote_codex_index() -> tuple[
                         clean_id = str(thread_id or "")
                         resolved_owner: str | None = None
                         if clean_workflow and clean_id:
-                            thread_owners.setdefault(clean_id, set()).add(clean_workflow)
+                            canonical_owner = clean_workflow
                             with suppress(OSError):
                                 resolved_owner = str(Path(clean_workflow).resolve())
-                                thread_owners[clean_id].add(resolved_owner)
+                                canonical_owner = resolved_owner
                                 if codex_home:
                                     owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
+                            thread_owners.setdefault(clean_id, set()).add(canonical_owner)
                             if codex_home:
                                 owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
                         if clean_workflow and member_name and clean_id:
@@ -633,12 +634,13 @@ def read_remote_codex_index() -> tuple[
                     clean_id = str(thread_id or "")
                     resolved_owner = None
                     if clean_workflow and clean_id:
-                        thread_owners.setdefault(clean_id, set()).add(clean_workflow)
+                        canonical_owner = clean_workflow
                         with suppress(OSError):
                             resolved_owner = str(Path(clean_workflow).resolve())
-                            thread_owners[clean_id].add(resolved_owner)
+                            canonical_owner = resolved_owner
                             if codex_home:
                                 owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
+                        thread_owners.setdefault(clean_id, set()).add(canonical_owner)
                         if codex_home:
                             owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
                     if clean_workflow and member_name and clean_id:

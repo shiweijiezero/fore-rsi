@@ -292,11 +292,23 @@ def stop_detached_recovery_helpers(session_directory: Path) -> None:
             if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid != os.getpid():
                 with suppress(psutil.Error, OSError):
                     helper_process = psutil.Process(raw_pid)
-                    helper_process.terminate()
-                    with suppress(psutil.TimeoutExpired):
-                        helper_process.wait(timeout=2.0)
-                    if helper_process.is_running():
-                        helper_process.kill()
+                    descendants: list[psutil.Process] = []
+                    with suppress(psutil.Error, OSError):
+                        descendants = helper_process.children(recursive=True)
+                    targets = [
+                        candidate
+                        for candidate in (*descendants, helper_process)
+                        if candidate.pid != os.getpid()
+                    ]
+                    for target in targets:
+                        with suppress(psutil.Error, OSError):
+                            target.terminate()
+                    _, alive_targets = psutil.wait_procs(targets, timeout=2.0)
+                    for survivor in alive_targets:
+                        with suppress(psutil.Error, OSError):
+                            survivor.kill()
+                    if alive_targets:
+                        psutil.wait_procs(alive_targets, timeout=1.0)
         with suppress(OSError):
             lock_path.unlink(missing_ok=True)
 
@@ -760,7 +772,7 @@ def run_host_guardian_loop(
                 if (
                     isinstance(data, dict)
                     and data.get("host_identity") == expected_identity
-                    and data.get("pid") in (None, os.getpid())
+                    and is_current_process_helper_lock_owner(data)
                 ):
                     lock_path.unlink(missing_ok=True)
 
@@ -846,9 +858,33 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
                 if (
                     isinstance(data, dict)
                     and data.get("wf_sig") == list(expected_signature)
-                    and data.get("pid") in (None, os.getpid())
+                    and is_current_process_helper_lock_owner(data)
                 ):
                     lock_path.unlink(missing_ok=True)
+
+
+def is_current_process_helper_lock_owner(lock_payload: dict[str, object]) -> bool:
+    """Return whether `lock_payload` belongs to the current process (or its Windows venv stub parent)."""
+    raw_pid = lock_payload.get("pid")
+    if raw_pid is None or raw_pid == os.getpid():
+        return True
+    if os.name != "nt" or not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return False
+    raw_created_at = lock_payload.get("process_created_at")
+    expected_created_at = (
+        float(raw_created_at)
+        if isinstance(raw_created_at, int | float) and not isinstance(raw_created_at, bool)
+        else None
+    )
+    with suppress(psutil.Error, OSError):
+        for ancestor in psutil.Process(os.getpid()).parents():
+            if ancestor.pid != raw_pid:
+                continue
+            return (
+                expected_created_at is None
+                or process_create_time(ancestor) == expected_created_at
+            )
+    return False
 
 
 def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, object]:

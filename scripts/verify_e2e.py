@@ -26378,19 +26378,29 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             virtual_key_unindexed = (
                                 f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
                             )
+                            virtual_key_symlink = (
+                                f"runtime/harnesses/codex/sessions/{codex_mt_rollout_symlink.name}"
+                            )
                             cached_live_pair = mt_rollout_cache.get(
                                 f"runtime/harnesses/codex:{codex_mt_tid_unindexed}"
                             )
+                            cached_symlink_pair = mt_rollout_cache.get(
+                                f"runtime/harnesses/codex:{codex_mt_tid_symlink}"
+                            )
                             if (
                                 virtual_key_unindexed not in delta_turn1
+                                or virtual_key_symlink not in delta_turn1
                                 or cached_live_pair is None
                                 or cached_live_pair[0] != codex_mt_rollout_unindexed
+                                or cached_symlink_pair is None
+                                or cached_symlink_pair[0] != codex_mt_rollout_symlink
                             ):
                                 raise AssertionError(
-                                    f"Expected SSH responder to prefer live `CODEX_HOME` rollout over equal-mtime snapshot: cache={cached_live_pair!r}, keys={sorted(delta_turn1)!r}"
+                                    f"Expected SSH responder to prefer live `CODEX_HOME` rollouts (including symlink-indexed workflow) over equal-mtime snapshots: "
+                                    f"unindexed_cache={cached_live_pair!r}, symlink_cache={cached_symlink_pair!r}, keys={sorted(delta_turn1)!r}"
                                 )
                             # Live mid-Turn-2 append ONLY into `CODEX_HOME` (before Turn-2 snapshot runs):
-                            # SSH delta stream MUST deliver Turn-2 bytes immediately!
+                            # SSH delta stream MUST deliver Turn-2 bytes immediately for both unindexed and symlink-indexed threads!
                             write_private_text(codex_mt_rollout_unindexed, turn2_payload)
                             write_private_text(codex_mt_rollout_symlink, turn2_payload)
                             delta_turn2, _ = collect_remote_delta(
@@ -26398,16 +26408,25 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 mt_known_sigs,
                                 mt_rollout_cache,
                             )
-                            if virtual_key_unindexed not in delta_turn2:
+                            if (
+                                virtual_key_unindexed not in delta_turn2
+                                or virtual_key_symlink not in delta_turn2
+                            ):
                                 raise AssertionError(
-                                    f"Expected live Turn-2 write in `CODEX_HOME` to stream via SSH delta despite Turn-1 snapshot on disk: delta_keys={sorted(delta_turn2)!r}"
+                                    f"Expected live Turn-2 writes in `CODEX_HOME` to stream via SSH delta despite Turn-1 snapshots on disk: delta_keys={sorted(delta_turn2)!r}"
                                 )
                             streamed_turn2_text = py_zlib.decompress(
                                 py_base64.b64decode(delta_turn2[virtual_key_unindexed])
                             ).decode("utf-8")
-                            if '"turn": 2' not in streamed_turn2_text:
+                            streamed_symlink_turn2_text = py_zlib.decompress(
+                                py_base64.b64decode(delta_turn2[virtual_key_symlink])
+                            ).decode("utf-8")
+                            if (
+                                '"turn": 2' not in streamed_turn2_text
+                                or '"turn": 2' not in streamed_symlink_turn2_text
+                            ):
                                 raise AssertionError(
-                                    f"Expected SSH delta payload to contain live Turn-2 line: got={streamed_turn2_text!r}"
+                                    f"Expected SSH delta payloads to contain live Turn-2 lines: unindexed={streamed_turn2_text!r}, symlink={streamed_symlink_turn2_text!r}"
                                 )
                             # Turn 2 snapshot MUST overwrite both local snapshots with Turn-2 bytes
                             # (must NOT freeze at Turn 1 once `*.history-ids` exists).
@@ -26420,6 +26439,63 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     f"Expected Turn-2 `snapshot_portable_storage` to update both unindexed and symlink-indexed snapshots: "
                                     f"unindexed={mt_snap_unindexed.read_text(encoding='utf-8')!r}, symlink={mt_snap_symlink.read_text(encoding='utf-8')!r}"
                                 )
+
+                            # Regression: `stop_detached_recovery_helpers` must terminate descendant
+                            # child processes (such as Windows venvlauncher -> python.exe) rather
+                            # than leaving orphaned helper children alive.
+                            from forersi.workflow_runtimes.quota_recovery import (
+                                stop_detached_recovery_helpers,
+                            )
+
+                            child_pid_file = codex_mt_sess / "runtime" / ".helper-child-pid"
+                            helper_parent = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import pathlib, subprocess, sys, time; "
+                                        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                                        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+                                        "child.wait()"
+                                    ),
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            helper_child_pid: int | None = None
+                            try:
+                                wait_deadline = time.monotonic() + 5.0
+                                while time.monotonic() < wait_deadline and not child_pid_file.is_file():
+                                    time.sleep(0.05)
+                                helper_child_pid = int(
+                                    child_pid_file.read_text(encoding="utf-8").strip()
+                                )
+                                write_private_text(
+                                    codex_mt_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME,
+                                    json.dumps(build_helper_lock_payload(helper_parent.pid)) + "\n",
+                                )
+                                stop_detached_recovery_helpers(codex_mt_sess)
+                                helper_parent.wait(timeout=5)
+                                child_still_alive = False
+                                with suppress(psutil.Error):
+                                    child_process = psutil.Process(helper_child_pid)
+                                    child_still_alive = (
+                                        child_process.is_running()
+                                        and child_process.status() != psutil.STATUS_ZOMBIE
+                                    )
+                                if child_still_alive:
+                                    raise AssertionError(
+                                        f"Expected `stop_detached_recovery_helpers` to terminate descendant helper child {helper_child_pid} alongside parent {helper_parent.pid}."
+                                    )
+                            finally:
+                                if helper_parent.poll() is None:
+                                    helper_parent.kill()
+                                    helper_parent.wait(timeout=5)
+                                if helper_child_pid is not None:
+                                    with suppress(psutil.Error, OSError):
+                                        psutil.Process(helper_child_pid).kill()
+                                child_pid_file.unlink(missing_ok=True)
                         finally:
                             with open_thread_index() as mt_idx:
                                 mt_idx.execute(
