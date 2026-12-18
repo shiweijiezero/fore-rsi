@@ -15,6 +15,7 @@ import psutil
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import process_create_time
+from forersi.workflow_runtimes.session_location import current_host_name
 
 __all__ = [
     "clear_watchdog_audit_active_marker",
@@ -40,6 +41,7 @@ def write_watchdog_audit_active_marker(
         created_at = process_create_time(psutil.Process(current_pid))
     payload: dict[str, object] = {
         "pid": current_pid,
+        "host_name": current_host_name(),
         "target_session": str(resolved_target),
         "sidecar_session": str(sidecar_session_dir.expanduser().resolve()),
         "had_workflow_switch": (runtime_dir / ".workflow-switch").is_file(),
@@ -91,9 +93,19 @@ def reconcile_watchdog_audit_marker(target_dir: Path) -> tuple[bool, Path | None
         with suppress(OSError):
             marker_path.unlink(missing_ok=True)
         return False, None
+    raw_host_name = payload.get("host_name")
+    host_changed = bool(
+        isinstance(raw_host_name, str)
+        and raw_host_name.strip()
+        and raw_host_name.strip() != current_host_name()
+    )
     raw_recorded_target = payload.get("target_session")
-    copied_from_other_target = False
-    if isinstance(raw_recorded_target, str) and raw_recorded_target.strip():
+    copied_from_other_target = host_changed
+    if (
+        not copied_from_other_target
+        and isinstance(raw_recorded_target, str)
+        and raw_recorded_target.strip()
+    ):
         with suppress(OSError):
             copied_from_other_target = (
                 Path(raw_recorded_target).expanduser().resolve() != resolved_target

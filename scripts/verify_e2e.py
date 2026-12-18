@@ -26440,6 +26440,186 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     f"unindexed={mt_snap_unindexed.read_text(encoding='utf-8')!r}, symlink={mt_snap_symlink.read_text(encoding='utf-8')!r}"
                                 )
 
+                            # Regression: `CodexAgentRuntime.reconcile_relocated_storage` must
+                            # canonicalize symlinked `codex_threads.workflow` rows so a session's
+                            # active `.id` file is preserved rather than treated as foreign.
+                            symlink_member_id_file = CodexAgentRuntime.member_file_path(
+                                codex_mt_sess, "explorers", "explorer-2", ".id"
+                            )
+                            write_private_text(symlink_member_id_file, f"{codex_mt_tid_symlink}\n")
+                            CodexAgentRuntime.reconcile_relocated_storage(codex_mt_sess)
+                            if (
+                                not symlink_member_id_file.is_file()
+                                or symlink_member_id_file.read_text(encoding="utf-8").strip()
+                                != codex_mt_tid_symlink
+                            ):
+                                raise AssertionError(
+                                    "Expected `CodexAgentRuntime.reconcile_relocated_storage` to recognize symlink-indexed `codex_threads.workflow` row and keep active `.id` file intact."
+                                )
+
+                            # Regression: Pi `toolResult` records must NOT be classified as mutating
+                            # writes, while quoted/Antigravity `run_command` recursive trailing-slash
+                            # deletions (`rm -rf "shared/sub/"`) MUST attribute child files.
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.write_attribution import (
+                                extract_write_payloads_from_json,
+                                path_referenced_in_write_payloads,
+                            )
+
+                            pi_tool_result_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "message",
+                                    "message": {
+                                        "role": "toolResult",
+                                        "toolCallId": "tc1",
+                                        "toolName": "bash",
+                                        "content": [
+                                            {"type": "text", "text": "shared/teammate_probe.py\n"}
+                                        ],
+                                    },
+                                },
+                                pi_tool_result_payloads,
+                            )
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "message",
+                                    "message": {
+                                        "role": "toolResult",
+                                        "toolCallId": "tc2",
+                                        "toolName": "write",
+                                        "content": [
+                                            {"type": "text", "text": "shared/teammate_probe.py"}
+                                        ],
+                                    },
+                                },
+                                pi_tool_result_payloads,
+                            )
+                            if pi_tool_result_payloads or path_referenced_in_write_payloads(
+                                str(codex_mt_sess / "shared" / "teammate_probe.py"),
+                                codex_mt_sess,
+                                pi_tool_result_payloads,
+                            ):
+                                raise AssertionError(
+                                    f"Expected Pi `toolResult` records to be excluded from write attribution: payloads={pi_tool_result_payloads!r}"
+                                )
+                            quoted_rm_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "run_command",
+                                    "args": {"CommandLine": '"rm -rf shared/sub/"'},
+                                },
+                                quoted_rm_payloads,
+                            )
+                            bash_quoted_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "toolCall",
+                                    "name": "bash",
+                                    "arguments": {"command": 'rm -rf "shared/sub/"'},
+                                },
+                                bash_quoted_payloads,
+                            )
+                            child_sub_target = str(
+                                (codex_mt_sess / "shared" / "sub" / "a.py").resolve()
+                            )
+                            if not path_referenced_in_write_payloads(
+                                child_sub_target, codex_mt_sess, quoted_rm_payloads
+                            ) or not path_referenced_in_write_payloads(
+                                child_sub_target, codex_mt_sess, bash_quoted_payloads
+                            ):
+                                raise AssertionError(
+                                    f"Expected quoted trailing-slash recursive deletion to attribute child file: agy={quoted_rm_payloads!r}, bash={bash_quoted_payloads!r}"
+                                )
+
+                            # Regression: Same-path cross-host copy (different `host_name`, identical
+                            # directory path) must filter external repos from `manifest.json`, reject
+                            # foreign `.watchdog-audit-active` without deleting `.workflow-switch`,
+                            # and treat foreign-host helper PID locks as not alive.
+                            from forersi.workflow_runtimes.quota_recovery import (
+                                is_background_helper_alive,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                load_persisted_baseline,
+                            )
+
+                            cross_host_sidecar = codex_mt_sess / "subworkflows" / "sidecar-watchdog"
+                            cross_host_manifest = (
+                                cross_host_sidecar
+                                / "runtime"
+                                / "workflow"
+                                / "pending_audit_baseline"
+                                / "manifest.json"
+                            )
+                            cross_host_ext_repo = str((port_root / "other-host-ext-repo").resolve())
+                            cross_host_in_sess = str((codex_mt_sess / "shared" / "keep.py").resolve())
+                            write_private_text(
+                                cross_host_manifest,
+                                json.dumps(
+                                    {
+                                        "host_name": "other-machine-cross-host",
+                                        "target_directory": str(codex_mt_sess.resolve()),
+                                        "review_number": 1,
+                                        "digests": {
+                                            cross_host_ext_repo + "/app.py": "abc",
+                                            cross_host_in_sess: "def",
+                                        },
+                                        "git_workspaces": {cross_host_ext_repo: "deadbeef"},
+                                        "non_git_workspaces": [cross_host_ext_repo],
+                                        "deleted_git_paths": [],
+                                    }
+                                )
+                                + "\n",
+                            )
+                            loaded_cross_host = load_persisted_baseline(
+                                cross_host_manifest.parent,
+                                target_dir=codex_mt_sess,
+                                sidecar_session_dir=cross_host_sidecar,
+                            )
+                            cross_host_marker = (
+                                codex_mt_sess / "runtime" / ".watchdog-audit-active"
+                            )
+                            cross_host_switch = codex_mt_sess / "runtime" / ".workflow-switch"
+                            write_private_text(cross_host_switch, "task-default\n")
+                            write_private_text(
+                                cross_host_marker,
+                                json.dumps(
+                                    {
+                                        "pid": os.getpid(),
+                                        "host_name": "other-machine-cross-host",
+                                        "target_session": str(codex_mt_sess.resolve()),
+                                        "sidecar_session": str(cross_host_sidecar.resolve()),
+                                        "had_workflow_switch": False,
+                                    }
+                                )
+                                + "\n",
+                            )
+                            cross_live, cross_sidecar = (
+                                port_watchdog_marker.reconcile_watchdog_audit_marker(codex_mt_sess)
+                            )
+                            foreign_helper_alive = is_background_helper_alive(
+                                {
+                                    "pid": os.getpid(),
+                                    "host_name": "other-machine-cross-host",
+                                }
+                            )
+                            if (
+                                loaded_cross_host is None
+                                or cross_host_ext_repo in loaded_cross_host.git_workspaces
+                                or cross_host_ext_repo in loaded_cross_host.non_git_workspaces
+                                or cross_host_in_sess not in loaded_cross_host.digests
+                                or cross_live
+                                or cross_sidecar is not None
+                                or cross_host_marker.exists()
+                                or not cross_host_switch.is_file()
+                                or foreign_helper_alive
+                            ):
+                                raise AssertionError(
+                                    f"Expected same-path cross-host copy to isolate external repos, foreign marker, and helper PID: "
+                                    f"loaded={loaded_cross_host!r}, live={cross_live!r}, switch={cross_host_switch.is_file()}, helper_alive={foreign_helper_alive!r}"
+                                )
+                            cross_host_switch.unlink(missing_ok=True)
+                            shutil.rmtree(cross_host_sidecar, ignore_errors=True)
+
                             # Regression: `stop_detached_recovery_helpers` must terminate descendant
                             # child processes (such as Windows venvlauncher -> python.exe) rather
                             # than leaving orphaned helper children alive.

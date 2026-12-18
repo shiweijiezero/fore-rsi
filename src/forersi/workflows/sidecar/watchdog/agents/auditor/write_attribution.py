@@ -234,7 +234,7 @@ def path_referenced_in_write_payloads(
     ancestor_patterns = tuple(
         re.compile(
             rf"(?:^|(?<=[\s\"'`,;(=]))(?:\./)?{re.escape(ancestor.lower() if case_insensitive else ancestor)}"
-            rf"/?(?=$|[\s\"'`,;)|&>\]}}])"
+            rf"/*(?=$|[\s\"'`,;)|&>\]}}])"
         )
         for ancestor in ancestor_tokens
     )
@@ -316,6 +316,20 @@ def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:
             extract_write_payloads_from_json(item, payloads)
         return
     if not isinstance(node, dict):
+        return
+
+    raw_role = str(node.get("role") or "").strip().lower()
+    raw_type = str(node.get("type") or "").strip().lower()
+    if raw_role in {"toolresult", "tool", "tool_result"} or raw_type in {
+        "tool_result",
+        "toolresult",
+        "function_call_output",
+        "custom_tool_call_output",
+        "local_shell_call_output",
+        "tool_response",
+        "function_response",
+        "generic",
+    }:
         return
 
     tool_name = ""
@@ -425,5 +439,10 @@ def is_potentially_mutating_shell_command(command_text: str) -> bool:
 
 
 def normalize_slashes_for_path_match(text: str) -> str:
-    """Collapse escaped or native backslashes to forward slashes for cross-platform JSON path matching."""
-    return re.sub(r"\\+", "/", text)
+    """Collapse escaped or native backslashes to forward slashes without turning JSON `\"` into `/`."""
+    unescaped_quotes = re.sub(
+        r'(\\+)"',
+        lambda match: ("/" if len(match.group(1)) >= 2 else "") + '"',
+        text,
+    )
+    return re.sub(r"\\+", "/", unescaped_quotes)

@@ -37,6 +37,7 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import current_host_name
 from forersi.workflow_runtimes.task_state import read_task_stop
 
 __all__ = [
@@ -888,8 +889,8 @@ def is_current_process_helper_lock_owner(lock_payload: dict[str, object]) -> boo
 
 
 def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, object]:
-    """Build a background helper lock payload recording `(pid, process_created_at)` plus `extra_fields`."""
-    payload: dict[str, object] = {"pid": pid}
+    """Build a background helper lock payload recording `(pid, host_name, process_created_at)` plus `extra_fields`."""
+    payload: dict[str, object] = {"pid": pid, "host_name": current_host_name()}
     with suppress(psutil.Error, OSError):
         payload["process_created_at"] = process_create_time(psutil.Process(pid))
     payload.update(extra_fields)
@@ -897,7 +898,14 @@ def build_helper_lock_payload(pid: int, **extra_fields: object) -> dict[str, obj
 
 
 def is_background_helper_alive(lock_payload: dict[str, object]) -> bool:
-    """Return whether `lock_payload` references a live non-zombie process matching `process_created_at`."""
+    """Return whether `lock_payload` references a live non-zombie process on this host."""
+    raw_host_name = lock_payload.get("host_name")
+    if (
+        isinstance(raw_host_name, str)
+        and raw_host_name.strip()
+        and raw_host_name.strip() != current_host_name()
+    ):
+        return False
     raw_pid = lock_payload.get("pid")
     if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
         return False

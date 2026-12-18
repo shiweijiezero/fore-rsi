@@ -855,9 +855,42 @@ class CodexAgentRuntime(AgentRuntime):
         if not codex_directory.is_dir():
             return
         resolved_workflow = workflow_directory.resolve()
+        workflow_key_set = {str(workflow_directory), str(resolved_workflow)}
         codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
         owned_sessions = codex_directory / "sessions"
         seen_records: set[str] = set()
+
+        foreign_thread_ids: set[str] = set()
+        own_active_rows: dict[str, list[tuple[str, str, str, str, str | None]]] = {}
+        with open_thread_index() as index:
+            for table_name in ("codex_threads", "codex_thread_history", "codex_subagent_threads"):
+                for owner_workflow, member_name, thread_id, home_raw, sqlite_raw, log_raw in (
+                    index.execute(
+                        f"SELECT workflow, member, thread_id, codex_home, sqlite_home, log_dir "
+                        f"FROM {table_name}"
+                    )
+                ):
+                    if not thread_id:
+                        continue
+                    raw_owner = str(owner_workflow or "")
+                    clean_id = str(thread_id)
+                    try:
+                        owner_matches = Path(raw_owner).resolve() == resolved_workflow
+                    except OSError:
+                        owner_matches = raw_owner in workflow_key_set
+                    if not owner_matches:
+                        foreign_thread_ids.add(clean_id)
+                        continue
+                    if table_name == "codex_threads" and member_name:
+                        own_active_rows.setdefault(str(member_name), []).append(
+                            (
+                                raw_owner,
+                                clean_id,
+                                str(home_raw or ""),
+                                str(sqlite_raw or ""),
+                                str(log_raw) if log_raw is not None else None,
+                            )
+                        )
 
         for id_file in sorted(codex_directory.glob("member-*.id")):
             seen_records.add(id_file.name)
@@ -865,28 +898,28 @@ class CodexAgentRuntime(AgentRuntime):
                 saved_thread_id = id_file.read_text(encoding="utf-8").strip()
             except OSError:
                 continue
-            with open_thread_index() as index:
-                row = index.execute(
-                    "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-                    "WHERE workflow = ? AND member = ?",
-                    (str(resolved_workflow), id_file.name),
-                ).fetchone()
-            registered_id = row[0] if row is not None else None
-            has_rollout = False
-            if saved_thread_id and registered_id == saved_thread_id and row is not None:
-                thread = CodexThread(
-                    id=saved_thread_id,
-                    rollout=Path(row[1]) / "sessions",
-                    home=Path(row[1]),
-                    sqlite_home=Path(row[2]),
-                    log_dir=row[3],
-                )
-                has_rollout = bool(thread.record_files())
-            if saved_thread_id and registered_id == saved_thread_id and has_rollout:
+            matched_rows = own_active_rows.get(id_file.name, [])
+            has_live_binding = False
+            if saved_thread_id:
+                for _, registered_id, home_raw, sqlite_raw, log_raw in matched_rows:
+                    if registered_id != saved_thread_id:
+                        continue
+                    thread = CodexThread(
+                        id=saved_thread_id,
+                        rollout=Path(home_raw) / "sessions",
+                        home=Path(home_raw),
+                        sqlite_home=Path(sqlite_raw),
+                        log_dir=log_raw,
+                    )
+                    if thread.record_files():
+                        has_live_binding = True
+                        break
+            if has_live_binding:
                 continue
 
-            if row is not None:
-                archive_member_thread(resolved_workflow, id_file)
+            if matched_rows:
+                for owner_workflow_raw, *_ in matched_rows:
+                    archive_member_thread(Path(owner_workflow_raw), id_file)
             elif saved_thread_id:
                 history_home = (
                     codex_directory
@@ -896,24 +929,8 @@ class CodexAgentRuntime(AgentRuntime):
                     )
                     else codex_home
                 )
-                with open_thread_index() as index:
-                    foreign_owner = index.execute(
-                        "SELECT 1 FROM codex_threads WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_thread_history WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_subagent_threads WHERE thread_id = ? AND workflow != ? "
-                        "LIMIT 1",
-                        (
-                            saved_thread_id,
-                            str(resolved_workflow),
-                            saved_thread_id,
-                            str(resolved_workflow),
-                            saved_thread_id,
-                            str(resolved_workflow),
-                        ),
-                    ).fetchone()
-                    if foreign_owner is None:
+                if saved_thread_id not in foreign_thread_ids:
+                    with open_thread_index() as index:
                         index.execute(
                             "INSERT OR IGNORE INTO codex_thread_history "
                             "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
@@ -959,6 +976,8 @@ class CodexAgentRuntime(AgentRuntime):
                 continue
             with open_thread_index() as index:
                 for recorded_id in recorded_ids:
+                    if recorded_id in foreign_thread_ids:
+                        continue
                     history_home = (
                         codex_directory
                         if (
@@ -967,45 +986,26 @@ class CodexAgentRuntime(AgentRuntime):
                         )
                         else codex_home
                     )
-                    foreign_owner = index.execute(
-                        "SELECT 1 FROM codex_threads WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_thread_history WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_subagent_threads WHERE thread_id = ? AND workflow != ? "
-                        "LIMIT 1",
+                    index.execute(
+                        f"INSERT OR IGNORE INTO {table_name} "
+                        "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
                         (
-                            recorded_id,
                             str(resolved_workflow),
+                            member_id_name,
                             recorded_id,
-                            str(resolved_workflow),
-                            recorded_id,
-                            str(resolved_workflow),
+                            str(history_home),
+                            str(history_home),
+                            None,
                         ),
-                    ).fetchone()
-                    if foreign_owner is None:
-                        index.execute(
-                            f"INSERT OR IGNORE INTO {table_name} "
-                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            (
-                                str(resolved_workflow),
-                                member_id_name,
-                                recorded_id,
-                                str(history_home),
-                                str(history_home),
-                                None,
-                            ),
-                        )
+                    )
 
-        with open_thread_index() as index:
-            orphan_rows = index.execute(
-                "SELECT member FROM codex_threads WHERE workflow = ?",
-                (str(resolved_workflow),),
-            ).fetchall()
-        for (member_record_name,) in orphan_rows:
+        for member_record_name, matched_rows in own_active_rows.items():
             if member_record_name not in seen_records:
-                archive_member_thread(resolved_workflow, codex_directory / str(member_record_name))
+                for owner_workflow_raw, *_ in matched_rows:
+                    archive_member_thread(
+                        Path(owner_workflow_raw), codex_directory / member_record_name
+                    )
 
     @classmethod
     async def is_authenticated(cls, executable: Path) -> bool:

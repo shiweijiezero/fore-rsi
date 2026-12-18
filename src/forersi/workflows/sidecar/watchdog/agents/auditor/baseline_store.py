@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.knowledge_base import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     KNOWLEDGE_BASE_DIR_NAME,
 )
+from forersi.workflow_runtimes.session_location import current_host_name
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -239,10 +240,15 @@ def load_persisted_baseline(
         elif raw_target:
             resolved_target = Path(raw_target).expanduser().resolve()
 
+        raw_host_name = str(raw.get("host_name") or "").strip()
+        host_changed = bool(raw_host_name and raw_host_name != current_host_name())
         relocated_target = bool(
-            raw_target
-            and resolved_target is not None
-            and Path(raw_target).expanduser().resolve() != resolved_target
+            host_changed
+            or (
+                raw_target
+                and resolved_target is not None
+                and Path(raw_target).expanduser().resolve() != resolved_target
+            )
         )
 
         def keep_decoded_path(decoded_path: str) -> bool:
@@ -331,6 +337,7 @@ def save_persisted_baseline(
         else baseline_root.expanduser().resolve().parents[2]
     )
     payload = {
+        "host_name": current_host_name(),
         "target_directory": snapshot.target_directory,
         "review_number": snapshot.review_number,
         "digests": {
