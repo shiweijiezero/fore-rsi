@@ -10775,15 +10775,17 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         on_propose: Any = None,
         on_exp_study: Any = None,
     ) -> None:
-        wired: set[int] = set()
+        import weakref
+
+        wired: weakref.WeakSet[Any] = weakref.WeakSet()
         orig_publish = wf.publish_agent_states
 
         def hook() -> None:
             for agent_obj in tuple(wf.agent_scheduler.active_agents):
-                if id(agent_obj) in wired:
+                if agent_obj in wired:
                     continue
                 if isinstance(agent_obj, ExplorerAgent):
-                    wired.add(id(agent_obj))
+                    wired.add(agent_obj)
                     bind_noop(agent_obj, on_start=on_start)
                     if on_prepare is not None:
 
@@ -10836,7 +10838,7 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
 
                         agent_obj.propose_direction = bound_propose  # type: ignore[method-assign]
                 elif isinstance(agent_obj, ExperimenterAgent):
-                    wired.add(id(agent_obj))
+                    wired.add(agent_obj)
                     bind_noop(agent_obj, on_start=on_start)
                     if on_exp_study is not None:
 
