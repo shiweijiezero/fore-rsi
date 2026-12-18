@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -21,7 +20,6 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage_store import TokenUsage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     infer_model_family,
@@ -36,11 +34,11 @@ from forersi.workflow_runtimes.checker_challenge import format_challenge_injecti
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 from forersi.workflows.principles import PrincipleTopic
 
 from .agents.checker import CheckerAgent, PublicationCandidateSpec
 from .agents.checker.tools import ConclusionValidator
-from .agents.verifier import VerifierAgent
 from .subflows.checker_subflow import provision_verification_workspace
 from .workflow import SidecarCheckerWorkflow
 
@@ -64,7 +62,7 @@ FAST_APPROVAL_DRIFT_STREAK = 3
 
 @dataclass(slots=True)
 class PendingPublicationRequest:
-    """One candidate awaiting blind `Checker` batch verification after passing Step-1 `Verifier`."""
+    """One candidate awaiting isolated blind cross-family `Checker` verification."""
 
     author: BaseAgent
     spec: PublicationCandidateSpec
@@ -77,14 +75,13 @@ class AttachedCheckerSidecar:
     """Mount and drive `SidecarCheckerWorkflow` under `<session>/subworkflows/sidecar-checker/`.
 
     Verification pipeline:
-        `review_reference_adoption` / `#0` `review_publication`
-            --> fast 1-step blind cross-family `Checker` review
+        `review_reference_adoption` / `#0` `review_publication` / Mode-A `challenge_member`
+            --> 1-step fresh-context blind cross-family `Checker` review
         candidate `#1+` `review_publication` (`publish=True` or `is_finish=True`)
-            --> Step 1: fresh-context `VerifierAgent` inside isolated `<sidecar>/workspaces/<n>-verify-node-<id>/`
-                  +-- `passed=False` --> bounce immediately in 1 turn (`approved=False`)
-                  +-- `passed=True`  --> save raw probe log (`probe_artifact_path`) and enqueue dedicated Step 2 blind `Checker`
-            --> Step 2: fresh-context cross-family `CheckerAgent` (`reset_conversation`)
-                  --> two-phase `stage_task_stop` / `commit_publication_check` / `apply_task_stop`
+            --> dedicated solo (`batch=1`) fresh-context cross-family blind `Checker` turn with an
+                isolated `<sidecar>/workspaces/<n>-verify-node-<id>/` checkout provisioned directly
+                for adversarial, holdout, and workload-parity probes (cleaned up on turn exit)
+            --> two-phase `stage_task_stop` / `commit_publication_check` / `apply_task_stop`
     """
 
     def __init__(
@@ -109,7 +106,6 @@ class AttachedCheckerSidecar:
         self.subworkflow: SidecarCheckerWorkflow | None = None
         self.runner_task: asyncio.Task[SubworkflowResult] | None = None
         self.start_lock = asyncio.Lock()
-        self.verifier_lock = asyncio.Lock()
         self.checker_lock = asyncio.Lock()
 
         self.pending_publications: deque[PendingPublicationRequest] = deque()
@@ -205,10 +201,7 @@ class AttachedCheckerSidecar:
                 *sub_wf.agent_scheduler.active_agents,
                 *sub_wf.agent_scheduler.dormant_agents,
             ):
-                if (
-                    isinstance(member, (VerifierAgent, CheckerAgent))
-                    and member.state != AgentState.RUNNING
-                ):
+                if isinstance(member, CheckerAgent) and member.state != AgentState.RUNNING:
                     member.refresh_system_prompt()
 
         if active_rev.revision_number != self.synced_revision_number:
@@ -229,7 +222,7 @@ class AttachedCheckerSidecar:
             await self.reconcile_idle_members()
 
     async def reconcile_idle_members(self) -> None:
-        """Close idle `Verifier`/`Checker` members whose model/config no longer matches active quota."""
+        """Close idle `Checker` members whose model/config no longer matches active quota."""
         sub_wf = self.subworkflow
         if sub_wf is None or sub_wf.shutting_down:
             return
@@ -237,15 +230,14 @@ class AttachedCheckerSidecar:
         if revision is not None and revision.revision_number != self.synced_revision_number:
             await self.sync_with_parent(revision)
             return
-        for group_name in (sub_wf.lead_workgroup_name, sub_wf.checker_workgroup_name):
-            group = sub_wf.workgroups.workgroups_by_name.get(group_name)
-            if (
-                group is not None
-                and group.agents
-                and not any(m.state == AgentState.RUNNING for m in group.agents.values())
-                and not sub_wf.agent_scheduler.can_reuse_workgroup(group)
-            ):
-                await group.close_members()
+        group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
+        if (
+            group is not None
+            and group.agents
+            and not any(m.state == AgentState.RUNNING for m in group.agents.values())
+            and not sub_wf.agent_scheduler.can_reuse_workgroup(group)
+        ):
+            await group.close_members()
 
     async def review_reference_adoption(
         self,
@@ -334,37 +326,12 @@ class AttachedCheckerSidecar:
         publish: bool,
         is_finish: bool = False,
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Verify `item_id` via adaptive 1-step (`#0`) or 2-step (`Verifier -> Checker` for `#1+`) gate."""
+        """Verify `item_id` in 1 fresh cross-family blind `Checker` turn (with isolated workspace for `#1+`)."""
         if self.parent.task.should_stop or self.parent.shutting_down:
             return None, False
 
-        sub_wf = await self.ensure_started()
+        await self.ensure_started()
         is_baseline = item_id == BASELINE_ID
-        probe_artifact_path: str | None = None
-
-        if not is_baseline and (publish or is_finish):
-            probe_decision = await self.run_candidate_verifier_step(
-                sub_wf,
-                item_id=item_id,
-                conclusion=conclusion,
-                publish=publish,
-                is_finish=is_finish,
-            )
-            if probe_decision is None:
-                return None, False
-            if not probe_decision.passed:
-                return (
-                    {
-                        "approved": False,
-                        "made_progress": False,
-                        "adopted_conditions": [],
-                        "invalidate_measurements": probe_decision.invalidate_measurements,
-                        "reason": f"[Verifier probe] {probe_decision.probe_summary}",
-                    },
-                    False,
-                )
-            probe_artifact = write_verifier_fact_artifact(sub_wf, item_id, probe_decision)
-            probe_artifact_path = str(probe_artifact)
 
         req = PendingPublicationRequest(
             author=explorer,
@@ -374,7 +341,6 @@ class AttachedCheckerSidecar:
                 is_finish=is_finish,
                 is_baseline=is_baseline,
                 conclusion=conclusion,
-                probe_artifact_path=probe_artifact_path,
             ),
         )
         self.pending_publications.append(req)
@@ -408,76 +374,11 @@ class AttachedCheckerSidecar:
         self.subworkflow = None
 
     # ------------------------------------------------------------------
-    # Internal Step-1 Verifier execution, Step-2 batch coalescing, and failover
+    # Internal isolated blind Checker batch dispatch and failover
     # ------------------------------------------------------------------
 
-    async def run_candidate_verifier_step(
-        self,
-        sub_wf: SidecarCheckerWorkflow,
-        *,
-        item_id: str,
-        conclusion: str,
-        publish: bool,
-        is_finish: bool,
-    ):
-        """Execute Step-1 isolated `VerifierAgent` probe on candidate `#1+`."""
-        async with self.verifier_lock:
-            if self.parent.task.should_stop or self.parent.shutting_down or self.closing:
-                return None
-            revision = self.parent.task.current_task
-            if revision is None:
-                return None
-            await self.sync_with_parent(revision)
-            candidate = self.parent.exploration_pool.get(item_id)
-            conv_records = (
-                self.conversation_records_getter()
-                if self.conversation_records_getter is not None
-                else {}
-            )
-            transient_failures = 0
-            while not self.parent.task.should_stop and not self.closing:
-                usage_before = sub_wf.collect_usage().total
-                verify_dir = await provision_verification_workspace(sub_wf, candidate)
-                try:
-                    verifier = await sub_wf.ensure_verifier_member("")
-                    return await verifier.verify_candidate(
-                        target_session_dir=self.parent.session_directory,
-                        target_pool=self.parent.exploration_pool,
-                        revision=revision,
-                        candidate=candidate,
-                        publish=publish,
-                        is_finish=is_finish,
-                        verification_workspace=verify_dir,
-                        conversation_records=conv_records,
-                    )
-                except AgentTransientTurnError as transient_err:
-                    transient_failures += 1
-                    sub_wf.save_checkpoint()
-                    if transient_failures >= self.parent.config.max_attempts:
-                        raise
-                    logger.warning(
-                        "Verifier probe on #{} hit transient error ({}/{}); retrying in 15s: {}",
-                        item_id,
-                        transient_failures,
-                        self.parent.config.max_attempts,
-                        transient_err,
-                    )
-                    await asyncio.sleep(15.0)
-                except AgentQuotaExhaustedError as quota_err:
-                    self.propagate_exhausted_model(quota_err)
-                    if not await sub_wf.failover_exhausted_agent(
-                        quota_err,
-                        required_roles=(VerifierAgent,),
-                    ):
-                        raise
-                finally:
-                    if verify_dir is not None:
-                        shutil.rmtree(verify_dir, ignore_errors=True)
-                    self.attribute_sidecar_delta(sub_wf, usage_before, (item_id,))
-            return None
-
     async def run_publication_batch_worker(self) -> None:
-        """Coalesce concurrent Step-2 `PublicationCheck` requests and audit them in batches."""
+        """Dispatch dedicated solo `publish=True`/`is_finish=True` audits and coalesce routine batches."""
         while not self.closing and not self.parent.shutting_down:
             if not self.pending_publications:
                 self.batch_event.clear()
@@ -542,10 +443,20 @@ class AttachedCheckerSidecar:
             await self.sync_with_parent(revision)
             specs = tuple(req.spec for req in batch)
             node_ids = tuple(req.spec.item_id for req in batch)
-            author_family = next(
-                (fam for req in batch if (fam := agent_model_family(req.author)) is not None),
-                None,
-            )
+            author_family: str | None = None
+            for req in batch:
+                with suppress(FileNotFoundError, KeyError):
+                    candidate_model = self.parent.exploration_pool.get(
+                        req.spec.item_id
+                    ).explorer_model
+                    if candidate_model:
+                        inferred = infer_model_family("", candidate_model)
+                        if inferred != "unknown":
+                            author_family = inferred
+                            break
+                if (fam := agent_model_family(req.author)) is not None:
+                    author_family = fam
+                    break
             conv_records = (
                 self.conversation_records_getter()
                 if self.conversation_records_getter is not None
@@ -553,18 +464,36 @@ class AttachedCheckerSidecar:
             )
             usage_before = sub_wf.collect_usage().total
             turn_started = monotonic()
-            try:
-                active_checker, (results_by_id, stop_conf) = await self.run_distinct_checker_turn(
-                    sub_wf,
-                    prefer_exclude_family=author_family,
-                    invoke=lambda active_checker: active_checker.review_publication_batch(
+
+            async def run_isolated_checker_attempt(
+                active_checker: CheckerAgent,
+            ) -> tuple[dict[str, dict[str, Any]], Any]:
+                verify_dirs: dict[str, Path] = {}
+                try:
+                    for spec in specs:
+                        if not spec.is_baseline and (spec.publish or spec.is_finish):
+                            candidate = self.parent.exploration_pool.get(spec.item_id)
+                            verify_dir = await provision_verification_workspace(sub_wf, candidate)
+                            if verify_dir is not None:
+                                verify_dirs[spec.item_id] = verify_dir
+                    return await active_checker.review_publication_batch(
                         target_session_dir=self.parent.session_directory,
                         target_pool=self.parent.exploration_pool,
                         revision=revision,
                         specs=specs,
+                        verification_workspaces=verify_dirs,
                         conversation_records=conv_records,
                         validate_conclusion_fn=self.validate_conclusion_fn,
-                    ),
+                    )
+                finally:
+                    for verify_dir in verify_dirs.values():
+                        await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+
+            try:
+                active_checker, (results_by_id, stop_conf) = await self.run_distinct_checker_turn(
+                    sub_wf,
+                    prefer_exclude_family=author_family,
+                    invoke=run_isolated_checker_attempt,
                 )
             except BaseException as exc:
                 for req in batch:
@@ -753,7 +682,7 @@ class AttachedCheckerSidecar:
                     )
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
-        """Return active parent/overlay prompt directories for `checker/` and `verifier/` overrides."""
+        """Return active parent/overlay prompt directories for `checker/` overrides."""
         if self.parent_prompts_getter is not None:
             return tuple(Path(p).resolve() for p in self.parent_prompts_getter())
         return tuple(Path(p).resolve() for p in self.parent.prompts_dirs)
@@ -777,14 +706,9 @@ def build_checker_sidecar_submission(
             fallback_kwargs["effort"] = parent.config.entry_effort
         raw_checker_allocs = [AgentAllocation.model_validate(fallback_kwargs), *raw_checker_allocs]
 
-    verifier_allocs = [
-        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
-        for alloc in raw_checker_allocs
-    ]
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {
-                VerifierAgent.role_name: verifier_allocs,
                 CheckerAgent.role_name: raw_checker_allocs,
             },
         }
@@ -871,26 +795,3 @@ def agent_model_family(agent: BaseAgent | None) -> str | None:
         return None
     cfg = agent.agent_runtime.agent_config
     return infer_model_family(canonical_harness_name(cfg.harness), cfg.model)
-
-
-def write_verifier_fact_artifact(
-    sub_wf: SidecarCheckerWorkflow,
-    item_id: str,
-    probe_decision: Any,
-) -> Path:
-    """Persist factual Step-1 `Verifier` file list and probe notes to disk for path-only reference."""
-    artifact_dir = (sub_wf.session_directory / "verification_artifacts").resolve()
-    artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    artifact_path = artifact_dir / f"node-{item_id}-probe.txt"
-    lines = [
-        f"node_id: #{item_id}",
-        f"passed: {probe_decision.passed}",
-        "inspected_primary_paths:",
-        *(f"  - {path}" for path in probe_decision.inspected_primary_paths),
-        "",
-        "factual_probe_log:",
-        str(probe_decision.probe_summary).strip(),
-        "",
-    ]
-    write_private_text(artifact_path, "\n".join(lines))
-    return artifact_path

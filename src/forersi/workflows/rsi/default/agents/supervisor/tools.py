@@ -1324,7 +1324,7 @@ def scaffold_overlay_workflow_directory(
             ):
                 discovered_role_subdirs.append(child.name)
     if builtin_name in ("task-default", "task-inference"):
-        for sidecar_subdir in ("checker", "verifier", "auditor"):
+        for sidecar_subdir in ("checker", "auditor"):
             if sidecar_subdir not in discovered_role_subdirs:
                 discovered_role_subdirs.append(sidecar_subdir)
     for role_subdir in discovered_role_subdirs:

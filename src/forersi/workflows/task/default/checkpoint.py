@@ -21,6 +21,8 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
+    "BaselineMeasurementEntry",
+    "DeferredPublicationCheckpoint",
     "EvaluationMode",
     "ExperimentQueueHint",
     "ExplorerSlotCheckpoint",
@@ -46,6 +48,20 @@ type ExplorerSlotStage = Literal[
 ]
 type QueuePriority = Literal["high", "normal", "low"]
 type EvaluationMode = Literal["screen", "full"]
+type BaselineMeasurementEntry = tuple[str, str, str, float | None]
+
+
+class DeferredPublicationCheckpoint(BaseModel):
+    """Drafted `#1+` publication parked until `#0` settles through blind Checker review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str
+    conclusion: str
+    publish: bool
+    is_finish: bool = False
+    required_parent_exploration_id: str | None = None
+    baseline_snapshot: list[BaselineMeasurementEntry] | None = None
 
 
 class ExperimentQueueHint(BaseModel):
@@ -92,6 +108,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
     continuation_is_finish: bool = False
+    continuation_baseline_snapshot: list[BaselineMeasurementEntry] | None = None
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -131,6 +148,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     pending_conclusion_items: list[str] = Field(default_factory=list)
+    pending_baseline_publications: list[DeferredPublicationCheckpoint] = Field(default_factory=list)
     pending_implementation_items: list[str] = Field(default_factory=list)
     pending_implementation_feedback: dict[str, str] = Field(default_factory=dict)
     pending_continuation_parents: list[str] = Field(default_factory=list)

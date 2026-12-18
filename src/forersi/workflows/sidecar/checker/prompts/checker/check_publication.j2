@@ -21,7 +21,7 @@ Audit the active publication / completion batch ({{ candidates | length }} item(
 {% endif %}{% if entry.parent_workspaces %}- Parent checkouts/patches: {% for parent_id, parent_path in entry.parent_workspaces %}`#{{ parent_id }}`=`{{ parent_path }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if entry.workspace_verification is defined and entry.workspace_verification %}- Workspace fingerprint parity: `{{ entry.workspace_verification | tojson }}`
 {% endif %}{% if entry.artifacts_dir %}- Raw artifacts (primary measurement ground truth): `{{ entry.artifacts_dir }}`
-{% endif %}{% if entry.spec.probe_artifact_path is defined and entry.spec.probe_artifact_path %}- Raw Step-1 probe log file (verify underlying files directly): `{{ entry.spec.probe_artifact_path }}`
+{% endif %}{% if entry.verification_workspace is defined and entry.verification_workspace %}- Isolated verification workspace (run adversarial, holdout, parity, or build/test probes here without mutating the candidate checkout): `{{ entry.verification_workspace }}`
 {% endif %}- Candidate record (deliverable under audit only, NOT ground truth): `{{ entry.record_path }}`
 {% if entry.item.measurements %}- Recorded measurements:
 {% for m in entry.item.measurements %}  - `{{ m.condition }}` / `{{ m.metric }}`: `{{ m.value }}` {{ m.unit }} (`status={{ m.status }}`, `direction={{ m.direction }}`)
@@ -36,7 +36,7 @@ Current ExplorationPool lineage:
 
 Zero-cheat-sheet blind review rules:
 - Author conclusions and upstream praise notes are deliberately withheld. Reconstruct independently what changed from `diff -ru` across all `parent_workspaces`, complete owning modules, `shared/` scripts, and raw `artifacts/` outputs (`independent_reconstruction`).
-- Run or trace a concrete boundary, failure, or parity probe trying to break the change (`adversarial_probe_attempted`).
+- Run a concrete adversarial, boundary, holdout, build/test, or parity probe inside `verification_workspace` (or a temporary scratch path when absent, never mutating the candidate checkout) trying to break the change (`adversarial_probe_attempted`).
 - Verify 100% workload parity vs `#0` (set `approved=false` and `invalidate_measurements=true` on truncated, leaked, or broken-parity measurements) and verify `workspace_verification` matches the measured checkout.
 - Enforce clean inheritable code craft (zero monkey-patches, silent `try/except` fallbacks, `_foo` clutter, or scratch debt) and 10-second human readability on titles, summaries, and `record.md` openings.
 - Put blocking flaws into `approved=false` with full rework instructions; put non-blocking suggestions into `followup_notes` (allowed with `approved=true`).

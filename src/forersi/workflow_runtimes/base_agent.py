@@ -902,18 +902,22 @@ class BaseAgent:
             self.agent_runtime.reset_step_completion()
         if expected_tool_calls is not None:
             attempt_number = 1
+            preserved_tools: set[str] = set()
             if (
                 previous_step_tool_calls is not None
                 and previous_step_tool_calls.expected == expected_tool_calls
             ):
                 if previous_step_tool_calls.outcome == "not_submitted":
                     attempt_number = previous_step_tool_calls.attempt_number + 1
+                    preserved_tools = set(previous_step_tool_calls.successful_tools)
                 elif previous_step_tool_calls.outcome == "interrupted":
                     attempt_number = previous_step_tool_calls.attempt_number
+                    preserved_tools = set(previous_step_tool_calls.successful_tools)
             self.step_tool_calls = StepToolCalls(
                 expected_tool_calls,
                 attempt_number,
                 completion_check=completion_check,
+                successful_tools=preserved_tools,
             )
         elif (
             mode == "queue"
@@ -998,7 +1002,7 @@ class BaseAgent:
         if calls is None or tool_name not in calls.expected.tools:
             raise ToolError(f"The current step is not requesting {tool_name}.")
         if not allow_multiple and (
-            tool_name in calls.successful_tools or calls.has_expected_tool_calls()
+            tool_name in calls.successful_tools or calls.is_step_complete()
         ):
             raise ToolError("The submission for this step has already been accepted.")
 

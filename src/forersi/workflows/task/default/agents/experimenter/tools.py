@@ -82,8 +82,10 @@ async def claim_experiment(
     concurrently see your physical reservation immediately in `peer_active_runs`. If a peer
     Experimenter claimed the same item or resource unit moments earlier, this tool returns an error
     listing the remaining unclaimed queue items and currently free units so you can pick another
-    item immediately in the same turn. Settle every claimed item before ending your turn via
-    `track_experiment`, `submit_experiment_report`, or `return_queued_experiment`.
+    item immediately in the same turn. Settle every claimed item before ending your turn: run fast
+    evaluations (`<= ~2-3 min`, when not delaying parallel launches on other free units) inline and
+    settle directly via `submit_experiment_report` in the same turn, or detach multi-minute /
+    multi-unit runs via `track_experiment`, or return duplicates/faults via `return_queued_experiment`.
     """
     try:
         return experimenter.workflow.experiments.claim_member_experiment(
@@ -229,14 +231,16 @@ async def track_experiment(
 
     Claim your chosen menu item via `claim_experiment` first (or pass `resource_ids=[...]` here to
     claim and track in a single call). Before starting commands, estimate the run's wall-clock
-    duration (`estimated_seconds`). For any non-trivial background run, detach a local wrapper
-    process immediately and call `state="running"` with `experiment_commands`, `estimated_seconds`,
-    and `pid` (the local wrapper PID) so the runtime wakes you within 2 seconds on PID exit while
-    also scheduling periodic trajectory checks on multi-minute runs. Pass `check_after_seconds`
-    (`5-1800s`) whenever you want the next check aligned to a concrete stage boundary (such as right
-    after startup/canary warmup or between conditions); if a streaming trajectory is clearly broken
-    or hopeless in steady state, stop the run early and submit its diagnostic report rather than
-    burning the full window.
+    duration (`estimated_seconds`). For fast runs (`<= ~2-3 min`) that will not leave other free
+    units idle, prefer running synchronously in the foreground and calling `submit_experiment_report`
+    in the same turn instead of detaching. For multi-minute runs or parallel multi-unit waves, detach
+    a local wrapper process immediately and call `state="running"` with `experiment_commands`,
+    `estimated_seconds`, and `pid` (the local wrapper PID) so the runtime wakes you within 2 seconds
+    on PID exit while also scheduling periodic trajectory checks on multi-minute runs. Pass
+    `check_after_seconds` (`5-1800s`) whenever you want the next check aligned to a concrete stage
+    boundary (such as right after startup/canary warmup or between conditions); if a streaming
+    trajectory is clearly broken or hopeless in steady state, stop the run early and submit its
+    diagnostic report rather than burning the full window.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
     team (or external cluster jobs) occupy the units or co-located host capacity an item requires;
@@ -245,7 +249,7 @@ async def track_experiment(
     to coalesce enough capacity without starvation.
 
     Keep `note` a concise single-line summary of host, assigned devices/slots, ports, and log
-    identifiers so peer Experimenters see your live physical placement at a glance. May also be
+    identifiers so peer Experimenters see your live physical placement at a glance. May also
     be called during reactive background-task wakeups between scheduled check turns.
     """
     in_step = experimenter.active_step_calls is not None

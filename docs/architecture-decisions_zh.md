@@ -16,6 +16,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - 不限流 Explorer 队列，且耗额度开关默认关闭（`#174`、`#178`、`#181`）：硬限流 Explorer 会让长任务构思断档，而默认自动扩槽或自动续跑会悄悄消耗用户额度。保持 Explorer 不限流，并保持 `--elastic-slots` 与 `--auto-resume-on-quota-reset` 默认为 `False`。
 - 交付工作区指纹一致与多父血统核验（`#184`、`#188`）：历史上出现过测完再改代码或漏报合流父节点的问题。`Checker` 与 `ExplorationPool` 强制校验测量树与交付工作区指纹一致，并同时记录 `provisioned_from_parent_id` 与声明父节点。
 - 终局盲审彻底去小抄，附着式 sidecar 暂停不写终态（`#198` 后续）：把作者结论或上游夸奖摘要塞给盲审 `Checker` 会让通过率膨胀成走过场；把暂停的附着式 sidecar 记为 `COMPLETED` 会导致 `forersi resume` 反复分裂出 `sidecar-checker-2/-3`。终局盲审必须剥离作者说服文案，暂停时记为 `STOPPED` 保证原地复用。
+- 压缩单节点串联轮次且不降盲审门槛（`#202` 后续）：真实运行日志显示单个晋级节点常耗 6 到 7 个串行模型回合：`select_direction` 登记后未立即可写工作区被迫拆成两轮、快实验（约 2 到 3 分钟内）仍默认后台启动再等二次唤醒写报告、`#0` 已有测量数据却在过盲审前一直卡住 `#1` 结项，且冷启动隔离 `Verifier` 与冷启动独审 `Checker` 在同一配额池上重复重读全部代码和日志两遍。现改为 `submit_exploration_item` 立即克隆就绪工作区支持单轮登记加实现、短实验不阻塞空闲设备时当轮前台跑完直交 `submit_experiment_report`、`#0` 出数后立即放行 `#1` 并行结项（仅在 `#1+` 晋级 `mature` 前等待 `#0` 过审，若 `#0` 重测则自动退回重核），并将隔离工作区直接交给单步跨模型家族盲审 `Checker`。
 
 ## 监督机制、会话可迁移性与公共运行时
 

@@ -1527,7 +1527,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
             entry.leased_units or (entry.resume_pin is not None and entry.resume_pin.units)
         )
         running_warm_note = (
-            entry.running.note if entry.running is not None and entry.running.note else ""
+            entry.running.note
+            if entry.running is not None and entry.running.note
+            else entry.launch_note
         )
         if entry.running is not None:
             self.tracking_changed.set()

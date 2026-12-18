@@ -20,15 +20,15 @@ from forersi.workflow_runtimes.checker_challenge import (
     build_challenge_prompt_context,
     validate_socratic_challenge,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
+    is_populated_checkout_directory,
 )
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
-from ..verifier.agent import describe_workspace_verification, resolve_parent_workspaces
 from .tools import (
     ConclusionValidator,
     PublicationCandidateSpec,
@@ -43,7 +43,11 @@ from .tools import (
 if TYPE_CHECKING:
     from ...workflow import SidecarCheckerWorkflow
 
-__all__ = ["CheckerAgent"]
+__all__ = [
+    "CheckerAgent",
+    "describe_workspace_verification",
+    "resolve_parent_workspaces",
+]
 
 
 class CheckerAgent(BaseAgent):
@@ -54,8 +58,9 @@ class CheckerAgent(BaseAgent):
 
         `reset_conversation` (fresh blind context, zero team chatter)
             +-- `--reference` adoption --> `checker/check_reference_adoption.j2` --> `ReferenceCheckDecision`
-            +-- `#0` / `#1+` batch     --> `checker/check_publication.j2` (with Step-1 `Verifier` probe
-                                           findings, all `parent_workspaces`, `record.md`, & `artifacts/`)
+            +-- `#0` / `#1+` batch     --> `checker/check_publication.j2` (with isolated
+                                           `verification_workspace`, all `parent_workspaces`,
+                                           `record.md`, & raw `artifacts/`)
                                        --> `PublicationCheck`
     """
 
@@ -200,10 +205,11 @@ class CheckerAgent(BaseAgent):
         target_pool: ExplorationPool,
         revision: TaskRevision,
         specs: Sequence[PublicationCandidateSpec],
+        verification_workspaces: Mapping[str, Path | None] | None = None,
         conversation_records: Mapping[str, tuple[str, Sequence[Path]]] | None = None,
         validate_conclusion_fn: ConclusionValidator | None = None,
     ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
-        """Run a fresh-context blind audit on `specs` and commit verified verdicts to `target_pool`."""
+        """Run a fresh-context blind audit on `specs` (with isolated probe checkouts) and commit verdicts."""
         self.sync_accessible_directories()
         await self.reset_conversation()
         self.active_node_ids = tuple(spec.item_id for spec in specs)
@@ -214,12 +220,20 @@ class CheckerAgent(BaseAgent):
                 item_dir = target_pool.item_directory(spec.item_id, item.name)
                 record_path = (item_dir / item.exploration_record_path).resolve()
                 artifacts_dir = (item_dir / "artifacts").resolve()
+                verify_ws = (
+                    verification_workspaces.get(spec.item_id)
+                    if verification_workspaces is not None
+                    else None
+                )
                 candidates_ctx.append(
                     {
                         "spec": spec,
                         "item": item,
                         "record_path": record_path,
                         "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
+                        "verification_workspace": (
+                            verify_ws.resolve() if verify_ws is not None else None
+                        ),
                         "parent_workspaces": resolve_parent_workspaces(target_pool, item),
                         "workspace_verification": await asyncio.to_thread(
                             describe_workspace_verification, item
@@ -318,3 +332,61 @@ class CheckerAgent(BaseAgent):
             )
         finally:
             self.active_node_ids = ()
+
+
+def describe_workspace_verification(item: ExplorationItem) -> dict[str, object] | None:
+    """Compare `item`'s live checkout fingerprint against its submitted and measured fingerprints."""
+    submitted_fp = item.submitted_workspace_fingerprint
+    verified_fp = item.verified_workspace_fingerprint
+    if submitted_fp is None and verified_fp is None:
+        return None
+    current_fp = (
+        compute_workspace_fingerprint(Path(item.code_workspace_path))
+        if item.code_workspace_path
+        else None
+    )
+    return {
+        "submitted": submitted_fp,
+        "verified": verified_fp,
+        "current": current_fp,
+        "matches_verified": (
+            current_fp == verified_fp
+            if current_fp is not None and verified_fp is not None
+            else None
+        ),
+        "matches_submitted": (
+            current_fp == submitted_fp
+            if current_fp is not None and submitted_fp is not None
+            else None
+        ),
+        "drift_during_measurement": item.drifted_during_measurement(),
+    }
+
+
+def resolve_parent_workspaces(
+    pool: ExplorationPool,
+    item: ExplorationItem,
+) -> list[tuple[str, str]]:
+    """Return `(parent_id, workspace_or_patch_path)` pairs for all declared parents and any provisioned fallback base."""
+    parent_ids = list(
+        dict.fromkeys(
+            [
+                *item.parent_exploration_ids,
+                *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
+            ]
+        )
+    )
+    resolved: list[tuple[str, str]] = []
+    for parent_id in parent_ids:
+        try:
+            parent_item = pool.get(parent_id)
+        except FileNotFoundError:
+            continue
+        if is_populated_checkout_directory(parent_item.code_workspace_path):
+            assert parent_item.code_workspace_path is not None
+            resolved.append((parent_id, str(Path(parent_item.code_workspace_path).resolve())))
+        else:
+            patch_path = pool.item_directory(parent_id, parent_item.name) / "workspace.patch"
+            if patch_path.is_file():
+                resolved.append((parent_id, str(patch_path.resolve())))
+    return resolved

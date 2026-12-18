@@ -63,7 +63,6 @@ class PublicationCandidateSpec(BaseModel):
     is_finish: bool = False
     is_baseline: bool = False
     conclusion: str = ""
-    probe_artifact_path: str | None = None
 
 
 class PublicationVerdict(BaseModel):

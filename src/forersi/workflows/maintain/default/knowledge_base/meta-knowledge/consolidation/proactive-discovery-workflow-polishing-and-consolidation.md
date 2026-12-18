@@ -38,7 +38,7 @@ Execute every Layer-3 task through adaptive scoping without merging design, impl
 
 ## Boundaries and Exceptions
 
-Do not split naturally atomic single-decision turns (such as `Coordinator` parsing a startup task file or `Verifier` running one isolated fast probe) into artificial multi-step ceremony when a single deterministic schema validator already enforces the full contract. Keep remote `git push` and `gh pr` commands strictly blocked unless explicitly requested by the user.
+Do not split naturally atomic single-decision turns (such as `Coordinator` parsing a startup task file or blind `Checker` running one isolated publication verification) into artificial multi-step ceremony when a single deterministic schema validator already enforces the full contract. Keep remote `git push` and `gh pr` commands strictly blocked unless explicitly requested by the user.
 
 ## Examples and References
 

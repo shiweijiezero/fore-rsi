@@ -18,7 +18,7 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | 任务工作流（`workflows/task/`） | 具体业务代码库、算法或研究课题 | `--workflow task-default` / `--workflow task-inference` / `--workflow <dir>` | `Coordinator` / `Explorer` / `Experimenter`（自动挂载伴随 `Checker` 与 `Watchdog` 子工作流） | 经实验验证的代码方案、汇总报告 `report.md` 与领域 `knowledge_base/` |
 | RSI 工作流（`workflows/rsi/`） | 任务工作流本身（`workflow.py`、角色提示词、校验钩子与知识库） | `--workflow rsi-default`（及 `rsi-<domain>`） | `Coordinator` / `Supervisor` / `Checker` | 经真实任务会话验收的可复用工作流目录（可直接用 `--workflow <dir>` 加载或热切换） |
 | 仓库维护工作流（`workflows/maintain/`） | ForeRSI 仓库代码的整理合并、重构与盲审 PR 审查 | `--workflow forersi-maintain`（配套 `.agents/skills/forersi-maintain/SKILL.md` 与 `scripts/maintain_gate.py`） | `Coordinator` / `Maintainer` / `Checker` | 独立 Git worktree 中通过 `maintain_gate verify` 门禁与双遍盲审的仓库改动或审查报告（仅在用户明确授权时推送或提交 PR） |
-| 伴随子工作流（`workflows/sidecar/`） | 会话内的独立验证盲审、轨迹巡检纠偏或知识编纂 | `--workflow sidecar-checker` / `--workflow sidecar-watchdog` / `--workflow sidecar-knowledge` | `Coordinator` + 主责角色（`Verifier` / `Auditor` / `Curator`）+ 独立盲审 `Checker` | 节点晋级审查结论、巡查报告与干预操作、或校验通过的 `knowledge_base/` 目录 |
+| 伴随子工作流（`workflows/sidecar/`） | 会话内的独立验证盲审、轨迹巡检纠偏或知识编纂 | `--workflow sidecar-checker` / `--workflow sidecar-watchdog` / `--workflow sidecar-knowledge` | `Coordinator` + 独立盲审 `Checker`（`sidecar-checker`），或 `Coordinator` + 主责角色（`Auditor` / `Curator`）+ 独立盲审 `Checker` | 节点晋级审查结论、巡查报告与干预操作、或校验通过的 `knowledge_base/` 目录 |
 
 四类工作流模块化组合：任务工作流在求解具体课题时，将验证盲审与轨迹巡检委托给单一归属的伴随子工作流（挂载在 `<session>/subworkflows/sidecar-checker/` 与 `<session>/subworkflows/sidecar-watchdog/` 下，也可通过 `--workflow sidecar-* --reference <session>` 独立运行）；当多次运行暴露出共性流程瓶颈时，启动 RSI 工作流将该任务工作流作为 `#0` 诊断演进，产出收敛更快的新工作流目录；当需要把迭代成果整理合并回 ForeRSI 仓库或按严格工程规范审查 PR 时，使用 `forersi-maintain` 在独立 Git worktree 中配合 `maintain_gate` 校验凭证与零污染盲审落地改动。
 
@@ -56,7 +56,7 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | `Coordinator` | `global` 入口工作组 | 解析 `--task` 或用户对话生成 `TaskRevision`，调控配额、预算与启停状态，下发指定探索方向。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
 | `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，将指标突破或基座里程碑提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`switch_primary_parent`、`submit_exploration_update`、`submit_next_action` |
 | `Experimenter` | `experimenters` 实验池 | 开局现场调通资源锁、共享热环境、渐进快筛与运行手册，并在后续轮次随前沿瓶颈变化持续迭代 `shared/` 快筛、微探针与评测基建；在连续对话中对排队分支做独立实验前预期评估与排序（含算力满载时的后台预筛），淘汰重复或低上限方案、退回启动报错分支、自主认领高预期实验、提前止损落后运行，并提交结构化测量报告。 | `assess_queued_experiment`、`claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report` |
-| `Checker`（`sidecar-checker`） | `<session>/subworkflows/sidecar-checker/` | 对 `--reference` 迁入与 `#0` 基线执行一步独立盲审；对候选 `#1+` 执行两步校验（`Verifier` 在隔离工作区复现校验、1 轮快速弹回明显缺陷，干净候选批量汇入跨模型家族 `Checker` 全新上下文终审）。 | `submit_verification_probe`、`submit_publication_check`、`submit_reference_check` |
+| `Checker`（`sidecar-checker`） | `<session>/subworkflows/sidecar-checker/` | 对 `--reference` 迁入、`#0` 基线、Mode-A 苏格拉底反问及候选 `#1+` 晋级均执行一步全新上下文跨模型家族独立盲审（候选 `publish=True` 与 `finish` 单独 `batch=1` 审查，并直接配发隔离校验工作区执行对抗与对等验证）。 | `submit_publication_check`、`submit_reference_check`、`submit_socratic_challenge` |
 | `Watchdog`（`sidecar-watchdog`） | `<session>/subworkflows/sidecar-watchdog/` | 作为团队最高文件权限的战略大脑与质量门禁，在连续 `Auditor` 对话中拥有目标会话全目录（`shared/`、`knowledge_base/`、`workspaces/` 与 `.workflow-switch`）直接读写修改权限，按实质进展与停滞信号零空转唤醒并逐步执行 5 步状态机（一手证据与硬契约核查 `WatchdogEvidenceAudit` -> 外部前沿与理论上限对标 `WatchdogCeilingAndExternalBenchmark` -> 全局队列与深水区节奏诊断 `WatchdogDynamicsDiagnosis` -> 发现任一问题即深挖协同角色与早期节点 `WatchdogDeepIssueExcavation` -> 行动提交 `WatchdogAuditDecision`）；常规观察（`observe`）直接发布巡查报告、成员技术提醒与优先插队的 `requested_directions`，涉及直接文件修复（`modified_paths`）或状态变更的干预（`intervene`，含作废测量 `invalidate_measurements`、撤回问题里程碑 `demote_mature_nodes`、队列取消与配额调配）经独立 `Checker` 直读一手文件盲审通过后生效。 | `submit_watchdog_evidence_audit`、`submit_watchdog_ceiling_benchmark`、`submit_watchdog_dynamics_diagnosis`、`submit_watchdog_deep_issue_excavation`、`submit_watchdog_audit`、`submit_intervention_check` |
 
 #### 执行流程
@@ -73,9 +73,11 @@ flowchart TD
     BasePub -->|"通过"| OpenPool["放开 explorers 探索池并发 (explorer-1..K)"]
     OpenPool --> NextTask{"是否有待结项的已完成实验？"}
     NextTask -->|"有"| Conclude["原作者 Explorer 在连续热会话中分析结果"]
-    NextTask -->|"无"| Propose["Explorer 阅读 frontier_brief.md 并注册候选 (#ID)"]
-    Propose --> Implement["在独立工作区实现改动、快速探针验证并提交实验需求"]
-    Implement -->|"异步排队送测"| ExpQueue["释放 Explorer；Experimenter 选单认领资源执行评测"]
+    NextTask -->|"无"| Propose["Explorer 单轮选向、登记候选 (#ID)、完成改动并提交"]
+    Propose -->|"异步排队送测"| ExpQueue["释放 Explorer；Experimenter 选单认领资源执行评测"]
+    Propose -->|"无需实验"| Conclude
+    Propose -.->|"回退 / 返工"| Implement["独立工作区补改、本地快检并提交实验需求"]
+    Implement -->|"异步排队送测"| ExpQueue
     ExpQueue -->|"启动预检失败直退 (retire=false)"| Implement
     ExpQueue --> ExpReport["Experimenter 写入报告并释放设备"]
     ExpReport --> ReadyQueue["加入待结项队列并刷新 report.md 与 frontier_brief.md"]
@@ -119,7 +121,7 @@ forersi --session sglang-throughput \
 
 位于 `forersi/workflows/sidecar/` 下的三款伴随工作流均可内嵌挂载或配合 `--reference` 独立启动：
 
-- `SidecarCheckerWorkflow`（`--workflow sidecar-checker`，位于 `forersi/workflows/sidecar/checker/`）：由任务工作流在 `<session>/subworkflows/sidecar-checker/` 按需挂载，结合隔离工作区 `Verifier` 一轮初筛与独立盲审 `Checker` 批量终审。
+- `SidecarCheckerWorkflow`（`--workflow sidecar-checker`，位于 `forersi/workflows/sidecar/checker/`）：由任务工作流在 `<session>/subworkflows/sidecar-checker/` 按需挂载（也可配合 `--reference` 独立运行），为候选节点直接配发隔离校验工作区并执行一步跨模型家族独立盲审，避免串联两次冷启动开销。
 - `SidecarWatchdogWorkflow`（`--workflow sidecar-watchdog`，位于 `forersi/workflows/sidecar/watchdog/`）：由任务工作流在 `<session>/subworkflows/sidecar-watchdog/` 挂载（也可配合 `--reference` 独立运行），赋予 5 步 `Auditor` 战略对标与质量门禁状态机对目标会话全目录（`shared/`、`knowledge_base/`、`workspaces/` 与 `.workflow-switch`）的最高直接修改权限，结合 `observe` 巡查指引与经独立盲审 `Checker` 一手文件核证的 `intervene` 直接修复与状态干预。
 - `SidecarKnowledgeWorkflow`（`--workflow sidecar-knowledge`，位于 `forersi/workflows/sidecar/knowledge/`）：由 `Coordinator`、`Curator`、`Checker` 三角色协同，离线整理外部社区前沿方案，或将历史会话与工作流中的实战经验去重转正到正式 `knowledge_base/` 目录：
 

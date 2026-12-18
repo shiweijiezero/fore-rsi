@@ -237,7 +237,7 @@ class WatchdogDeepIssueExcavation(BaseModel):
 
     additional_inspected_paths: list[str] = Field(
         default_factory=list,
-        description="Additional untouched role transcripts (`Explorer`, `Experimenter`, `Verifier`/`Checker`), earlier node records, `shared/` scripts, or `knowledge_base/` files inspected.",
+        description="Additional untouched role transcripts (`Explorer`, `Experimenter`, `Checker`), earlier node records, `shared/` scripts, or `knowledge_base/` files inspected.",
     )
     earlier_missed_issues: list[str] = Field(
         default_factory=list,

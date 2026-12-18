@@ -92,7 +92,7 @@ DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 COORDINATOR_PROMPTS_FILENAME = ".coordinator-prompts.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
-    {"Supervisor", "Maintainer", "Checker", "Verifier", "Watchdog", "Auditor", "Curator"}
+    {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
 
 __all__ = [

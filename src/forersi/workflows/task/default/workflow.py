@@ -143,7 +143,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     Coordinator      --> parse user prompts / `--task` file into versioned `TaskSubmission`s
     Explorer         --> study codebase/literature, propose directions, implement changes, conclude items
     Experimenter     --> triage & rank pending menu, lease resources, run commands, & report metrics
-    sidecar-checker  --> Step-1 isolated `Verifier` probe + Step-2 blind `Checker` batch sign-off
+    sidecar-checker  --> 1-step isolated cross-family blind `Checker` verification & sign-off
     sidecar-watchdog --> zero-idle-token `Auditor` telemetry pulses + blind-checked `Checker` repairs
     """
 
@@ -619,6 +619,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "settled_since_watchdog": 0,
                 "explorer_pool_slots": [],
                 "pending_conclusion_items": [],
+                "pending_baseline_publications": [],
                 "pending_implementation_items": [],
                 "pending_implementation_feedback": {},
                 "pending_continuation_parents": [],
@@ -769,6 +770,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             experimenter_pool_agents=self.experiments.snapshot_agent_names(),
             explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
             pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
+            pending_baseline_publications=self.exploration.snapshot_pending_baseline_publications(),
             pending_implementation_items=self.exploration.snapshot_pending_implementations(),
             pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
             pending_continuation_parents=list(self.exploration.pending_continuation_parents),

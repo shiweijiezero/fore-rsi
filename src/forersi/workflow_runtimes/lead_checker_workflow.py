@@ -255,7 +255,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         meta: dict[str, object] = {}
         if pending_ids:
             meta["pool_queues"] = {self.checker_workgroup_name: pending_ids}
-        if pending_ids or checker_running:
+        if (pending_ids or checker_running) and self.lead_workgroup_name != self.checker_workgroup_name:
             meta["active_links"] = [
                 {
                     "from_workgroup": self.lead_workgroup_name,
@@ -473,7 +473,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         existing = group.members_of_role(role_cls)
         if existing:
             return existing[0]
-        peer_family = self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        peer_family = (
+            None
+            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
+            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        )
         return await self.agent_scheduler.create_agent(
             agent_class=role_cls,
             workgroup=group,
@@ -1039,9 +1043,12 @@ async def submit_lead_checker_task(
         for role_name in (lead_role, checker_role)
     )
     if not has_any_lead:
+        role_label = (
+            f"`{checker_role}`" if lead_role == checker_role else f"`{lead_role}` and `{checker_role}`"
+        )
         raise ToolError(
             "Task declaration was not accepted: allocate at least one non-zero quota for "
-            f"`{lead_role}` and `{checker_role}` in `agent_team.roles`."
+            f"{role_label} in `agent_team.roles`."
         )
 
     effective_roles = workflow.effective_team_roles(roles)
