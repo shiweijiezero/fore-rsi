@@ -1149,9 +1149,11 @@ button.sb-nav:hover {
   background: var(--surface-soft);
 }
 
-.node-notes h4 {
+.node-notes-title {
+  display: block;
   margin: 0 0 8px;
   font-size: 13.2px;
+  font-weight: 650;
   color: var(--ink);
 }
 
@@ -2253,10 +2255,18 @@ button.sb-nav:hover {
     padding: 0 8px;
     gap: 2px;
   }
+  .tui-tabbar.lower {
+    padding: 0 6px;
+    justify-content: space-between;
+  }
   .t-tab {
     min-height: 34px;
     padding: 6px 7px;
     font-size: 11px;
+  }
+  .tui-tabbar.lower .t-tab {
+    padding: 6px 5px;
+    font-size: 10.6px;
   }
   .sc-tab,
   .im-btn,

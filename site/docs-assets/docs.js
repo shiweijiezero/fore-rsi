@@ -73,8 +73,12 @@
   const menuBtn = document.getElementById("mobile-menu-btn");
   const sidebar = document.getElementById("docs-sidebar");
   if (menuBtn && sidebar) {
+    function syncMenuExpanded() {
+      menuBtn.setAttribute("aria-expanded", String(sidebar.classList.contains("open")));
+    }
     menuBtn.addEventListener("click", function () {
       sidebar.classList.toggle("open");
+      syncMenuExpanded();
     });
     document.addEventListener("click", function (e) {
       if (
@@ -83,6 +87,7 @@
         !menuBtn.contains(e.target)
       ) {
         sidebar.classList.remove("open");
+        syncMenuExpanded();
       }
     });
   }

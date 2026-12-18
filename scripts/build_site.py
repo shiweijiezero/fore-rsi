@@ -160,6 +160,12 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "site_suffix": "ForeRSI Docs",
         "badge": "Docs",
         "home": "Home",
+        "home_label": "ForeRSI Home",
+        "menu_label": "Toggle navigation menu",
+        "sidebar_label": "Documentation navigation",
+        "toc_label": "Table of contents",
+        "anchor_label": "Section link",
+        "pager_label": "Pagination",
         "search_placeholder": "Search documentation…",
         "search_label": "Search documentation",
         "search_empty": "No matching documentation sections found.",
@@ -185,6 +191,12 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "site_suffix": "ForeRSI 文档",
         "badge": "文档",
         "home": "首页",
+        "home_label": "ForeRSI 首页",
+        "menu_label": "切换导航菜单",
+        "sidebar_label": "文档导航",
+        "toc_label": "本页目录",
+        "anchor_label": "章节链接",
+        "pager_label": "上下篇导航",
         "search_placeholder": "搜索文档章节与命令…",
         "search_label": "搜索文档",
         "search_empty": "未找到匹配的文档内容。",
@@ -357,7 +369,7 @@ def render_doc_page(
     rendered, has_mermaid = upgrade_code_and_tables(rendered, ui["copy"])
     rendered = rewrite_html_links(rendered, repo_root, src_path.parent, root_prefix, md_to_url)
     rendered = enhance_list_readability(rendered)
-    rendered, toc_items, section_chunks = inject_heading_anchors(rendered)
+    rendered, toc_items, section_chunks = inject_heading_anchors(rendered, ui["anchor_label"])
 
     if spec.slug == "":
         rendered = inject_overview_hero(rendered, lang, root_prefix, ui)
@@ -439,20 +451,20 @@ def render_doc_page(
   <header class="docs-topbar">
     <div class="docs-topbar-inner">
       <div class="docs-brand-left">
-        <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="{html.escape(ui["menu_label"])}" aria-controls="docs-sidebar" aria-expanded="false">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <path d="M3 5.5h14M3 10h14M3 14.5h14" stroke-linecap="round"/>
           </svg>
         </button>
-        <a href="{root_prefix}" class="docs-brand" aria-label="ForeRSI Home">
+        <a href="{root_prefix}" class="docs-brand" aria-label="{html.escape(ui["home_label"])}">
           <img src="{root_prefix}assets/forersi-light.png" alt="ForeRSI">
         </a>
         <a href="{root_prefix}{page_rel_url(lang, "")}" class="docs-badge">{html.escape(ui["badge"])}</a>
       </div>
 
-      <button type="button" class="search-trigger" id="search-trigger">
+      <button type="button" class="search-trigger" id="search-trigger" aria-label="{html.escape(ui["search_label"])}">
         <span class="search-trigger-left">
-          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <circle cx="8.8" cy="8.8" r="5.5"/><path d="M13 13l4 4" stroke-linecap="round"/>
           </svg>
           <span class="search-trigger-label">{html.escape(ui["search_placeholder"])}</span>
@@ -474,7 +486,7 @@ def render_doc_page(
   </header>
 
   <div class="docs-shell">
-    <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation navigation">
+    <aside class="docs-sidebar" id="docs-sidebar" aria-label="{html.escape(ui["sidebar_label"])}">
       {sidebar_html}
     </aside>
 
@@ -494,7 +506,7 @@ def render_doc_page(
       {pager_html}
     </main>
 
-    <aside class="docs-toc" aria-label="Table of contents">
+    <aside class="docs-toc" aria-label="{html.escape(ui["toc_label"])}">
       {toc_html}
     </aside>
   </div>
@@ -502,7 +514,7 @@ def render_doc_page(
   <div class="search-backdrop" id="search-backdrop" hidden>
     <div class="search-modal" role="dialog" aria-modal="true" aria-label="{html.escape(ui["search_label"])}">
       <div class="search-input-bar">
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#64748b" stroke-width="1.8">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#64748b" stroke-width="1.8" aria-hidden="true">
           <circle cx="8.8" cy="8.8" r="5.5"/><path d="M13 13l4 4" stroke-linecap="round"/>
         </svg>
         <input type="search" id="search-input" placeholder="{html.escape(ui["search_placeholder"])}" autocomplete="off">
@@ -688,10 +700,12 @@ def slugify_fragment(text: str) -> str:
 
 def inject_heading_anchors(
     rendered_html: str,
+    anchor_label: str = "Section link",
 ) -> tuple[str, list[tuple[int, str, str]], list[tuple[str, str, str]]]:
     """Attach `#` anchor ids to `h2`/`h3` tags and extract TOC items plus search snippets."""
     seen: dict[str, int] = {}
     toc_items: list[tuple[int, str, str]] = []
+    escaped_anchor_label = html.escape(anchor_label)
 
     def replace_heading(match: re.Match[str]) -> str:
         level = int(match.group(1))
@@ -703,7 +717,7 @@ def inject_heading_anchors(
         hid = base if count == 0 else f"{base}-{count}"
         if level in (2, 3):
             toc_items.append((level, hid, plain))
-            return f'<h{level} id="{hid}">{inner}<a class="h-anchor" href="#{hid}" aria-label="Anchor">#</a></h{level}>'
+            return f'<h{level} id="{hid}">{inner}<a class="h-anchor" href="#{hid}" aria-label="{escaped_anchor_label}">#</a></h{level}>'
         return f'<h{level} id="{hid}">{inner}</h{level}>'
 
     out = re.sub(r"<h([1-4])>([\s\S]*?)</h\1>", replace_heading, rendered_html)
@@ -819,7 +833,7 @@ def build_pager_html(
             f'<span class="pager-dir">{html.escape(ui["next"])} <span aria-hidden="true">→</span></span>'
             f'<span class="pager-title">{html.escape(ntitle)}</span></a>'
         )
-    return f'<nav class="docs-pager" aria-label="Pagination">{left}{right}</nav>'
+    return f'<nav class="docs-pager" aria-label="{html.escape(ui["pager_label"])}">{left}{right}</nav>'
 
 
 if __name__ == "__main__":

@@ -535,8 +535,8 @@
 
       const activeLowerIdx = isTeam ? 2 : 0;
       const visibleNodeLabel = t < 12.2
-        ? (lang === "zh" ? "节点 #0 详情" : "Node #0 details")
-        : (t < 15.8 ? (lang === "zh" ? "节点 #4 详情" : "Node #4 details") : W.dTabs[1]);
+        ? (lang === "zh" ? "节点 #0" : "Node #0")
+        : (t < 15.8 ? (lang === "zh" ? "节点 #4" : "Node #4") : W.dTabs[1]);
       const dTabsSynced = [
         ["overview", W.dTabs[0]],
         ["node", visibleNodeLabel],
@@ -1109,7 +1109,7 @@
     const nodeObj = sc.nodes.find(function (n) { return n.id === selectedNodeId; }) || sc.nodes[0];
 
     document.getElementById("tab-node-label").textContent =
-      lang === "zh" ? "节点 #" + nodeObj.id + " 详情" : "Node #" + nodeObj.id + " details";
+      lang === "zh" ? "节点 #" + nodeObj.id : "Node #" + nodeObj.id;
 
     document.querySelectorAll("#lower-tabbar .t-tab").forEach(function (b) {
       const isAct = b.getAttribute("data-lower") === lowerTab;
@@ -1146,7 +1146,7 @@
       detail.innerHTML =
         '<div class="node-split">' +
           '<div class="node-notes">' +
-            "<h4>" + esc(nodeObj.title[lang]) + "</h4>" +
+            '<strong class="node-notes-title">' + esc(nodeObj.title[lang]) + "</strong>" +
             "<ul>" + lis + "</ul>" +
           "</div>" +
           '<div class="node-diff">' +
@@ -1459,6 +1459,20 @@
         if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
       }
     }
+    tuiSvgEl.addEventListener("focusin", function (ev) {
+      if (upperTab === "curve" && interactiveCurveProg < 1) {
+        const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+        const focusedNid = nodeEl ? nodeEl.getAttribute("data-nid") : null;
+        window.cancelAnimationFrame(curveAnimId);
+        curveAnimId = 0;
+        interactiveCurveProg = 1.0;
+        tuiSvgEl.innerHTML = renderProgressCurveSvg(SCENARIOS[scenarioIdx].id, 1.0, selectedNodeId, "tui");
+        if (focusedNid !== null) {
+          const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(focusedNid).replace(/"/g, "") + '"]');
+          if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
+        }
+      }
+    });
     tuiSvgEl.addEventListener("click", function (ev) {
       const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
       if (!nodeEl) return;
@@ -1541,6 +1555,8 @@
       const targetLower = tabEl.getAttribute("data-wt-lower");
       const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "4" : SCENARIOS[0].defaultNode);
       enterInteractiveFromWalkthrough(activeNid, targetLower);
+      const nextTab = document.querySelector('#lower-tabbar [data-lower="' + String(targetLower).replace(/"/g, "") + '"]');
+      if (nextTab && typeof nextTab.focus === "function") nextTab.focus();
     });
   }
 
