@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-watchdog` workflow for continuous telemetry oversight and blind-checked interventions.
+"""Built-in `sidecar-watchdog` workflow for continuous session oversight and staged repairs.
 
 `SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) runs on `LeadCheckerPoolWorkflow` with a
 3-role oversight team (`Coordinator`, `Auditor`, `Checker`) and serves as both:
@@ -9,13 +9,18 @@
    `<session>/subworkflows/sidecar-watchdog/` (`run_attached_watchdog_sidecar`):
    - Sleeps at zero idle tokens between scheduled or event-driven wakeups.
    - Observational pulses (`action='observe'`) publish `<session>/watchdog/<agent>-review-<n>.md`
-     and deliver low-impact peer `nudges` and `requested_directions` directly without waking `Checker`.
-   - High-impact interventions (`action='intervene'` — staged `knowledge_base/` edits, measurement
-     invalidations, queued experiment cancellations, or role/resource rebalancing) pass blind
-     cross-family `Checker` verification before live commit.
+     and deliver peer `nudges` and `requested_directions` directly without waking `Checker`.
+   - High-impact interventions (`action='intervene'`: staged repairs under `shared/` or
+     `knowledge_base/`, measurement invalidations, tainted `mature`-node demotions, queued
+     experiment cancellations, or role/resource rebalancing) pass blind cross-family `Checker`
+     verification before atomic commit onto `<target_session>`.
 2. Standalone oversight session (`forersi --workflow sidecar-watchdog --reference <session>`):
    monitors a detached session via `SessionMonitor(..., wake_on_watchdog_reports=False)` and
-   applies blind-checked `knowledge_base/` and `invalidate_measurements` repairs.
+   applies blind-checked staged `shared/`/`knowledge_base/` edits, `invalidate_measurements`, and
+   `demote_mature_nodes` while refreshing `<session>/report.md` and `explorations/frontier_brief.md`.
+
+Watchdog never writes `runtime/.workflow-switch` (owned exclusively by Layer-2 `rsi-default`) and
+never directly mutates candidate `workspaces/` (owned by Explorers).
 """
 
 from __future__ import annotations
@@ -25,15 +30,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
+    collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.task import Task, TaskRevision
 
 from . import PROMPTS_DIR
 from .agents import AuditorAgent, CheckerAgent, CoordinatorAgent
@@ -49,7 +57,6 @@ from .checkpoint import (
 from .subflows import run_watchdog_sidecar_subflow
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -65,18 +72,17 @@ __all__ = [
 
 
 class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]):
-    """Orchestrate zero-idle-token `Auditor` oversight and blind `Checker` intervention gating.
+    """Orchestrate zero-idle-token `Auditor` oversight and blind `Checker` staged commits.
 
     End-to-end `sidecar-watchdog` flow:
         Coordinator (`global`) / attached parent session
             --> zero-idle-token wait (`wait_for_next_watchdog_trigger` / `SessionMonitor`)
-            --> [4-Step Oversight State Machine (`Auditor`)]
-                  Step 1: `WatchdogEvidenceAudit` (raw transcripts, `artifacts/`, 100% workload/deliverable parity)
-                  Step 2: `WatchdogDynamicsDiagnosis` (plateau vs jumps, unmerged leaders, screening speed, quotas)
-                  +-- any issue / anomaly / correction --> Step 3 `WatchdogDeepIssueExcavation`
-                  Step 4: `WatchdogAuditDecision`:
-                    +-- `action='observe'`   --> publish review + deliver `nudges` / `requested_directions` directly
-                    +-- `action='intervene'` --> blind `Checker.review_intervention` --> atomic live commit / rework
+            --> [2–3 Step Oversight State Machine (`Auditor`)]
+                  Step 1: `WatchdogInspectionAudit` (primary transcripts, contracts, parity, role health, portfolio, on-demand SOTA)
+                  +-- any defect/anomaly AND not urgent incident --> Step 2 `WatchdogDeepIssueExcavation`
+                  Step 3: `WatchdogAuditDecision` (isolated staging for `shared/` & `knowledge_base/`):
+                    +-- `action='observe'`   --> publish review + deliver `requested_directions` & `nudges`
+                    +-- `action='intervene'` --> blind `Checker.review_intervention` --> conflict-safe commit / rework
     """
 
     workflow_name = "sidecar-watchdog"
@@ -114,42 +120,53 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         """Drive the reactive zero-idle-token `Auditor` + blind `Checker` oversight loop."""
         await run_watchdog_sidecar_subflow(self, workspace_id)
 
-    @classmethod
-    def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `active_candidate_id` when a paused watchdog session is finalized offline."""
-        return {"active_candidate_id": None}
-
-    def extra_retire_cleanup(self) -> None:
-        """Clear `active_candidate_id` when retiring unfinished staged knowledge batches."""
-        self.checkpoint.active_candidate_id = None
-
     def resolve_target_session_dir(self) -> Path | None:
         """Return the attached parent session directory or resolved standalone `--reference` target."""
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
         raw = (self.checkpoint.target_session or "").strip()
-        if not raw and self.reference_sessions:
-            raw = str(self.reference_sessions[0].directory)
-        if not raw:
+        resolved: Path | None = None
+        if raw:
+            _, _, candidate = resolve_monitored_session_target(self.session_directory.parent, raw)
+            if candidate.is_dir() or not self.reference_sessions:
+                resolved = candidate
+        if resolved is None and self.reference_sessions:
+            _, _, resolved = resolve_monitored_session_target(
+                self.session_directory.parent,
+                str(self.reference_sessions[0].directory),
+            )
+        if resolved is None:
             return None
-        _, _, resolved = resolve_monitored_session_target(self.session_directory.parent, raw)
         self.checkpoint.target_session = str(resolved)
         return resolved
 
-    def item_knowledge_dir(self, item: ExplorationItem | None) -> Path | None:
-        """Return `<item.code_workspace_path>/knowledge_base` when present."""
-        if item is None or not item.code_workspace_path:
-            return None
-        return (Path(item.code_workspace_path) / KNOWLEDGE_BASE_DIR_NAME).resolve()
+    def resolve_target_task_file(
+        self,
+        target_session_dir: Path,
+        fallback_revision: TaskRevision,
+    ) -> Path:
+        """Resolve the monitored target session's real `task_file` across companion and standalone modes."""
+        if self.attached_parent is not None and self.attached_parent.task.current_task is not None:
+            return self.attached_parent.task.current_task.revision_file_path.resolve()
+        resolved_target = target_session_dir.expanduser().resolve()
+        if (
+            resolved_target != self.session_directory.resolve()
+            and (resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / "task").is_dir()
+        ):
+            target_task = Task(resolved_target, auto_start_clock=False)
+            if target_task.current_task is not None:
+                return target_task.current_task.revision_file_path.resolve()
+        return fallback_revision.revision_file_path.resolve()
 
-    def latest_mature_id(self) -> str | None:
-        """Return the most recent `'mature'` staged batch ID in `exploration_pool`."""
-        mature = [
-            pool_item.exploration_id
-            for pool_item in self.exploration_pool.list()
-            if pool_item.exploration_id and pool_item.status == "mature"
-        ]
-        return mature[-1] if mature else None
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Return `<session>`, `<target_session>`, `--reference` sessions, and external workspaces."""
+        target_dirs = collect_target_accessible_directories(
+            self.resolve_target_session_dir(),
+            pool=self.attached_parent.exploration_pool
+            if self.attached_parent is not None
+            else None,
+        )
+        return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the monitored target session."""
@@ -160,8 +177,17 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             return SharedDocs(target_dir)
         return self.shared_docs
 
+    def target_knowledge_base(self) -> KnowledgeBase:
+        """Return `KnowledgeBase` bound to the monitored target session."""
+        if self.attached_parent is not None:
+            return self.attached_parent.knowledge_base
+        target_dir = self.resolve_target_session_dir()
+        if target_dir is not None and target_dir != self.session_directory.resolve():
+            return KnowledgeBase(target_dir)
+        return self.knowledge_base
+
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Expose monitored target-session paths, `SharedDocs`, and any attached parent / overlay variables."""
+        """Expose monitored target-session paths, `SharedDocs`, `KnowledgeBase`, and overlay variables."""
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
@@ -180,6 +206,7 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             "target_session_directory": target_root,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
+            "knowledge_base": self.target_knowledge_base(),
             "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
             "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
@@ -192,9 +219,9 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         *,
         exploration_id: str | None = None,
     ) -> str:
-        """Render `template`, propagating parent/overlay prompt directories and context when attached."""
+        """Render `template`, propagating parent/overlay `auditor/` prompts without overriding Watchdog `common/`/`checker/`."""
         if (self.attached_parent is not None or self.parent_prompts_dirs) and template.startswith(
-            ("common/", "auditor/")
+            "auditor/"
         ):
             _ = exploration_id
             merged: dict[str, Any] = {
@@ -203,7 +230,7 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
                 "shared_directory": self.shared_directory,
                 "shared_docs": self.target_shared_docs(),
                 "shared_cache": self.shared_cache,
-                "knowledge_base": self.knowledge_base,
+                "knowledge_base": self.target_knowledge_base(),
                 "overview_report_path": self.overview_report_path,
                 "frontier_brief_path": self.frontier_brief_path,
                 "reference_sessions": self.reference_sessions,
@@ -260,6 +287,10 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             ):
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
+
+        # Mirror parent exhaustion AFTER any `role_quota_update` (and even when `revision_number`
+        # did not advance) so Watchdog never retries models already depleted on parent or Checker.
+        await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
 
     async def ensure_auditor_member(self, workspace_id: str) -> AuditorAgent:
         """Ensure one live quota-eligible `AuditorAgent` in `auditors`."""

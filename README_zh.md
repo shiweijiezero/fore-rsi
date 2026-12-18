@@ -5,9 +5,9 @@
   </picture>
 </h1>
 
-<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向多 Agent 团队的递归自我改进（RSI）框架</p>
+<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向 Agent 团队的递归自我改进（RSI）框架</p>
 
-<p align="center"><a href="README.md">English</a> | 简体中文 · <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a></p>
+<p align="center"><a href="README.md">English</a> | 简体中文 | <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a> | <a href="#社区与参与贡献">微信交流群</a></p>
 
 ForeRSI 将多个 Agent 组织成分工明确的协作团队，针对需要多轮探索和实验验证的复杂任务，在三个层次上持续改进：
 
@@ -115,31 +115,30 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `task-inference` 工作流运行 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)：
+在普通笔记本 CPU 上从任意目录直接运行内置的[房价回归预测（本地 CPU）](tasks/kaggle/house-prices-cpu_zh.md)示例任务，无需 GPU、无需克隆仓库，也无需注册网页或手动下载数据：
 
 ```bash
-forersi --session sglang-throughput \
-  --workflow task-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput_zh.md
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu_zh
 ```
 
-以上参数均可按需调整，省略时使用默认值：
+常用启动参数可按需指定，省略时使用默认值：
 
-- `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
+- `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
+- `--task`：内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`）或本地 Markdown 任务文件路径。
 - `--harness`：Agent CLI 后端，默认为 `pi`，可选 `codex`、`claude` 或 `agy`。
 - `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型与推理强度，默认沿用所选后端的配置。
 
 启动新会话前，如果本机尚未安装所选后端 CLI，ForeRSI 会自动完成安装、检查凭据并在终端内引导登录，随后启动团队。
 
-若需在无 GPU 的本地环境运行完整的表格数据建模任务，可使用 [Kaggle 房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)（`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu_zh.md`）。如果不传 `--task`，也可以直接在对话中交代任务：
+如果要在你自己的项目目录里直接对话交代任务，无需准备任务文件，省略 `--task` 即可：
 
 ```bash
 forersi --session my-task
 ```
 
-这会打开入口对话窗格，你可以直接输入优化目标、约束条件与评测命令。任务模板、多后端混搭以及运行中调整团队的方法见[用户指南](docs/guide_zh.md)。
+这会打开入口对话窗格，你可以直接输入优化目标、约束条件与评测命令。若有 GPU 环境，可继续尝试 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)（`forersi --session sglang-throughput --workflow task-inference --task tasks/inference/sglang-throughput_zh.md`）以及更多[示例任务](tasks/README_zh.md)。任务模板、多后端混搭以及运行中调整团队的方法见[用户指南](docs/guide_zh.md)。
 
 ### 后台运行与查看进展
 
@@ -149,10 +148,10 @@ forersi --session my-task
 
 ```bash
 forersi list
-forersi --session sglang-throughput
+forersi --session house-prices
 ```
 
-当会话已存在时，`forersi --session sglang-throughput` 会打开终端内的工作进展页，同时在 `outputs/sglang-throughput/report.md` 持续更新汇总报告。
+当会话已存在时，`forersi --session house-prices` 会打开终端内的工作进展页，同时在 `outputs/house-prices/report.md` 持续更新汇总报告。
 
 ### 停止、恢复或删除会话
 
@@ -160,13 +159,13 @@ forersi --session sglang-throughput
 
 ```bash
 # 停止工作流与终端服务，保留断点与会话数据
-forersi stop --session sglang-throughput
+forersi stop --session house-prices
 
 # 从保存的断点恢复会话继续运行
-forersi resume --session sglang-throughput
+forersi resume --session house-prices
 
 # 停止会话并删除产物目录与关联的 Agent 对话记录（保留跨会话共享缓存）
-forersi delete --session sglang-throughput
+forersi delete --session house-prices
 ```
 
 ## 工作原理
@@ -197,7 +196,7 @@ forersi delete --session sglang-throughput
 | Explorer | 分析问题与已有证据，提出并实现候选方案，根据实验数据总结结论 |
 | Checker | 对照任务约束与实验证据，独立审查候选方案、代码改动、测试规则与结束条件 |
 | Experimenter | 管理实验资源，执行评测并确认清理干净，提交结构化的实验结果 |
-| Watchdog | 独立排查跨分支性能回退、探索盲区与流程浪费，按需发出纠偏提醒，并整理会话知识库 |
+| Watchdog | 巡查原始对话轨迹、任务约束与评测一致性，向队友发送纠偏提醒，在隔离暂存区修复当前会话的共享脚本与探索池状态（经独立盲审 Checker 确认后生效），并作为会话内唯一知识维护者整理知识库 |
 
 ### 工作流层：监督与改进工作流
 
@@ -225,7 +224,7 @@ forersi delete --session sglang-throughput
 | `task-default` | 通用任务工作流（`Coordinator`、`Explorer`、`Experimenter`，自动挂载伴随 `Checker` 与 `Watchdog` 子工作流），适用于软件工程、算法研发与开放式课题探索 |
 | `task-inference` | 推理优化任务工作流，围绕目标模型、芯片与真实并发负载协同优化权重/草稿模型、算子、调度、显存管理与通信，交付定制推理代码 |
 | `rsi-default` | 三角色工作流演进工作流（`Coordinator`、`Supervisor`、`Checker`），监督真实任务运行并迭代产出可复用的工作流目录 |
-| `forersi-maintain` | 三角色仓库维护工作流（`Coordinator`、`Maintainer`、`Checker`，配套可独立调用的 `.agents/skills/forersi-maintain/SKILL.md`），在隔离 Git worktree 中将迭代成果重构合并回 ForeRSI 仓库，或执行四遍完整模块 PR 审查 |
+| `forersi-maintain` | 三角色仓库维护工作流（`Coordinator`、`Maintainer`、`Checker`，配套 `.agents/skills/forersi-maintain/SKILL.md` 与 `scripts/verify_local.py`），在隔离 Git worktree 中将迭代成果重构合并回 ForeRSI 仓库，或执行完整模块盲审 PR 审查 |
 | `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 伴随式验证盲审、轨迹巡检与知识编纂工作流，既可在任务会话内自动挂载运行，也可配合 `--reference` 独立运行 |
 | `<dir>` 或 `<file.py>` | 加载本地工作流目录、Python 文件或 `module:ClassName` 目标，编写方式见[工作流架构与自定义扩展](docs/workflows_zh.md) |
 
@@ -238,12 +237,20 @@ forersi delete --session sglang-throughput
 | [用户指南](docs/guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队、查看工作进展与 `report.md` |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志参数、退出码及目录结构 |
 | [工作流架构与自定义扩展](docs/workflows_zh.md) | 内置工作流机制、自定义工作流编写、角色与 MCP 工具接口 |
-| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 Kaggle 房价预测、SGLang 推理优化与工作流演进示例 |
+| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的内置本地 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码开发配置、代码检查、发行包构建与 Pull Request 规范 |
 
-## 参与贡献
+## 社区与参与贡献
 
-欢迎提交代码、工作流、文档和问题反馈。本地构建前置条件、验证步骤与提交规范见[贡献指南](CONTRIBUTING_zh.md)，感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
+- 社区讨论：使用答疑、工作流设计交流与实验成果分享欢迎前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)。
+- 微信交流群：扫描下方二维码加入 ForeRSI 社区交流群。
+- 问题反馈与案例提交：提交 Bug、功能或工作流提案，或分享可复现实验案例，请使用 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
+- 更新记录：各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+- 参与贡献与规范：本地构建前置条件、验证步骤与提交规范见 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)，并请遵守[行为准则](CODE_OF_CONDUCT.md)与[安全策略](SECURITY.md)。感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
+
+<p align="center">
+  <img src="docs/assets/wechat-group.png" alt="ForeRSI 开源社区微信交流群二维码" width="220">
+</p>
 
 ## 学术引用
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Independent blind `CheckerAgent` verifying high-impact `Auditor` interventions before commit."""
+"""Independent blind `CheckerAgent` verifying staged Watchdog edits and pool interventions."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ from typing import TYPE_CHECKING
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.knowledge_trees import KnowledgeTreeDiff
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.principles import resolve_principle_paths
 
+from ..auditor.staging import StagedDiffSummary, WatchdogStagingArea
 from ..auditor.tools import WatchdogAuditDecision
 from .tools import InterventionCheckDecision, validate_intervention_check
 
@@ -25,12 +26,11 @@ __all__ = ["CheckerAgent"]
 
 
 class CheckerAgent(BaseAgent):
-    """Independent blind auditor gating high-impact `Auditor` interventions (`action='intervene'`).
+    """Independent blind reviewer checking staged Watchdog interventions (`action='intervene'`).
 
-    `Checker` resets its conversation before every intervention review (`reset_conversation`) so
-    overstated `knowledge_base/` impossibility claims, false-positive measurement invalidations,
-    premature experiment cancellations, or unbalanced quota changes are blocked before they touch
-    the live target session.
+    `Checker` resets its conversation before every review (`reset_conversation`) and inspects the
+    isolated staging copy alongside the untouched live `<target_session>` without reading
+    `Auditor`'s persuasive draft report.
     """
 
     role_name = "Checker"
@@ -64,22 +64,41 @@ class CheckerAgent(BaseAgent):
         target_session_dir: Path,
         draft_report_path: Path,
         decision: WatchdogAuditDecision,
-        staged_kb_dir: Path | None,
-        target_kb_dir: Path | None,
-        tree_diff: KnowledgeTreeDiff | None,
+        staging: WatchdogStagingArea | None,
+        staged_diff: StagedDiffSummary,
         target_context: dict[str, object],
     ) -> InterventionCheckDecision:
-        """Run a fresh-context blind audit on `decision` (`action='intervene'`)."""
-        await self.agent_runtime.reset_conversation()
+        """Run a fresh-context blind check on `decision` and any staged files."""
+        await self.reset_conversation()
+        # Omit `draft_report_path` so Checker verifies primary files without narrative priming.
+        _ = draft_report_path
+        staged_kb_dir = (
+            staging.knowledge_base_dir
+            if staging is not None and staged_diff.touches_knowledge_base
+            else None
+        )
+        principle_paths = [
+            str(path) for path in resolve_principle_paths(("oversight", "eval", "ui_copy"))
+        ]
         context = {
             "revision": revision.revision_number,
-            "task_file": revision.revision_file_path.resolve(),
+            "task_file": self.workflow.resolve_target_task_file(target_session_dir, revision),
             "target_session_dir": target_session_dir.resolve(),
-            "draft_report_path": draft_report_path.resolve(),
-            "decision": decision.model_dump(mode="json", exclude_none=True),
-            "staged_kb_dir": staged_kb_dir.resolve() if staged_kb_dir is not None else None,
-            "target_kb_dir": target_kb_dir.resolve() if target_kb_dir is not None else None,
-            "tree_diff": tree_diff,
+            "staging_root": staging.staging_root.resolve() if staging is not None else None,
+            "staged_changes": {
+                "added": list(staged_diff.added),
+                "modified": list(staged_diff.modified),
+                "deleted": list(staged_diff.deleted),
+            },
+            "decision": decision.model_dump(
+                mode="json",
+                exclude_none=True,
+                exclude={"summary"},
+            ),
+            "staged_knowledge_base_dir": (
+                staged_kb_dir.resolve() if staged_kb_dir is not None else None
+            ),
+            "principle_paths": principle_paths,
             "target_context": target_context,
             "tool": InterventionCheckDecision.tool_name,
         }
@@ -96,15 +115,24 @@ class CheckerAgent(BaseAgent):
                 self.workflow.render_role_prompt("checker/check_intervention.j2", context),
             ]
         )
+        has_primary_records = bool(
+            staged_diff.has_changes
+            or target_context.get("all_transcript_paths")
+            or (target_session_dir / "explorations" / "lineage.sqlite3").is_file()
+        )
         return await self.ask(
             prompt,
             InterventionCheckDecision,
             step="check_watchdog_intervention",
             validate=lambda item: validate_intervention_check(
-                staged_kb_dir=staged_kb_dir,
+                staged_knowledge_base_dir=staged_kb_dir,
+                staging_root=staging.staging_root if staging is not None else None,
                 decision=item,
+                target_dir=target_session_dir,
+                require_primary_inspection=has_primary_records,
             ),
             retry_prompt=(
-                f"Complete your independent intervention audit and submit via `{InterventionCheckDecision.tool_name}`."
+                "Inspect underlying primary target and staged files directly (recording them in "
+                f"`inspected_primary_paths`) and submit `{InterventionCheckDecision.tool_name}`."
             ),
         )

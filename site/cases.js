@@ -7,229 +7,126 @@
 
 window.FORERSI_SITE_COPY = {
   en: {
+    pageTitle: "ForeRSI | Recursive Self-Improvement for Agent Teams",
     navWhy: "Results",
-    navHow: "3-Layer RSI",
-    navRoles: "Workflows & roles",
     navQuickstart: "Quickstart",
     navDocs: "Documentation",
+    navDocsShort: "Docs",
     heroEyebrow: "The best user of AI is AI itself",
-    heroTitleHtml: 'Recursive self-improvement<br class="desk-br" /> for coding agent teams',
+    heroTitleHtml: 'Recursive self-improvement<br class="desk-br" /> for agent teams',
     heroDesc:
-      "Coding agents explore ideas in parallel, verify gains through experiments, and evolve their own workflows.",
-    imSource: "source",
+      "Agent teams explore ideas in parallel, verify gains through experiments, and evolve their own workflows.",
     copy: "Copy",
     copied: "Copied",
     btnStart: "Get started",
     btnGuide: "User Guide",
-    vidTab: "▶ Demo",
-    vidHint: "Switch scenario tabs on the left to inspect nodes interactively",
-    wbHint: "Click any node or tab to inspect diff, metrics, and cost",
+    liveOn: "Live",
+    livePaused: "Paused",
+    liveResume: "Resume live",
+    wtProgressLabel: "Live walkthrough playback progress",
+    closeLabel: "Close",
+    a11yInstallMethods: "Install method",
+    a11yScenarioTabs: "Example sessions",
+    a11yWtViews: "Walkthrough views",
+    a11yWpViews: "Workspace views",
+    a11yDetailViews: "Session details",
+    a11yQsTabs: "Quickstart commands",
+    a11yPrimaryNav: "Primary",
+    a11yWorkspaceView: "Workspace view",
+    a11yWtSvg: "ForeRSI live vector walkthrough",
+    a11yTuiSvg: "ForeRSI Work progress graph",
+    a11yCliBand: "Supported agent CLIs",
+    a11yWxThumb: "Open WeChat group QR code",
+    wxQrAlt: "ForeRSI WeChat community group QR code",
     vCh1: "1. Launch",
     vCh2: "2. Parallel branches",
     vCh3: "3. Trunk merge",
     vCh4: "4. Team & knowledge",
-    vPause: "Pause",
-    vPlay: "Play",
     tuiWp: "Work progress",
     tuiTerm: "Terminal",
     sbWorkspace: "WORKSPACE",
-    sbMeta: "isolated worktrees · WAL",
-    tuiPause: "|| Pause",
-    tuiStop: "■ Terminate",
+    wtSbMeta: "2×A100, isolated branches",
+    sbMeta: "isolated branches",
     tabDag: "Exploration graph",
     tabCurve: "Progress curve",
     tabTeam: "Agent team",
     tabOverview: "Overview",
-    tabKnowledge: "Task knowledge",
+    tabKnowledge: "Knowledge",
     tabCost: "Cost & usage",
-    wd1: "◈ Watchdog #1 · Progress review",
-    wd2: "◈ Watchdog #2 · Trunk merge note",
-    f1Val: "Scalable parallel exploration",
-    f1Desc: "Decouple coding and testing so branches scale out",
-    f2Val: "Verified on real benchmarks",
-    f2Desc: "Warm canonical runs keep only real wins",
-    f3Val: "Self-evolving workflows",
-    f3Desc: "Audit run logs to upgrade workflow code",
-    f4Val: "Transparent workspace",
-    f4Desc: "Live branch DAG, frontier curve & spend",
-    whyTitle: "From linear trial-and-error to compounding team evolution",
+    wd1: "◈ Watchdog #1 / Progress review",
+    wd2: "◈ Watchdog #2 / Trunk merge note",
+    whyTitle: "Verified gains across real tasks",
     whyDesc:
-      "Separate idea exploration, benchmarking, and independent review so verified improvements stack cleanly.",
-    cmpBadTag: "Single-agent linear session",
-    cmpBadTitle: "Serial trial-and-error, prone to local stalls",
-    cmpBad1: "One branch at a time",
-    cmpBad2: "Self-grading relaxes checks",
-    cmpBad3: "Knowledge resets per chat",
-    csBad1: "1. serial edit",
-    csBad2: "2. context loss",
-    csBad3: "3. soft self-test",
-    csBad4: "4. same dead end",
-    csBadLoop: "forgets prior dead ends · restarts cold",
-    csGoodBase: "#0 base",
-    csGoodRej: "#2 Checker ✕",
-    csGoodMerge: "#5 Trunk (#1+#4)",
-    csGoodKb: "knowledge_base/  +  --workflow rsi-default",
-    cmpGoodTag: "ForeRSI Agent Team",
-    cmpGoodTitle: "Parallel worktree exploration & verified merges",
-    cmpGood1: "Parallel CoW worktrees",
-    cmpGood2: "Warm eval + blind Checker",
-    cmpGood3: "Auto KB & workflow RSI",
-    tr1Tag: "SGLang · Qwen3.5-35B",
-    tr1Title: "c16 P95 streaming speed",
+      "Parallel branches explore independently, benchmark on shared environments, and merge only verified wins.",
+    pil1Title: "Isolated parallel branches",
+    pil1Body: "Test distinct approaches side by side in isolated workspaces and merge complementary wins into one trunk.",
+    pil2Title: "Shared benchmarks & blind review",
+    pil2Body: "Measure every candidate on shared setups and review full code in a fresh context to stop leakage and regressions.",
+    pil3Title: "Long-horizon self-evolution",
+    pil3Body: "Run unattended for days with auto-resume and remote SSH viewing, turning run lessons into faster reusable workflows.",
+    tr1Tag: "SGLang / Qwen3.5-35B (2×A100)",
+    tr1Title: "c16 P95 streaming",
     tr1Delta: "+98.9%",
     tr1Sub: "67.7 → 134.7 tok/s",
     tr1B0: "#0 TP2 BF16 baseline",
     tr1B1: "#1 Adaptive MTP step",
     tr1B2: "#4 CUDA supergraph",
     tr1B3: "#5 Merged trunk (#1 + #4)",
-    tr1Link: "Task template →",
-    trqTag: "Kaggle · Google Quantum AI",
-    trqTitle: "Quantum circuit compilation",
+    tr1Link: "Task template",
+    trqTag: "Kaggle / Google Quantum AI",
+    trqTitle: "Quantum compilation",
     trqDelta: "33.6×",
     trqSub: "1.0 → 33.6× score",
     trqB0: "#0 Official baseline",
     trqB1: "#18 Tower-field & QROM",
     trqB2: "#29 3-circuit source merge",
     trqB3: "#38 Unified IR optimization",
-    trqLink: "Inspect graph ↑",
-    tr2Tag: "Kaggle · House Prices",
-    tr2Title: "Holdout error log-RMSE",
+    trInspect: "Inspect graph",
+    trCurve: "Progress curve",
+    tr2Tag: "Kaggle / House Prices (CPU)",
+    tr2Title: "Holdout error log\u2011RMSE",
     tr2Delta: "-21.9%",
     tr2Sub: "0.1462 → 0.1142",
     tr2B0: "#0 Ridge baseline",
     tr2B1: "#2 Pre-split encoding",
-    tr2B1Val: "Checker ✕",
+    tr2B1Val: "Leakage blocked ✕",
     tr2B2: "#3 Ratios & fold GBDT",
     tr2B3: "#4 Out-of-fold blend",
-    tr2Link: "Task template →",
-    mechInspect: "Mechanism →",
-    rscTitle: "Layer-2 Workflow Evolution",
-    rscDesc: "Replaces prompt walls with Python hooks & minute-0 warm probes, runnable via --workflow <dir>.",
-    rscS0: "#0 task-inference",
-    rscS1: "Supervisor log review",
-    rscS2: "Python validation hooks",
-    rscS3: "Live hot-switch",
-    rscMechBtn: "Mechanism diagram",
-    rscJumpBtn: "Inspect in workspace ↑",
-    ctaBadge: "Linux · macOS · Windows",
-    bibLabel: "Citation · BibTeX",
-    mmUseful: "verified useful execution",
-    mmOverhead: "host stall / cold-boot waste",
-    mmGated: "blocked / leaked path",
-    mmBeforeTag: "BEFORE · BOTTLENECK",
-    mmAfterTag: "AFTER · VERIFIED MECHANISM",
-    mmReplay: "Replay animation",
-    mmOpenDoc: "Open task template →",
-    ctaTitle: "Start from a built-in template or your own repository",
-    ctaDesc:
-      "Run Kaggle ML, SGLang GPU inference, or workflow RSI out of the box, or point straight at your repo.",
-    ctaBtn1: "Explore Example Tasks →",
-    ctaBtn2: "Read Documentation",
-    ctaBtn3: "Star on GitHub ★",
-    howTitle: "Recursive self-improvement across three layers",
-    howDesc:
-      "Task solutions, workflow code, and core runtime evolve on one unified engine.",
-    dL1Head: "Layer 1 · Task solving",
-    dStep1: "Parallel branches",
-    dStep2: "Isolated worktree edits",
-    dStep3: "Canonical benchmark",
-    dLoopNote: "Empirical metrics drive deeper iterations and branch merges",
-    dWdRole: "Watchdog",
-    dWdDesc: "Audits trajectory pace, flags merge points & curates knowledge",
-    dArrow1Down: "Recurring cross-run bottlenecks",
-    dArrow1Up: "Deliver upgraded workflow directory",
-    dL2Head: "Layer 2 · Workflow evolution",
-    dL2Step1: "Audit run logs & refactor workflow",
-    dL2Step2: "Validate on a live task session",
-    dArrow2Down: "General mechanisms move into core",
-    dArrow2Up: "Strengthen runtime foundations",
-    dL3Head: "Layer 3 · Core runtime",
-    dL3Step1: "Upgrade scheduling, isolation & TUI",
-    dL3Step2: "Code review & merge into main",
-    l1Badge: "Layer 1 · Task",
-    l1Title: "Solve concrete engineering & research problems",
-    l1Body: "Parallel CoW branches, warm benchmarks, and blind Checker merges with persistent knowledge.",
-    l1Tag1: "CoW worktrees",
-    l1Tag2: "Blind Checker",
-    l1Tag3: "knowledge_base/",
-    l2Badge: "Layer 2 · Workflow",
-    l2Title: "Audit trajectories and evolve workflow code",
-    l2Body: "Supervisor audits run logs, refactors Python hooks, and hot-switches upgraded workflows live.",
-    l2Tag1: "workflow.py hooks",
-    l2Tag2: "-18% prompt",
-    l2Tag3: "<1ms rollback",
-    l3Badge: "Layer 3 · Infrastructure",
-    l3Title: "Co-evolve core framework with human review",
-    l3Body: "Developers and agents co-extend core modules from proven cross-domain mechanisms and merge after code review.",
-    l3Tag1: "SharedCache",
-    l3Tag2: "Quota failover",
-    l3Tag3: "Rust TUI",
-    std1Title: "Effectiveness",
-    std1Body: "Reproducible metric breakthroughs under strict sample parity.",
-    std2Title: "Efficiency",
-    std2Body: "Layered fast probes compress wall-clock time to verified wins.",
-    std3Title: "Cost",
-    std3Body: "Token and GPU budgets track verified frontier progress.",
-    wfTitle: "Two workflow categories on one unified runtime",
-    wfSub:
-      "Task workflows optimize target repositories; RSI workflows evolve the task workflow code itself.",
-    catTaskBadge: "Category 1 · Task Workflows",
-    catTaskTitle: "Solve concrete engineering & research tasks",
-    catTaskDesc:
-      "Target repo as #0: parallel exploration, shared warm benchmarks, and blind verification.",
-    wTagBuiltIn: "Built-in",
-    wTagMeta: "Workflow RSI",
-    wTagExt: "Extensible",
-    wDefault: "5-role loop for systems, algorithms, and ML modeling.",
-    wInf: "LLM serving loop co-optimizing throughput and P95 latency.",
-    wCustom: "Custom/evolved workflow dirs + sidecar-{checker,watchdog,knowledge}.",
-    catRsiBadge: "Category 2 · RSI Workflows",
-    catRsiTitle: "Diagnose and evolve task workflows",
-    catRsiDesc:
-      "Task workflow dir as #0: audit raw transcripts, refactor Python hooks, and verify live speedups.",
-    wRsiCmd1: "--workflow rsi-default",
-    wRsiDesc1: "Audits raw run logs to refactor workflow code, hooks, and prompts.",
-    wRsiCmd2: "Live hot-switch",
-    wRsiDesc2: "Switches active sessions onto upgraded workflows with instant fault rollback.",
-    wRsiCmd3: "Standalone --workflow <dir>",
-    wRsiDesc3: "Graduates Checker-approved workflows into self-contained reusable directories.",
-    rolesTitle: "Six specialized roles with clear boundaries",
-    rolesSub:
-      "Hover any role to trace its live handoff across Task and RSI workflows.",
-    scopeBoth: "Task & RSI",
-    scopeTask: "Task workflow",
-    scopeRsi: "RSI workflow",
-    rCoord: "Aligns goals, live steering, budgets, and per-role quotas.",
-    rExp: "Implements orthogonal hypotheses in isolated CoW worktrees.",
-    rChk: "Blind-audits full code and sample parity in a fresh context.",
-    rExr: "Maintains warm GPU/CPU harnesses and runs canonical benchmarks.",
-    rWd: "Monitors global pace, triggers merges, and curates knowledge_base/.",
-    rSup: "Reviews inner trajectories and evolves workflow.py in rsi-default.",
-    beTitle: "Mix local coding agent CLIs per role",
-    qsTitle: "Launch an automated RSI session in one command",
+    tr2Link: "Task template",
+    bibLabel: "BibTeX Citation",
+    beTitle: "Works natively with your local agent CLIs",
+    qsTitle: "Start your first run",
     qsDesc:
-      "Pass a Markdown task spec via --task or steer live in the Coordinator pane; detach anytime.",
+      "Try the built-in CPU House Prices task from any directory, or point ForeRSI at your own repository; detach anytime.",
     d1Title: "User Guide",
     d1Desc: "Workflow choice, task specs, live steering & reports.",
     d2Title: "Workflows & SDK",
-    d2Desc: "Task vs. RSI execution stages and custom Python SDK.",
+    d2Desc: "Build and reuse custom workflows with the Python SDK.",
     d3Title: "CLI Reference",
-    d3Desc: "Commands, per-role model flags & session states.",
+    d3Desc: "Commands, startup flags, exit codes & session layout.",
     d4Title: "Example Tasks",
-    d4Desc: "Kaggle CPU ML, SGLang GPU inference & workflow RSI.",
-    qCpu: "Kaggle House Prices",
+    d4Desc: "Bundled CPU ML, SGLang GPU inference & workflow RSI.",
+    qCpu: "House Prices (CPU)",
     qInf: "SGLang Inference",
     qRsi: "Workflow RSI",
-    qSess: "Session CLI",
+    qSess: "SSH & Migration",
     footTagline:
-      "Open-source recursive self-improvement framework for coding agent teams.",
-    footLicense: "Released under the Apache-2.0 License.",
+      "Recursive self-improvement framework for agent teams.",
     footColArch: "Overview",
     footColDocs: "Documentation",
+    footDocsOverview: "Overview",
     footColProj: "Project",
     footTasks: "Example Tasks",
     footContrib: "Contributing",
-    footIssues: "Issues & Discussions",
+    footDiscussions: "Discussions",
+    footWechat: "WeChat Group",
+    footIssues: "Issues",
+    footChangelog: "Changelog",
+    navWechat: "WeChat",
+    wxKicker: "COMMUNITY",
+    wxTitle: "ForeRSI WeChat Group",
+    wxNote: "Scan in WeChat to join the community group.",
+    wxDiscussions: "GitHub Discussions",
     urls: {
       docsIndex: "./docs/",
       guide: "./docs/guide/",
@@ -242,18 +139,12 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on Kaggle House Prices:",
+        summary: "Run from any directory with the bundled MIT Ames Housing dataset (no clone, GPU, or signup):",
         code:
-`# Download dataset & launch Kaggle House Prices session
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
-
-forersi --session kaggle-house-prices \\
+`# Built-in CPU dataset (no GPU/signup)
+forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu.md`,
+  --task house-prices-cpu`,
       },
       inference: {
         summary: "Launch an SGLang throughput & P95 interactivity optimization session on GPU:",
@@ -267,250 +158,149 @@ forersi --session sglang-throughput \\
       rsi: {
         summary: "Evolve an existing task workflow into a faster reusable workflow directory:",
         code:
-`# Audit prior session trajectories & validate an upgraded workflow
+`# Inspect prior session trajectories & validate an upgraded workflow
 forersi --session rsi-inference \\
   --workflow rsi-default \\
   --reference sglang-throughput \\
   --task tasks/rsi-default/rsi-inference.md`,
       },
       session: {
-        summary: "Inspect active sessions, re-attach the workspace viewer, or pause and resume:",
+        summary: "Watch remote GPU sessions locally via --ssh, or copy any session folder to another machine and resume directly:",
         code:
-`# List sessions or re-attach the terminal workspace
-forersi list
-forersi --session sglang-throughput
+`# Stream remote GPU session deltas and render TUI locally
+forersi --ssh gpu-box --session sglang-throughput
 
-# Pause while preserving state, or resume from checkpoint
-forersi stop --session sglang-throughput
-forersi resume --session sglang-throughput`,
+# Copy outputs/<session>/ to another machine and resume by path
+forersi resume --session /path/to/copied-session
+
+# Check active sessions or stop cleanly while keeping checkpoints
+forersi list
+forersi stop --session sglang-throughput`,
       },
     },
   },
 
   zh: {
+    pageTitle: "ForeRSI | 面向 Agent 团队的递归自我改进框架",
     navWhy: "实验结果",
-    navHow: "三层演进",
-    navRoles: "工作流与角色",
     navQuickstart: "快速开始",
     navDocs: "文档",
+    navDocsShort: "文档",
     heroEyebrow: "最好的 AI 使用者，是 AI 自己",
-    heroTitleHtml: '面向多 Agent 团队的<br class="desk-br" />递归自我改进框架',
+    heroTitleHtml: '面向 Agent 团队的<br class="desk-br" />递归自我改进框架',
     heroDesc:
-      "让多个 Coding Agent 并行探索方案、运行实验并合并有效改动，同时在运行中持续改进工作流本身。",
-    imSource: "源码安装",
+      "让 Agent 团队并行探索方案、运行实验并合并有效改动，同时在运行中持续改进工作流本身。",
     copy: "复制",
     copied: "已复制",
     btnStart: "快速开始",
     btnGuide: "用户指南",
-    vidTab: "▶ 演示",
-    vidHint: "切换左侧场景标签可交互查看节点详情",
-    wbHint: "点击任意节点或标签页查看代码差异、指标与开销",
+    liveOn: "实时演示",
+    livePaused: "已暂停",
+    liveResume: "继续演示",
+    wtProgressLabel: "实时演示播放进度",
+    closeLabel: "关闭",
+    a11yInstallMethods: "安装方式",
+    a11yScenarioTabs: "示例会话",
+    a11yWtViews: "演示视图",
+    a11yWpViews: "工作区视图",
+    a11yDetailViews: "会话详情",
+    a11yQsTabs: "快速开始命令",
+    a11yPrimaryNav: "主导航",
+    a11yWorkspaceView: "工作区切换",
+    a11yWtSvg: "ForeRSI 实时矢量演示",
+    a11yTuiSvg: "ForeRSI 工作进展图",
+    a11yCliBand: "支持的 Agent CLI",
+    a11yWxThumb: "放大查看微信交流群二维码",
+    wxQrAlt: "ForeRSI 微信交流群二维码",
     vCh1: "1. 启动会话",
     vCh2: "2. 并行探索",
     vCh3: "3. 主干合流",
     vCh4: "4. 团队与知识库",
-    vPause: "暂停",
-    vPlay: "播放",
     tuiWp: "工作进展",
     tuiTerm: "终端",
     sbWorkspace: "工作区",
-    sbMeta: "隔离工作区 · WAL",
-    tuiPause: "|| 暂停",
-    tuiStop: "■ 终止",
+    wtSbMeta: "2×A100，隔离分支",
+    sbMeta: "隔离工作区",
     tabDag: "探索图",
     tabCurve: "进展曲线",
     tabTeam: "Agent 团队",
     tabOverview: "概览",
     tabKnowledge: "任务知识库",
     tabCost: "成本与用量",
-    wd1: "◈ 巡查报告 #1 · 阶段进展审视",
-    wd2: "◈ 巡查报告 #2 · 主干合流建议",
-    f1Val: "规模化并行探索",
-    f1Desc: "探索与实验异步解耦，多分支同时推进",
-    f2Val: "实验结果定取舍",
-    f2Desc: "共享热环境实验，只留真增益",
-    f3Val: "工作流代码演进",
-    f3Desc: "复盘运行记录，升级工作流钩子",
-    f4Val: "全程透明可追溯",
-    f4Desc: "实时观测分支图、曲线与开销",
-    whyTitle: "从单线串行试错，到规模化并行演进",
+    wd1: "◈ 巡查报告 #1 / 阶段进展审视",
+    wd2: "◈ 巡查报告 #2 / 主干合流建议",
+    whyTitle: "真实任务上的持续提升",
     whyDesc:
-      "把方案探索、实验评测与独立审查分开并行推进，只保留真正有效的改动并合并到主干。",
-    cmpBadTag: "单 Agent 线性会话",
-    cmpBadTitle: "串行试错，易陷入局部停滞",
-    cmpBad1: "单线串行易卡死",
-    cmpBad2: "自改自测易放宽条件",
-    cmpBad3: "会话结束经验清零",
-    csBad1: "1. 串行改代码",
-    csBad2: "2. 上下文压缩",
-    csBad3: "3. 放宽自测条件",
-    csBad4: "4. 重复死胡同",
-    csBadLoop: "遗忘已证伪分支 · 下次仍需从零冷启动试错",
-    csGoodBase: "#0 基线",
-    csGoodRej: "#2 盲审拦截 ✕",
-    csGoodMerge: "#5 合流 (#1+#4)",
-    csGoodKb: "积累 knowledge_base/  +  --workflow rsi-default",
-    cmpGoodTag: "ForeRSI 并行工作流",
-    cmpGoodTitle: "隔离并行探索，实验验证后合并",
-    cmpGood1: "CoW 分支并行探索",
-    cmpGood2: "热评测 + 跨模型盲审",
-    cmpGood3: "积累知识库与工作流演进",
-    tr1Tag: "SGLang · Qwen3.5-35B",
-    tr1Title: "并发 16 P95 流式输出速度",
+      "多分支独立探索，在统一环境下真实评测并盲审把关，只把验证有效的改动合入主干。",
+    pil1Title: "独立分支并行探索",
+    pil1Body: "在隔离工作区并行验证多条技术路线，再把各自验证有效的收益合流至同一主干。",
+    pil2Title: "统一评测与独立盲审",
+    pil2Body: "在统一环境下真实评测，并清空上下文独立审查完整源码，拦下数据泄漏与回退。",
+    pil3Title: "长程运行与工作流自演进",
+    pil3Body: "支持多天自动续跑与远端 SSH 实时查看，并把运行经验演进为更高效的工作流。",
+    tr1Tag: "SGLang / Qwen3.5-35B (2×A100)",
+    tr1Title: "并发 16 P95 交互速度",
     tr1Delta: "+98.9%",
     tr1Sub: "67.7 → 134.7 tok/s",
     tr1B0: "#0 起始基线",
     tr1B1: "#1 两档自适应步长",
     tr1B2: "#4 变宽验证超级图",
     tr1B3: "#5 统一主干合流",
-    tr1Link: "任务模板 →",
-    trqTag: "Kaggle · Google Quantum AI",
-    trqTitle: "容错量子电路编译得分",
+    tr1Link: "任务模板",
+    trqTag: "Kaggle / Google Quantum AI",
+    trqTitle: "容错量子电路编译",
     trqDelta: "33.6×",
     trqSub: "1.0 → 33.6× 综合得分",
     trqB0: "#0 官方起始基线",
     trqB1: "#18 塔域算术与查表编译",
     trqB2: "#29 三电路纯源码合并",
     trqB3: "#38 中间表示统一优化",
-    trqLink: "查看探索图 ↑",
-    tr2Tag: "Kaggle · 房价预测",
-    tr2Title: "独立留出集误差 log-RMSE",
+    trInspect: "查看探索图",
+    trCurve: "查看曲线",
+    tr2Tag: "Kaggle / 房价预测 (CPU)",
+    tr2Title: "留出集误差 log\u2011RMSE",
     tr2Delta: "-21.9%",
     tr2Sub: "0.1462 → 0.1142",
     tr2B0: "#0 Ridge 起始基线",
     tr2B1: "#2 切分前目标编码",
-    tr2B1Val: "Checker 拦截",
+    tr2B1Val: "数据泄漏已拦截 ✕",
     tr2B2: "#3 交互特征与 GBDT",
     tr2B3: "#4 折外模型融合",
-    tr2Link: "任务模板 →",
-    mechInspect: "查看机制 →",
-    rscTitle: "第二层工作流演进",
-    rscDesc: "将长提示词约束重构为 Python 校验钩子与开局热探针，定稿为 --workflow <dir>。",
-    rscS0: "#0 task-inference",
-    rscS1: "Supervisor 复盘日志",
-    rscS2: "Python 校验钩子",
-    rscS3: "在线热切换",
-    rscMechBtn: "查看机制图解",
-    rscJumpBtn: "在上方工作台查看 ↑",
-    ctaBadge: "Linux · macOS · Windows",
-    bibLabel: "学术引用 · BibTeX",
-    mmUseful: "有效计算与真实收益",
-    mmOverhead: "主机同步空泡 / 冷启动等待",
-    mmGated: "被拦截的作弊 / 泄漏路径",
-    mmBeforeTag: "优化前 · 瓶颈与风险",
-    mmAfterTag: "优化后 · 实验验证机制",
-    mmReplay: "重播动画",
-    mmOpenDoc: "查看任务模板 →",
-    ctaTitle: "从示例任务或自有代码库开始",
-    ctaDesc:
-      "开箱运行 Kaggle 建模、SGLang 推理优化或工作流演进模板，也可直接指向你的代码库。",
-    ctaBtn1: "浏览示例任务 →",
-    ctaBtn2: "阅读完整文档",
-    ctaBtn3: "在 GitHub 点亮 Star ★",
-    howTitle: "三层递进的自我改进闭环",
-    howDesc:
-      "在同一套运行时上协同演进具体任务解法、工作流代码与核心运行时。",
-    dL1Head: "第一层 · 任务求解",
-    dStep1: "多分支并行探索",
-    dStep2: "隔离工作区编码",
-    dStep3: "标准环境实验",
-    dLoopNote: "依据实验反馈继续改进或合流互补分支",
-    dWdRole: "Watchdog",
-    dWdDesc: "巡检全局进度、提示合流时机、整理知识库",
-    dArrow1Down: "跨会话暴露共性流程瓶颈",
-    dArrow1Up: "交付可复用新工作流目录",
-    dL2Head: "第二层 · 工作流演进",
-    dL2Step1: "检查运行记录并重构工作流",
-    dL2Step2: "在真实任务会话中验证",
-    dArrow2Down: "跨领域通用机制合入主仓",
-    dArrow2Up: "增强运行时基础能力",
-    dL3Head: "第三层 · 核心运行时",
-    dL3Step1: "升级调度、隔离与终端模块",
-    dL3Step2: "代码审查后合入主干",
-    l1Badge: "Layer 1 · 任务层",
-    l1Title: "攻克具体工程与研究问题",
-    l1Body: "在隔离分支中并行尝试方案、通过实验验证并合并有效改动，自动积累领域知识库。",
-    l1Tag1: "CoW 隔离分支",
-    l1Tag2: "跨模型盲审",
-    l1Tag3: "knowledge_base/",
-    l2Badge: "Layer 2 · 工作流层",
-    l2Title: "复盘运行记录，演进工作流代码",
-    l2Body: "检查完整对话与耗时，将长提示词重构为 Python 校验钩子并在线热切换。",
-    l2Tag1: "workflow.py 钩子",
-    l2Tag2: "-18% 提示词",
-    l2Tag3: "<1ms 异常回退",
-    l3Badge: "Layer 3 · 基础设施层",
-    l3Title: "人类 + Agent 协同演进核心框架",
-    l3Body: "提炼跨领域验证有效的通用机制，由开发者与 Agent 协同扩展核心模块，经代码审查合入主干。",
-    l3Tag1: "SharedCache",
-    l3Tag2: "配额自动切换",
-    l3Tag3: "Rust 原生终端",
-    std1Title: "效果",
-    std1Body: "相同样本与评测条件下的可复现指标突破。",
-    std2Title: "效率",
-    std2Body: "多层快筛前置，显著压缩验证周转耗时。",
-    std3Title: "成本",
-    std3Body: "Token 与算力投入紧跟真实前沿增益。",
-    wfTitle: "两类工作流，共用同一运行时",
-    wfSub:
-      "任务工作流攻克目标代码库；RSI 工作流把任务工作流本身当作代码库持续演进。",
-    catTaskBadge: "第一类 · 任务工作流",
-    catTaskTitle: "解决具体工程与研究任务",
-    catTaskDesc:
-      "以目标代码库为起点，并行尝试不同方案，经实验与独立审查后合并有效改动。",
-    wTagBuiltIn: "内置",
-    wTagMeta: "工作流演进",
-    wTagExt: "可扩展",
-    wDefault: "通用五角色闭环：系统优化、算法与机器学习建模。",
-    wInf: "大模型推理工作流：协同优化吞吐量与 P95 尾延迟。",
-    wCustom: "加载演进/自定义工作流目录，或挂载 sidecar-* 伴随子工作流。",
-    catRsiBadge: "第二类 · RSI 工作流",
-    catRsiTitle: "诊断并演进任务工作流",
-    catRsiDesc:
-      "任务工作流目录作为 #0：检查运行记录、重构 Python 钩子并在真实任务上验证提速。",
-    wRsiCmd1: "--workflow rsi-default",
-    wRsiDesc1: "检查前序对话与评测日志，重构工作流代码、钩子与提示词。",
-    wRsiCmd2: "在线热切换",
-    wRsiDesc2: "运行中平滑切换新工作流，钩子或模板异常毫秒级自动回退。",
-    wRsiCmd3: "独立目录 --workflow <dir>",
-    wRsiDesc3: "盲审验证通过后保存为自包含目录，跨会话直接加载复用。",
-    rolesTitle: "六类专业角色，职责边界清晰",
-    rolesSub:
-      "悬停任意角色卡片或节点，实时追踪其在任务工作流与 RSI 工作流中的协作位置。",
-    scopeBoth: "两类通用",
-    scopeTask: "任务工作流",
-    scopeRsi: "RSI 工作流",
-    rCoord: "对齐任务目标与实时指令，动态调配预算与角色配额。",
-    rExp: "在独立 CoW 工作区并行尝试不同技术方案，依实验结果取舍。",
-    rChk: "清空上下文跨模型盲审完整源码与样本数，拦截漏测与数据泄漏。",
-    rExr: "维护共享热环境与硬件锁，执行多层快筛与标准完整评测。",
-    rWd: "事件驱动巡检全局进度，触发互补分支合流并整理知识库。",
-    rSup: "在 rsi-default 中复盘内层会话记录，演进 workflow.py 并通过实验验证。",
-    beTitle: "支持按角色混搭本地 Coding Agent CLI",
-    qsTitle: "一条命令启动自动化演进会话",
+    tr2Link: "任务模板",
+    bibLabel: "BibTeX 引用",
+    beTitle: "直接复用本机已有的 Agent CLI",
+    qsTitle: "几分钟跑通第一次演进",
     qsDesc:
-      "通过 --task 传入任务文件或在窗格直接交互，随时退至后台持续运行。",
+      "在任意目录直接运行内置本地 CPU 房价预测示例，或指向你自己的代码库启动，随时可退至后台。",
     d1Title: "用户指南",
     d1Desc: "工作流选型、任务编写、运行调控与报告解读。",
     d2Title: "工作流与 Python SDK",
-    d2Desc: "两类工作流执行机制与自定义角色扩展接口。",
+    d2Desc: "编写与复用自定义工作流及 Python SDK。",
     d3Title: "CLI 参考",
-    d3Desc: "命令行参数、角色模型混搭与会话目录结构。",
+    d3Desc: "命令语法、启动参数、退出码与会话目录结构。",
     d4Title: "示例任务模板",
-    d4Desc: "Kaggle 建模、SGLang 推理优化与工作流演进模板。",
-    qCpu: "Kaggle 房价预测",
+    d4Desc: "内置本地 CPU 建模、SGLang 推理优化与工作流演进模板。",
+    qCpu: "本地 CPU 房价预测",
     qInf: "SGLang 推理优化",
     qRsi: "工作流演进",
-    qSess: "会话管理",
+    qSess: "SSH 与跨机迁移",
     footTagline:
-      "面向 Coding Agent 团队的开源递归自我改进框架。",
-    footLicense: "基于 Apache-2.0 开源协议发布。",
-    footColArch: "架构概览",
+      "面向 Agent 团队的递归自我改进框架。",
+    footColArch: "页面概览",
     footColDocs: "开发文档",
-    footColProj: "开源项目",
+    footDocsOverview: "文档概览",
+    footColProj: "项目",
     footTasks: "示例任务",
     footContrib: "参与贡献",
-    footIssues: "问题反馈与讨论",
+    footDiscussions: "社区讨论",
+    footWechat: "微信交流群",
+    footIssues: "问题反馈",
+    footChangelog: "更新日志",
+    navWechat: "微信群",
+    wxKicker: "社区交流",
+    wxTitle: "ForeRSI 微信交流群",
+    wxNote: "微信扫码加入社区交流群。",
+    wxDiscussions: "前往 GitHub Discussions",
     urls: {
       docsIndex: "./docs/zh/",
       guide: "./docs/zh/guide/",
@@ -523,18 +313,12 @@ forersi resume --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "在本地环境运行 Kaggle 房价预测的多分支特征探索、防泄漏审查与模型融合：",
+        summary: "在任意目录直接用内置 MIT 许可 Ames 数据集启动（免克隆、免 GPU、免注册）：",
         code:
-`# 下载数据并启动 Kaggle 房价预测任务会话
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
-
-forersi --session kaggle-house-prices \\
+`# 内置 CPU 数据集，免 GPU 与注册
+forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu_zh.md`,
+  --task house-prices-cpu_zh`,
       },
       inference: {
         summary: "在 GPU 环境启动 SGLang 推理吞吐与流式尾延迟优化工作流：",
@@ -555,15 +339,17 @@ forersi --session rsi-inference \\
   --task tasks/rsi-default/rsi-inference_zh.md`,
       },
       session: {
-        summary: "查看会话列表、重新连接工作进展视图，或随时暂停并从断点恢复：",
+        summary: "本地通过 --ssh 实时查看远端 GPU 会话，或直接复制会话目录到另一台机器续跑：",
         code:
-`# 查看所有会话，或重新连接进入终端工作区
-forersi list
-forersi --session sglang-throughput
+`# 流式同步远端 GPU 会话增量并在本地渲染界面
+forersi --ssh gpu-box --session sglang-throughput
 
-# 保留检查点暂停运行，或稍后断点恢复
-forersi stop --session sglang-throughput
-forersi resume --session sglang-throughput`,
+# 直接复制 outputs/<session>/ 到新机器按路径续跑
+forersi resume --session /path/to/copied-session
+
+# 查看全部会话或保留检查点暂停运行
+forersi list
+forersi stop --session sglang-throughput`,
       },
     },
   },
@@ -574,44 +360,44 @@ window.FORERSI_WALKTHROUGH = {
   en: {
     wp: "Work progress",
     term: "Terminal",
-    run1: "● Starting · 00:00:04",
-    run2: "● Running · 02:18:10",
-    run3: "● Running · 03:05:12",
+    run1: "● Starting 00:00:04",
+    run2: "● Running 02:18:10",
+    run3: "● Running 03:05:12",
     cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput.md",
     logs: [
       "✓ Verified local agent credentials & workspace isolation",
-      "✓ Spawned team: 1 Coordinator · 4 Explorers · Checker · 2 Experimenters · 1 Watchdog",
+      "✓ Spawned team: 1 Coordinator, 4 Explorers, 1 Checker, 2 Experimenters, 1 Watchdog",
       "✓ Shared weights & warm benchmark harness ready, opening Work progress…",
     ],
     tabExp: "Exploration graph",
     tabCurve: "Progress curve",
     tabTeam: "Agent team",
-    dTabs: ["Overview", "Node #5 details", "Task knowledge (3)", "Cost & usage"],
-    mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "workflow: task-inference · Est. cost $38.40 · 96.2M tok"],
-    mhB: ["✓ 3 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: task-inference · Est. cost $86.10 · 221.5M tok"],
-    mhC: ["✓ 4 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: task-inference · Est. cost $112.60 · 294.0M tok"],
-    wd1: "◈ Watchdog #1 · Progress review",
-    wd2: "◈ Watchdog #2 · Trunk synthesis note",
+    dTabs: ["Overview", "Node #5", "Knowledge (3)", "Cost & usage"],
+    mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "workflow: task-inference / Est. cost $38.40 / 96.2M tok"],
+    mhB: ["✓ 3 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: task-inference / Est. cost $86.10 / 221.5M tok"],
+    mhC: ["✓ 4 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: task-inference / Est. cost $112.60 / 294.0M tok"],
+    wd1: "◈ Watchdog #1 / Progress review",
+    wd2: "◈ Watchdog #2 / Trunk synthesis note",
     nodes: [
-      ["#0 Baseline (TP2 BF16)", "Qwen3.5-35B-A3B · c1 & c16", "✓ c16  221.6 tok/s"],
-      ["#1 Two-tier adaptive MTP", "explorer-1 · speculative step", "✓ c16  234.1 tok/s (+5.6%)"],
-      ["#2 Static 2K chunked prefill", "explorer-3 · fixed slice", "○ c16  218.9 tok/s (-1.2%)"],
-      ["#3 Prefill MoE reduction", "explorer-2 · fused all-reduce", "● evaluating StudyChat c16…"],
-      ["#4 Variable-width supergraph", "explorer-1 · CUDA graph", "✓ c16  242.8 tok/s (+9.6%)"],
-      ["#5 Unified trunk (#1 + #4)", "explorer-4 · synthesis", "✓ p95  134.7 tok/s (+98.9%)"],
+      ["#0 Baseline (TP2 BF16)", "Qwen3.5-35B-A3B / c1 & c16", "✓ c16  221.6 tok/s"],
+      ["#1 Two-tier adaptive MTP", "explorer-1 / speculative step", "✓ c16  234.1 tok/s (+5.6%)"],
+      ["#2 Static 2K chunked prefill", "explorer-3 / fixed slice", "○ c16  218.9 tok/s (-1.2%)"],
+      ["#3 Prefill MoE reduction", "explorer-2 / fused all-reduce", "● evaluating StudyChat c16…"],
+      ["#4 Variable-width supergraph", "explorer-1 / CUDA graph", "✓ c16  242.8 tok/s (+9.6%)"],
+      ["#5 Unified trunk (#1 + #4)", "explorer-4 / synthesis", "✓ p95  134.7 tok/s (+98.9%)"],
     ],
     goal: "Goal: Improve Qwen/Qwen3.5-35B-A3B BF16 output throughput (tok/s) and P95 streaming interactivity across concurrency 1 and 16 on SGLang while preserving GSM8K accuracy.",
     cols: ["Node", "Status", "c16 throughput ↑", "c16 P95 interactivity ↑", "c1 throughput ↑", "GSM8K"],
     rows: [
-      ["#0 Baseline (TP2 BF16)", "Mature", "221.6 tok/s", "67.7 tok/s", "155.0 tok/s", "PASS", 6.2],
-      ["#1 Two-tier adaptive MTP", "Mature", "234.1 tok/s (+5.6%)", "112.8 tok/s (+66.6%)", "161.4 tok/s (+4.1%)", "PASS", 9.4],
+      ["#0 Baseline (TP2 BF16)", "Mature", "221.6 tok/s", "67.7 tok/s", "155.0 tok/s", "PASS", 5.6],
+      ["#1 Two-tier adaptive MTP", "Mature", "234.1 tok/s (+5.6%)", "112.8 tok/s (+66.6%)", "161.4 tok/s (+4.1%)", "PASS", 8.2],
       ["#4 Variable-width supergraph", "Mature", "242.8 tok/s (+9.6%)", "118.4 tok/s (+74.9%)", "166.8 tok/s (+7.6%)", "PASS", 13.0],
-      ["#5 Unified trunk (#1 + #4)", "Mature", "242.8 tok/s (+9.6%)", "134.7 tok/s (+98.9%)", "170.4 tok/s (+9.9%)", "PASS", 16.8],
+      ["#5 Unified trunk (#1 + #4)", "Mature", "242.8 tok/s (+9.6%)", "134.7 tok/s (+98.9%)", "170.4 tok/s (+9.9%)", "PASS", 15.8],
     ],
     tCols: ["Control & oversight", "Explorers", "Experimenters"],
     team: [
       ["✓ coordinator", "gpt-5.4", "Coordinating budgets & branch merge", "#cbd5e1"],
-      ["● watchdog-1", "gpt-5.4 · high", "Curating session knowledge base (2 reviews)", "#a78bfa"],
+      ["● watchdog-1", "gpt-5.4 (high)", "Curating session knowledge base (2 reviews)", "#a78bfa"],
       ["✓ checker-1", "claude-opus-4-6", "Checking proposals, full files & parity", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "Concluded #4 variable-width supergraph", "#52b788"],
       ["● explorer-2", "gpt-5.4", "Testing #3 prefill MoE reduction", "#60a5fa"],
@@ -619,7 +405,6 @@ window.FORERSI_WALKTHROUGH = {
       ["● experimenter-1", "gpu-slot-0", "Running StudyChat c16 & c1 on #3", "#60a5fa"],
       ["✓ experimenter-2", "gpu-slot-1", "Verified GSM8K & cleanup on #5", "#52b788"],
     ],
-    kbHead: "Accumulated domain & workflow knowledge (knowledge_base/)",
     kb: [
       ["speculative/variable-width-supergraph.md", "Capturing verify, accept, and draft launch in one multi-bucket CUDA graph removes host sync gaps (+9.6% c16 throughput)."],
       ["scheduler/decode-headroom-kv-pacing.md", "Reserving decode page headroom during long-context prefill chunks prevents P95 inter-token latency spikes."],
@@ -629,44 +414,44 @@ window.FORERSI_WALKTHROUGH = {
   zh: {
     wp: "工作进展",
     term: "终端",
-    run1: "● 正在启动 · 00:00:04",
-    run2: "● 运行中 · 02:18:10",
-    run3: "● 运行中 · 03:05:12",
+    run1: "● 正在启动 00:00:04",
+    run2: "● 运行中 02:18:10",
+    run3: "● 运行中 03:05:12",
     cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput_zh.md",
     logs: [
       "✓ 已校验本地 Agent 凭据与隔离工作区环境",
-      "✓ 多角色团队已就绪：1 Coordinator · 4 Explorer · Checker · 2 Experimenter · 1 Watchdog",
+      "✓ 多角色团队已就绪：1 Coordinator、4 Explorer、1 Checker、2 Experimenter、1 Watchdog",
       "✓ 共享权重与热评测环境准备完毕，正在打开工作进展视图…",
     ],
     tabExp: "探索图",
     tabCurve: "进展曲线",
     tabTeam: "Agent 团队",
-    dTabs: ["概览", "节点 #5 详情", "任务知识库 (3)", "成本与用量"],
-    mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "工作流: task-inference · 估算成本 $38.40 · 96.2M Token"],
-    mhB: ["✓ 3 已成熟", "● 1 实验中", "○ 1 未采纳", "工作流: task-inference · 估算成本 $86.10 · 221.5M Token"],
-    mhC: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳", "工作流: task-inference · 估算成本 $112.60 · 294.0M Token"],
-    wd1: "◈ 巡查报告 #1 · 阶段进展审视",
-    wd2: "◈ 巡查报告 #2 · 分支合流建议",
+    dTabs: ["概览", "节点 #5", "任务知识库 (3)", "成本与用量"],
+    mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "工作流: task-inference / 估算成本 $38.40 / 96.2M Token"],
+    mhB: ["✓ 3 已成熟", "● 1 实验中", "○ 1 未采纳", "工作流: task-inference / 估算成本 $86.10 / 221.5M Token"],
+    mhC: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳", "工作流: task-inference / 估算成本 $112.60 / 294.0M Token"],
+    wd1: "◈ 巡查报告 #1 / 阶段进展审视",
+    wd2: "◈ 巡查报告 #2 / 分支合流建议",
     nodes: [
-      ["#0 初始基线 (TP2 BF16)", "Qwen3.5-35B-A3B · 并发 1/16", "✓ c16  221.6 tok/s"],
-      ["#1 两档自适应投机步长", "explorer-1 · 消除规划同步", "✓ c16  234.1 tok/s (+5.6%)"],
-      ["#2 固定 2K 预填充分块", "explorer-3 · 静态切片对照", "○ c16  218.9 tok/s (-1.2%)"],
-      ["#3 预填充 MoE 归约融合", "explorer-2 · 通信算子融合", "● 正在评测 StudyChat c16…"],
-      ["#4 变宽验证 CUDA 超级图", "explorer-1 · 全周期 CUDA 图", "✓ c16  242.8 tok/s (+9.6%)"],
-      ["#5 统一主干合流 (#1 + #4)", "explorer-4 · 互补方案整合", "✓ p95  134.7 tok/s (+98.9%)"],
+      ["#0 初始基线 (TP2 BF16)", "Qwen3.5-35B-A3B / 并发 1/16", "✓ c16  221.6 tok/s"],
+      ["#1 两档自适应投机步长", "explorer-1 / 消除规划同步", "✓ c16  234.1 tok/s (+5.6%)"],
+      ["#2 固定 2K 预填充分块", "explorer-3 / 静态切片对照", "○ c16  218.9 tok/s (-1.2%)"],
+      ["#3 预填充 MoE 归约融合", "explorer-2 / 通信算子融合", "● 正在评测 StudyChat c16…"],
+      ["#4 变宽验证 CUDA 超级图", "explorer-1 / 全周期 CUDA 图", "✓ c16  242.8 tok/s (+9.6%)"],
+      ["#5 统一主干合流 (#1 + #4)", "explorer-4 / 互补方案整合", "✓ p95  134.7 tok/s (+98.9%)"],
     ],
-    goal: "优化目标：在保持 GSM8K 准确度不变的前提下，提升 SGLang 上 BF16 Qwen/Qwen3.5-35B-A3B 在并发 1 与 16 下的输出吞吐量（tok/s）与 P95 流式交互速度。",
+    goal: "在保持 GSM8K 准确度不变的前提下，提升 SGLang 上 BF16 Qwen/Qwen3.5-35B-A3B 并发 1/16 吞吐量与 P95 交互速度。",
     cols: ["节点", "状态", "c16 输出吞吐 ↑", "c16 P95 交互速度 ↑", "c1 输出吞吐 ↑", "GSM8K"],
     rows: [
-      ["#0 初始基线 (TP2 BF16)", "已成熟", "221.6 tok/s", "67.7 tok/s", "155.0 tok/s", "通过", 6.2],
-      ["#1 两档自适应投机步长", "已成熟", "234.1 tok/s (+5.6%)", "112.8 tok/s (+66.6%)", "161.4 tok/s (+4.1%)", "通过", 9.4],
+      ["#0 初始基线 (TP2 BF16)", "已成熟", "221.6 tok/s", "67.7 tok/s", "155.0 tok/s", "通过", 5.6],
+      ["#1 两档自适应投机步长", "已成熟", "234.1 tok/s (+5.6%)", "112.8 tok/s (+66.6%)", "161.4 tok/s (+4.1%)", "通过", 8.2],
       ["#4 变宽验证 CUDA 超级图", "已成熟", "242.8 tok/s (+9.6%)", "118.4 tok/s (+74.9%)", "166.8 tok/s (+7.6%)", "通过", 13.0],
-      ["#5 统一主干合流 (#1 + #4)", "已成熟", "242.8 tok/s (+9.6%)", "134.7 tok/s (+98.9%)", "170.4 tok/s (+9.9%)", "通过", 16.8],
+      ["#5 统一主干合流 (#1 + #4)", "已成熟", "242.8 tok/s (+9.6%)", "134.7 tok/s (+98.9%)", "170.4 tok/s (+9.9%)", "通过", 15.8],
     ],
-    tCols: ["全局与巡检", "探索池 (Explorers)", "实验池 (Experimenters)"],
+    tCols: ["全局与巡检", "探索池", "实验池"],
     team: [
       ["✓ coordinator", "gpt-5.4", "统筹资源预算与分支合流进度", "#cbd5e1"],
-      ["● watchdog-1", "gpt-5.4 · high", "跨分支巡检并整理会话知识库（2 份报告）", "#a78bfa"],
+      ["● watchdog-1", "gpt-5.4 (high)", "跨分支巡检并整理会话知识库（2 份报告）", "#a78bfa"],
       ["✓ checker-1", "claude-opus-4-6", "独立盲审候选方案、完整源码与评测条件", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "已完成 #4 变宽验证超级图结项", "#52b788"],
       ["● explorer-2", "gpt-5.4", "正在跟进 #3 预填充 MoE 归约实验", "#60a5fa"],
@@ -674,7 +459,6 @@ window.FORERSI_WALKTHROUGH = {
       ["● experimenter-1", "gpu-slot-0", "运行 #3 StudyChat 并发 16 与并发 1 评测", "#60a5fa"],
       ["✓ experimenter-2", "gpu-slot-1", "完成 #5 GSM8K 生成质量核验并确认清理", "#52b788"],
     ],
-    kbHead: "会话持续积累的领域经验（knowledge_base/）",
     kb: [
       ["speculative/variable-width-supergraph.md", "将目标验证、接受与草稿前向纳入同一多桶 CUDA Graph，消除主机同步间隙（并发 16 吞吐 +9.6%）。"],
       ["scheduler/decode-headroom-kv-pacing.md", "长上下文预填充分块期间预留解码页余量，显著降低并发 16 下的 P95 尾延迟。"],
@@ -683,21 +467,39 @@ window.FORERSI_WALKTHROUGH = {
   },
 };
 
-/* Three representative ForeRSI interactive workspace sessions */
+/* Four representative ForeRSI interactive workspace sessions */
 window.FORERSI_SCENARIOS = [
   /* Scenario 1: Task Workflow - SGLang Inference Optimization */
   {
     id: "sglang",
-    tab: { en: "SGLang Inference", zh: "推理优化（SGLang）" },
+    tab: { en: "SGLang Inference", zh: "SGLang 推理" },
     session: "sglang-throughput",
-    state: { en: "● Running · 03:05:12", zh: "● 运行中 · 03:05:12" },
+    state: { en: "● Running 03:05:12", zh: "● 运行中 03:05:12" },
     counts: {
       en: ["✓ 4 Mature", "● 1 Experimenting", "○ 1 Not adopted"],
       zh: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳"],
     },
     summary: {
-      en: "workflow: task-inference · Est. cost $112.60 · 294.0M tok",
-      zh: "工作流: task-inference · 估算成本 $112.60 · 294.0M Token",
+      en: "workflow: task-inference / $112.60 (294.0M tok)",
+      zh: "工作流: task-inference / $112.60 (294.0M Token)",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput.md",
+        logs: [
+          "✓ Session attached: outputs/sglang-throughput (2×A100, isolated worktrees)",
+          "✓ Verified #5 unified trunk: c16 P95 67.7 → 134.7 tok/s (+98.9%), GSM8K PASS",
+          "● Active branch #3 running StudyChat c16 on gpu-slot-0 (switch back to Work progress to inspect graph)",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput_zh.md",
+        logs: [
+          "✓ 已连接会话：outputs/sglang-throughput（2×A100，隔离工作区）",
+          "✓ 主干 #5 已复核：并发 16 P95 从 67.7 提升至 134.7 tok/s（+98.9%），GSM8K 通过",
+          "● 分支 #3 正在 gpu-slot-0 运行 StudyChat 并发 16 评测（切回工作进展可查看探索图）",
+        ],
+      },
     },
     defaultNode: "5",
     goal: {
@@ -714,11 +516,11 @@ window.FORERSI_SCENARIOS = [
     team: {
       cols: {
         en: ["Control & oversight", "Explorers", "Experimenters"],
-        zh: ["全局与巡检", "探索池 (Explorers)", "实验池 (Experimenters)"],
+        zh: ["全局与巡检", "探索池", "实验池"],
       },
       c0: [
         ["✓ coordinator", "gpt-5.4", { en: "Coordinating budgets & branch merge", zh: "统筹资源预算与分支合流" }, "#253349"],
-        ["● watchdog-1", "gpt-5.4 · high", { en: "Curating knowledge base (2 reviews)", zh: "跨分支巡检与知识整理 (2 份报告)" }, "#5b4699"],
+        ["● watchdog-1", "gpt-5.4 (high)", { en: "Curating knowledge base (2 reviews)", zh: "跨分支巡检与知识整理 (2 份报告)" }, "#5b4699"],
         ["✓ checker-1", "claude-opus-4-6", { en: "Checking proposals & test parity", zh: "独立核查候选方案与样本一致性" }, "#1f6f43"],
       ],
       c1: [
@@ -735,8 +537,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "0", kind: "mature", x: 18, y: 124, w: 214, h: 74, parents: [],
         card: {
-          en: ["#0 Baseline (TP2 BF16)", "Qwen3.5-35B-A3B · c1 & c16", "✓ c16 221.6 tok/s"],
-          zh: ["#0 初始基线 (TP2 BF16)", "Qwen3.5-35B-A3B · 并发 1/16", "✓ c16 221.6 tok/s"],
+          en: ["#0 Baseline (TP2 BF16)", "Qwen3.5-35B-A3B / c1 & c16", "✓ c16 221.6 tok/s"],
+          zh: ["#0 初始基线 (TP2 BF16)", "Qwen3.5-35B-A3B / 并发 1/16", "✓ c16 221.6 tok/s"],
         },
         title: { en: "#0: Reference SGLang Baseline", zh: "#0：SGLang 起始评测基线" },
         notes: {
@@ -759,8 +561,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "1", kind: "mature", x: 266, y: 34, w: 222, h: 74, parents: ["0"],
         card: {
-          en: ["#1 Two-tier adaptive MTP", "explorer-1 · speculative step", "✓ c16 234.1 tok/s (+5.6%)"],
-          zh: ["#1 两档自适应投机步长", "explorer-1 · 消除规划同步", "✓ c16 234.1 tok/s (+5.6%)"],
+          en: ["#1 Two-tier adaptive MTP", "explorer-1 / speculative step", "✓ c16 234.1 tok/s (+5.6%)"],
+          zh: ["#1 两档自适应投机步长", "explorer-1 / 消除规划同步", "✓ c16 234.1 tok/s (+5.6%)"],
         },
         title: { en: "#1: Two-Tier Adaptive Speculative Step Dispatch", zh: "#1：两档自适应投机步长调度" },
         notes: {
@@ -783,8 +585,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "2", kind: "retired", x: 266, y: 124, w: 222, h: 74, parents: ["0"],
         card: {
-          en: ["#2 Static 2K chunked prefill", "explorer-3 · fixed slice", "○ c16 218.9 tok/s (-1.2%)"],
-          zh: ["#2 固定 2K 预填充分块", "explorer-3 · 静态切片对照", "○ c16 218.9 tok/s (-1.2%)"],
+          en: ["#2 Static 2K chunked prefill", "explorer-3 / fixed slice", "○ c16 218.9 tok/s (-1.2%)"],
+          zh: ["#2 固定 2K 预填充分块", "explorer-3 / 静态切片对照", "○ c16 218.9 tok/s (-1.2%)"],
         },
         title: { en: "#2: Static 2K Prefill Slice (Not Adopted)", zh: "#2：固定 2K 预填充分块（未采纳）" },
         notes: {
@@ -807,8 +609,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "3", kind: "active", x: 266, y: 214, w: 222, h: 74, parents: ["0"],
         card: {
-          en: ["#3 Prefill MoE reduction", "explorer-2 · fused all-reduce", "● evaluating StudyChat…"],
-          zh: ["#3 预填充 MoE 归约融合", "explorer-2 · 通信算子融合", "● 正在评测 StudyChat…"],
+          en: ["#3 Prefill MoE reduction", "explorer-2 / fused all-reduce", "● evaluating StudyChat…"],
+          zh: ["#3 预填充 MoE 归约融合", "explorer-2 / 通信算子融合", "● 正在评测 StudyChat…"],
         },
         title: { en: "#3: Fused Prefill MoE Reduction (In Evaluation)", zh: "#3：预填充 MoE 归约融合（实验中）" },
         notes: {
@@ -828,8 +630,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "4", kind: "mature", x: 522, y: 34, w: 222, h: 74, parents: ["1"],
         card: {
-          en: ["#4 Variable-width supergraph", "explorer-1 · CUDA graph", "✓ c16 242.8 tok/s (+9.6%)"],
-          zh: ["#4 变宽验证 CUDA 超级图", "explorer-1 · 全周期 CUDA 图", "✓ c16 242.8 tok/s (+9.6%)"],
+          en: ["#4 Variable-width supergraph", "explorer-1 / CUDA graph", "✓ c16 242.8 tok/s (+9.6%)"],
+          zh: ["#4 变宽验证 CUDA 超级图", "explorer-1 / 全周期 CUDA 图", "✓ c16 242.8 tok/s (+9.6%)"],
         },
         title: { en: "#4: Variable-Width Verification CUDA Supergraph", zh: "#4：变宽验证 CUDA 超级图" },
         notes: {
@@ -852,8 +654,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "5", kind: "mature", x: 774, y: 124, w: 208, h: 74, parents: ["1", "4"],
         card: {
-          en: ["#5 Unified trunk (#1 + #4)", "explorer-4 · synthesis", "✓ p95 134.7 tok/s (+98.9%)"],
-          zh: ["#5 统一主干合流 (#1 + #4)", "explorer-4 · 方案整合", "✓ p95 134.7 tok/s (+98.9%)"],
+          en: ["#5 Unified trunk (#1 + #4)", "explorer-4 / synthesis", "✓ p95 134.7 tok/s (+98.9%)"],
+          zh: ["#5 统一主干合流 (#1 + #4)", "explorer-4 / 方案整合", "✓ p95 134.7 tok/s (+98.9%)"],
         },
         title: { en: "#5: Synthesized Trunk Combining Adaptive MTP, Supergraph & KV Pacing", zh: "#5：整合自适应投机、超级图与 KV 准入的统一主干" },
         notes: {
@@ -926,16 +728,34 @@ window.FORERSI_SCENARIOS = [
   /* Scenario 2: Task Workflow - Kaggle Google Quantum AI Circuit Compilation */
   {
     id: "quantum",
-    tab: { en: "Google Quantum AI", zh: "量子编译（Quantum AI）" },
+    tab: { en: "Google Quantum AI", zh: "量子电路编译" },
     session: "quantum-v2",
-    state: { en: "● Completed · 50+ branches explored", zh: "● 已完成 · 探索 50+ 分支" },
+    state: { en: "● Completed, 50+ branches explored", zh: "● 已完成，探索 50+ 分支" },
     counts: {
       en: ["✓ 8 Mature", "✕ 3 Rejected", "◈ 4 Watchdog reviews"],
       zh: ["✓ 8 已成熟", "✕ 3 已驳回", "◈ 4 份巡查报告"],
     },
     summary: {
-      en: "workflow: task-default · Official overall score 1.00 → 33.58×",
-      zh: "工作流: task-default · 官方综合得分 1.00 → 33.58×",
+      en: "workflow: task-default / Official overall score 1.00 → 33.58×",
+      zh: "工作流: task-default / 官方综合得分 1.00 → 33.58×",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        logs: [
+          "✓ Session completed: 50+ branches explored under salted holdout verification",
+          "✓ Checker blocked approximate gate drops (#14) to preserve algebraic exactness",
+          "✓ Final trunk #38 verified at 33.58× official overall score (report saved in outputs/quantum-v2/report.md)",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        logs: [
+          "✓ 会话已完成：在严格加盐留出集校验下完成 50+ 分支探索",
+          "✓ Checker 拦截破坏精确等价的近似删门提交（#14）",
+          "✓ 最终主干 #38 官方综合得分 33.58×（完整报告见 outputs/quantum-v2/report.md）",
+        ],
+      },
     },
     defaultNode: "38",
     goal: {
@@ -947,16 +767,16 @@ window.FORERSI_SCENARIOS = [
       ["explorers", [["explorer-1", false, "#18"], ["explorer-2", false, "#29"], ["explorer-3", false, "#38"]]],
       ["checkers", [["checker-1", false, "review"]]],
       ["experimenters", [["experimenter-1", false, "cpu-4t"]]],
-      ["watchdogs", [["watchdog-1", false, "2 rev"]]],
+      ["watchdogs", [["watchdog-1", false, "4 rev"]]],
     ],
     team: {
       cols: {
         en: ["Control & oversight", "Explorers", "Experimenters"],
-        zh: ["全局与巡检", "探索池 (Explorers)", "实验池 (Experimenters)"],
+        zh: ["全局与巡检", "探索池", "实验池"],
       },
       c0: [
         ["✓ coordinator", "gpt-5.4", { en: "Coordinated multi-branch compiler synthesis", zh: "统筹多分支电路编译器合并" }, "#253349"],
-        ["✓ watchdog-1", "gpt-5.4 · high", { en: "Identified tower-field & qubit-width bottleneck", zh: "定位塔域算术与活跃比特宽度瓶颈" }, "#5b4699"],
+        ["✓ watchdog-1", "gpt-5.4 (high)", { en: "Identified tower-field & qubit-width bottleneck", zh: "定位塔域算术与活跃比特宽度瓶颈" }, "#5b4699"],
         ["✓ checker-1", "claude-opus-4-6", { en: "Blocked approximate gate drops (#14)", zh: "拦截破坏精确等价校验的近似删门 (#14)" }, "#1f6f43"],
       ],
       c1: [
@@ -965,7 +785,7 @@ window.FORERSI_SCENARIOS = [
         ["✓ explorer-3", "claude-opus-4-6", { en: "Programmatic IR cancellation trunk (#38, 33.6×)", zh: "程序化中间表示统一优化主干 (#38, 33.6×)" }, "#1f6f43"],
       ],
       c2: [
-        ["✓ experimenter-1", "local-cpu", { en: "Verified canonical & salted holdout benchmarks", zh: "完成官方全量与加盐留出集精确验证" }, "#1f6f43"],
+        ["✓ experimenter-1", "local-cpu", { en: "Verified canonical & salted holdout", zh: "完成官方全量与加盐留出集精确验证" }, "#1f6f43"],
       ],
     },
     nodes: [
@@ -993,8 +813,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "18", kind: "mature", x: 266, y: 34, w: 222, h: 74, parents: ["0"],
         card: {
-          en: ["#18 Tower-field & QROM", "explorer-1 · width & gates", "✓ score 12.9×"],
-          zh: ["#18 塔域算术与查表编译", "explorer-1 · 压宽与降门", "✓ 综合得分 12.9×"],
+          en: ["#18 Tower-field & QROM", "explorer-1 / width & gates", "✓ score 12.9×"],
+          zh: ["#18 塔域算术与查表编译", "explorer-1 / 压宽与降门", "✓ 综合得分 12.9×"],
         },
         title: { en: "#18: Tower-Field Arithmetic, Windowed Bezout & Piecewise QROM", zh: "#18：塔域有限域算术、窗口贝祖解码与分段二次查表" },
         notes: {
@@ -1014,8 +834,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "14", kind: "rejected", x: 266, y: 210, w: 222, h: 74, parents: ["0"],
         card: {
-          en: ["#14 Small-angle pruning", "explorer-2 · approximate", "✕ Checker ✕ (exactness)"],
-          zh: ["#14 小角度旋转截断", "explorer-2 · 近似删门", "✕ 审查拦截（违背精确等价）"],
+          en: ["#14 Small-angle pruning", "explorer-2 / approximate", "✕ Checker (exactness)"],
+          zh: ["#14 小角度旋转截断", "explorer-2 / 近似删门", "✕ 审查拦截（违背精确等价）"],
         },
         title: { en: "#14: Blocked by Checker (Approximate Gate Pruning Failed Exactness)", zh: "#14：独立审查拦截（小角度截断破坏精确等价性）" },
         notes: {
@@ -1035,8 +855,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "29", kind: "mature", x: 528, y: 124, w: 224, h: 74, parents: ["18"],
         card: {
-          en: ["#29 3-circuit source merge", "explorer-2 · C99 exact GVN", "✓ score 31.5×"],
-          zh: ["#29 三电路纯源码合并", "explorer-2 · 精确值编号消重", "✓ 综合得分 31.5×"],
+          en: ["#29 3-circuit source merge", "explorer-2 / C99 exact GVN", "✓ score 31.5×"],
+          zh: ["#29 三电路纯源码合并", "explorer-2 / 精确值编号消重", "✓ 综合得分 31.5×"],
         },
         title: { en: "#29: Pure-Source Multi-Branch Merge & Zero-Sampling C99 Post-Optimizer", zh: "#29：三电路纯源码合并与零采样 C99 精确后优化" },
         notes: {
@@ -1056,7 +876,7 @@ window.FORERSI_SCENARIOS = [
       {
         id: "38", kind: "mature", x: 784, y: 124, w: 200, h: 74, parents: ["18", "29"],
         card: {
-          en: ["#38 Unified IR trunk", "quotient cache & Toffoli cancel", "✓ score 33.6×"],
+          en: ["#38 Unified IR trunk", "quotient cache & Toffoli", "✓ score 33.6×"],
           zh: ["#38 中间表示统一优化", "商空间缓存与受控门对消", "✓ 综合得分 33.6×"],
         },
         title: { en: "#38: Programmatic IR Superoptimization Trunk (33.58× Official Score)", zh: "#38：程序化中间表示统一超优化主干（官方综合得分 33.58×）" },
@@ -1126,16 +946,34 @@ window.FORERSI_SCENARIOS = [
   /* Scenario 3: Task Workflow - Kaggle Tabular Modeling */
   {
     id: "kaggle",
-    tab: { en: "Kaggle Tabular ML", zh: "数据建模（Kaggle）" },
+    tab: { en: "House Prices ML", zh: "房价预测建模" },
     session: "kaggle-house-prices",
-    state: { en: "● Completed · 00:09:42", zh: "● 已完成 · 00:09:42" },
+    state: { en: "● Completed 00:09:42", zh: "● 已完成 00:09:42" },
     counts: {
       en: ["✓ 4 Mature", "✕ 1 Rejected", "◈ 2 Watchdog reviews"],
       zh: ["✓ 4 已成熟", "✕ 1 已驳回", "◈ 2 份巡查报告"],
     },
     summary: {
-      en: "workflow: task-default · CPU-only (4 threads) · Est. cost $3.40",
-      zh: "工作流: task-default · 本机 4 核 CPU · 估算成本 $3.40",
+      en: "workflow: task-default / CPU-only (4 threads) / Est. cost $3.40",
+      zh: "工作流: task-default / 本机 4 核 CPU / 估算成本 $3.40",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session kaggle-house-prices \\\n  --workflow task-default \\\n  --task tasks/kaggle/house-prices-cpu.md",
+        logs: [
+          "✓ Frozen 80/20 holdout & 5-fold stratified split initialized on local 4-thread CPU",
+          "✓ Checker rejected #2 pre-split target encoding (fold leakage blocked before merge)",
+          "✓ Trunk #4 verified: holdout log-RMSE 0.1462 → 0.1142 (-21.9%), exported best_submission.csv",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session kaggle-house-prices \\\n  --workflow task-default \\\n  --task tasks/kaggle/house-prices-cpu_zh.md",
+        logs: [
+          "✓ 已在本机 4 线程 CPU 冻结 80/20 留出集与 5 折分层索引",
+          "✓ Checker 拦截 #2 切分前目标编码（跨折泄漏在合流前被阻断）",
+          "✓ 主干 #4 留出集误差 0.1462 → 0.1142（-21.9%），已导出 best_submission.csv",
+        ],
+      },
     },
     defaultNode: "4",
     goal: {
@@ -1152,7 +990,7 @@ window.FORERSI_SCENARIOS = [
     team: {
       cols: {
         en: ["Control & oversight", "Explorers", "Experimenters"],
-        zh: ["全局与巡检", "探索池 (Explorers)", "实验池 (Experimenters)"],
+        zh: ["全局与巡检", "探索池", "实验池"],
       },
       c0: [
         ["✓ coordinator", "claude-sonnet", { en: "10m quickstart sprint completed", zh: "已完成 10 分钟快速迭代闭环" }, "#253349"],
@@ -1256,7 +1094,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "4", kind: "mature", x: 786, y: 124, w: 196, h: 74, parents: ["1", "3"],
+        id: "4", kind: "mature", x: 782, y: 124, w: 206, h: 74, parents: ["1", "3"],
         card: {
           en: ["#4 OOF Ridge + GBDT blend", "best_submission.csv", "✓ holdout 0.1142 (-21.9%)"],
           zh: ["#4 折外线性与树模型融合", "best_submission.csv", "✓ holdout 0.1142 (-21.9%)"],
@@ -1326,23 +1164,41 @@ window.FORERSI_SCENARIOS = [
     },
   },
 
-  /* Scenario 3: RSI Workflow (--workflow rsi-default) */
+  /* Scenario 4: RSI Workflow (--workflow rsi-default) */
   {
     id: "rsi",
-    tab: { en: "Workflow RSI", zh: "工作流演进（rsi-default）" },
+    tab: { en: "Workflow RSI", zh: "工作流演进" },
     session: "rsi-inference",
-    state: { en: "● Completed · reusable workflow saved", zh: "● 已完成 · 已产出可复用工作流目录" },
+    state: { en: "● Completed, reusable workflow saved", zh: "● 已完成，已产出可复用工作流目录" },
     counts: {
       en: ["✓ 3 Mature", "○ 1 Not adopted"],
       zh: ["✓ 3 已成熟", "○ 1 未采纳"],
     },
     summary: {
-      en: "workflow: rsi-default · 1 Coordinator · 1 Supervisor · 1 Checker",
-      zh: "工作流: rsi-default · 1 协调 · 1 监督 · 1 审查",
+      en: "workflow: rsi-default / 1.9× cycle speedup",
+      zh: "工作流: rsi-default / 单轮提速 1.9×",
+    },
+    terminal: {
+      en: {
+        cmd: "forersi --session rsi-inference \\\n  --workflow rsi-default \\\n  --reference sglang-throughput \\\n  --task tasks/rsi-default/rsi-inference.md",
+        logs: [
+          "✓ Audited prior sglang-throughput trajectory & registered baseline workflow #0",
+          "✓ Retired verbose prompt checklist (#1); promoted Python validation hooks & warm harness (#2)",
+          "✓ Validated reusable workflow #3 on live inner run (load via forersi --workflow ./workspaces/3-refined-inference)",
+        ],
+      },
+      zh: {
+        cmd: "forersi --session rsi-inference \\\n  --workflow rsi-default \\\n  --reference sglang-throughput \\\n  --task tasks/rsi-default/rsi-inference_zh.md",
+        logs: [
+          "✓ 已复盘 sglang-throughput 前序轨迹并登记起始工作流 #0",
+          "✓ 归档冗长提示词清单（#1），推进 Python 校验钩子与共享热环境（#2）",
+          "✓ 候选工作流 #3 经真实内层任务验证通过（可通过 forersi --workflow ./workspaces/3-refined-inference 复用）",
+        ],
+      },
     },
     defaultNode: "3",
     goal: {
-      en: "Goal: Audit prior inference task trajectories, refine workflow hooks and role prompts in isolated candidate directories, validate on a real task run, and deliver a reusable --workflow <dir>.",
+      en: "Goal: Inspect prior inference task trajectories, refine workflow hooks and role prompts in isolated candidate directories, validate on a real task run, and deliver a reusable --workflow <dir>.",
       zh: "优化目标：结合前序推理优化会话的运行记录定位工作流短板，在独立目录重构候选工作流并在真实任务上验证，交付可直接通过 --workflow <dir> 复用的工作流目录。",
     },
     sidebar: [
@@ -1353,16 +1209,16 @@ window.FORERSI_SCENARIOS = [
     team: {
       cols: {
         en: ["Control", "Supervisor", "Independent Checker"],
-        zh: ["全局统筹", "Supervisor（编写与验证工作流）", "Checker（独立终审）"],
+        zh: ["全局统筹", "工作流编写与验证", "独立终审"],
       },
       c0: [
         ["✓ coordinator", "claude-opus-4-6", { en: "Clarified validation task & budgets", zh: "明确验证任务与资源预算" }, "#253349"],
       ],
       c1: [
-        ["✓ supervisor-1", "claude-opus-4-6 · high", { en: "Refined workflow.py & validated on inner run", zh: "重构候选工作流并在真实会话上验证" }, "#5b4699"],
+        ["✓ supervisor-1", "claude-opus-4-6 / high", { en: "Refined workflow.py & validated on inner run", zh: "重构候选工作流并在真实会话上验证" }, "#5b4699"],
       ],
       c2: [
-        ["✓ checker-1", "gpt-5.4 · high", { en: "Verified workflow code & inner task gains", zh: "独立核查工作流代码与内层任务实验增益" }, "#1f6f43"],
+        ["✓ checker-1", "gpt-5.4 (high)", { en: "Verified workflow code & inner task gains", zh: "独立核查工作流代码与内层任务实验增益" }, "#1f6f43"],
       ],
     },
     nodes: [
@@ -1375,7 +1231,7 @@ window.FORERSI_SCENARIOS = [
         title: { en: "#0: Snapshot of Built-in Inference Workflow", zh: "#0：内置 Inference 工作流起始快照" },
         notes: {
           en: [
-            "Registered workflow.py, prompts/, and knowledge_base/ as #0 and audited prior session logs to identify recurring cold-start and multi-change bundling waste.",
+            "Registered workflow.py, prompts/, and knowledge_base/ as #0 and inspected prior session logs to identify recurring cold-start and multi-change bundling waste.",
           ],
           zh: [
             "将 workflow.py、prompts/ 与 knowledge_base/ 登记为 #0，并通过分析前序运行记录定位冷启动重测与多改动混绑等共性耗时瓶颈。",
@@ -1488,8 +1344,8 @@ window.FORERSI_SCENARIOS = [
     },
     cost: {
       kpis: {
-        en: [["Workflow", "--workflow rsi-default"], ["Roles", "Coordinator · Supervisor · Checker"], ["Total tokens", "31.5M"], ["Estimated cost", "$26.90"]],
-        zh: [["运行工作流", "--workflow rsi-default"], ["角色配置", "Coordinator · Supervisor · Checker"], ["总 Token", "31.5M"], ["估算成本", "$26.90"]],
+        en: [["Workflow", "--workflow rsi-default"], ["Roles", "Coordinator / Supervisor / Checker"], ["Total tokens", "31.5M"], ["Estimated cost", "$26.90"]],
+        zh: [["运行工作流", "--workflow rsi-default"], ["角色配置", "Coordinator / Supervisor / Checker"], ["总 Token", "31.5M"], ["估算成本", "$26.90"]],
       },
       rows: [
         ["Supervisor", "68", "30.0M", "$24.80"],
@@ -1521,10 +1377,10 @@ window.FORERSI_CURVES = {
       { t: 0.88, val: 134.7, kind: "win", id: "5", label: "#5  134.7 (+98.9%)" },
     ],
     lanes: [
-      ["explorer-1..4", "#2563eb", [[0.03, 0.25], [0.28, 0.42], [0.47, 0.61], [0.73, 0.84]]],
-      ["experimenter", "#d97706", [[0.04, 0.08], [0.24, 0.30], [0.41, 0.46], [0.60, 0.66], [0.82, 0.88]]],
-      ["checker", "#059669", [[0.08, 0.11], [0.30, 0.33], [0.66, 0.69], [0.88, 0.93]]],
-      ["watchdog", "#7c3aed", [[0.34, 0.38], [0.70, 0.74], [0.93, 0.97]]],
+      ["explorer-1..4", [[0.03, 0.25], [0.28, 0.42], [0.47, 0.61], [0.73, 0.84]]],
+      ["experimenter", [[0.04, 0.08], [0.24, 0.30], [0.41, 0.46], [0.60, 0.66], [0.82, 0.88]]],
+      ["checker", [[0.08, 0.11], [0.30, 0.33], [0.66, 0.69], [0.88, 0.93]]],
+      ["watchdog", [[0.34, 0.38], [0.70, 0.74], [0.93, 0.97]]],
     ],
   },
   quantum: {
@@ -1546,10 +1402,10 @@ window.FORERSI_CURVES = {
       { t: 0.89, val: 33.58, kind: "win", id: "38", label: "#38  33.6×" },
     ],
     lanes: [
-      ["explorer-1..4", "#2563eb", [[0.03, 0.27], [0.30, 0.44], [0.50, 0.64], [0.71, 0.84]]],
-      ["experimenter", "#d97706", [[0.04, 0.08], [0.26, 0.32], [0.63, 0.68], [0.83, 0.89]]],
-      ["checker", "#059669", [[0.32, 0.35], [0.44, 0.49], [0.68, 0.71], [0.89, 0.94]]],
-      ["watchdog", "#7c3aed", [[0.36, 0.40], [0.72, 0.76], [0.94, 0.98]]],
+      ["explorer-1..3", [[0.03, 0.27], [0.30, 0.44], [0.50, 0.64], [0.71, 0.84]]],
+      ["experimenter", [[0.04, 0.08], [0.26, 0.32], [0.63, 0.68], [0.83, 0.89]]],
+      ["checker", [[0.32, 0.35], [0.44, 0.49], [0.68, 0.71], [0.89, 0.94]]],
+      ["watchdog", [[0.36, 0.40], [0.72, 0.76], [0.94, 0.98]]],
     ],
   },
   kaggle: {
@@ -1571,10 +1427,10 @@ window.FORERSI_CURVES = {
       { t: 0.89, val: 0.1142, kind: "win", id: "4", label: "#4  0.1142 (-21.9%)" },
     ],
     lanes: [
-      ["explorer-1..2", "#2563eb", [[0.03, 0.25], [0.28, 0.43], [0.51, 0.63], [0.73, 0.83]]],
-      ["experimenter", "#d97706", [[0.04, 0.08], [0.25, 0.31], [0.63, 0.69], [0.83, 0.89]]],
-      ["checker", "#dc2626", [[0.31, 0.34], [0.44, 0.49], [0.69, 0.72], [0.89, 0.94]]],
-      ["watchdog", "#7c3aed", [[0.49, 0.53], [0.94, 0.98]]],
+      ["explorer-1..2", [[0.03, 0.25], [0.28, 0.43], [0.51, 0.63], [0.73, 0.83]]],
+      ["experimenter", [[0.04, 0.08], [0.25, 0.31], [0.63, 0.69], [0.83, 0.89]]],
+      ["checker", [[0.31, 0.34], [0.44, 0.49], [0.69, 0.72], [0.89, 0.94]]],
+      ["watchdog", [[0.49, 0.53], [0.94, 0.98]]],
     ],
   },
   rsi: {
@@ -1595,114 +1451,10 @@ window.FORERSI_CURVES = {
       { t: 0.89, val: 82, kind: "win", id: "3", label: { en: "#3  -18% live verified", zh: "#3  -18% 实验通过" } },
     ],
     lanes: [
-      ["coordinator", "#2563eb", [[0.02, 0.10]]],
-      ["supervisor", "#7c3aed", [[0.10, 0.35], [0.40, 0.62], [0.68, 0.85]]],
-      ["inner-task", "#d97706", [[0.60, 0.67], [0.82, 0.90]]],
-      ["checker", "#059669", [[0.35, 0.40], [0.66, 0.69], [0.90, 0.96]]],
+      ["coordinator", [[0.02, 0.10]]],
+      ["supervisor", [[0.10, 0.35], [0.40, 0.62], [0.68, 0.85]]],
+      ["inner-task", [[0.60, 0.67], [0.82, 0.90]]],
+      ["checker", [[0.35, 0.40], [0.66, 0.69], [0.90, 0.96]]],
     ],
   },
 };
-
-/* Animated Before/After Engineering Mechanism Breakdowns */
-window.FORERSI_MECHANISMS = [
-  {
-    kicker: { en: "DECODE CYCLE SYNTHESIS · #1 + #4 → #5", zh: "投机解码整周期合流 · #1 + #4 → #5" },
-    title: {
-      en: "Two-tier adaptive MTP + variable-width CUDA supergraph",
-      zh: "两档自适应投机步长 + 变宽验证 CUDA Graph",
-    },
-    docKey: "infTask",
-    before: {
-      en: "Fixed 4-step drafting synchronizes with the host planner every cycle, launching separate verify/accept/draft kernels and paying full padding overhead at c=16.",
-      zh: "固定 4 步草稿每轮都要经过主机侧同步规划，串行发射验证、接受与草稿算子，并在并发 16 下承担额外填充算力开销。",
-    },
-    after: {
-      en: "Selects 2 or 4 speculative steps from live batch concurrency while capturing verify, accept, and next draft inside one multi-bucket CUDA supergraph (+98.9% c16 P95).",
-      zh: "按实时并发直接切换两档投机步长，并将验证、采样接受与下一步草稿捕获进同一张多桶 CUDA 超级图，消除主机同步空泡（P95 +98.9%）。",
-    },
-    barsBefore: [
-      { label: { en: "draft", zh: "草稿前向" }, x: 0, w: 72, kind: "useful" },
-      { label: { en: "host sync gap", zh: "主机同步空泡" }, x: 75, w: 68, kind: "overhead" },
-      { label: { en: "padded verify", zh: "冗余填充验证" }, x: 146, w: 102, kind: "overhead" },
-    ],
-    barsAfter: [
-      { label: { en: "fused CUDA supergraph", zh: "融合 CUDA 超级图" }, x: 0, w: 94, kind: "useful" },
-      { label: { en: "ragged verify", zh: "紧凑变宽验证" }, x: 97, w: 54, kind: "useful" },
-    ],
-    afterTag: { en: "2.0× faster (134.7 tok/s)", zh: "提速 2.0× (134.7 tok/s)" },
-  },
-  {
-    kicker: { en: "EXACT QUANTUM COMPILATION · #18 + #29 → #38", zh: "容错量子电路编译合并 · #18 + #29 → #38" },
-    title: {
-      en: "Tower-field Bezout decoding, C99 GVN & IR optimization",
-      zh: "塔域贝祖解码、C99 精确消重与中间表示优化",
-    },
-    docKey: "tasks",
-    before: {
-      en: "Reference fault-tolerant compilers expand wide reversible arithmetic and syndrome decoding into high qubit counts and deep Toffoli gate ladders (1.0× official score).",
-      zh: "官方参考编译电路直接展开高比特宽算术与伴随式反计算，占用大量活跃量子比特与受控门深度（1.0× 官方起始得分）。",
-    },
-    after: {
-      en: "Combines isomorphic tower-field Bezout decoding, piecewise quadratic QROM, C99 symbolic value numbering, and quotient-space IR caching under strict salted holdout verification (33.6× official score).",
-      zh: "融合同构塔域贝祖解码、分段二次查表、C99 精确值编号消重与商空间中间表示缓存，通过全部加盐留出集精确校验（综合得分 33.6×）。",
-    },
-    barsBefore: [
-      { label: { en: "wide reversible gates", zh: "高宽受控门展开" }, x: 0, w: 126, kind: "overhead" },
-      { label: { en: "redundant uncompute", zh: "冗余算术反计算" }, x: 129, w: 112, kind: "overhead" },
-    ],
-    barsAfter: [
-      { label: { en: "tower-field + IR cancel", zh: "塔域压宽 + 中间表示消重" }, x: 0, w: 72, kind: "useful" },
-    ],
-    afterTag: { en: "33.6× official score", zh: "综合得分 33.6×" },
-  },
-  {
-    kicker: { en: "BLIND CHECKER GATE · #2 ✕ → #4", zh: "独立审查防泄漏拦截 · #2 ✕ → #4" },
-    title: {
-      en: "Catching pre-split target leakage before it enters the trunk",
-      zh: "在污染主干前拦截跨折目标均值数据泄漏",
-    },
-    docKey: "cpuTask",
-    before: {
-      en: "Computing Neighborhood mean house prices on full train.csv prior to KFold.split leaks validation targets into training features, inflating CV while degrading generalization.",
-      zh: "在交叉验证切分前对全量数据计算街区目标均值，会把验证折答案泄漏进训练特征，产生看似很高但无法泛化的虚假分数。",
-    },
-    after: {
-      en: "Independent Checker inspects features.py, blocks #2, and verifies that all target encoders, skew transforms, and OOF blend weights fit strictly inside training folds (-21.9% holdout error).",
-      zh: "独立 Checker 审查特征代码并驳回 #2，确保所有目标编码、偏态变换与折外融合权重严格在训练折内拟合（独立测试集误差降低 21.9%）。",
-    },
-    barsBefore: [
-      { label: { en: "pre-split full mean", zh: "切分前全量均值" }, x: 0, w: 112, kind: "gated" },
-      { label: { en: "leaked CV score", zh: "泄漏虚假分数" }, x: 115, w: 124, kind: "gated" },
-    ],
-    barsAfter: [
-      { label: { en: "KFold split", zh: "KFold 切分" }, x: 0, w: 62, kind: "useful" },
-      { label: { en: "fold-local OOF + Checker ✓", zh: "折内编码 + 盲审通过 ✓" }, x: 65, w: 120, kind: "useful" },
-    ],
-    afterTag: { en: "-21.9% holdout error", zh: "留出集误差 -21.9%" },
-  },
-  {
-    kicker: { en: "WORKFLOW RSI · --workflow rsi-default", zh: "工作流自我演进 · --workflow rsi-default" },
-    title: {
-      en: "Deterministic Python validation hooks & minute-0 shared warm harness",
-      zh: "代码级提交校验钩子与开局共享热评测环境",
-    },
-    docKey: "wf",
-    before: {
-      en: "Stacking 110 lines of static prompt reminders bloats context (+58%) while still letting unscreened branches enter slow cold-boot full benchmarks.",
-      zh: "在常驻提示词里堆叠上百行文字提醒不仅让上下文膨胀 58%，仍无法阻止未经快筛的改动直接进入漫长的冷启动全量测试。",
-    },
-    after: {
-      en: "Supervisor moves parity checks into validate_experiment_report() and prepares a shared warm harness once up front, saving a fast --workflow <dir> package.",
-      zh: "Supervisor 将数据完整性校验移入 workflow.py 钩子并规范开局共享热环境快筛，经真实任务验证后保存为可直接复用的工作流目录。",
-    },
-    barsBefore: [
-      { label: { en: "bloated prompt + cold boot", zh: "冗长提示词 + 冷启动重测" }, x: 0, w: 142, kind: "overhead" },
-      { label: { en: "late parity fail", zh: "跑完才发现样本不等" }, x: 145, w: 94, kind: "gated" },
-    ],
-    barsAfter: [
-      { label: { en: "warm probe + hook", zh: "热环境快筛 + 校验钩子" }, x: 0, w: 84, kind: "useful" },
-      { label: { en: "verified full run ✓", zh: "正式评测通过 ✓" }, x: 87, w: 86, kind: "useful" },
-    ],
-    afterTag: { en: "-18% overhead", zh: "无效开销 -18%" },
-  },
-];

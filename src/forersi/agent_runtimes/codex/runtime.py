@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import sqlite3
 import tomllib
 from collections.abc import Sequence
@@ -36,6 +35,8 @@ from forersi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServ
 from forersi.agent_runtimes.codex.threads import (
     CodexThread,
     archive_member_thread,
+    find_codex_home_rollouts,
+    find_mirrored_codex_rollouts,
     member_record_files,
     member_thread_id,
     open_thread_index,
@@ -49,8 +50,10 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from forersi.agent_runtimes.pricing import int_field
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+from forersi.agent_runtimes.usage_store import mirror_transcript_file
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "CodexAgentRuntime",
@@ -85,6 +88,7 @@ class CodexAgentRuntime(AgentRuntime):
 
     harness_name = "codex"
     supports_ephemeral_subagent = True
+    DISPATCH_TIMEOUT_SECONDS = 30.0
     NON_INTERACTIVE_SETTINGS = (
         "-c",
         "features.default_mode_request_user_input=false",
@@ -105,6 +109,7 @@ class CodexAgentRuntime(AgentRuntime):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Initialize empty `app_server` and `thread` handles for this workflow member."""
         super().__init__(
@@ -114,6 +119,7 @@ class CodexAgentRuntime(AgentRuntime):
             agent_name=agent_name,
             tool_mcp_host=tool_mcp_host,
             tools=tools,
+            extra_directories=extra_directories,
         )
         self.app_server: CodexAppServer | None = None
         self.thread: CodexThread | None = None
@@ -125,6 +131,7 @@ class CodexAgentRuntime(AgentRuntime):
             agent_config.auto_compact_percent,
         )
         self.launched_system_prompt: str | None = None
+        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
@@ -256,15 +263,18 @@ class CodexAgentRuntime(AgentRuntime):
         """Launch this member's `CodexAppServer` with its MCP bridge and developer instructions."""
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
+        writable_roots = [str(directory) for directory in self.accessible_directories()]
         server = self.app_server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
             on_model_selection=self.record_model_selection,
             on_subagent_changed=self.notify_subagent_activity,
             on_subagent_thread=self.record_subagent_thread,
+            writable_roots=writable_roots,
         )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
+            *self.permission_settings(),
             *self.subagent_settings(),
             *self.tool_mcp_args(),
         ]
@@ -276,9 +286,20 @@ class CodexAgentRuntime(AgentRuntime):
             self.agent_config.auto_compact_percent,
         )
         self.launched_system_prompt = effective_prompt
+        self.launched_directories = self.accessible_directories()
         self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
         return server
+
+    def permission_settings(self) -> list[str]:
+        """Return native Codex `-c` writable-root overrides for this member."""
+        writable_roots = [str(directory) for directory in self.accessible_directories()]
+        if not writable_roots:
+            return []
+        return [
+            "-c",
+            f"sandbox_workspace_write.writable_roots={json.dumps(writable_roots)}",
+        ]
 
     def subagent_settings(self) -> list[str]:
         """Return native Codex `-c` overrides enforcing `self.agent_config.max_subagents`."""
@@ -319,7 +340,7 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent, context, or prompt config changes."""
+        """Schedule an `app_server` restart on the next idle boundary when subagent, context, directory, or prompt config changes."""
         current_context = (
             self.agent_config.context_window_tokens,
             self.agent_config.auto_compact_percent,
@@ -328,6 +349,7 @@ class CodexAgentRuntime(AgentRuntime):
             self.launched_max_subagents != self.agent_config.max_subagents
             or self.launched_context_settings != current_context
             or self.launched_system_prompt != self.effective_system_prompt()
+            or self.launched_directories != self.accessible_directories()
         ):
             self.config_restart_pending = True
 
@@ -342,8 +364,14 @@ class CodexAgentRuntime(AgentRuntime):
 
     async def open_headless_turn(self) -> bool:
         """Start `CodexAppServer` directly without spawning a `codex --remote` PTY client."""
+        if self.app_server is not None and self.app_server.connection is None:
+            await self.close_app_server()
         if self.app_server is None:
-            await self.open_conversation()
+            try:
+                await self.open_conversation()
+            except BaseException:
+                await self.close_app_server()
+                raise
         return True
 
     async def reset_conversation(self) -> bool:
@@ -363,6 +391,8 @@ class CodexAgentRuntime(AgentRuntime):
         self,
         message: str,
         mode: MessageDeliveryMode = "queue",
+        *,
+        sender: str = "workflow",
     ) -> None:
         """Register and submit a `"queue"` or `"steer"` message over `self.app_server`."""
         if mode not in {"queue", "steer"}:
@@ -370,16 +400,58 @@ class CodexAgentRuntime(AgentRuntime):
         if self.dormant and mode == "steer":
             raise RuntimeError("Codex member has no active workflow turn to steer.")
         if mode == "queue":
+            # EOF may arrive after the previous wait_for_settle returned.
+            if self.app_server is not None and self.app_server.connection is None:
+                await self.recover_idle_server(self.app_server)
             await self.ensure_turn_ready()
+            self.last_prompt_accepted = False
         server = self.app_server
         if server is None:
             raise RuntimeError("Start the Codex member before sending a message.")
-        if mode == "queue":
-            self.last_prompt_accepted = False
-        async with server.register_input() as client_id, self.message_lock:
-            if not self.headless_active and await self.get_agent() is None:
-                raise RuntimeError("The Codex member is no longer running.")
-            await server.submit_message(client_id, message, mode)
+        try:
+            async with server.register_input() as client_id, self.message_lock:
+                if not self.headless_active and await self.get_agent() is None:
+                    raise RuntimeError("The Codex member is no longer running.")
+                if mode == "steer":
+                    # The workflow already bounds steering and queues undelivered notices.
+                    await server.submit_message(client_id, message, mode)
+                    return
+                # An interrupted private worker may have a paused native queue.
+                direct = (
+                    self.headless_active
+                    and len(server.pending_inputs) == 1
+                    and not server.in_flight_items
+                )
+                async with asyncio.timeout(self.DISPATCH_TIMEOUT_SECONDS):
+                    await server.submit_message(client_id, message, "start" if direct else "queue")
+        except BaseException as error:
+            if mode == "queue":
+                timed_out = isinstance(error, TimeoutError)
+                await asyncio.shield(self.recover_idle_server(server, timed_out=timed_out))
+                if timed_out:
+                    raise CodexAppServerError("Codex worker dispatch timed out.") from None
+            raise
+
+    async def recover_idle_server(self, server: CodexAppServer, *, timed_out: bool = False) -> None:
+        """Release idle headless workers or let the workflow reconnect an unresponsive pane."""
+        async with self.lifecycle, self.message_lock:
+            if (
+                self.app_server is not server
+                or self.closed
+                or server.pending_inputs
+                or server.in_flight_items
+                or server.active_subagents_count()
+            ):
+                return
+            if self.headless_active:
+                await self.suspend_to_dormant_pane()
+            elif timed_out:
+                await self.close_app_server()
+
+    @property
+    def has_pending_prompt(self) -> bool:
+        """Keep notices attached while a registered input has no native turn ID."""
+        return self.app_server is not None and None in self.app_server.pending_inputs.values()
 
     def mark_prompt_accepted(self) -> None:
         """Record that `CodexAppServer` committed the queued user message into its native thread."""
@@ -387,9 +459,16 @@ class CodexAgentRuntime(AgentRuntime):
 
     async def wait_for_settle(self) -> None:
         """Wait until `self.app_server` observes completion of all registered workflow inputs."""
-        if self.app_server is None:
+        server = self.app_server
+        if server is None:
             raise RuntimeError("Submit a Codex message before waiting for settle.")
-        await self.app_server.wait_for_settle()
+        try:
+            await server.wait_for_settle()
+        finally:
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_active_thread)
+            if self.headless_active and server.connection is None:
+                await self.recover_idle_server(server)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether `CodexAppServer` currently has an in-flight tool or command item."""
@@ -408,9 +487,13 @@ class CodexAgentRuntime(AgentRuntime):
         try:
             await super().stop_agent_runtime(fast=fast)
         finally:
-            if self.app_server is not None:
-                server, self.app_server = self.app_server, None
-                await server.close()
+            await self.close_app_server()
+
+    async def close_app_server(self) -> None:
+        """Detach the server before shutdown so later dispatches cannot reuse it."""
+        server, self.app_server = self.app_server, None
+        if server is not None:
+            await server.close()
 
     @classmethod
     def has_saved_member(
@@ -437,7 +520,7 @@ class CodexAgentRuntime(AgentRuntime):
             sessions_mirror = parent / "sessions"
             if record.is_file() and sessions_mirror.is_dir():
                 saved_id = record.read_text(encoding="utf-8", errors="replace").strip()
-                if saved_id and any(sessions_mirror.rglob(f"rollout-*{saved_id}*.jsonl")):
+                if saved_id and find_mirrored_codex_rollouts(sessions_mirror, (saved_id,)):
                     return True
         with open_thread_index() as index:
             row = index.execute(
@@ -527,21 +610,24 @@ class CodexAgentRuntime(AgentRuntime):
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete native Codex threads owned by `workflow_directory` in reverse creation order."""
+        resolved_workflow = workflow_directory.resolve()
+        workflow_keys = tuple(dict.fromkeys((str(workflow_directory), str(resolved_workflow))))
+        placeholders = ",".join("?" for _ in workflow_keys)
         with open_thread_index() as index:
             subagent_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_subagent_threads "
-                "WHERE workflow = ? ORDER BY rowid DESC",
-                (str(workflow_directory),),
+                f"WHERE workflow IN ({placeholders}) ORDER BY rowid DESC",
+                workflow_keys,
             ).fetchall()
             active_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_threads "
-                "WHERE workflow = ? ORDER BY rowid DESC",
-                (str(workflow_directory),),
+                f"WHERE workflow IN ({placeholders}) ORDER BY rowid DESC",
+                workflow_keys,
             ).fetchall()
             history_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_thread_history "
-                "WHERE workflow = ? ORDER BY rowid DESC",
-                (str(workflow_directory),),
+                f"WHERE workflow IN ({placeholders}) ORDER BY rowid DESC",
+                workflow_keys,
             ).fetchall()
         records = sorted(
             [*subagent_records, *active_records, *history_records],
@@ -549,23 +635,54 @@ class CodexAgentRuntime(AgentRuntime):
         )
         if not records:
             return
+        in_session_thread_ids: list[str] = []
+        external_records: list[tuple[str, str, str | None, str]] = []
+        for row in records:
+            is_in_session_home = False
+            with suppress(OSError):
+                is_in_session_home = (
+                    Path(row[0]).expanduser().resolve().is_relative_to(resolved_workflow)
+                )
+            if is_in_session_home:
+                in_session_thread_ids.append(row[3])
+            else:
+                external_records.append(row)
+        if in_session_thread_ids:
+            with open_thread_index() as index:
+                for thread_id in dict.fromkeys(in_session_thread_ids):
+                    index.execute(
+                        f"DELETE FROM codex_threads WHERE workflow IN ({placeholders}) AND thread_id = ?",
+                        (*workflow_keys, thread_id),
+                    )
+                    index.execute(
+                        f"DELETE FROM codex_thread_history WHERE workflow IN ({placeholders}) AND thread_id = ?",
+                        (*workflow_keys, thread_id),
+                    )
+                    index.execute(
+                        f"DELETE FROM codex_subagent_threads WHERE workflow IN ({placeholders}) AND thread_id = ?",
+                        (*workflow_keys, thread_id),
+                    )
+        if not external_records:
+            return
         executable = cls.find_executable()
         if executable is None:
             with open_thread_index() as index:
                 index.execute(
-                    "DELETE FROM codex_threads WHERE workflow = ?",
-                    (str(workflow_directory),),
+                    f"DELETE FROM codex_threads WHERE workflow IN ({placeholders})",
+                    workflow_keys,
                 )
                 index.execute(
-                    "DELETE FROM codex_thread_history WHERE workflow = ?",
-                    (str(workflow_directory),),
+                    f"DELETE FROM codex_thread_history WHERE workflow IN ({placeholders})",
+                    workflow_keys,
                 )
                 index.execute(
-                    "DELETE FROM codex_subagent_threads WHERE workflow = ?",
-                    (str(workflow_directory),),
+                    f"DELETE FROM codex_subagent_threads WHERE workflow IN ({placeholders})",
+                    workflow_keys,
                 )
             return
-        for (home, sqlite_home, log_dir), threads in groupby(records, key=itemgetter(0, 1, 2)):
+        for (home, sqlite_home, log_dir), threads in groupby(
+            external_records, key=itemgetter(0, 1, 2)
+        ):
             server = CodexAppServer()
             settings = ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
             if log_dir is not None:
@@ -645,37 +762,150 @@ class CodexAgentRuntime(AgentRuntime):
             )
         return options
 
+    def snapshot_active_thread(self) -> None:
+        """Mirror only this member's active Codex thread and its subagents into workflow storage."""
+        resolved_workflow = self.workflow_directory.resolve()
+        if not owns_native_harness_storage(resolved_workflow):
+            return
+        codex_directory = self.harness_dir(resolved_workflow)
+        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+        id_file = self.get_agent_file_path(".id")
+        stem = id_file.name.split(".", 1)[0]
+
+        active_thread_id: str | None = None
+        explicit_rollouts: dict[str, Path] = {}
+        thread_homes: dict[str, list[Path]] = {}
+        if self.thread is not None:
+            active_thread_id = self.thread.id
+            explicit_rollouts[active_thread_id] = self.thread.rollout
+            thread_homes.setdefault(active_thread_id, []).append(self.thread.home)
+        elif id_file.is_file():
+            with suppress(OSError):
+                saved = id_file.read_text(encoding="utf-8", errors="replace").strip()
+                if saved:
+                    active_thread_id = saved
+
+        subagent_ids: list[str] = []
+        with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+            matched_active = resolve_matching_codex_workflows(
+                index,
+                "codex_threads",
+                workflow_directory=self.workflow_directory,
+                resolved_workflow=resolved_workflow,
+            )
+            if active_thread_id is not None and matched_active:
+                placeholders = ", ".join("?" for _ in matched_active)
+                row = index.execute(
+                    f"SELECT thread_id, codex_home FROM codex_threads "
+                    f"WHERE workflow IN ({placeholders}) AND member = ?",
+                    (*matched_active, id_file.name),
+                ).fetchone()
+                if row is not None and str(row[0] or "") == active_thread_id and row[1]:
+                    home_path = Path(str(row[1]))
+                    if home_path not in thread_homes.setdefault(active_thread_id, []):
+                        thread_homes[active_thread_id].append(home_path)
+            matched_subagents = resolve_matching_codex_workflows(
+                index,
+                "codex_subagent_threads",
+                workflow_directory=self.workflow_directory,
+                resolved_workflow=resolved_workflow,
+            )
+            if matched_subagents:
+                placeholders = ", ".join("?" for _ in matched_subagents)
+                for sub_id_raw, home_raw in index.execute(
+                    f"SELECT thread_id, codex_home FROM codex_subagent_threads "
+                    f"WHERE workflow IN ({placeholders}) AND member = ? ORDER BY rowid ASC",
+                    (*matched_subagents, id_file.name),
+                ):
+                    sub_id = str(sub_id_raw or "").strip()
+                    if not sub_id:
+                        continue
+                    if sub_id not in subagent_ids:
+                        subagent_ids.append(sub_id)
+                    home_path = Path(str(home_raw)) if home_raw else codex_home
+                    if home_path not in thread_homes.setdefault(sub_id, []):
+                        thread_homes[sub_id].append(home_path)
+
+        for pending_sub in sorted(self.pending_subagent_thread_ids):
+            clean_sub = pending_sub.strip()
+            if clean_sub and clean_sub not in subagent_ids:
+                subagent_ids.append(clean_sub)
+                default_home = self.thread.home if self.thread is not None else codex_home
+                if default_home not in thread_homes.setdefault(clean_sub, []):
+                    thread_homes[clean_sub].append(default_home)
+
+        if active_thread_id:
+            if codex_home not in thread_homes.setdefault(active_thread_id, []):
+                thread_homes[active_thread_id].append(codex_home)
+            append_unique_history_ids(codex_directory / f"{stem}.history-ids", (active_thread_id,))
+        if subagent_ids:
+            for sub_id in subagent_ids:
+                if codex_home not in thread_homes.setdefault(sub_id, []):
+                    thread_homes[sub_id].append(codex_home)
+            append_unique_history_ids(codex_directory / f"{stem}.subagent-ids", subagent_ids)
+
+        if not thread_homes:
+            return
+        mirror_codex_thread_rollouts(
+            codex_directory / "sessions",
+            thread_homes,
+            explicit_rollouts=explicit_rollouts,
+        )
+
     @classmethod
     def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Snapshot external Codex rollout JSONL files and thread history into `workflow_directory`."""
         resolved_workflow = workflow_directory.resolve()
+        if not owns_native_harness_storage(resolved_workflow):
+            return
         codex_directory = cls.harness_dir(resolved_workflow)
         codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
 
         member_threads: dict[str, list[tuple[str, Path]]] = {}
         subagent_threads: dict[str, list[tuple[str, Path]]] = {}
+        owned_indexed_ids: set[str] = set()
+        active_id_file_ids: set[str] = set()
+        matching_workflows_by_table: dict[str, tuple[str, ...]] = {}
         with suppress(OSError, sqlite3.Error), open_thread_index() as index:
-            for table_name in ("codex_thread_history", "codex_threads"):
+            for table_name in ("codex_thread_history", "codex_threads", "codex_subagent_threads"):
+                matched_workflows = resolve_matching_codex_workflows(
+                    index,
+                    table_name,
+                    workflow_directory=workflow_directory,
+                    resolved_workflow=resolved_workflow,
+                )
+                matching_workflows_by_table[table_name] = matched_workflows
+                if not matched_workflows:
+                    continue
+                placeholders = ", ".join("?" for _ in matched_workflows)
                 for member_name, thread_id, home_raw in index.execute(
                     f"SELECT member, thread_id, codex_home FROM {table_name} "
-                    "WHERE workflow = ? ORDER BY rowid ASC",
-                    (str(resolved_workflow),),
+                    f"WHERE workflow IN ({placeholders}) ORDER BY rowid ASC",
+                    matched_workflows,
                 ):
-                    if member_name and thread_id:
-                        stem = str(member_name).split(".", 1)[0]
-                        home_path = Path(str(home_raw)) if home_raw else codex_home
-                        member_threads.setdefault(stem, []).append((str(thread_id), home_path))
-            for member_name, thread_id, home_raw in index.execute(
-                "SELECT member, thread_id, codex_home FROM codex_subagent_threads "
-                "WHERE workflow = ? ORDER BY rowid ASC",
-                (str(resolved_workflow),),
-            ):
-                if member_name and thread_id:
+                    if not thread_id or not member_name:
+                        continue
+                    clean_thread_id = str(thread_id)
                     stem = str(member_name).split(".", 1)[0]
                     home_path = Path(str(home_raw)) if home_raw else codex_home
-                    subagent_threads.setdefault(stem, []).append((str(thread_id), home_path))
+                    owned_indexed_ids.add(clean_thread_id)
+                    if table_name == "codex_subagent_threads":
+                        subagent_threads.setdefault(stem, []).append((clean_thread_id, home_path))
+                    else:
+                        member_threads.setdefault(stem, []).append((clean_thread_id, home_path))
 
+        unindexed_candidate_ids: set[str] = set()
         if codex_directory.is_dir():
+            for id_file in sorted(codex_directory.glob("*.id")):
+                with suppress(OSError):
+                    saved_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
+                if not saved_id:
+                    continue
+                stem = id_file.name.split(".", 1)[0]
+                active_id_file_ids.add(saved_id)
+                if saved_id not in owned_indexed_ids:
+                    unindexed_candidate_ids.add(saved_id)
+                member_threads.setdefault(stem, []).append((saved_id, codex_home))
             for history_file in sorted(codex_directory.glob("*.history-ids")):
                 stem = history_file.name.split(".", 1)[0]
                 with suppress(OSError):
@@ -684,6 +914,8 @@ class CodexAgentRuntime(AgentRuntime):
                     ).splitlines():
                         clean_id = line.strip()
                         if clean_id:
+                            if clean_id not in owned_indexed_ids:
+                                unindexed_candidate_ids.add(clean_id)
                             member_threads.setdefault(stem, []).append((clean_id, codex_directory))
             for sub_history_file in sorted(codex_directory.glob("*.subagent-ids")):
                 stem = sub_history_file.name.split(".", 1)[0]
@@ -693,77 +925,48 @@ class CodexAgentRuntime(AgentRuntime):
                     ).splitlines():
                         clean_id = line.strip()
                         if clean_id:
+                            if clean_id not in owned_indexed_ids:
+                                unindexed_candidate_ids.add(clean_id)
                             subagent_threads.setdefault(stem, []).append(
                                 (clean_id, codex_directory)
                             )
-            for id_file in sorted(codex_directory.glob("*.id")):
-                with suppress(OSError):
-                    saved_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
-                if not saved_id:
-                    continue
-                stem = id_file.name.split(".", 1)[0]
-                member_threads.setdefault(stem, []).append((saved_id, codex_home))
 
         if not member_threads and not subagent_threads:
             return
 
-        sessions_destination = codex_directory / "sessions"
-        copied_threads: set[str] = set()
+        foreign_thread_ids: set[str] = set()
+        if unindexed_candidate_ids:
+            with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+                foreign_thread_ids = find_foreign_codex_thread_ids(
+                    index,
+                    unindexed_candidate_ids,
+                    matching_workflows_by_table=matching_workflows_by_table,
+                )
 
-        def copy_thread_rollouts(thread_id: str, source_home: Path) -> None:
-            if not thread_id or thread_id in copied_threads:
-                return
-            copied_threads.add(thread_id)
-            search_homes = [source_home]
-            if codex_home not in search_homes:
-                search_homes.append(codex_home)
-            for candidate_home in search_homes:
-                rollouts = CodexThread(
-                    id=thread_id,
-                    rollout=candidate_home / "sessions" / f"rollout-{thread_id}.jsonl",
-                    home=candidate_home,
-                    sqlite_home=candidate_home,
-                    log_dir=None,
-                ).record_files()
-                for rollout in rollouts:
-                    if rollout.suffix != ".jsonl" or not rollout.is_file():
+        thread_source_homes: dict[str, list[Path]] = {}
+        for thread_groups in (member_threads, subagent_threads):
+            for pairs in thread_groups.values():
+                for thread_id, source_home in pairs:
+                    if not thread_id or thread_id in foreign_thread_ids:
                         continue
-                    sessions_destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    target_rollout = sessions_destination / rollout.name
-                    with suppress(OSError):
-                        if (
-                            target_rollout.is_file()
-                            and target_rollout.resolve() == rollout.resolve()
-                        ):
-                            continue
-                        source_stat = rollout.stat()
-                        if (
-                            target_rollout.is_file()
-                            and target_rollout.stat().st_size == source_stat.st_size
-                            and target_rollout.stat().st_mtime_ns >= source_stat.st_mtime_ns
-                        ):
-                            continue
-                        shutil.copy2(rollout, target_rollout)
+                    homes = thread_source_homes.setdefault(thread_id, [])
+                    if source_home != codex_directory and source_home not in homes:
+                        homes.append(source_home)
+                    if (
+                        thread_id in owned_indexed_ids or thread_id in active_id_file_ids
+                    ) and codex_home not in homes:
+                        homes.append(codex_home)
 
+        sessions_destination = codex_directory / "sessions"
         for stem, pairs in sorted(member_threads.items()):
-            ordered_ids = append_unique_history_ids(
-                codex_directory / f"{stem}.history-ids",
-                [thread_id for thread_id, _ in pairs],
-            )
-            for thread_id, source_home in pairs:
-                copy_thread_rollouts(thread_id, source_home)
-            for thread_id in ordered_ids:
-                copy_thread_rollouts(thread_id, codex_home)
+            ordered_ids = list(dict.fromkeys(thread_id for thread_id, _ in pairs))
+            append_unique_history_ids(codex_directory / f"{stem}.history-ids", ordered_ids)
 
         for stem, pairs in sorted(subagent_threads.items()):
-            ordered_sub_ids = append_unique_history_ids(
-                codex_directory / f"{stem}.subagent-ids",
-                [thread_id for thread_id, _ in pairs],
-            )
-            for thread_id, source_home in pairs:
-                copy_thread_rollouts(thread_id, source_home)
-            for thread_id in ordered_sub_ids:
-                copy_thread_rollouts(thread_id, codex_home)
+            ordered_ids = list(dict.fromkeys(thread_id for thread_id, _ in pairs))
+            append_unique_history_ids(codex_directory / f"{stem}.subagent-ids", ordered_ids)
+
+        mirror_codex_thread_rollouts(sessions_destination, thread_source_homes)
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
@@ -776,34 +979,127 @@ class CodexAgentRuntime(AgentRuntime):
         owned_sessions = codex_directory / "sessions"
         seen_records: set[str] = set()
 
-        for id_file in sorted(codex_directory.glob("member-*.id")):
+        own_active_rows: dict[str, list[tuple[str, str, str, str, str | None]]] = {}
+        owned_indexed_ids: set[str] = set()
+        matching_workflows_by_table: dict[str, tuple[str, ...]] = {}
+        with open_thread_index() as index:
+            for table_name in ("codex_threads", "codex_thread_history", "codex_subagent_threads"):
+                matched_workflows = resolve_matching_codex_workflows(
+                    index,
+                    table_name,
+                    workflow_directory=workflow_directory,
+                    resolved_workflow=resolved_workflow,
+                )
+                matching_workflows_by_table[table_name] = matched_workflows
+                if not matched_workflows:
+                    continue
+                placeholders = ", ".join("?" for _ in matched_workflows)
+                if table_name == "codex_threads":
+                    for (
+                        owner_workflow,
+                        member_name,
+                        thread_id,
+                        home_raw,
+                        sqlite_raw,
+                        log_raw,
+                    ) in index.execute(
+                        "SELECT workflow, member, thread_id, codex_home, sqlite_home, log_dir "
+                        f"FROM codex_threads WHERE workflow IN ({placeholders})",
+                        matched_workflows,
+                    ):
+                        if not thread_id:
+                            continue
+                        clean_id = str(thread_id)
+                        owned_indexed_ids.add(clean_id)
+                        if member_name:
+                            own_active_rows.setdefault(str(member_name), []).append(
+                                (
+                                    str(owner_workflow or ""),
+                                    clean_id,
+                                    str(home_raw or ""),
+                                    str(sqlite_raw or ""),
+                                    str(log_raw) if log_raw is not None else None,
+                                )
+                            )
+                else:
+                    for (thread_id,) in index.execute(
+                        f"SELECT thread_id FROM {table_name} WHERE workflow IN ({placeholders})",
+                        matched_workflows,
+                    ):
+                        if thread_id:
+                            owned_indexed_ids.add(str(thread_id))
+
+        local_id_files = sorted(codex_directory.glob("member-*.id"))
+        local_history_files = [
+            *(
+                (path, "codex_thread_history")
+                for path in sorted(codex_directory.glob("member-*.history-ids"))
+            ),
+            *(
+                (path, "codex_subagent_threads")
+                for path in sorted(codex_directory.glob("member-*.subagent-ids"))
+            ),
+        ]
+        candidate_ids: set[str] = set()
+        parsed_id_files: list[tuple[Path, str]] = []
+        for id_file in local_id_files:
             seen_records.add(id_file.name)
             try:
                 saved_thread_id = id_file.read_text(encoding="utf-8").strip()
             except OSError:
                 continue
+            parsed_id_files.append((id_file, saved_thread_id))
+            if saved_thread_id and saved_thread_id not in owned_indexed_ids:
+                candidate_ids.add(saved_thread_id)
+        parsed_history_files: list[tuple[Path, str, list[str]]] = []
+        for history_file, table_name in local_history_files:
+            recorded_ids: list[str] = []
+            with suppress(OSError):
+                recorded_ids = [
+                    line.strip()
+                    for line in history_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                    if line.strip()
+                ]
+            if recorded_ids:
+                parsed_history_files.append((history_file, table_name, recorded_ids))
+                for recorded_id in recorded_ids:
+                    if recorded_id not in owned_indexed_ids:
+                        candidate_ids.add(recorded_id)
+
+        foreign_thread_ids: set[str] = set()
+        if candidate_ids:
             with open_thread_index() as index:
-                row = index.execute(
-                    "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-                    "WHERE workflow = ? AND member = ?",
-                    (str(resolved_workflow), id_file.name),
-                ).fetchone()
-            registered_id = row[0] if row is not None else None
-            has_rollout = False
-            if saved_thread_id and registered_id == saved_thread_id and row is not None:
-                thread = CodexThread(
-                    id=saved_thread_id,
-                    rollout=Path(row[1]) / "sessions",
-                    home=Path(row[1]),
-                    sqlite_home=Path(row[2]),
-                    log_dir=row[3],
+                foreign_thread_ids = find_foreign_codex_thread_ids(
+                    index,
+                    candidate_ids,
+                    matching_workflows_by_table=matching_workflows_by_table,
                 )
-                has_rollout = bool(thread.record_files())
-            if saved_thread_id and registered_id == saved_thread_id and has_rollout:
+
+        for id_file, saved_thread_id in parsed_id_files:
+            matched_rows = own_active_rows.get(id_file.name, [])
+            has_live_binding = False
+            if saved_thread_id:
+                for _, registered_id, home_raw, sqlite_raw, log_raw in matched_rows:
+                    if registered_id != saved_thread_id:
+                        continue
+                    thread = CodexThread(
+                        id=saved_thread_id,
+                        rollout=Path(home_raw) / "sessions",
+                        home=Path(home_raw),
+                        sqlite_home=Path(sqlite_raw),
+                        log_dir=log_raw,
+                    )
+                    if thread.record_files():
+                        has_live_binding = True
+                        break
+            if has_live_binding:
                 continue
 
-            if row is not None:
-                archive_member_thread(resolved_workflow, id_file)
+            if matched_rows:
+                for owner_workflow_raw, *_ in matched_rows:
+                    archive_member_thread(Path(owner_workflow_raw), id_file)
             elif saved_thread_id:
                 history_home = (
                     codex_directory
@@ -813,24 +1109,8 @@ class CodexAgentRuntime(AgentRuntime):
                     )
                     else codex_home
                 )
-                with open_thread_index() as index:
-                    foreign_owner = index.execute(
-                        "SELECT 1 FROM codex_threads WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_thread_history WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_subagent_threads WHERE thread_id = ? AND workflow != ? "
-                        "LIMIT 1",
-                        (
-                            saved_thread_id,
-                            str(resolved_workflow),
-                            saved_thread_id,
-                            str(resolved_workflow),
-                            saved_thread_id,
-                            str(resolved_workflow),
-                        ),
-                    ).fetchone()
-                    if foreign_owner is None:
+                if saved_thread_id not in foreign_thread_ids:
+                    with open_thread_index() as index:
                         index.execute(
                             "INSERT OR IGNORE INTO codex_thread_history "
                             "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
@@ -852,30 +1132,13 @@ class CodexAgentRuntime(AgentRuntime):
                     )
                     id_file.unlink(missing_ok=True)
 
-        for history_file, table_name in (
-            *(
-                (path, "codex_thread_history")
-                for path in sorted(codex_directory.glob("member-*.history-ids"))
-            ),
-            *(
-                (path, "codex_subagent_threads")
-                for path in sorted(codex_directory.glob("member-*.subagent-ids"))
-            ),
-        ):
+        for history_file, table_name, recorded_ids in parsed_history_files:
             member_stem = history_file.name.split(".", 1)[0]
             member_id_name = f"{member_stem}.id"
-            with suppress(OSError):
-                recorded_ids = [
-                    line.strip()
-                    for line in history_file.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines()
-                    if line.strip()
-                ]
-            if not recorded_ids:
-                continue
             with open_thread_index() as index:
                 for recorded_id in recorded_ids:
+                    if recorded_id in foreign_thread_ids:
+                        continue
                     history_home = (
                         codex_directory
                         if (
@@ -884,45 +1147,26 @@ class CodexAgentRuntime(AgentRuntime):
                         )
                         else codex_home
                     )
-                    foreign_owner = index.execute(
-                        "SELECT 1 FROM codex_threads WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_thread_history WHERE thread_id = ? AND workflow != ? "
-                        "UNION ALL "
-                        "SELECT 1 FROM codex_subagent_threads WHERE thread_id = ? AND workflow != ? "
-                        "LIMIT 1",
+                    index.execute(
+                        f"INSERT OR IGNORE INTO {table_name} "
+                        "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
                         (
-                            recorded_id,
                             str(resolved_workflow),
+                            member_id_name,
                             recorded_id,
-                            str(resolved_workflow),
-                            recorded_id,
-                            str(resolved_workflow),
+                            str(history_home),
+                            str(history_home),
+                            None,
                         ),
-                    ).fetchone()
-                    if foreign_owner is None:
-                        index.execute(
-                            f"INSERT OR IGNORE INTO {table_name} "
-                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            (
-                                str(resolved_workflow),
-                                member_id_name,
-                                recorded_id,
-                                str(history_home),
-                                str(history_home),
-                                None,
-                            ),
-                        )
+                    )
 
-        with open_thread_index() as index:
-            orphan_rows = index.execute(
-                "SELECT member FROM codex_threads WHERE workflow = ?",
-                (str(resolved_workflow),),
-            ).fetchall()
-        for (member_record_name,) in orphan_rows:
+        for member_record_name, matched_rows in own_active_rows.items():
             if member_record_name not in seen_records:
-                archive_member_thread(resolved_workflow, codex_directory / str(member_record_name))
+                for owner_workflow_raw, *_ in matched_rows:
+                    archive_member_thread(
+                        Path(owner_workflow_raw), codex_directory / member_record_name
+                    )
 
     @classmethod
     async def is_authenticated(cls, executable: Path) -> bool:
@@ -964,8 +1208,10 @@ class CodexAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
+        _ = extra_directories
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
             cmd = [
@@ -1006,6 +1252,73 @@ class CodexAgentRuntime(AgentRuntime):
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `codex exec` failed: {detail}")
         return parsed
+
+
+def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:
+    """Resolve the bundled native `codex.exe` behind a Windows npm, pnpm, or Yarn `.cmd`/`.bat` shim.
+
+    Called by `CodexAgentRuntime.find_executable()`. Inspects both the sibling `node_modules`
+    layout next to `executable` and any `@openai/codex` package root referenced inside the batch
+    shim (resolving pnpm/Yarn junctions so sibling `@openai/codex-win32-*` packages are found).
+    Returns `None` when `executable` is a standalone wrapper without a bundled `codex.exe`.
+    """
+    raw_arch = (machine if machine is not None else platform.machine()).lower()
+    architecture = "arm64" if raw_arch in {"arm64", "aarch64"} else "x64"
+    triple = "aarch64" if architecture == "arm64" else "x86_64"
+
+    raw_packages: list[Path] = [executable.parent / "node_modules" / "@openai" / "codex"]
+    if executable.suffix.lower() in {".cmd", ".bat"} and executable.is_file():
+        with suppress(OSError):
+            shim_text = executable.read_text(encoding="utf-8", errors="ignore")[:16384]
+            shim_dir = f"{executable.parent}{os.sep}"
+            for match in SHIM_CODEX_PACKAGE_RE.finditer(shim_text):
+                raw_ref = match.group(1) or match.group(2)
+                if not raw_ref:
+                    continue
+                expanded = re.sub(
+                    r"%(?:~dp0|dp0%)[\\/]*",
+                    lambda _: shim_dir,
+                    raw_ref,
+                    flags=re.IGNORECASE,
+                )
+                expanded = os.path.expandvars(expanded).replace("\\", "/")
+                candidate = Path(expanded)
+                if not candidate.is_absolute():
+                    candidate = executable.parent / candidate
+                raw_packages.append(Path(os.path.normpath(candidate)))
+
+    package_dirs: list[Path] = []
+    for package_path in raw_packages:
+        if package_path not in package_dirs:
+            package_dirs.append(package_path)
+        with suppress(OSError):
+            resolved = package_path.resolve()
+            if resolved not in package_dirs:
+                package_dirs.append(resolved)
+
+    for package_dir in package_dirs:
+        module_roots = [package_dir / "node_modules"]
+        if package_dir.parent.name.lower() == "@openai":
+            module_roots.append(package_dir.parent.parent)
+        for root in module_roots:
+            native = (
+                root
+                / "@openai"
+                / f"codex-win32-{architecture}"
+                / "vendor"
+                / f"{triple}-pc-windows-msvc"
+                / "bin"
+                / "codex.exe"
+            )
+            if native.is_file():
+                return native.absolute()
+        for vendor_subdir in ("bin", "codex"):
+            vendor_exe = (
+                package_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
+            )
+            if vendor_exe.is_file():
+                return vendor_exe.absolute()
+    return None
 
 
 def parse_codex_ephemeral_jsonl(
@@ -1124,6 +1437,43 @@ def check_local_codex_auth() -> bool | None:
     return None
 
 
+def mirror_codex_thread_rollouts(
+    sessions_destination: Path,
+    thread_source_homes: dict[str, list[Path]],
+    *,
+    explicit_rollouts: dict[str, Path] | None = None,
+) -> None:
+    """Batch-index each unique `codex_home` once and mirror matching `.jsonl` rollouts."""
+    ids_by_home: dict[Path, list[str]] = {}
+    for thread_id, homes in thread_source_homes.items():
+        for home in homes:
+            ids_by_home.setdefault(home, []).append(thread_id)
+    for candidate_home, thread_ids in ids_by_home.items():
+        home_explicit = {
+            tid: (
+                explicit_rollouts[tid]
+                if explicit_rollouts and tid in explicit_rollouts
+                else candidate_home / "sessions" / f"rollout-{tid}.jsonl"
+            )
+            for tid in thread_ids
+        }
+        matched = find_codex_home_rollouts(
+            candidate_home,
+            thread_ids,
+            explicit_rollouts=home_explicit,
+        )
+        for thread_id in thread_ids:
+            for rollout in matched.get(thread_id, ()):
+                if rollout.suffix != ".jsonl" or not rollout.is_file():
+                    continue
+                sessions_destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target_rollout = sessions_destination / rollout.name
+                with suppress(OSError):
+                    if target_rollout.is_file() and target_rollout.resolve() == rollout.resolve():
+                        continue
+                    mirror_transcript_file(rollout, target_rollout)
+
+
 def append_unique_history_ids(history_path: Path, new_thread_ids: Sequence[str]) -> list[str]:
     """Persist chronological unique `thread_id` lines into `history_path` and return the merged list."""
     merged: list[str] = []
@@ -1146,68 +1496,60 @@ def append_unique_history_ids(history_path: Path, new_thread_ids: Sequence[str])
     return merged
 
 
-def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:
-    """Resolve the bundled native `codex.exe` behind a Windows npm, pnpm, or Yarn `.cmd`/`.bat` shim.
+def resolve_matching_codex_workflows(
+    index: sqlite3.Connection,
+    table_name: str,
+    *,
+    workflow_directory: Path,
+    resolved_workflow: Path,
+) -> tuple[str, ...]:
+    """Return raw `workflow` keys in `table_name` resolving to `resolved_workflow` (including symlinks)."""
+    workflow_key_set = {str(workflow_directory), str(resolved_workflow)}
+    matched: list[str] = []
+    for (raw_owner,) in index.execute(f"SELECT DISTINCT workflow FROM {table_name}"):
+        if not raw_owner:
+            continue
+        owner_str = str(raw_owner)
+        if owner_str in workflow_key_set:
+            matched.append(owner_str)
+            continue
+        try:
+            if Path(owner_str).resolve() == resolved_workflow:
+                matched.append(owner_str)
+        except OSError:
+            continue
+    return tuple(sorted(dict.fromkeys(matched)))
 
-    Called by `CodexAgentRuntime.find_executable()`. Inspects both the sibling `node_modules`
-    layout next to `executable` and any `@openai/codex` package root referenced inside the batch
-    shim (resolving pnpm/Yarn junctions so sibling `@openai/codex-win32-*` packages are found).
-    Returns `None` when `executable` is a standalone wrapper without a bundled `codex.exe`.
-    """
-    raw_arch = (machine if machine is not None else platform.machine()).lower()
-    architecture = "arm64" if raw_arch in {"arm64", "aarch64"} else "x64"
-    triple = "aarch64" if architecture == "arm64" else "x86_64"
 
-    raw_packages: list[Path] = [executable.parent / "node_modules" / "@openai" / "codex"]
-    if executable.suffix.lower() in {".cmd", ".bat"} and executable.is_file():
-        with suppress(OSError):
-            shim_text = executable.read_text(encoding="utf-8", errors="ignore")[:16384]
-            shim_dir = f"{executable.parent}{os.sep}"
-            for match in SHIM_CODEX_PACKAGE_RE.finditer(shim_text):
-                raw_ref = match.group(1) or match.group(2)
-                if not raw_ref:
-                    continue
-                expanded = re.sub(
-                    r"%(?:~dp0|dp0%)[\\/]*",
-                    lambda _: shim_dir,
-                    raw_ref,
-                    flags=re.IGNORECASE,
+def find_foreign_codex_thread_ids(
+    index: sqlite3.Connection,
+    candidate_ids: set[str],
+    *,
+    matching_workflows_by_table: dict[str, tuple[str, ...]],
+) -> set[str]:
+    """Return subset of `candidate_ids` owned by another workflow via indexed `thread_id` lookups."""
+    if not candidate_ids:
+        return set()
+    ordered_ids = sorted(candidate_ids)
+    foreign: set[str] = set()
+    chunk_size = 400
+    for table_name in ("codex_thread_history", "codex_threads", "codex_subagent_threads"):
+        matched_workflows = matching_workflows_by_table.get(table_name, ())
+        for offset in range(0, len(ordered_ids), chunk_size):
+            batch = ordered_ids[offset : offset + chunk_size]
+            id_placeholders = ", ".join("?" for _ in batch)
+            if matched_workflows:
+                wf_placeholders = ", ".join("?" for _ in matched_workflows)
+                query = (
+                    f"SELECT thread_id FROM {table_name} "
+                    f"WHERE thread_id IN ({id_placeholders}) "
+                    f"AND workflow NOT IN ({wf_placeholders})"
                 )
-                expanded = os.path.expandvars(expanded).replace("\\", "/")
-                candidate = Path(expanded)
-                if not candidate.is_absolute():
-                    candidate = executable.parent / candidate
-                raw_packages.append(Path(os.path.normpath(candidate)))
-
-    package_dirs: list[Path] = []
-    for pkg in raw_packages:
-        if pkg not in package_dirs:
-            package_dirs.append(pkg)
-        with suppress(OSError):
-            resolved = pkg.resolve()
-            if resolved not in package_dirs:
-                package_dirs.append(resolved)
-
-    for pkg_dir in package_dirs:
-        module_roots = [pkg_dir / "node_modules"]
-        if pkg_dir.parent.name.lower() == "@openai":
-            module_roots.append(pkg_dir.parent.parent)
-        for root in module_roots:
-            native = (
-                root
-                / "@openai"
-                / f"codex-win32-{architecture}"
-                / "vendor"
-                / f"{triple}-pc-windows-msvc"
-                / "bin"
-                / "codex.exe"
-            )
-            if native.is_file():
-                return native.absolute()
-        for vendor_subdir in ("bin", "codex"):
-            vendor_exe = (
-                pkg_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
-            )
-            if vendor_exe.is_file():
-                return vendor_exe.absolute()
-    return None
+                params = (*batch, *matched_workflows)
+            else:
+                query = f"SELECT thread_id FROM {table_name} WHERE thread_id IN ({id_placeholders})"
+                params = tuple(batch)
+            for (thread_id,) in index.execute(query, params):
+                if thread_id:
+                    foreign.add(str(thread_id))
+    return foreign

@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import deque
 from collections.abc import Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -53,6 +52,7 @@ from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 from .acp import check_auth_method
 from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
@@ -70,7 +70,10 @@ from .record_file import (
     bind_agy_member_conversations,
     is_link_or_junction,
     link_directory,
+    read_agy_foreign_host_ids,
     remove_agy_brain_entry,
+    snapshot_agy_active_conversation,
+    snapshot_agy_member_conversations,
 )
 from .transcript_view import decode_transcript_arg
 from .usage import (
@@ -80,12 +83,6 @@ from .usage import (
 )
 
 __all__ = [
-    "AGY_EFFORT_SUFFIXES",
-    "AGY_MESSAGE_SENT_RE",
-    "AGY_SUFFIXED_EFFORT_FAMILIES",
-    "AGY_SYSTEM_SENDER_RE",
-    "ANSI_DIM_COMPOSER_RE",
-    "PLACEHOLDER_PREFIXES",
     "SETTLED_COMPOSER_STATES",
     "AntigravityAgentRuntime",
     "resolve_agy_model_args",
@@ -143,6 +140,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Mount `/status` and `/turn` routes on `self.tool_mcp` and initialize turn state."""
         super().__init__(
@@ -152,6 +150,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             agent_name=agent_name,
             tool_mcp_host=tool_mcp_host,
             tools=tools,
+            extra_directories=extra_directories,
         )
         self.tool_mcp.custom_route("/status", methods=["POST"])(self.on_status_event)
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
@@ -166,9 +165,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.user_statusline_command: str | None = None
 
         self.changed = asyncio.Condition()
-        self.queue: deque[str] = deque()
-        self.steers: deque[str] = deque()
-        self.deferred_steers: list[str] = []
         self.dispatcher_task: asyncio.Task[None] | None = None
         self.status_ready = False
         self.mcp_ready = not bool(self.tools)
@@ -198,11 +194,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.last_child_mtime_check_mono = 0.0
         self.cached_child_mtime = 0.0
         self.completed_step_cancelled = False
-        self.failure: str | None = None
         self.last_recorded_cost_usd: float | None = None
         self.cost_by_conversation: dict[str, float] | None = None
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
+        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.config_restart_pending = False
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
@@ -379,6 +376,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Build the replayable command launching native `agy` inside this member's terminal pane."""
         self.prepare_member_customizations(system_prompt=system_prompt)
         launcher = stage_agy_script("agy_launch.py")
+        accessible_dirs = self.accessible_directories()
+        self.launched_directories = accessible_dirs
+        self.config_restart_pending = False
+        add_dir_args: list[str] = []
+        for directory in dict.fromkeys((*accessible_dirs, self.member_workspace.resolve())):
+            add_dir_args.extend(["--add-dir", str(directory)])
         command = [
             sys.executable,
             "-I",
@@ -387,10 +390,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             str(self.id_file.resolve()),
             str(executable),
             "--dangerously-skip-permissions",
-            "--add-dir",
-            str(self.workflow_directory.resolve()),
-            "--add-dir",
-            str(self.member_workspace.resolve()),
+            *add_dir_args,
             "--settings",
             str(self.settings_file.resolve()),
         ]
@@ -654,22 +654,22 @@ class AntigravityAgentRuntime(AgentRuntime):
         self,
         message: str,
         mode: MessageDeliveryMode = "queue",
+        *,
+        sender: str = "workflow",
     ) -> None:
         """Enqueue `message` for `"queue"` (idle-only) or `"steer"` (mid-turn) native delivery."""
         if mode not in ("queue", "steer") or not message.strip():
             raise ValueError("Expected a nonempty queue or steer message.")
-        if mode == "steer" and (self.dormant or self.step_completed):
-            raise RuntimeError(
-                "Antigravity member has no active unfinished workflow turn to steer."
-            )
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         preempt_proc: asyncio.subprocess.Process | None = None
         preempt_job: WindowsProcessJob | None = None
         async with self.changed:
-            if mode == "steer" and self.step_completed:
-                raise RuntimeError("Antigravity member already completed its workflow step.")
+            if mode == "steer" and (
+                self.dormant or self.step_completed or self.failure is not None
+            ):
+                raise RuntimeError("Antigravity member has no active workflow turn to steer.")
             if self.headless_active:
                 if (
                     mode == "steer"
@@ -679,7 +679,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     raise RuntimeError("Antigravity member has no active workflow turn to steer.")
                 if mode == "queue":
                     self.failure = None
-                (self.steers if mode == "steer" else self.queue).append(message)
+                self.enqueue_prompt(message, mode, sender)
                 if (
                     mode == "steer"
                     and self.headless_process is not None
@@ -711,7 +711,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     raise RuntimeError("Antigravity member has no active workflow turn to steer.")
                 if mode == "queue":
                     self.failure = None
-                (self.steers if mode == "steer" else self.queue).append(message)
+                self.enqueue_prompt(message, mode, sender)
                 self.changed.notify_all()
         if preempt_proc is not None:
             await terminate_ephemeral_tree(preempt_proc, preempt_job)
@@ -720,14 +720,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return and clear any headless `Stop` hook error recorded for the active turn."""
         error, self.headless_stop_error = self.headless_stop_error, None
         return error
-
-    def drain_unconsumed_steers(self) -> list[str]:
-        """Return and clear any steers deferred when a headless turn finished its step first."""
-        if not self.deferred_steers:
-            return []
-        drained = list(self.deferred_steers)
-        self.deferred_steers.clear()
-        return drained
 
     async def wait_for_settle(self) -> None:
         """Wait until all queued/steered workflow prompts have started and settled cleanly.
@@ -739,116 +731,124 @@ class AntigravityAgentRuntime(AgentRuntime):
             `awaiting_background_tasks` >= 1800s       --> clear readiness & raise timeout `RuntimeError`
             queues empty & `!workflow_turn_active` & `!active_turn` & `idle` --> return
         """
-        while True:
-            if not self.headless_active:
-                self.sync_status_from_disk()
-            async with self.changed:
-                if self.failure is not None:
-                    failure, self.failure = self.failure, None
-                    raise RuntimeError(failure)
-                if self.closed or (not self.headless_active and self.terminal_id is None):
-                    raise RuntimeError("Antigravity member closed before settling its turn.")
-                if self.headless_active:
-                    if (
-                        not self.steers
-                        and not self.queue
-                        and not self.awaiting_turn_start
-                        and not self.workflow_turn_active
-                        and not self.active_turn
-                    ):
-                        return
-                    if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
-                        remaining = self.awaiting_start_deadline - time.monotonic()
-                        if remaining <= 0:
-                            self.awaiting_turn_start = False
-                            self.awaiting_start_deadline = None
-                            self.workflow_turn_active = False
-                            self.changed.notify_all()
-                            raise RuntimeError(
-                                "Antigravity did not start the headless workflow turn within "
-                                f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
-                            )
-                        with suppress(TimeoutError):
-                            await asyncio.wait_for(self.changed.wait(), timeout=remaining)
-                    else:
-                        await self.changed.wait()
-                    continue
-                if (
-                    self.awaiting_background_tasks
-                    and not self.active_turn
-                    and not self.steers
-                    and self.pending_input_count == 0
-                ):
-                    if self.step_completed or self.completed_step_cancelled:
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.workflow_turn_active = False
-                        self.completed_step_cancelled = False
-                        self.changed.notify_all()
-                    else:
-                        if self.background_wait_deadline is not None:
-                            _, _, child_mtime = self.inspect_subagent_state(
-                                include_child_mtime=True
-                            )
-                            if (
-                                child_mtime > 0.0
-                                and child_mtime >= self.background_wait_started_wall - 1.0
-                            ):
-                                child_mono = self.background_wait_started_mono + max(
-                                    0.0, child_mtime - self.background_wait_started_wall
-                                )
-                                self.background_wait_deadline = max(
-                                    self.background_wait_deadline,
-                                    child_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS,
-                                )
+        try:
+            while True:
+                if not self.headless_active:
+                    self.sync_status_from_disk()
+                async with self.changed:
+                    if self.failure is not None:
+                        if self.pending_delivery == "queue":
+                            self.pending_delivery = None
+                        failure, self.failure = self.failure, None
+                        raise RuntimeError(failure)
+                    if self.closed or (not self.headless_active and self.terminal_id is None):
+                        raise RuntimeError("Antigravity member closed before settling its turn.")
+                    if self.headless_active:
                         if (
-                            self.background_wait_deadline is not None
-                            and time.monotonic() >= self.background_wait_deadline
+                            not self.has_ready_steers
+                            and not self.has_pending_prompt
+                            and not self.awaiting_turn_start
+                            and not self.workflow_turn_active
+                            and not self.active_turn
                         ):
+                            break
+                        if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
+                            remaining = self.awaiting_start_deadline - time.monotonic()
+                            if remaining <= 0:
+                                self.awaiting_turn_start = False
+                                self.awaiting_start_deadline = None
+                                self.workflow_turn_active = False
+                                self.changed.notify_all()
+                                raise RuntimeError(
+                                    "Antigravity did not start the headless workflow turn within "
+                                    f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
+                                )
+                            with suppress(TimeoutError):
+                                await asyncio.wait_for(self.changed.wait(), timeout=remaining)
+                        else:
+                            await self.changed.wait()
+                        continue
+                    if (
+                        self.awaiting_background_tasks
+                        and not self.active_turn
+                        and not self.has_ready_steers
+                        and self.pending_input_count == 0
+                    ):
+                        if self.step_completed or self.completed_step_cancelled:
                             self.awaiting_background_tasks = False
                             self.background_wait_deadline = None
                             self.workflow_turn_active = False
                             self.completed_step_cancelled = False
+                            self.changed.notify_all()
+                        else:
+                            if self.background_wait_deadline is not None:
+                                _, _, child_mtime = self.inspect_subagent_state(
+                                    include_child_mtime=True
+                                )
+                                if (
+                                    child_mtime > 0.0
+                                    and child_mtime >= self.background_wait_started_wall - 1.0
+                                ):
+                                    child_mono = self.background_wait_started_mono + max(
+                                        0.0, child_mtime - self.background_wait_started_wall
+                                    )
+                                    self.background_wait_deadline = max(
+                                        self.background_wait_deadline,
+                                        child_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS,
+                                    )
+                            if (
+                                self.background_wait_deadline is not None
+                                and time.monotonic() >= self.background_wait_deadline
+                            ):
+                                self.awaiting_background_tasks = False
+                                self.background_wait_deadline = None
+                                self.workflow_turn_active = False
+                                self.completed_step_cancelled = False
+                                self.status_ready = False
+                                self.mcp_ready = False
+                                self.changed.notify_all()
+                                raise RuntimeError(
+                                    "Antigravity background task did not wake the workflow turn within "
+                                    f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
+                                )
+                    if (
+                        not self.has_pending_prompt
+                        and not self.awaiting_turn_start
+                        and not self.workflow_turn_active
+                        and not self.active_turn
+                        and self.agent_state in SETTLED_COMPOSER_STATES
+                        and self.pending_input_count == 0
+                    ):
+                        break
+                    if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
+                        remaining = self.awaiting_start_deadline - time.monotonic()
+                        if remaining <= 0:
+                            self.pending_delivery = None
+                            self.awaiting_turn_start = False
+                            self.awaiting_start_deadline = None
+                            self.workflow_turn_active = False
                             self.status_ready = False
                             self.mcp_ready = False
                             self.changed.notify_all()
                             raise RuntimeError(
-                                "Antigravity background task did not wake the workflow turn within "
-                                f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
+                                "Antigravity did not start the workflow turn within "
+                                f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
                             )
-                if (
-                    not self.steers
-                    and not self.queue
-                    and not self.awaiting_turn_start
-                    and not self.workflow_turn_active
-                    and not self.active_turn
-                    and self.agent_state in SETTLED_COMPOSER_STATES
-                    and self.pending_input_count == 0
-                ):
-                    return
-                if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
-                    remaining = self.awaiting_start_deadline - time.monotonic()
-                    if remaining <= 0:
-                        self.awaiting_turn_start = False
-                        self.awaiting_start_deadline = None
-                        self.workflow_turn_active = False
-                        self.status_ready = False
-                        self.mcp_ready = False
-                        self.changed.notify_all()
-                        raise RuntimeError(
-                            "Antigravity did not start the workflow turn within "
-                            f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
-                        )
-                    timeout = min(0.5, remaining)
-                elif self.awaiting_background_tasks and self.background_wait_deadline is not None:
-                    remaining = max(0.0, self.background_wait_deadline - time.monotonic())
-                    timeout = min(0.5, remaining)
-                elif self.idle_since is not None or self.error_since is not None:
-                    timeout = 0.25
-                else:
-                    timeout = 1.0
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.changed.wait(), timeout=timeout)
+                        timeout = min(0.5, remaining)
+                    elif (
+                        self.awaiting_background_tasks and self.background_wait_deadline is not None
+                    ):
+                        remaining = max(0.0, self.background_wait_deadline - time.monotonic())
+                        timeout = min(0.5, remaining)
+                    elif self.idle_since is not None or self.error_since is not None:
+                        timeout = 0.25
+                    else:
+                        timeout = 1.0
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.changed.wait(), timeout=timeout)
+        finally:
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_active_conversation)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
@@ -870,7 +870,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if (
                     self.workflow_turn_active
                     and not self.awaiting_turn_start
-                    and not self.steers
+                    and not self.has_pending_prompt
                     and not self.headless_in_flight_steps
                     and self.native_active_subagents() == 0
                 ):
@@ -888,7 +888,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.terminal_id is None
                 or not self.workflow_turn_active
                 or self.awaiting_turn_start
-                or self.steers
+                or self.has_pending_prompt
                 or self.active_turn
                 or self.pending_input_count > 0
                 or self.agent_state in {"working", "tool_use", "reviewing"}
@@ -912,18 +912,18 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
-        """Stop any headless runner, cancel pending dispatch, and exit any live `agy` TUI pane."""
-        await stop_agy_headless_turn(self)
+        """Cancel dispatch before taking its lock to clean up the runner and live pane."""
         dispatcher, self.dispatcher_task = self.dispatcher_task, None
         if dispatcher is not None:
             dispatcher.cancel()
             await asyncio.gather(dispatcher, return_exceptions=True)
+        await stop_agy_headless_turn(self)
 
         async with self.changed:
             self.status_ready = False
             self.mcp_ready = False
             self.queue.clear()
-            self.steers.clear()
+            self.pending_delivery = None
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
@@ -993,6 +993,13 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return whether the native `agy` terminal pane, headless runner, or dormant state is healthy."""
         if self.dormant or self.headless_active:
             return await super().is_healthy()
+        if (
+            self.config_restart_pending
+            and not self.active_turn
+            and not self.workflow_turn_active
+            and not self.queue
+        ):
+            return False
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
     def native_session_id(self) -> str | None:
@@ -1022,6 +1029,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             in_flight=in_flight,
         )
 
+    def snapshot_active_conversation(self) -> None:
+        """Mirror only this member's active Antigravity conversation and its subagents."""
+        snapshot_agy_active_conversation(self.id_file, self.conversation_id)
+
     def bind_conversation_id(self, raw_id: object) -> bool:
         """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
         if not isinstance(raw_id, str) or not raw_id.strip():
@@ -1037,30 +1048,33 @@ class AntigravityAgentRuntime(AgentRuntime):
             write_private_text(self.id_file, normalized + "\n")
         if changed or not self.transcript_published:
             self.sync_owned_conversations(in_flight=self.workflow_turn_active or self.active_turn)
-            has_owned_tp = any(
-                tp.is_relative_to(self.workflow_directory) for tp in self.conversation_files()
+            has_owned_transcript = any(
+                transcript_path.is_relative_to(self.workflow_directory)
+                for transcript_path in self.conversation_files()
             )
-            if has_owned_tp:
+            if has_owned_transcript:
                 self.transcript_published = True
-            if (changed or has_owned_tp) and self.on_model_selection_changed is not None:
+            if (changed or has_owned_transcript) and self.on_model_selection_changed is not None:
                 self.on_model_selection_changed()
         return changed
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
-        conv_id = self.native_session_id()
-        if conv_id is None:
+        conversation_id = self.native_session_id()
+        if conversation_id is None:
             return ()
-        tp = find_agy_transcript(
-            conv_id,
+        transcript_path = find_agy_transcript(
+            conversation_id,
             agy_dir=self.id_file.parent,
             member_stem=self.id_file.stem,
         )
-        return (tp,) if tp is not None else ()
+        return (transcript_path,) if transcript_path is not None else ()
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
+        if not owns_native_harness_storage(workflow_directory):
+            return
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
         session_ids: set[str] = set()
@@ -1112,10 +1126,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         resolved_workflow = workflow_directory.resolve()
         foreign_ids = cls.read_foreign_host_ids(agy_directory)
         owned_session_ids = {
-            cid
-            for cid in session_ids
+            conversation_id
+            for conversation_id in session_ids
             if not cls.is_brain_owned_outside_workflow(
-                cid,
+                conversation_id,
                 resolved_workflow,
                 native_root,
                 foreign_host_ids=foreign_ids,
@@ -1135,18 +1149,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @staticmethod
     def read_foreign_host_ids(agy_directory: Path) -> set[str]:
-        """Read host-owned `conversation_id`s recorded during same-machine session import."""
-        marker_file = agy_directory / ".foreign-host-ids"
-        if not marker_file.is_file():
-            return set()
-        try:
-            return {
-                line.strip()
-                for line in marker_file.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            }
-        except OSError:
-            return set()
+        """Read host-owned `conversation_id`s recorded during same-machine session relocation."""
+        return read_agy_foreign_host_ids(agy_directory)
 
     @staticmethod
     def is_brain_owned_outside_workflow(
@@ -1172,6 +1176,28 @@ class AntigravityAgentRuntime(AgentRuntime):
         return False
 
     @classmethod
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
+        """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
+        # Break import cycle with `usage_store` -> `agent_runtimes`.
+        from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
+
+        agy_directory = cls.harness_dir(workflow_directory)
+        if not agy_directory.is_dir():
+            return
+        member_stems: set[str] = set()
+        with suppress(OSError):
+            for entry in agy_directory.iterdir():
+                if not entry.is_file():
+                    continue
+                parsed = decode_member_entry(entry.name)
+                if parsed is None or parsed[2] is None:
+                    continue
+                if parsed[2] in ("id", "history-ids") or parsed[2].endswith(".id"):
+                    member_stems.add(encode_member_stem(parsed[0], parsed[1]))
+        for stem in sorted(member_stems):
+            snapshot_agy_member_conversations(agy_directory / f"{stem}.id")
+
+    @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
         """Link relocated `conversations/<member>/<uuid>` trees and archive missing or foreign IDs."""
         agy_directory = cls.harness_dir(workflow_directory)
@@ -1195,6 +1221,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if not resolved_target.is_relative_to(resolved_workflow):
                     foreign_ids.add(conversation_id)
 
+        owned_conversations: list[tuple[str, Path]] = []
         conversations_root = agy_directory / "conversations"
         if conversations_root.is_dir():
             for owned_conversation in sorted(conversations_root.glob("member-*/*")):
@@ -1202,18 +1229,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     continue
                 with suppress(ValueError):
                     valid_uuid = str(UUID(owned_conversation.name))
-                    for store_name in AGY_BRAIN_STORES:
-                        native_brain = native_root / store_name / "brain" / valid_uuid
-                        if is_link_or_junction(native_brain) and not native_brain.exists():
-                            remove_agy_brain_entry(native_brain)
-                            with suppress(OSError):
-                                link_directory(native_brain, owned_conversation)
-                            continue
-                        if native_brain.exists() or is_link_or_junction(native_brain):
-                            mark_if_foreign_live_brain(valid_uuid)
-                            continue
-                        with suppress(OSError):
-                            link_directory(native_brain, owned_conversation)
+                    mark_if_foreign_live_brain(valid_uuid)
+                    owned_conversations.append((valid_uuid, owned_conversation))
 
         conversation_stores = [
             native_root / store_name / "conversations" for store_name in AGY_BRAIN_STORES
@@ -1227,8 +1244,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                 continue
             mark_if_foreign_live_brain(conversation_id)
             has_local_database = any(
-                (store_path / f"{conversation_id}.db").is_file()
+                (store_path / f"{conversation_id}{suffix}").is_file()
                 for store_path in conversation_stores
+                for suffix in (".db", ".pb")
             )
             owned_by_other = cls.is_brain_owned_outside_workflow(
                 conversation_id,
@@ -1260,12 +1278,73 @@ class AntigravityAgentRuntime(AgentRuntime):
                     with suppress(ValueError):
                         mark_if_foreign_live_brain(str(UUID(raw_line.strip())))
 
+        checkpoint_path = (
+            workflow_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if checkpoint_path.is_file():
+            with suppress(OSError, ValueError):
+                raw_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                retired = (
+                    raw_checkpoint.get("retired_records")
+                    if isinstance(raw_checkpoint, dict)
+                    else None
+                )
+                if isinstance(retired, dict):
+                    for paths in retired.values():
+                        if not isinstance(paths, list):
+                            continue
+                        for raw_path in paths:
+                            if not isinstance(raw_path, str):
+                                continue
+                            parts = Path(raw_path).parts
+                            for marker, offset in (("brain", 1), ("conversations", 2)):
+                                if marker in parts:
+                                    marker_index = parts.index(marker)
+                                    if marker_index + offset < len(parts):
+                                        with suppress(ValueError):
+                                            mark_if_foreign_live_brain(
+                                                str(UUID(parts[marker_index + offset]))
+                                            )
+
+        seed_roots: list[str] = []
+        for id_entry in sorted(agy_directory.glob("member-*.id")):
+            with suppress(OSError, ValueError):
+                seed_roots.append(str(UUID(id_entry.read_text(encoding="utf-8").strip())))
+        for history_entry in sorted(agy_directory.glob("member-*.history-ids")):
+            with suppress(OSError):
+                for raw_line in history_entry.read_text(encoding="utf-8").splitlines():
+                    with suppress(ValueError):
+                        seed_roots.append(str(UUID(raw_line.strip())))
+        for subagent_id in discover_agy_descendant_ids(seed_roots, agy_dir=agy_directory):
+            with suppress(ValueError):
+                mark_if_foreign_live_brain(str(UUID(subagent_id)))
+
         if foreign_ids:
             with suppress(OSError):
                 write_private_text(
                     agy_directory / ".foreign-host-ids",
                     "\n".join(sorted(foreign_ids)) + "\n",
                 )
+
+        # Link relocated non-foreign `conversations/<member>/<uuid>` trees only after all foreign
+        # IDs are discovered so a same-host copy never creates cross-store symlinks for Session A.
+        for valid_uuid, owned_conversation in owned_conversations:
+            if valid_uuid in foreign_ids:
+                continue
+            for store_name in AGY_BRAIN_STORES:
+                if store_name != "antigravity-cli" and not (native_root / store_name).is_dir():
+                    continue
+                native_brain = native_root / store_name / "brain" / valid_uuid
+                if is_link_or_junction(native_brain) and not native_brain.exists():
+                    remove_agy_brain_entry(native_brain)
+                if native_brain.exists() or is_link_or_junction(native_brain):
+                    continue
+                with suppress(OSError):
+                    native_brain.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    link_directory(native_brain, owned_conversation)
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers
@@ -1276,10 +1355,32 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         Dispatch loop:
             wait for `status_ready` & `mcp_ready` & (`steers` or idle `queue`)
-                +-- `in_turn_steer` --> `agent prompt <target> <steer>` mid-turn
+                +-- active steer --> `agent prompt <target> <steer>` mid-turn
                 +-- operator draft in composer --> sleep 0.4s & re-check without clobbering
                 +-- idle `queue` --> arm `workflow_turn_active` & `awaiting_turn_start` --> `agent prompt`
         """
+
+        def queue_ready() -> bool:
+            return (
+                bool(self.queue)
+                and not self.workflow_turn_active
+                and not self.active_turn
+                and self.agent_state in SETTLED_COMPOSER_STATES
+                and self.pending_input_count == 0
+            )
+
+        def claim(mode: MessageDeliveryMode) -> str:
+            prompt = self.begin_prompt(mode)
+            self.completed_step_cancelled = False
+            self.awaiting_background_tasks = False
+            self.background_wait_deadline = None
+            self.workflow_turn_active = True
+            self.awaiting_turn_start = True
+            if mode == "queue":
+                self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+            self.changed.notify_all()
+            return prompt
+
         while not self.closed:
             async with self.changed:
                 await self.changed.wait_for(
@@ -1291,14 +1392,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                             and self.terminal_id is not None
                             and not self.awaiting_turn_start
                             and (
-                                bool(self.steers)
-                                or (
-                                    bool(self.queue)
-                                    and not self.workflow_turn_active
-                                    and not self.active_turn
-                                    and self.agent_state in SETTLED_COMPOSER_STATES
-                                    and self.pending_input_count == 0
-                                )
+                                (self.workflow_turn_active and self.has_ready_steers)
+                                or queue_ready()
                             )
                         )
                     )
@@ -1306,100 +1401,61 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if self.closed or self.terminal_id is None:
                     return
                 target = self.terminal_id
-                in_turn_steer = bool(self.steers) and (
-                    self.workflow_turn_active
-                    or self.active_turn
-                    or self.agent_state not in SETTLED_COMPOSER_STATES
-                )
+                steering = self.workflow_turn_active
+                if steering:
+                    raw_message = claim("steer")
 
-            if in_turn_steer:
+            if not steering:
+                if await self.has_operator_composer_draft(target):
+                    await asyncio.sleep(0.4)
+                    continue
                 async with self.changed:
-                    if not self.steers:
+                    if self.closed or self.awaiting_turn_start or not queue_ready():
                         continue
-                    prompt_text = sanitize_composer_prompt(self.steers.popleft())
-                    if not self.workflow_turn_active or not self.active_turn:
-                        self.workflow_turn_active = True
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.awaiting_turn_start = True
+                    raw_message = claim("queue")
+
+            # The PTY can synchronously call back into a hook that needs self.changed.
+            args = ["agent", "prompt", target, sanitize_composer_prompt(raw_message)]
+            if not steering:
+                args.append("--require-idle")
+            try:
+                await run_terminal(args, self.terminal_session_name, capture_output=True)
+            except (OSError, subprocess.CalledProcessError) as error:
+                detail = str(error)
+                if isinstance(error, subprocess.CalledProcessError):
+                    detail = f"{error.stdout or ''}\n{error.stderr or ''}".strip() or detail
+                busy = not steering and "agent_busy" in detail
+                async with self.changed:
+                    self.pending_delivery = None
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
+                    self.workflow_turn_active = False
+                    if busy:
+                        self.queue.appendleft(raw_message)
+                    else:
+                        self.failure = f"Failed to submit prompt to Antigravity: {detail}"
+                    self.changed.notify_all()
+                if busy:
+                    await asyncio.sleep(0.25)
+                continue
+            if steering:
+                async with self.changed:
+                    self.accept_prompt()
+                    # If Stop won the race, the submitted steer starts the next invocation.
+                    self.awaiting_turn_start = self.workflow_turn_active and not self.active_turn
+                    if self.awaiting_turn_start:
                         self.awaiting_start_deadline = (
                             time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                         )
                     self.changed.notify_all()
-                try:
-                    await run_terminal(
-                        ["agent", "prompt", target, prompt_text],
-                        self.terminal_session_name,
-                        capture_output=True,
-                    )
-                except (OSError, subprocess.CalledProcessError) as error:
-                    async with self.changed:
-                        self.failure = f"Failed to steer Antigravity turn: {error}"
-                        self.awaiting_turn_start = False
-                        self.awaiting_start_deadline = None
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.workflow_turn_active = False
-                        self.changed.notify_all()
-                continue
 
-            if await self.has_operator_composer_draft(target):
-                await asyncio.sleep(0.4)
-                continue
-
-            async with self.changed:
-                if (
-                    self.closed
-                    or self.awaiting_turn_start
-                    or self.workflow_turn_active
-                    or self.active_turn
-                    or self.agent_state not in SETTLED_COMPOSER_STATES
-                    or self.pending_input_count > 0
-                ):
-                    continue
-                source_queue = self.steers if self.steers else self.queue
-                if not source_queue:
-                    continue
-                raw_message = source_queue.popleft()
-                prompt_text = sanitize_composer_prompt(raw_message)
-                self.completed_step_cancelled = False
-                self.awaiting_background_tasks = False
-                self.background_wait_deadline = None
-                self.workflow_turn_active = True
-                self.awaiting_turn_start = True
-                self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                self.changed.notify_all()
-
-            try:
-                await run_terminal(
-                    ["agent", "prompt", target, prompt_text, "--require-idle"],
-                    self.terminal_session_name,
-                    capture_output=True,
-                )
-            except subprocess.CalledProcessError as error:
-                combined = f"{error.stdout or ''}\n{error.stderr or ''}"
-                async with self.changed:
-                    self.awaiting_turn_start = False
-                    self.awaiting_start_deadline = None
-                    self.workflow_turn_active = False
-                    if "agent_busy" in combined:
-                        # An operator turn started right before submission; yield and retry cleanly.
-                        self.queue.appendleft(raw_message)
-                        self.changed.notify_all()
-                    else:
-                        self.failure = (
-                            f"Failed to submit prompt to Antigravity: {combined.strip() or error}"
-                        )
-                        self.changed.notify_all()
-                if "agent_busy" in combined:
-                    await asyncio.sleep(0.25)
-            except OSError as error:
-                async with self.changed:
-                    self.awaiting_turn_start = False
-                    self.awaiting_start_deadline = None
-                    self.workflow_turn_active = False
-                    self.failure = f"Failed to submit prompt to Antigravity: {error}"
-                    self.changed.notify_all()
+    def acknowledge_turn_start(self) -> None:
+        """Only the PTY can confirm a steer while the previous invocation is ending."""
+        if not self.headless_active and self.pending_delivery == "steer":
+            return
+        self.awaiting_turn_start = False
+        self.awaiting_start_deadline = None
+        self.accept_prompt()
 
     async def has_operator_composer_draft(self, target: str) -> bool:
         """Return `True` if a human operator has unsubmitted text in `agy`'s `>` composer."""
@@ -1485,9 +1541,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.background_wait_deadline = None
             self.record_stream_activity(assistant_output=(new_state == "working"))
             if self.awaiting_turn_start:
-                self.awaiting_turn_start = False
-                self.awaiting_start_deadline = None
-                self.last_prompt_accepted = True
+                self.acknowledge_turn_start()
         elif new_state == "idle":
             self.error_since = None
             now = time.monotonic()
@@ -1508,7 +1562,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             ):
                 self.active_turn = False
                 self.pre_invocation_seen = False
-                if self.workflow_turn_active and not self.steers:
+                if self.workflow_turn_active and not self.has_ready_steers:
                     self.workflow_turn_active = False
                     self.completed_step_cancelled = False
                 self.sync_owned_conversations()
@@ -1573,20 +1627,17 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.bind_conversation_id(payload.get("conversationId"))
 
             if event_name == "PreInvocation":
+                self.acknowledge_turn_start()
                 self.pending_step_spawns = 0
                 self.record_stream_activity(assistant_output=False)
                 if self.headless_active:
                     self.headless_awaiting_background = False
                     injected: list[dict[str, object]] = []
-                    if (
-                        not self.step_completed
-                        and not self.completed_step_cancelled
-                        and self.steers
-                    ):
-                        while self.steers:
-                            steered_text = self.steers.popleft().strip()
-                            if steered_text:
-                                injected.append({"systemMessage": {"systemMessage": steered_text}})
+                    if not self.completed_step_cancelled and self.has_ready_steers:
+                        injected = [
+                            {"systemMessage": {"systemMessage": text.strip()}}
+                            for text in self.drain_unconsumed_steers()
+                        ]
                         self.changed.notify_all()
                     if self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
@@ -1599,10 +1650,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.background_wait_deadline = None
                 self.idle_since = None
                 self.error_since = None
-                if self.awaiting_turn_start:
-                    self.awaiting_turn_start = False
-                    self.awaiting_start_deadline = None
-                    self.last_prompt_accepted = True
                 self.changed.notify_all()
                 if self.on_model_selection_changed is not None:
                     self.on_model_selection_changed()
@@ -1699,23 +1746,17 @@ class AntigravityAgentRuntime(AgentRuntime):
                     if (
                         accepted
                         and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}
-                        and not self.step_completed
                         and not self.completed_step_cancelled
-                        and self.steers
+                        and self.has_ready_steers
                     ):
-                        steered_msgs = [item.strip() for item in self.steers if item.strip()]
-                        self.steers.clear()
+                        steered_msgs = [text.strip() for text in self.drain_unconsumed_steers()]
                         self.headless_awaiting_background = False
                         self.changed.notify_all()
                         if self.on_model_selection_changed is not None:
                             self.on_model_selection_changed()
-                        if steered_msgs:
-                            return JSONResponse(
-                                {
-                                    "decision": "continue",
-                                    "reason": "\n\n".join(steered_msgs),
-                                }
-                            )
+                        return JSONResponse(
+                            {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
+                        )
                     self.headless_awaiting_background = bool(
                         accepted
                         and not fully_idle
@@ -1733,8 +1774,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.pre_invocation_seen = False
                 self.idle_since = None
                 self.error_since = None
-                self.awaiting_turn_start = False
-                self.awaiting_start_deadline = None
+                if accepted:
+                    self.acknowledge_turn_start()
+                else:
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
                 if fully_idle:
                     self.sync_owned_conversations()
                 if self.workflow_turn_active:
@@ -1744,7 +1788,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.background_wait_deadline = None
                         self.workflow_turn_active = False
                         self.completed_step_cancelled = False
-                    elif self.steers or self.pending_input_count > 0:
+                    elif (
+                        self.awaiting_turn_start
+                        or self.has_ready_steers
+                        or self.pending_input_count > 0
+                    ):
                         self.awaiting_background_tasks = False
                         self.background_wait_deadline = None
                     elif (
@@ -1844,7 +1892,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         write_private_text(self.settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/rules/forersi-role.md` when `max_subagents` changes mid-session."""
+        """Update `.agents/rules/forersi-role.md` and schedule pane restart when accessible directories change."""
+        if self.launched_directories != self.accessible_directories():
+            self.config_restart_pending = True
         agents_root = self.member_workspace / ".agents"
         if not agents_root.is_dir():
             return
@@ -2141,6 +2191,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -2155,6 +2206,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             model_args=model_args,
             environment=cls.agy_environment(),
             timeout_seconds=timeout_seconds,
+            extra_directories=extra_directories,
         )
 
 

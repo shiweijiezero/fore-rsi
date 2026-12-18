@@ -66,6 +66,7 @@ def create_agent_runtime(
     agent_name: str,
     tool_mcp_host: ToolMcpHost,
     tools: Sequence[AgentTool],
+    extra_directories: Sequence[Path] = (),
 ) -> AgentRuntime:
     """Construct the configured native runtime for one workflow agent without starting its pane.
 
@@ -81,6 +82,7 @@ def create_agent_runtime(
         agent_name=agent_name,
         tool_mcp_host=tool_mcp_host,
         tools=tools,
+        extra_directories=extra_directories,
     )
 
 

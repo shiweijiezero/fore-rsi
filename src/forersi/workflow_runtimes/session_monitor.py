@@ -15,6 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sqlite3
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -28,23 +31,25 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
+from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME, MATURE_ARCHIVE_FILENAME
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
+    database_commit_token,
 )
+from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "DERIVED_SUMMARY_REPORT_FILENAMES",
-    "MONITOR_POLL_SECONDS",
     "SessionMonitor",
     "SessionSnapshot",
     "build_monitored_session_context",
     "capture_session_snapshot",
+    "collect_target_accessible_directories",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
     "is_derived_summary_report_path",
@@ -53,14 +58,33 @@ __all__ = [
 ]
 
 MONITOR_POLL_SECONDS = 0.5
+MAX_CACHED_POOL_SNAPSHOTS = 128
+POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
+POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
         FRONTIER_BRIEF_FILENAME,
+        MATURE_ARCHIVE_FILENAME,
         "record.md",
         "report.md",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PoolCounters:
+    """Cached WAL-token-keyed `ExplorationPool` counters reused across unchanged `SessionMonitor` polls."""
+
+    experiment_blocker: str | None = None
+    baseline_settled: bool = False
+    total_items: int = 0
+    queued_items: int = 0
+    experimenting_items: int = 0
+    settled_items: int = 0
+    mature_items: int = 0
+    stage_evaluations_count: int = 0
+    failed_attempts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +111,7 @@ class SessionSnapshot:
     stage_evaluations_count: int = 0
     failed_attempts: int = 0
     watchdog_reports_count: int = 0
+    watchdog_interventions_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """Convert this snapshot into a JSON-serializable dictionary."""
@@ -103,7 +128,7 @@ class SessionMonitor:
                 +-- `active_workflow` rolled_back/rejected --> wake (`overlay_*`)
                 +-- target `running` -> terminal/stopped   --> wake (`inner_session_*`)
                 +-- `#0` baseline settled                  --> wake (`baseline_settled`)
-                +-- new Watchdog review published          --> wake (`inner_watchdog_report_published`)
+                +-- verified Watchdog intervention         --> wake (`inner_watchdog_intervention_published`)
                 +-- settled + failed >= `wake_after_events`--> wake (`inner_progress_advanced`)
                 +-- monotonic() >= deadline                --> wake (`scheduled_check_window`)
     """
@@ -119,6 +144,12 @@ class SessionMonitor:
             return None
         name, out_root, _ = resolve_monitored_session_target(self.output_dir, session_ref.strip())
         return capture_session_snapshot(out_root, name)
+
+    async def snapshot_async(self, session_ref: str | None) -> SessionSnapshot | None:
+        """Capture `SessionSnapshot` off the event loop via `asyncio.to_thread`."""
+        if not session_ref or not session_ref.strip():
+            return None
+        return await asyncio.to_thread(self.snapshot, session_ref)
 
     async def wait_for_wakeup(
         self,
@@ -142,7 +173,7 @@ class SessionMonitor:
 
         baselines: dict[str, SessionSnapshot] = {}
         for ref in targets:
-            snap = self.snapshot(ref)
+            snap = await self.snapshot_async(ref)
             if snap is not None:
                 baselines[ref] = snap
                 if snap.baseline_settled:
@@ -158,13 +189,13 @@ class SessionMonitor:
             if on_poll is not None:
                 on_poll()
             if interrupt_event is not None and interrupt_event.is_set():
-                return self.snapshot(session_ref), ["operator_or_stop_signal"]
+                return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
 
             now = monotonic()
             allow_routine = now >= routine_ready_at
             for ref in targets:
                 baseline = baselines.get(ref)
-                current = self.snapshot(ref)
+                current = await self.snapshot_async(ref)
                 if baseline is None or current is None:
                     continue
                 reasons = evaluate_wakeup_reasons(
@@ -189,13 +220,13 @@ class SessionMonitor:
                     return current, tagged
 
             if now >= deadline:
-                return self.snapshot(session_ref), ["scheduled_check_window"]
+                return await self.snapshot_async(session_ref), ["scheduled_check_window"]
 
             sleep_slice = min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
             if interrupt_event is not None:
                 try:
                     await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_slice)
-                    return self.snapshot(session_ref), ["operator_or_stop_signal"]
+                    return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
                 except TimeoutError:
                     pass
             else:
@@ -233,9 +264,9 @@ def evaluate_wakeup_reasons(
 
     if (
         wake_on_watchdog_reports
-        and current.watchdog_reports_count > baseline.watchdog_reports_count
+        and current.watchdog_interventions_count > baseline.watchdog_interventions_count
     ):
-        reasons.append("inner_watchdog_report_published")
+        reasons.append("inner_watchdog_intervention_published")
 
     settled_delta = max(0, current.settled_items - baseline.settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
@@ -252,73 +283,44 @@ def resolve_monitored_session_target(
     default_output_dir: Path,
     session_ref: str,
 ) -> tuple[str, Path, Path]:
-    """Resolve `session_ref` (bare name or explicit session directory path) to `(name, out_dir, session_dir)`."""
+    """Resolve `session_ref` (bare name or explicit/relocated path) to `(name, out_dir, session_dir)`."""
     cleaned = session_ref.strip()
     if not cleaned or cleaned in {".", ".."}:
         raise ValueError(f"Invalid monitored session reference: {session_ref!r}")
-    raw_path = Path(cleaned).expanduser()
-    if raw_path.is_absolute() or len(raw_path.parts) > 1:
+    normalized = cleaned.replace("\\", "/").rstrip("/")
+    foreign_os_path = is_foreign_os_path(cleaned)
+    raw_path = Path(cleaned).expanduser() if not foreign_os_path else Path(normalized)
+    looks_like_path = (
+        foreign_os_path or "/" in normalized or raw_path.is_absolute() or len(raw_path.parts) > 1
+    )
+    if looks_like_path and not foreign_os_path:
         resolved_session = raw_path.resolve()
         name = resolved_session.name
         if not name or name in {".", ".."}:
             raise ValueError(f"Invalid monitored session path: {session_ref!r}")
-        return name, resolved_session.parent.resolve(), resolved_session
+        if resolved_session.is_dir():
+            return name, resolved_session.parent.resolve(), resolved_session
+
+    leaf_name = normalized.rsplit("/", 1)[-1].strip()
+    if not leaf_name or leaf_name in {".", ".."} or (len(leaf_name) == 2 and leaf_name[1] == ":"):
+        raise ValueError(f"Invalid monitored session path: {session_ref!r}")
     out_root = default_output_dir.resolve()
-    return cleaned, out_root, WorkflowRunner.session_directory(out_root, cleaned).resolve()
+    local_candidate = WorkflowRunner.session_directory(out_root, leaf_name).resolve()
+    if local_candidate.is_dir():
+        return leaf_name, out_root, local_candidate
+    # Break import cycle with sessions.manager -> workflow_runner -> session_monitor.
+    from forersi.sessions.manager import resolve_session_storage
 
-
-def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
-    """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
-    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
-    session_info: dict[str, object] = {}
-    record: dict[str, object] | None = None
-    try:
-        record = WorkflowRunner.read_workflow_session(session_dir)
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
-        if raw_rec_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                parsed = json.loads(raw_rec_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    record = parsed
-    if record is not None:
-        session_info["state"] = record.get("state")
-        session_info["workflow_spec"] = record.get("workflow_spec")
-        if record.get("stop_reason"):
-            session_info["stop_reason"] = record.get("stop_reason")
-
-    active_wf_file = runtime_dir / "active_workflow.json"
-    if active_wf_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
-            if isinstance(parsed_wf, dict):
-                session_info["active_workflow"] = parsed_wf
-
-    live_agents: list[dict[str, object]] = []
-    states_file = runtime_dir / "agent_states.json"
-    if states_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            payload = json.loads(states_file.read_text(encoding="utf-8"))
-            members = payload.get("members") if isinstance(payload, dict) else None
-            if isinstance(members, list):
-                for row in members:
-                    if not isinstance(row, dict):
-                        continue
-                    wg = str(row.get("workgroup") or "").strip()
-                    ag = str(row.get("agent") or "").strip()
-                    if wg and ag:
-                        live_agents.append(
-                            {
-                                "member": f"{wg}/{ag}",
-                                "role": row.get("role"),
-                                "state": row.get("state"),
-                                "step": row.get("step"),
-                                "item_ids": row.get("item_ids") or [],
-                                "model": row.get("model"),
-                                "transcript_path": row.get("transcript_path"),
-                            }
-                        )
-    return session_info, live_agents
+    with suppress(OSError, sqlite3.Error):
+        bound_root = resolve_session_storage(leaf_name, out_root).resolve()
+        if bound_root != out_root:
+            bound_candidate = WorkflowRunner.session_directory(bound_root, leaf_name).resolve()
+            if bound_candidate.is_dir():
+                return leaf_name, bound_root, bound_candidate
+    if looks_like_path and not foreign_os_path:
+        resolved_session = raw_path.resolve()
+        return resolved_session.name, resolved_session.parent.resolve(), resolved_session
+    return leaf_name, out_root, local_candidate
 
 
 def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnapshot:
@@ -337,22 +339,66 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     stop_reason = str(session_info["stop_reason"]) if session_info.get("stop_reason") else None
 
     active_wf = session_info.get("active_workflow")
-    aw_status = (
+    active_workflow_status = (
         str(active_wf.get("status"))
         if isinstance(active_wf, dict) and active_wf.get("status")
         else None
     )
-    aw_dir = (
+    active_workflow_dir = (
         str(active_wf.get("workflow_dir"))
         if isinstance(active_wf, dict) and active_wf.get("workflow_dir")
         else None
     )
-    aw_err = (
+    active_workflow_error = (
         str(active_wf.get("error"))
         if isinstance(active_wf, dict) and active_wf.get("error")
         else None
     )
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
+
+    counters = read_cached_pool_counters(session_dir)
+    watchdog_store = WatchdogReports(session_dir)
+    watchdog_reports_count = len(watchdog_store.published_names())
+    watchdog_interventions_count = len(watchdog_store.intervention_names())
+    return SessionSnapshot(
+        session_name=session_name,
+        session_directory=str(session_dir),
+        exists=True,
+        state=state,
+        workflow_spec=wf_spec,
+        stop_reason=stop_reason,
+        active_workflow_status=active_workflow_status,
+        active_workflow_dir=active_workflow_dir,
+        active_workflow_error=active_workflow_error,
+        experiment_blocker=counters.experiment_blocker,
+        live_running_agents=running_agents,
+        baseline_settled=counters.baseline_settled,
+        total_items=counters.total_items,
+        queued_items=counters.queued_items,
+        experimenting_items=counters.experimenting_items,
+        settled_items=counters.settled_items,
+        mature_items=counters.mature_items,
+        stage_evaluations_count=counters.stage_evaluations_count,
+        failed_attempts=counters.failed_attempts,
+        watchdog_reports_count=watchdog_reports_count,
+        watchdog_interventions_count=watchdog_interventions_count,
+    )
+
+
+def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
+    """Read `ExplorationPool` snapshot counters gated on SQLite DB+WAL `(ino, mtime_ns, size)`."""
+    db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    token = database_commit_token(db_path)
+    if token is None:
+        with POOL_SNAPSHOT_CACHE_LOCK:
+            POOL_SNAPSHOT_CACHE.pop(db_path, None)
+        return PoolCounters()
+
+    with POOL_SNAPSHOT_CACHE_LOCK:
+        cached = POOL_SNAPSHOT_CACHE.get(db_path)
+        if cached is not None and cached[0] == token:
+            POOL_SNAPSHOT_CACHE.move_to_end(db_path)
+            return cached[1]
 
     total_items = 0
     queued_items = 0
@@ -362,45 +408,35 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     stage_evaluations_count = 0
     failed_attempts = 0
     baseline_settled = False
-    exp_blocker: str | None = None
-    db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    if db_path.is_file():
-        with suppress(Exception):
-            pool = ExplorationPool(session_dir, read_only=True)
-            items, session_progress = pool.read_progress()
-            exp_blocker = session_progress.experiment_blocker
-            total_items = len(items)
-            for item in items:
-                eid = item.exploration_id or ""
-                if eid == BASELINE_ID and item.status in ("mature", "retired"):
-                    baseline_settled = True
-                if item.status == "queued_for_experiment":
-                    queued_items += 1
-                elif item.status == "experimenting":
-                    experimenting_items += 1
-                elif item.status == "mature":
-                    mature_items += 1
-                    if eid != BASELINE_ID:
-                        settled_items += 1
-                elif item.status in ("retired", "rejected"):
+    experiment_blocker: str | None = None
+    try:
+        pool = ExplorationPool(session_dir, read_only=True)
+        items, session_progress = pool.read_progress()
+        post_token = database_commit_token(db_path)
+        experiment_blocker = session_progress.experiment_blocker
+        total_items = len(items)
+        for item in items:
+            exploration_id = item.exploration_id or ""
+            if exploration_id == BASELINE_ID and item.status in ("mature", "retired"):
+                baseline_settled = True
+            if item.status == "queued_for_experiment":
+                queued_items += 1
+            elif item.status == "experimenting":
+                experimenting_items += 1
+            elif item.status == "mature":
+                mature_items += 1
+                if exploration_id != BASELINE_ID:
                     settled_items += 1
-                stage_evaluations_count += len(item.prior_stage_evaluations)
-                if eid:
-                    failed_attempts += pool.archived_attempt_count(eid, name=item.name)
+            elif item.status in ("retired", "rejected"):
+                settled_items += 1
+            stage_evaluations_count += len(item.prior_stage_evaluations)
+            if exploration_id:
+                failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
+    except Exception:
+        return PoolCounters()
 
-    wd_count = len(WatchdogReports(session_dir).published_names())
-    return SessionSnapshot(
-        session_name=session_name,
-        session_directory=str(session_dir),
-        exists=True,
-        state=state,
-        workflow_spec=wf_spec,
-        stop_reason=stop_reason,
-        active_workflow_status=aw_status,
-        active_workflow_dir=aw_dir,
-        active_workflow_error=aw_err,
-        experiment_blocker=exp_blocker,
-        live_running_agents=running_agents,
+    counters = PoolCounters(
+        experiment_blocker=experiment_blocker,
         baseline_settled=baseline_settled,
         total_items=total_items,
         queued_items=queued_items,
@@ -409,8 +445,14 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         mature_items=mature_items,
         stage_evaluations_count=stage_evaluations_count,
         failed_attempts=failed_attempts,
-        watchdog_reports_count=wd_count,
     )
+    if post_token is not None and post_token == token:
+        with POOL_SNAPSHOT_CACHE_LOCK:
+            POOL_SNAPSHOT_CACHE[db_path] = (post_token, counters)
+            POOL_SNAPSHOT_CACHE.move_to_end(db_path)
+            while len(POOL_SNAPSHOT_CACHE) > MAX_CACHED_POOL_SNAPSHOTS:
+                POOL_SNAPSHOT_CACHE.popitem(last=False)
+    return counters
 
 
 def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
@@ -424,7 +466,7 @@ def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
     resolved = Path(candidate_path)
     if resolved.name in DERIVED_SUMMARY_REPORT_FILENAMES:
         return True
-    return "watchdog" in resolved.parts and resolved.suffix.lower() in {".json", ".md"}
+    return resolved.parent.name == "watchdog" and resolved.suffix.lower() in {".json", ".md"}
 
 
 def filter_non_report_primary_paths(paths: Sequence[str | Path]) -> list[str]:
@@ -493,9 +535,9 @@ def build_monitored_session_context(
         if (session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
             with suppress(Exception):
                 saved_task = Task(session_dir, auto_start_clock=False)
-                if (cur_rev := saved_task.current_task) is not None:
+                if (current_revision := saved_task.current_task) is not None:
                     configured_units = len(
-                        cur_rev.task_submission.constraints.resources.experiment_resources.units
+                        current_revision.task_submission.constraints.resources.experiment_resources.units
                     )
         unit_utilization = (
             round(min(1.0, usage.experiment_unit_seconds / (active_secs * configured_units)), 3)
@@ -508,13 +550,13 @@ def build_monitored_session_context(
         target_pool_for_paths = (
             ExplorationPool(session_dir, read_only=True) if db_path.is_file() else None
         )
-        for it in items:
-            eid = it.exploration_id or ""
-            nu = usage.by_node.get(eid)
+        for item in items:
+            exploration_id = item.exploration_id or ""
+            node_usage = usage.by_node.get(exploration_id)
             artifacts_dir: str | None = None
             patch_path: str | None = None
-            if target_pool_for_paths is not None and eid:
-                item_dir = target_pool_for_paths.item_directory(eid, it.name)
+            if target_pool_for_paths is not None and exploration_id:
+                item_dir = target_pool_for_paths.item_directory(exploration_id, item.name)
                 candidate_artifacts = (item_dir / "artifacts").resolve()
                 if candidate_artifacts.is_dir():
                     artifacts_dir = str(candidate_artifacts)
@@ -522,37 +564,37 @@ def build_monitored_session_context(
                 if candidate_patch.is_file():
                     patch_path = str(candidate_patch)
             workspace_path = (
-                str(Path(it.code_workspace_path).resolve())
-                if it.code_workspace_path and Path(it.code_workspace_path).exists()
+                str(Path(item.code_workspace_path).resolve())
+                if item.code_workspace_path and Path(item.code_workspace_path).exists()
                 else patch_path
             )
             nodes_summary.append(
                 {
-                    "id": eid,
-                    "name": it.name,
-                    "status": it.status,
-                    "parents": list(it.parent_exploration_ids),
-                    "reused_from": it.reused_from,
-                    "stages": len(it.prior_stage_evaluations) + (1 if it.measurements else 0),
-                    "adopted_conditions": list(it.adopted_conditions),
-                    "started_at_seconds": it.started_at_seconds,
-                    "measured_at_seconds": it.measured_at_seconds,
-                    "experiment_seconds": it.total_experiment_seconds(),
-                    "turns": nu.turns if nu is not None else 0,
-                    "cost_usd": round(nu.cost_usd, 4) if nu is not None else 0.0,
-                    "author": it.explorer_name,
-                    "model": it.explorer_model,
-                    "workflow_source": it.workflow_source,
+                    "id": exploration_id,
+                    "name": item.name,
+                    "status": item.status,
+                    "parents": list(item.parent_exploration_ids),
+                    "reused_from": item.reused_from,
+                    "stages": len(item.prior_stage_evaluations) + (1 if item.measurements else 0),
+                    "adopted_conditions": list(item.adopted_conditions),
+                    "started_at_seconds": item.started_at_seconds,
+                    "measured_at_seconds": item.measured_at_seconds,
+                    "experiment_seconds": item.total_experiment_seconds(),
+                    "turns": node_usage.turns if node_usage is not None else 0,
+                    "cost_usd": round(node_usage.cost_usd, 4) if node_usage is not None else 0.0,
+                    "author": item.explorer_name,
+                    "model": item.explorer_model,
+                    "workflow_source": item.workflow_source,
                     "workspace_or_patch_path": workspace_path,
                     "artifacts_directory": artifacts_dir,
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
         stateful_resets = {
-            str(row["member"]): rc
+            str(row["member"]): reset_count
             for row in conversations
-            if isinstance(rc := row.get("reset_count"), int)
-            and rc > 0
+            if isinstance(reset_count := row.get("reset_count"), int)
+            and reset_count > 0
             and str(row.get("workgroup") or "") not in {"checkers", "global"}
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
@@ -632,3 +674,89 @@ def build_monitored_session_context(
             "agent_conversations": conversations,
         }
     return None
+
+
+def collect_target_accessible_directories(
+    target_dir: Path | None,
+    *,
+    pool: ExplorationPool | None = None,
+) -> tuple[Path, ...]:
+    """Return `<target_dir>` and any existing external `code_workspace_path` roots for `--add-dir`."""
+    if target_dir is None:
+        return ()
+    resolved_target = target_dir.expanduser().resolve()
+    directories: list[Path] = [resolved_target]
+    effective_pool = pool
+    if (
+        effective_pool is None
+        and (resolved_target / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        with suppress(OSError, ValueError):
+            effective_pool = ExplorationPool(resolved_target, read_only=True)
+    if effective_pool is not None:
+        with suppress(OSError, ValueError):
+            for item in effective_pool.list():
+                if not item.code_workspace_path:
+                    continue
+                workspace_path = Path(item.code_workspace_path).expanduser().resolve()
+                if (
+                    workspace_path.is_dir()
+                    and not workspace_path.is_relative_to(resolved_target)
+                    and workspace_path not in directories
+                ):
+                    directories.append(workspace_path)
+    return prune_covered_directories(directories)
+
+
+def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
+    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
+    session_info: dict[str, object] = {}
+    record: dict[str, object] | None = None
+    try:
+        record = WorkflowRunner.read_workflow_session(session_dir)
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if raw_rec_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(raw_rec_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    record = parsed
+    if record is not None:
+        session_info["state"] = record.get("state")
+        session_info["workflow_spec"] = record.get("workflow_spec")
+        if record.get("stop_reason"):
+            session_info["stop_reason"] = record.get("stop_reason")
+
+    active_wf_file = runtime_dir / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_wf, dict):
+                session_info["active_workflow"] = parsed_wf
+
+    live_agents: list[dict[str, object]] = []
+    states_file = runtime_dir / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            members = payload.get("members") if isinstance(payload, dict) else None
+            if isinstance(members, list):
+                for row in members:
+                    if not isinstance(row, dict):
+                        continue
+                    workgroup = str(row.get("workgroup") or "").strip()
+                    agent = str(row.get("agent") or "").strip()
+                    if workgroup and agent:
+                        live_agents.append(
+                            {
+                                "member": f"{workgroup}/{agent}",
+                                "role": row.get("role"),
+                                "state": row.get("state"),
+                                "step": row.get("step"),
+                                "item_ids": row.get("item_ids") or [],
+                                "model": row.get("model"),
+                                "transcript_path": row.get("transcript_path"),
+                            }
+                        )
+    return session_info, live_agents

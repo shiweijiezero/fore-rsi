@@ -11,6 +11,7 @@ requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = [
     "LICENSE",
+    "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
     "terminal/LICENSE",
     "terminal/vendor/libghostty-vt/LICENSE",
     "terminal/vendor/portable-pty/LICENSE.md",
@@ -26,7 +27,7 @@ keywords = [
     "optimization",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
@@ -59,6 +60,8 @@ Homepage = "https://shiweijiezero.github.io/fore-rsi/"
 Documentation = "https://shiweijiezero.github.io/fore-rsi/docs/"
 Repository = "https://github.com/shiweijiezero/fore-rsi"
 Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
+Discussions = "https://github.com/shiweijiezero/fore-rsi/discussions"
+Changelog = "https://github.com/shiweijiezero/fore-rsi/blob/main/CHANGELOG.md"
 
 [project.scripts]
 forersi = "forersi.__main__:cli"
@@ -91,6 +94,7 @@ namespaces = false
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.ui.tui" = ["assets/*.png"]
 "forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
+"forersi.workflows.principles" = ["*.j2", "*.md"]
 "forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "forersi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",

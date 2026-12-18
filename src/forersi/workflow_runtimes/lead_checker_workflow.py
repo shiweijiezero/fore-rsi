@@ -16,14 +16,14 @@ from __future__ import annotations
 import asyncio
 import json
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
@@ -47,6 +47,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -254,7 +255,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         meta: dict[str, object] = {}
         if pending_ids:
             meta["pool_queues"] = {self.checker_workgroup_name: pending_ids}
-        if pending_ids or checker_running:
+        if (pending_ids or checker_running) and self.lead_workgroup_name != self.checker_workgroup_name:
             meta["active_links"] = [
                 {
                     "from_workgroup": self.lead_workgroup_name,
@@ -472,7 +473,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         existing = group.members_of_role(role_cls)
         if existing:
             return existing[0]
-        peer_family = self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        peer_family = (
+            None
+            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
+            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        )
         return await self.agent_scheduler.create_agent(
             agent_class=role_cls,
             workgroup=group,
@@ -674,7 +679,31 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             and saved_number > 0
         ):
             review_number = saved_number
-            review_path = Path(saved_path)
+            reports_store = WatchdogReports(self.session_directory)
+            rebased_candidate = Path(
+                rebase_session_internal_path(
+                    saved_path,
+                    self.session_directory,
+                    include_watchdog_reports=True,
+                )
+            )
+            try:
+                is_local_report = rebased_candidate.resolve().is_relative_to(
+                    reports_store.directory.resolve()
+                )
+            except OSError:
+                is_local_report = False
+            if is_local_report:
+                rebased_candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                review_path = rebased_candidate
+            else:
+                review_path = reports_store.start_review(agent.agent_name, review_number)
+            if str(review_path) != saved_path:
+                saved_cycle[path_key] = str(review_path)
+                self.persist_cycle_step(
+                    saved_cycle,
+                    expected_steering_revision=started_steering_revision,
+                )
         else:
             review_number = next_review_number
             review_path = WatchdogReports(self.session_directory).start_review(
@@ -789,7 +818,10 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
                 if not separator or workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
                 else self.workgroups.ensure(workgroup_name)
             )
-            group.retired_records[member_name] = tuple(Path(record_path) for record_path in paths)
+            group.retired_records[member_name] = tuple(
+                Path(rebase_session_internal_path(record_path, self.session_directory))
+                for record_path in paths
+            )
         self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
         self.after_checkpoint_restored()
 
@@ -854,6 +886,12 @@ class ResumableCycleSession:
         self.started_steering_revision = started_steering_revision
         self.review_number = review_number
         self.review_path = review_path
+        self.state_card_path = (
+            workflow.session_directory
+            / workflow.config.RUNTIME_DIR_NAME
+            / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
+            / "cycle_state_card.md"
+        ).resolve()
         self.user_header = workflow.render_role_prompt(
             "common/user.j2",
             {
@@ -862,6 +900,17 @@ class ResumableCycleSession:
             },
         )
         self.header_emitted = False
+
+    def write_state_card(self, lines: Sequence[str], *, max_bytes: int = 1500) -> Path:
+        """Persist a compact <=1.5 KB `cycle_state_card.md` for incremental steps and compaction recovery."""
+        raw_text = "\n".join(line.rstrip() for line in lines if line is not None).strip() + "\n"
+        encoded = raw_text.encode("utf-8")
+        if len(encoded) > max_bytes:
+            trimmed = encoded[: max_bytes - 24].decode("utf-8", errors="ignore").rstrip()
+            raw_text = f"{trimmed}\n...(truncated)\n"
+        self.state_card_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(self.state_card_path, raw_text)
+        return self.state_card_path
 
     async def run_step[ModelT: BaseModel](
         self,
@@ -879,15 +928,37 @@ class ResumableCycleSession:
         if cache_key is not None:
             raw_cached = self.saved_cycle.get(cache_key)
             if isinstance(raw_cached, dict):
-                restored = model_cls.model_validate(raw_cached)
-                if on_restored is not None:
-                    replaced = on_restored(restored)
-                    if replaced is not None:
-                        restored = replaced
-                return restored
-        prompt = self.prefix_user_header_once(
-            self.workflow.render_role_prompt(template, dict(context))
-        )
+                try:
+                    restored = model_cls.model_validate(raw_cached)
+                    if on_restored is not None:
+                        replaced = on_restored(restored)
+                        if replaced is not None:
+                            restored = replaced
+                    return restored
+                except (ValidationError, ToolError) as error:
+                    logger.warning(
+                        "Evicting stale cached cycle step {} on {}: {}",
+                        cache_key,
+                        self.agent.get_full_name(),
+                        error,
+                    )
+                    self.saved_cycle.pop(cache_key, None)
+                    self.workflow.persist_cycle_step(
+                        self.saved_cycle,
+                        expected_steering_revision=self.started_steering_revision,
+                    )
+        rendered_step = self.workflow.render_role_prompt(template, dict(context))
+        if self.agent.consume_compaction_notice() and self.state_card_path.is_file():
+            with suppress(OSError):
+                card_text = self.state_card_path.read_text(encoding="utf-8").strip()
+                if card_text:
+                    rendered_step = merge_prompts(
+                        [
+                            f"[Context compacted or reconnected — active cycle state card (`{self.state_card_path}`)]\n{card_text}",
+                            rendered_step,
+                        ]
+                    )
+        prompt = self.prefix_user_header_once(rendered_step)
         result = await self.agent.ask(
             prompt,
             model_cls,
@@ -972,9 +1043,12 @@ async def submit_lead_checker_task(
         for role_name in (lead_role, checker_role)
     )
     if not has_any_lead:
+        role_label = (
+            f"`{checker_role}`" if lead_role == checker_role else f"`{lead_role}` and `{checker_role}`"
+        )
         raise ToolError(
             "Task declaration was not accepted: allocate at least one non-zero quota for "
-            f"`{lead_role}` and `{checker_role}` in `agent_team.roles`."
+            f"{role_label} in `agent_team.roles`."
         )
 
     effective_roles = workflow.effective_team_roles(roles)

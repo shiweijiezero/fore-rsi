@@ -9,6 +9,7 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, cast
 
 from forersi.agent_runtimes import canonical_harness_name
@@ -17,6 +18,7 @@ from forersi.agent_runtimes.account_profiles import (
     auto_snapshot_current_profile,
     inspect_local_harness_account,
 )
+from forersi.agent_runtimes.quota_monitor import AccountQuota
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
@@ -24,23 +26,21 @@ from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .agent_team_graph import QuotaNoticeSnapshot
+from .detail_widgets import display_cell_len
 from .i18n import COLOR_AMBER, COLOR_GREEN, PauseDiagnostic, display_harness_badge
 
 COLOR_SLATE = "#64748b"
 
 __all__ = [
     "ALL_HARNESS_KEYS",
-    "COLOR_SLATE",
     "DEFAULT_HARNESS_MODELS",
-    "HARNESS_PROVIDER_LABELS",
     "LEAD_REVIEW_ROLES",
-    "VALID_EFFORTS",
     "HarnessAccountStatus",
     "build_interactive_login_script",
     "count_active_role_slots",
+    "format_account_quota",
     "format_allocation_spec",
     "format_duration_input",
-    "format_signed_in_badge",
     "format_token_input",
     "mask_email_short",
     "parse_duration_input",
@@ -252,13 +252,13 @@ def build_interactive_login_script(
     normalized_harness = normalize_budget_harness_key(harness_key)
     badge = display_harness_badge(normalized_harness)
     banner_msg = (
-        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回「工作进展」。\n"
+        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回工作进展。\n"
         if is_zh
         else f"── Account Sign-In / Switch ({badge}) ──\n"
         "Press Ctrl+C anytime to cancel and return automatically to Work progress.\n"
     )
     done_msg = (
-        "\n✓ 已完成登录，按回车返回「工作进展」…"
+        "\n✓ 已完成登录，按回车返回工作进展…"
         if is_zh
         else "\n✓ Sign-in finished. Press Enter to return to Work progress…"
     )
@@ -360,7 +360,7 @@ async def main() -> None:
         if not cancelled and (not term_session or return_code != 0):
             prompt_msg = (
                 (
-                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回「工作进展」…"
+                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回工作进展…"
                     if {is_zh!r}
                     else f"\\n! Sign-in exited with code {{return_code}}. Press Enter to return to Work progress…"
                 )
@@ -545,6 +545,61 @@ def format_token_input(tokens: int | None) -> str:
     return str(tokens)
 
 
+def mask_email_short(email: str) -> str:
+    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
+    cleaned = email.strip()
+    if len(cleaned) <= 34:
+        return cleaned
+    if "@" not in cleaned:
+        return cleaned[:31] + "…"
+    local_part, domain_part = cleaned.split("@", 1)
+    keep_length = max(8, 33 - len(domain_part) - 2)
+    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
+    return f"{prefix}@{domain_part}"
+
+
+def format_account_quota(quota: AccountQuota, *, is_zh: bool) -> str:
+    """Align local timestamps and native units under each account, including CJK labels."""
+    checked = datetime.fromtimestamp(quota.checked).strftime("%H:%M")
+    rows = []
+    for row in quota.readings:
+        pool = row.pool
+        if pool in ("codex", "claude"):
+            pool = ""
+        elif pool.startswith(("gemini-", "3p-")):
+            pool = "Gemini" if pool.startswith("gemini-") else "Claude/GPT"
+        duration = ""
+        if minutes := row.minutes:
+            if minutes % 1440 == 0:
+                duration = f"{minutes // 1440}天" if is_zh else f"{minutes // 1440}d"
+            elif minutes % 60 == 0:
+                duration = f"{minutes // 60}小时" if is_zh else f"{minutes // 60}h"
+            else:
+                duration = f"{minutes}分钟" if is_zh else f"{minutes}m"
+        if row.unit == "%":
+            amount = f"{row.remaining:g}%"
+        else:
+            balance_text = f"{row.remaining:,.8f}".rstrip("0").rstrip(".")
+            amount = f"{balance_text} {row.unit}"
+        balance = f"剩余 {amount}" if is_zh else f"{amount} left"
+        reset = ""
+        if row.resets_at:
+            stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
+            reset = f"{stamp} 重置" if is_zh else f"reset {stamp}"
+        rows.append(
+            (pool, duration, balance, reset, f"查询于 {checked}" if is_zh else f"checked {checked}")
+        )
+    widths = [max(map(display_cell_len, column)) for column in zip(*rows, strict=True)]
+    return "\n".join(
+        "  ".join(
+            cell + " " * (width - display_cell_len(cell))
+            for cell, width in zip(row, widths, strict=True)
+            if width
+        )
+        for row in rows
+    )
+
+
 def format_signed_in_badge(
     *,
     is_zh: bool,
@@ -569,16 +624,3 @@ def format_signed_in_badge(
         return (f"{base_label}{detail}", COLOR_GREEN)
     tag = "额度用尽，需处理" if is_zh else "quota out, action needed"
     return (f"{base_label}{email_suffix} ({tag})", COLOR_AMBER)
-
-
-def mask_email_short(email: str) -> str:
-    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
-    cleaned = email.strip()
-    if len(cleaned) <= 34:
-        return cleaned
-    if "@" not in cleaned:
-        return cleaned[:31] + "…"
-    local_part, domain_part = cleaned.split("@", 1)
-    keep_length = max(8, 33 - len(domain_part) - 2)
-    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
-    return f"{prefix}@{domain_part}"

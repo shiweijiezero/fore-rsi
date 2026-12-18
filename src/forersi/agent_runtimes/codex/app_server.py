@@ -9,7 +9,7 @@ import os
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, Literal
@@ -23,14 +23,18 @@ from websockets.exceptions import WebSocketException
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
-    "catalog_context_window",
-    "terminate_process_tree",
 ]
+
+
+try:
+    CLIENT_VERSION = version("forersi")
+except PackageNotFoundError:
+    CLIENT_VERSION = "0+source"
 
 
 class CodexAppServerError(RuntimeError):
@@ -53,7 +57,8 @@ class CodexAppServer:
             --> RPC `config/read` --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
         submit_message(client_id, mode)
             +-- "queue" --> `thread/queue/add` (`item/started` later maps `client_id -> turnId`)
-            +-- "steer" --> `turn/start` (steers active turn or starts idle turn immediately)
+            +-- "start" --> `turn/start` on an idle private worker
+            +-- "steer" --> `turn/start` on an active workflow turn
         read_messages()
             +-- `turn/completed` / non-retrying `error` --> clear matching `pending_inputs`, wake `settled`
             +-- ForeRSI MCP tool approval --> let the attached Codex pane respond
@@ -62,6 +67,7 @@ class CodexAppServer:
 
     TOKEN_ENV = "FORERSI_CODEX_REMOTE_TOKEN"
     TERMINATE_TIMEOUT_SECONDS = 5.0
+    STDERR_STREAM_LIMIT_BYTES = 16 * 1024 * 1024
 
     def __init__(
         self,
@@ -71,6 +77,7 @@ class CodexAppServer:
         on_model_selection: Callable[[object, object], None] | None = None,
         on_subagent_changed: Callable[[], None] | None = None,
         on_subagent_thread: Callable[[str], None] | None = None,
+        writable_roots: Sequence[str] = (),
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
@@ -79,6 +86,7 @@ class CodexAppServer:
         self.on_model_selection = on_model_selection
         self.on_subagent_changed = on_subagent_changed
         self.on_subagent_thread = on_subagent_thread
+        self.writable_roots: tuple[str, ...] = tuple(dict.fromkeys(writable_roots))
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -86,6 +94,7 @@ class CodexAppServer:
         self.reader: asyncio.Task[None] | None = None
         self.diagnostics: asyncio.Task[None] | None = None
         self.requests: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.dispatch_replies: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.request_number = 0
         self.thread_id: str | None = None
         # Maps each registered `clientUserMessageId` to the native `turnId` consuming it (`None` until started).
@@ -146,6 +155,7 @@ class CodexAppServer:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            limit=self.STDERR_STREAM_LIMIT_BYTES,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
@@ -161,7 +171,7 @@ class CodexAppServer:
                     raise CodexAppServerError(
                         f"Codex app-server exited before binding: {detail}"
                     ) from error
-                port = int(await stderr.readline())
+                port = int(await read_stream_line(stderr))
                 self.url = f"ws://127.0.0.1:{port}"
                 self.diagnostics = asyncio.create_task(self.read_diagnostics(stderr))
                 self.connection = await connect(
@@ -177,7 +187,7 @@ class CodexAppServer:
                         "clientInfo": {
                             "name": "forersi",
                             "title": "ForeRSI",
-                            "version": version("forersi"),
+                            "version": CLIENT_VERSION,
                         },
                         "capabilities": {"experimentalApi": True},
                     },
@@ -227,6 +237,8 @@ class CodexAppServer:
             overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
+        if self.writable_roots:
+            overrides["sandbox_workspace_write"] = {"writable_roots": list(self.writable_roots)}
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         if thread_id is not None:
@@ -300,10 +312,10 @@ class CodexAppServer:
         self,
         client_id: str,
         message: str,
-        mode: Literal["queue", "steer"],
+        mode: Literal["queue", "start", "steer"],
     ) -> None:
-        """Send a registered `client_id` message via `thread/queue/add` or `turn/start` (`steer`)."""
-        if mode == "queue":
+        """Start an idle private turn, queue a follow-up or steer an active turn."""
+        if mode != "steer":
             async with self.settled:
                 self.turn_failure = None
         parameters = {
@@ -314,12 +326,14 @@ class CodexAppServer:
         if mode == "queue":
             await self.request("thread/queue/add", parameters)
         else:
-            if len(self.pending_inputs) <= 1:
+            if mode == "steer" and len(self.pending_inputs) <= 1:
                 raise RuntimeError("Codex member has no active workflow turn to steer.")
             response = await self.request("turn/start", parameters)
             # Guard against fast turns where `read_messages` already observed `turn/completed`.
             if client_id in self.pending_inputs:
                 self.pending_inputs[client_id] = response["turn"]["id"]
+                if mode == "start" and self.on_prompt_accepted is not None:
+                    self.on_prompt_accepted()
 
     async def interrupt_completed_turns(self) -> None:
         """Interrupt active workflow turns in place via `turn/interrupt` once their step is complete."""
@@ -359,8 +373,6 @@ class CodexAppServer:
         reader, self.reader = self.reader, None
         process, self.process = self.process, None
         diagnostics, self.diagnostics = self.diagnostics, None
-        self.active_subagent_turns.clear()
-        self.collab_running_threads.clear()
         try:
             if connection is not None:
                 with suppress(OSError, WebSocketException):
@@ -389,6 +401,9 @@ class CodexAppServer:
         request_id = self.request_number
         response: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.requests[request_id] = response
+        client_id = parameters.get("clientUserMessageId")
+        if client_id:
+            self.dispatch_replies[client_id] = response
         try:
             await self.connection.send(
                 json.dumps({"id": request_id, "method": method, "params": parameters})
@@ -396,6 +411,8 @@ class CodexAppServer:
             return await response
         finally:
             self.requests.pop(request_id, None)
+            if client_id:
+                self.dispatch_replies.pop(client_id, None)
 
     async def read_messages(self, connection: ClientConnection) -> None:
         """Consume WebSocket frames, routing RPC replies, turn events, and unattended declines.
@@ -426,6 +443,9 @@ class CodexAppServer:
             failure.__cause__ = error
         finally:
             self.connection = None
+            self.in_flight_items.clear()
+            self.active_subagent_turns.clear()
+            self.collab_running_threads.clear()
             for response in self.requests.values():
                 if not response.done():
                     response.set_exception(failure)
@@ -492,6 +512,10 @@ class CodexAppServer:
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:
                 self.pending_inputs[client_id] = parameters["turnId"]
+                # A matching user message proves delivery even if the RPC reply never arrives.
+                reply = self.dispatch_replies.get(client_id)
+                if reply is not None and not reply.done():
+                    reply.set_result({"turn": {"id": parameters["turnId"]}})
                 if self.on_prompt_accepted is not None:
                     self.on_prompt_accepted()
             return
@@ -684,7 +708,7 @@ class CodexAppServer:
     @staticmethod
     async def read_diagnostics(stream: asyncio.StreamReader) -> None:
         """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
-        async for line in stream:
+        while line := await read_stream_line(stream):
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
 

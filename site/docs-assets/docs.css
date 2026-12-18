@@ -8,7 +8,6 @@
 :root {
   --bg: #ffffff;
   --surface: #f8fafc;
-  --bezel: #f1f5f9;
   --ink: #0f172a;
   --ink-2: #334155;
   --ink-3: #64748b;
@@ -36,12 +35,13 @@ html {
   font-family: var(--sans);
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
 }
 
 body {
   margin: 0;
   background: #ffffff;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 /* Sticky Topbar */
@@ -375,6 +375,10 @@ body {
 }
 
 /* Article Prose */
+.prose {
+  overflow-wrap: break-word;
+}
+
 .prose h1 {
   margin: 0 0 16px;
   font-family: var(--display);
@@ -525,6 +529,7 @@ body {
   border: 1px solid #e2e8f0;
   padding: 1.5px 5.5px;
   border-radius: 5px;
+  overflow-wrap: anywhere;
 }
 
 /* Sculpted Light Code Blocks */
@@ -592,7 +597,6 @@ body {
 .tok-com { color: #64748b; }
 .tok-kw  { color: #1d4ed8; font-weight: 600; }
 .tok-flg { color: #0369a1; }
-.tok-str { color: #15803d; }
 
 /* Mermaid Diagram Card */
 .mermaid-card {
@@ -652,6 +656,7 @@ body {
 
 .prose table code {
   white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 .prose tr:last-child td {

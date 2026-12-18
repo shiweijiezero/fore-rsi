@@ -55,20 +55,20 @@ from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     StageEvaluationRecord,
 )
-from forersi.workflow_runtimes.session_portability import rebase_workspace_path_string
+from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "EXPLORATIONS_DIR_NAME",
     "EXPLORATION_DB_FILENAME",
     "EXPLORATION_RECORD_FILENAME",
-    "MAX_EXPLORATION_NAME_CELLS",
     "PROGRESS_FILENAME",
     "ExplorationItem",
     "ExplorationItemStatus",
     "ExplorationPool",
     "ExplorationSubmission",
     "SessionProgress",
+    "database_commit_token",
     "format_compact_duration",
     "format_seconds",
     "read_submission",
@@ -495,6 +495,10 @@ class ExplorationPool:
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
+        self.last_explorer_slots: tuple[int, int | Literal["unlimited"]] | None = None
+        self.last_explorer_slots_token: tuple[object, ...] | None = None
+        self.last_experiment_blocker: tuple[str | None, str] | None = None
+        self.last_experiment_blocker_token: tuple[object, ...] | None = None
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -786,9 +790,9 @@ class ExplorationPool:
 
         Called by `ExplorationSubflow`, `ExperimentSubflow`, and `CheckerAgent` to log
         review verdicts, resource grants, and stop-condition evaluations in place without
-        triggering `report.md` rebuilds.
+        triggering `report.md` rebuilds or invalidating in-memory item caches.
         """
-        with self.write_transaction(notify=False) as (database, undo):
+        with self.write_transaction(notify=False, invalidate_items=False) as (database, undo):
             item = self.fetch_item(database, exploration_id)
             path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
             self.append_record_file(path, record_entry, undo)
@@ -1295,6 +1299,149 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
         return affected_conditions
 
+    def demote_mature_item(
+        self,
+        exploration_id: str,
+        reason: str,
+    ) -> bool:
+        """Demote a tainted non-`#0` `'mature'` node to `'retired'` and purge active valid/reference readings.
+
+        Called by `Watchdog` (`apply_verified_intervention`) after blind `Checker` verification
+        whenever a `'mature'` promotion (including `adopted_conditions=[]` foundations or qualitative
+        `design` milestones) violated task or `operator_intent.md` contracts, copied precompiled
+        artifacts instead of editable source, leaked evaluation splits, or failed deliverable craft.
+
+        Write flow (atomic across SQLite and item files):
+            BEGIN IMMEDIATE --> verify `exploration_id != '0'` and `item.status == 'mature'`
+                --> downgrade any `'valid'` / `'reference'` measurements to `status='failed', value=None`
+                --> set `status='retired'`, `adopted_conditions=[]`, and `branch_stop_reason`
+                --> rewrite `experiment_report*.json`, append audit note to `record.md`, rewrite `progress.md`
+                --> COMMIT --> fire `on_update`
+        """
+        clean_id = exploration_id.strip().lstrip("#").strip()
+        if not clean_id or clean_id == BASELINE_ID:
+            raise ValueError(
+                "Cannot demote baseline '#0'; re-seed or repair the baseline checkout instead."
+            )
+        clean_reason = " ".join(reason.split()).strip()
+        if not clean_reason:
+            raise ValueError("Mature-node demotion requires a non-empty reason.")
+
+        with self.write_transaction() as (database, undo):
+            item = self.fetch_item(database, clean_id)
+            if item.status != "mature":
+                return False
+
+            def demote_rows(
+                rows: Sequence[ExperimentMetricResult],
+            ) -> tuple[list[ExperimentMetricResult], bool]:
+                changed = False
+                rewritten: list[ExperimentMetricResult] = []
+                for row in rows:
+                    if row.status in ("valid", "reference"):
+                        changed = True
+                        prior_value = (
+                            f"{row.value} {row.unit}".strip()
+                            if row.value is not None
+                            else row.status
+                        )
+                        tag = f"[demoted mature {row.status} ({prior_value}): {clean_reason}]"
+                        evidence = row.evidence or ""
+                        updated_evidence = (
+                            evidence if tag in evidence else f"{evidence} {tag}".strip()
+                        )
+                        rewritten.append(
+                            row.model_copy(
+                                update={
+                                    "status": "failed",
+                                    "value": None,
+                                    "evidence": updated_evidence,
+                                }
+                            )
+                        )
+                    else:
+                        rewritten.append(row)
+                return rewritten, changed
+
+            new_measurements, active_changed = demote_rows(item.measurements)
+            updated_prior_evaluations: list[StageEvaluationRecord] = []
+            prior_changed = False
+            for stage_record in item.prior_stage_evaluations:
+                stage_rows, stage_modified = demote_rows(stage_record.measurements)
+                if stage_modified:
+                    prior_changed = True
+                    updated_prior_evaluations.append(
+                        stage_record.model_copy(update={"measurements": stage_rows})
+                    )
+                else:
+                    updated_prior_evaluations.append(stage_record)
+
+            new_stop_reason = (
+                item.branch_stop_reason
+                or f"Demoted from mature after quality/contract audit: {clean_reason}"
+            )
+            updated = ExplorationItem.model_validate(
+                {
+                    **item.model_dump(),
+                    "exploration_id": clean_id,
+                    "status": "retired",
+                    "branch_stop_reason": new_stop_reason,
+                    "measurements": new_measurements,
+                    "prior_stage_evaluations": updated_prior_evaluations,
+                    "adopted_conditions": [],
+                }
+            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+
+            directory = self.item_directory(clean_id, updated.name)
+            if active_changed:
+                report_json = directory / EXPERIMENT_REPORT_FILENAME
+                if report_json.is_file():
+                    with suppress(OSError, ValueError):
+                        before_json = report_json.read_text(encoding="utf-8")
+                        parsed_json = json.loads(before_json)
+                        if isinstance(parsed_json, dict):
+                            parsed_json["measurements"] = [
+                                metric.model_dump(mode="json") for metric in new_measurements
+                            ]
+                            after_json = (
+                                json.dumps(parsed_json, indent=2, ensure_ascii=False) + "\n"
+                            )
+                            if after_json != before_json:
+                                write_private_text(report_json, after_json)
+                                undo.callback(write_private_text, report_json, before_json)
+            if prior_changed:
+                stages_by_number = {
+                    record.stage: record.measurements for record in updated_prior_evaluations
+                }
+                for stage_number, stage_rows in stages_by_number.items():
+                    for stage_file in sorted(
+                        directory.glob(f"experiment_report.stage-{stage_number}-*.json")
+                    ):
+                        with suppress(OSError, ValueError):
+                            before_stage_json = stage_file.read_text(encoding="utf-8")
+                            parsed_stage_json = json.loads(before_stage_json)
+                            if isinstance(parsed_stage_json, dict):
+                                parsed_stage_json["measurements"] = [
+                                    metric.model_dump(mode="json") for metric in stage_rows
+                                ]
+                                after_stage_json = (
+                                    json.dumps(parsed_stage_json, indent=2, ensure_ascii=False)
+                                    + "\n"
+                                )
+                                if after_stage_json != before_stage_json:
+                                    write_private_text(stage_file, after_stage_json)
+                                    undo.callback(write_private_text, stage_file, before_stage_json)
+
+            audit_note = f"\n## Mature Promotion Demoted (`Watchdog` / `Checker`)\n\n- Reason: {clean_reason}\n"
+            self.append_record_file(directory / EXPLORATION_RECORD_FILENAME, audit_note, undo)
+            progress = directory / PROGRESS_FILENAME
+            before_progress, after_progress = progress_markdown(item), progress_markdown(updated)
+            if before_progress != after_progress:
+                write_private_text(progress, after_progress)
+                undo.callback(write_private_text, progress, before_progress)
+        return True
+
     def active_items_summary(
         self, *, exclude_id: str | None = None
     ) -> builtins.list[dict[str, object]]:
@@ -1367,6 +1514,9 @@ class ExplorationPool:
                 if item.exploration_id != BASELINE_ID
                 and item.reused_from is None
                 and item.status in ("mature", "retired")
+            ]
+            mature_session_non_base_indices = [
+                idx for idx in settled_session_non_base_indices if items[idx].status == "mature"
             ]
             status_by_id = {
                 item.exploration_id: item.status
@@ -1462,16 +1612,23 @@ class ExplorationPool:
                     )
                 if best_obs is None:
                     settled_since_best = 0
+                    mature_since_best = 0
                 elif (
                     best_obs.exploration_id == BASELINE_ID
                     or items[best_obs.index].reused_from is not None
                 ):
                     settled_since_best = len(settled_session_non_base_indices)
+                    mature_since_best = len(mature_session_non_base_indices)
                 else:
                     best_key = completion_order_key(best_obs.index)
                     settled_since_best = sum(
                         1
                         for idx in settled_session_non_base_indices
+                        if idx != best_obs.index and completion_order_key(idx) > best_key
+                    )
+                    mature_since_best = sum(
+                        1
+                        for idx in mature_session_non_base_indices
                         if idx != best_obs.index and completion_order_key(idx) > best_key
                     )
                 row: dict[str, object] = {
@@ -1494,6 +1651,7 @@ class ExplorationPool:
                     "best_source": best_source,
                     "best_vs_baseline": best_vs_baseline,
                     "settled_since_best": settled_since_best,
+                    "mature_since_best": mature_since_best,
                     "best_reference_value": best_ref_value,
                     "best_reference_source": best_ref_source,
                     "best_reference_vs_baseline": best_ref_vs_baseline,
@@ -1532,11 +1690,25 @@ class ExplorationPool:
             return [], SessionProgress()
 
     def set_explorer_slots(self, active: int, quota: int | Literal["unlimited"]) -> None:
-        """Publish active Explorer/Checker workgroup occupancy and quota without triggering `report.md` rebuilds.
+        """Publish active Explorer/Checker workgroup occupancy and quota without invalidating item caches.
 
         Invoked via `AgentScheduler.on_capacity_change` (`ExplorationSubflow.publish_explorer_slots`).
+        Skips no-op writes when unchanged and preserves `cached_token`/`cached_catalog`.
         """
-        with self.write_transaction(notify=False) as (database, _):
+        next_slots = (active, quota)
+        with self.cache_lock:
+            if (
+                self.last_explorer_slots == next_slots
+                and self.last_explorer_slots_token is not None
+                and database_commit_token(self.database_path) == self.last_explorer_slots_token
+            ):
+                return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="explorer_slots",
+            progress_value=next_slots,
+        ) as (database, _):
             database.execute(
                 """UPDATE session_progress SET active_explorers = ?, explorer_quota = ?
                    WHERE active_explorers IS NOT ? OR explorer_quota IS NOT ?""",
@@ -1544,12 +1716,26 @@ class ExplorationPool:
             )
 
     def set_experiment_blocker(self, reason: str | None, queued_items: set[str]) -> None:
-        """Publish an experiment-team coordination blocker and waiting item IDs for live viewers.
+        """Publish an experiment-team coordination blocker and waiting item IDs without invalidating item caches.
 
         Called by `ExperimentSubflow.run` on each dispatch cycle and cleared on subflow exit.
+        Skips no-op writes when unchanged and preserves `cached_token`/`cached_catalog`.
         """
         blocked = json.dumps(sorted(queued_items) if reason is not None else [])
-        with self.write_transaction(notify=False) as (database, _):
+        next_blocker = (reason, blocked)
+        with self.cache_lock:
+            if (
+                self.last_experiment_blocker == next_blocker
+                and self.last_experiment_blocker_token is not None
+                and database_commit_token(self.database_path) == self.last_experiment_blocker_token
+            ):
+                return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="experiment_blocker",
+            progress_value=next_blocker,
+        ) as (database, _):
             database.execute(
                 """UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ?
                    WHERE experiment_blocker IS NOT ? OR blocked_experiments != ?""",
@@ -1639,22 +1825,89 @@ class ExplorationPool:
         self,
         *,
         notify: bool = True,
+        invalidate_items: bool = True,
+        progress_field: Literal["explorer_slots", "experiment_blocker"] | None = None,
+        progress_value: object = None,
     ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
         Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed
-        unless `notify=False` (used for live slot/blocker badges and working-note appends).
+        unless `notify=False`. Passing `invalidate_items=False` (used by `session_progress` and
+        `append_record` writes that never modify the `explorations` table) advances `cached_token`
+        across the WAL commit when no external writer intervened so `cached_all_items` and
+        `cached_catalog` remain warm.
         """
         if self.read_only:
             raise PermissionError("Cannot modify a read-only exploration pool.")
+        pre_token: tuple[object, ...] | None = None
+        post_token: tuple[object, ...] | None = None
+        external_write_seen = False
         with self.connection() as database, ExitStack() as undo:
             database.execute("BEGIN IMMEDIATE")
+            pre_data_version: int | None = None
+            if not invalidate_items:
+                pre_token = database_commit_token(self.database_path)
+                pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
             yield database, undo
             database.commit()
             undo.pop_all()
+            if not invalidate_items:
+                # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
+                # post-close disk state when idle without ever blocking on concurrent readers.
+                try:
+                    database.execute("PRAGMA busy_timeout = 0")
+                    with suppress(sqlite3.OperationalError):
+                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    with suppress(sqlite3.OperationalError):
+                        database.execute(
+                            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
+                        )
+                post_token = database_commit_token(self.database_path)
+                post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
+                external_write_seen = (
+                    pre_data_version is None or post_data_version != pre_data_version
+                )
         with self.cache_lock:
-            self.cached_token = None
-            self.cached_catalog = None
+            if invalidate_items or external_write_seen:
+                self.cached_token = None
+                self.cached_catalog = None
+                self.last_explorer_slots_token = None
+                self.last_experiment_blocker_token = None
+            else:
+                if (
+                    self.cached_token is not None
+                    and pre_token is not None
+                    and self.cached_token == pre_token
+                    and post_token is not None
+                ):
+                    self.cached_token = post_token
+                if progress_field == "explorer_slots":
+                    if isinstance(progress_value, tuple) and len(progress_value) == 2:
+                        self.last_explorer_slots = progress_value
+                    self.last_explorer_slots_token = post_token
+                elif (
+                    self.last_explorer_slots_token is not None
+                    and pre_token is not None
+                    and self.last_explorer_slots_token == pre_token
+                    and post_token is not None
+                ):
+                    self.last_explorer_slots_token = post_token
+                else:
+                    self.last_explorer_slots_token = None
+                if progress_field == "experiment_blocker":
+                    if isinstance(progress_value, tuple) and len(progress_value) == 2:
+                        self.last_experiment_blocker = progress_value
+                    self.last_experiment_blocker_token = post_token
+                elif (
+                    self.last_experiment_blocker_token is not None
+                    and pre_token is not None
+                    and self.last_experiment_blocker_token == pre_token
+                    and post_token is not None
+                ):
+                    self.last_experiment_blocker_token = post_token
+                else:
+                    self.last_experiment_blocker_token = None
         if notify and self.on_update is not None:
             self.on_update()
 
@@ -1834,6 +2087,33 @@ def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) 
         raise ValueError(f"Invalid submission at {path}: {problems}") from error
 
 
+def format_seconds(seconds: int) -> str:
+    """Format integer seconds into a concise duration label (`45s`, `3m`, `2m 14s`, `1h 10m`)."""
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, remaining_seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    if minutes:
+        return f"{minutes}m {remaining_seconds}s" if remaining_seconds else f"{minutes}m"
+    return f"{remaining_seconds}s"
+
+
+def format_compact_duration(seconds: int) -> str:
+    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 600:
+        minutes, remaining_seconds = divmod(total, 60)
+        return f"{minutes}m{remaining_seconds:02d}s" if remaining_seconds else f"{minutes}m"
+    rounded_minutes = round(total / 60)
+    if rounded_minutes < 60:
+        return f"{rounded_minutes}m"
+    hours, remaining_minutes = divmod(rounded_minutes, 60)
+    return f"{hours}h{remaining_minutes:02d}m" if remaining_minutes else f"{hours}h"
+
+
 def ancestor_ids_for_parents(database: sqlite3.Connection, parents: Sequence[str]) -> set[str]:
     """Return all direct and transitive ancestor IDs reachable from `parents`."""
     if not parents:
@@ -1872,33 +2152,6 @@ def validate_exploration_schema(database: sqlite3.Connection) -> None:
     required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
     if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
-
-
-def format_seconds(seconds: int) -> str:
-    """Format integer seconds into a concise duration label (`45s`, `3m`, `2m 14s`, `1h 10m`)."""
-    total = max(0, int(seconds))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
-    if minutes:
-        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
-    return f"{secs}s"
-
-
-def format_compact_duration(seconds: int) -> str:
-    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
-    total = max(0, int(seconds))
-    if total < 60:
-        return f"{total}s"
-    if total < 600:
-        mins, secs = divmod(total, 60)
-        return f"{mins}m{secs:02d}s" if secs else f"{mins}m"
-    rounded_mins = round(total / 60)
-    if rounded_mins < 60:
-        return f"{rounded_mins}m"
-    hours, rem = divmod(rounded_mins, 60)
-    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
 
 
 def progress_markdown(item: ExplorationItem) -> str:
@@ -2001,7 +2254,7 @@ def progress_markdown(item: ExplorationItem) -> str:
                 f"{indent(f'- Evidence: {measurement.evidence}', '  ')}\n"
             )
             for parent in measurement.parents:
-                comparison = f"- Measured parent #{parent.exploration_id}: {parent.value} — {parent.evidence}\n"
+                comparison = f"- Measured parent #{parent.exploration_id}: {parent.value} ({parent.evidence})\n"
                 sections.append(indent(comparison, "  "))
     if item.analysis_summary or item.adopted_conditions:
         sections.append("\n## Analysis\n\n")
@@ -2094,8 +2347,11 @@ def item_from_row(
     if fields.get("required_units") is None:
         fields["required_units"] = 1
     if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
+        raw_exploration_id = fields.get("exploration_id")
         fields["code_workspace_path"] = rebase_workspace_path_string(
-            fields["code_workspace_path"], session_directory
+            fields["code_workspace_path"],
+            session_directory,
+            exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
     return ExplorationItem.model_validate(fields)
 
@@ -2152,10 +2408,13 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
     try:
         wal_stat = wal_path.stat()
         wal_size = wal_stat.st_size
-        wal_mtime = wal_stat.st_mtime_ns
-        if wal_size >= 24:
-            with wal_path.open("rb") as wal_stream:
-                wal_header = wal_stream.read(24)[12:24]
+        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its mtime to 0 so
+        # merely opening a read connection never perturbs the commit token.
+        if wal_size > 0:
+            wal_mtime = wal_stat.st_mtime_ns
+            if wal_size >= 24:
+                with wal_path.open("rb") as wal_stream:
+                    wal_header = wal_stream.read(24)[12:24]
     except OSError:
         pass
     return (

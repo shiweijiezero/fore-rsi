@@ -14,9 +14,11 @@ implement their role orchestration and domain validation rules.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -68,6 +70,10 @@ from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_snapshots import (
+    snapshot_external_baseline_workspace,
+    snapshot_portable_harness_storage,
+)
 from forersi.workflow_runtimes.task import (
     Task,
     TaskConstraints,
@@ -83,22 +89,26 @@ from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspac
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+DECISION_LEDGER_FILENAME = "decision_ledger.md"
+OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 COORDINATOR_PROMPTS_FILENAME = ".coordinator-prompts.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
-    {"Supervisor", "Maintainer", "Checker", "Verifier", "Watchdog", "Auditor", "Curator"}
+    {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
 
 __all__ = [
     "COORDINATOR_PROMPTS_FILENAME",
-    "LEAD_STANDBY_ROLE_NAMES",
-    "OPERATOR_INTENT_FILENAME",
+    "DECISION_LEDGER_FILENAME",
     "BaseCoordinatorAgent",
     "TaskPoolWorkflow",
+    "append_decision_ledger_entry",
     "commit_coordinator_task_submission",
-    "coordinator_prompts_path",
     "coordinator_transcript_paths",
+    "decision_ledger_file_path",
     "enqueue_coordinator_prompt",
+    "operator_intent_digest",
     "operator_intent_file_path",
+    "read_operator_intent_revision",
     "record_operator_intent",
     "resume_pool_workflow",
     "stop_pool_workflow",
@@ -154,6 +164,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.resume_guidance_sent = False
         self.report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
+        self.frontier_brief_lock = asyncio.Lock()
+        self.report_publisher_active = False
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
@@ -299,6 +311,31 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
         return set()
 
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Return existing task-pool session reference files for non-blind roles after compaction."""
+        if agent.role_name == "Checker":
+            return ()
+        paths: list[Path] = []
+        intent_path = operator_intent_file_path(self.session_directory)
+        if intent_path.is_file():
+            paths.append(intent_path)
+        shared_dir = intent_path.parent
+        if shared_dir.is_dir():
+            with suppress(OSError):
+                for doc in sorted(shared_dir.glob("*.md")):
+                    if (
+                        doc.is_file()
+                        and not doc.name.startswith(".")
+                        and doc.name != OPERATOR_INTENT_FILENAME
+                        and doc not in paths
+                    ):
+                        paths.append(doc)
+                        if len(paths) >= 4:
+                            break
+        if self.frontier_brief_path.is_file() and self.frontier_brief_path not in paths:
+            paths.append(self.frontier_brief_path)
+        return tuple(paths)
+
     def effective_team_roles(
         self,
         roles: Mapping[str, list[AgentAllocation]],
@@ -370,10 +407,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         blocked_harnesses: set[str] = set(self.agent_scheduler.exhausted_harnesses)
         blocked_harnesses.update(self.task.exhausted_harness_budgets())
         if constraints is not None:
-            for raw_hk, hb in constraints.harness_budgets.items():
-                norm_hk = canonical_harness_name(raw_hk)
-                if hb.token_budget == 0 or (hb.cost_budget is not None and hb.cost_budget <= 0.0):
-                    blocked_harnesses.add(norm_hk)
+            for raw_harness_key, harness_budget in constraints.harness_budgets.items():
+                normalized_harness_key = canonical_harness_name(raw_harness_key)
+                if harness_budget.token_budget == 0 or (
+                    harness_budget.cost_budget is not None and harness_budget.cost_budget <= 0.0
+                ):
+                    blocked_harnesses.add(normalized_harness_key)
 
         default_harness = canonical_harness_name(self.default_agent_config.harness)
         for role_name, allocs in normalized.items():
@@ -428,6 +467,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         await self.apply_saved_task_quotas(revision)
+        sync_live_session_record_flags(self)
         self.request_report_refresh()
 
     def extra_prompt_context(self) -> dict[str, Any]:
@@ -798,30 +838,53 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     def request_report_refresh(self) -> None:
         """Mark `<session>/report.md` dirty and wake the background report publisher."""
-        self.report_dirty_seq += 1
+        self.report_dirty_seq = max(self.report_dirty_seq, self.report_flushed_seq) + 1
         self.report_requested.set()
 
-    async def ensure_fresh_report(self) -> Path:
-        """Flush `<session>/report.md` and `explorations/frontier_brief.md` when dirty or missing."""
-        if self.task.current_task is not None and (
+    async def ensure_fresh_report(self, *, wait_for_full_report: bool | None = None) -> Path:
+        """Refresh `frontier_brief.md` immediately and flush or wake `report.md` publication.
+
+        When the background `publish_task_reports` loop is active (and `wait_for_full_report` is
+        not `True`), updates `explorations/frontier_brief.md` under its lightweight
+        `frontier_brief_lock` (`<20ms`) and wakes `publish_task_reports` asynchronously so
+        agent turns and MCP tools never block behind Matplotlib/APNG chart rendering. When no
+        background publisher is active or during shutdown/finalization, flushes `publish_task_report`
+        synchronously.
+        """
+        kb_dirty = self.knowledge_base.session_signature() != self.last_published_kb_sig
+        report_missing = not self.overview_report_path.is_file()
+        is_dirty = self.task.current_task is not None and (
             self.report_requested.is_set()
             or self.report_flushed_seq < self.report_dirty_seq
-            or self.knowledge_base.session_signature() != self.last_published_kb_sig
-            or not self.overview_report_path.is_file()
+            or kb_dirty
+            or report_missing
             or not self.frontier_brief_path.is_file()
-        ):
-            needed_seq = max(1, self.report_dirty_seq + 1)
-            self.report_dirty_seq = needed_seq
-            self.report_requested.clear()
-            await self.publish_task_report(min_seq=needed_seq)
+        )
+        if is_dirty:
+            use_fast_brief = wait_for_full_report is False or (
+                wait_for_full_report is None
+                and self.report_publisher_active
+                and not self.shutting_down
+            )
+            if use_fast_brief:
+                await self.refresh_frontier_brief()
+                if kb_dirty or report_missing or self.report_flushed_seq >= self.report_dirty_seq:
+                    self.request_report_refresh()
+                else:
+                    self.report_requested.set()
+            else:
+                needed_seq = max(self.report_dirty_seq, self.report_flushed_seq) + 1
+                self.report_dirty_seq = needed_seq
+                self.report_requested.clear()
+                await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
 
     def live_selecting_focuses(self) -> tuple[str, ...]:
         """Return live pre-registration focus announcements from active direction-selecting agents."""
         return ()
 
-    async def refresh_frontier_brief(self) -> None:
-        """Refresh `explorations/frontier_brief.md` serialized under `report_lock`."""
+    async def refresh_frontier_brief(self, *, outcome: str | None = None) -> None:
+        """Refresh `explorations/frontier_brief.md` under `frontier_brief_lock` (decoupled from charts)."""
         from forersi.reporting.frontier_brief import write_frontier_brief
 
         if self.storage_abandoned:
@@ -829,30 +892,44 @@ class TaskPoolWorkflow(BaseWorkflow):
         revision = self.task.current_task
         if revision is None:
             return
-        async with self.report_lock:
+        effective_outcome = outcome if outcome is not None else self.report_outcome
+        async with self.frontier_brief_lock:
             focuses = self.live_selecting_focuses()
-            with suppress(OSError, ValueError):
-                await asyncio.to_thread(
+            brief_task = asyncio.create_task(
+                asyncio.to_thread(
                     write_frontier_brief,
                     self.exploration_pool,
                     revision.task_submission.goal,
-                    outcome=self.report_outcome,
+                    outcome=effective_outcome,
                     usage=self.cached_usage_summary,
                     knowledge_base=self.knowledge_base,
                     selecting_focuses=focuses,
                 )
+            )
+            # Invariant: Wait for any in-flight brief/archive write before releasing `frontier_brief_lock`.
+            try:
+                await asyncio.shield(brief_task)
+            except asyncio.CancelledError:
+                await asyncio.gather(brief_task, return_exceptions=True)
+                raise
+            except (OSError, sqlite3.Error, ValueError) as error:
+                logger.warning("Could not refresh {}: {}", self.frontier_brief_path, error)
 
     async def publish_task_reports(self) -> None:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
-        while not self.shutting_down:
-            self.report_requested.clear()
-            ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
-            if self.shutting_down:
-                return
-            if (not ok and not self.report_requested.is_set()) or (
-                self.report_flushed_seq >= self.report_dirty_seq
-            ):
-                await self.report_requested.wait()
+        self.report_publisher_active = True
+        try:
+            while not self.shutting_down:
+                self.report_requested.clear()
+                ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
+                if self.shutting_down:
+                    return
+                if (not ok and not self.report_requested.is_set()) or (
+                    self.report_flushed_seq >= self.report_dirty_seq
+                ):
+                    await self.report_requested.wait()
+        finally:
+            self.report_publisher_active = False
 
     async def publish_task_report(
         self,
@@ -892,6 +969,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
             role_names = tuple(self.agent_roles.keys())
 
+            should_snapshot_harnesses = (
+                effective_outcome is not None
+                or self.shutting_down
+                or self.last_portable_snapshot_at is None
+                or (time.monotonic() - self.last_portable_snapshot_at)
+                >= self.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
+            )
+
             def render_snapshot() -> SessionUsageSummary:
                 items = self.exploration_pool.list()
                 usage = collect_session_usage(
@@ -918,7 +1003,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                     usage=usage,
                     knowledge_base=self.knowledge_base,
                     selecting_focuses=focuses,
+                    write_brief=False,
                 )
+                snapshot_external_baseline_workspace(self.session_directory)
+                if should_snapshot_harnesses:
+                    snapshot_portable_harness_storage(self.session_directory)
                 return usage
 
             captured_seq = max(1, self.report_dirty_seq)
@@ -986,9 +1075,12 @@ class TaskPoolWorkflow(BaseWorkflow):
                     experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
                 )
                 self.cached_usage_summary = merged_summary
+                if should_snapshot_harnesses:
+                    self.last_portable_snapshot_at = time.monotonic()
                 if not self.storage_abandoned and not merged_summary.is_empty:
                     with suppress(OSError):
                         save_session_usage(self.session_directory, merged_summary)
+                await self.refresh_frontier_brief(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.last_published_kb_sig = self.knowledge_base.session_signature()
                 self.notify_usage_listeners(merged_summary)
@@ -1063,6 +1155,19 @@ class BaseCoordinatorAgent(BaseAgent):
             await self.workflow.wait_until_active()
         if self.workflow.shutting_down or self.task.current_task is not None:
             return
+        from forersi.workflow_runtimes.session_location import PORTABLE_TASK_FILENAME
+        from forersi.workflow_runtimes.starter_tasks import builtin_task_data_dir
+
+        startup_task_file = task_file
+        if builtin_task_data_dir(task_file) is not None:
+            portable_task = (
+                self.workflow.session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / "task"
+                / PORTABLE_TASK_FILENAME
+            )
+            if portable_task.is_file() and (portable_task.parent / "data").is_dir():
+                startup_task_file = portable_task.resolve()
         prompt = merge_prompts(
             [
                 self.workflow.render_role_prompt(
@@ -1075,7 +1180,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 ),
                 self.workflow.render_role_prompt(
                     "coordinator/parse_task.j2",
-                    {"startup_task_file": str(task_file)},
+                    {"startup_task_file": str(startup_task_file)},
                 ),
             ]
         )
@@ -1085,7 +1190,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 self.parse_task_tools,
                 max_attempts=2,
                 retry_prompt=(
-                    f"Using the task declaration you already read at `{task_file}`, call "
+                    f"Using the task declaration you already read at `{startup_task_file}`, call "
                     "`submit_task` now without repeating prior reads."
                 ),
             )
@@ -1096,7 +1201,7 @@ class BaseCoordinatorAgent(BaseAgent):
         if not submitted:
             attempts = min(self.workflow_config.max_attempts, 2)
             raise RuntimeError(
-                f"{self.agent_name} did not submit {task_file} after {attempts} attempts."
+                f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
             )
 
 
@@ -1165,15 +1270,15 @@ async def commit_coordinator_task_submission(
                 )
             if team.elastic_slots is not None:
                 workflow.config.elastic_slots = bool(team.elastic_slots)
+            if (
+                task_submission.constraints.auto_resume_on_quota_reset is not None
+                or team.elastic_slots is not None
+            ):
+                sync_live_session_record_flags(workflow)
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
     record_task_submission_intent(workflow.session_directory, previous, revision)
     return previous, revision
-
-
-def coordinator_prompts_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/.coordinator-prompts.jsonl` for cross-pane operator steering."""
-    return WorkflowRunner.runtime_directory(session_directory) / COORDINATOR_PROMPTS_FILENAME
 
 
 def enqueue_coordinator_prompt(session_directory: Path, prompt: str) -> bool:
@@ -1194,6 +1299,76 @@ def operator_intent_file_path(session_directory: Path) -> Path:
     return (session_directory / "shared" / OPERATOR_INTENT_FILENAME).resolve()
 
 
+def decision_ledger_file_path(session_directory: Path) -> Path:
+    """Return `<session>/shared/decision_ledger.md` recording WHY candidates were promoted or retired."""
+    return (session_directory / "shared" / DECISION_LEDGER_FILENAME).resolve()
+
+
+def append_decision_ledger_entry(
+    session_directory: Path,
+    *,
+    candidate_id: str,
+    title: str,
+    outcome: str,
+    rationale: str,
+    invariant_note: str | None = None,
+) -> Path:
+    """Append a concise WHY-focused decision entry to `<session>/shared/decision_ledger.md`."""
+    target = decision_ledger_file_path(session_directory)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    header = (
+        "# Decision and Historical Rationale Ledger\n\n"
+        "Concise record of WHY prior candidates or changes were promoted or retired so future "
+        "iterations preserve real invariants and never repeat solved mistakes.\n"
+    )
+    existing = ""
+    if target.is_file():
+        with suppress(OSError):
+            existing = target.read_text(encoding="utf-8")
+    body = existing.rstrip() if existing.strip() else header.rstrip()
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+    clean_title = " ".join(title.split())[:120]
+    clean_rationale = " ".join(rationale.split())[:400]
+    lines = [
+        f"\n\n## #{candidate_id} {clean_title} ({outcome}, {stamp})",
+        f"- Why: {clean_rationale}",
+    ]
+    if invariant_note and invariant_note.strip():
+        lines.append(f"- Preserve / do-not-repeat: {' '.join(invariant_note.split())[:300]}")
+    write_private_text(target, body + "\n".join(lines) + "\n")
+    return target
+
+
+def read_operator_intent_revision(session_directory: Path) -> int:
+    """Return the persisted monotonic write counter for runtime `record_operator_intent` updates."""
+    state_path = (
+        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
+    )
+    if not state_path.is_file():
+        return 0
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            raw_revision = payload.get("revision")
+            if isinstance(raw_revision, int) and not isinstance(raw_revision, bool):
+                return max(0, raw_revision)
+    return 0
+
+
+def operator_intent_digest(*intent_paths: Path) -> str:
+    """Return a content-addressed SHA-256 digest across `intent_paths` (immune to `cp -r` `mtime` shifts)."""
+    hasher = hashlib.sha256()
+    matched = False
+    for index, candidate in enumerate(intent_paths):
+        if candidate.is_file():
+            with suppress(OSError):
+                hasher.update(f"{index}:".encode())
+                hasher.update(candidate.read_bytes())
+                hasher.update(b"\0")
+                matched = True
+    return hasher.hexdigest()[:16] if matched else ""
+
+
 def coordinator_transcript_paths(session_directory: Path) -> list[str]:
     """Return saved `global/coordinator*` transcript paths on disk for verbatim operator context."""
     from forersi.agent_runtimes.saved_transcript import (
@@ -1203,11 +1378,15 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
 
     paths: list[str] = []
     with suppress(Exception):
-        for wg, ag in sorted(discover_saved_members(session_directory)):
-            if wg == WorkflowConfig.GLOBAL_WORKGROUP_NAME and ag.startswith("coordinator"):
+        for workgroup_name, agent_name in sorted(discover_saved_members(session_directory)):
+            if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME and agent_name.startswith(
+                "coordinator"
+            ):
                 paths.extend(
-                    str(p.resolve())
-                    for p in list_saved_member_transcript_files(session_directory, wg, ag)
+                    str(path_entry.resolve())
+                    for path_entry in list_saved_member_transcript_files(
+                        session_directory, workgroup_name, agent_name
+                    )
                 )
     return paths
 
@@ -1231,7 +1410,7 @@ def record_operator_intent(
         "# Operator Intent & Extrapolated Verification Ledger\n\n"
         "Durable log of operator-to-Coordinator remarks, interpreted underlying motivations, and "
         "expanded symmetric/sibling acceptance checks. Users often speak concisely by pointing at "
-        "one visible symptom—`Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
+        "one visible symptom; `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
         "and re-verify every entry across all subsequent turns and milestone promotions.\n"
     )
     existing = ""
@@ -1261,51 +1440,13 @@ def record_operator_intent(
     entry = f"\n\n## [{stamp}] {source}\n\n{joined_sections}\n"
     with suppress(OSError):
         write_private_text(target, body + entry)
+        next_revision = read_operator_intent_revision(session_directory) + 1
+        state_path = (
+            WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
+        )
+        write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
         return target
     return None
-
-
-def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:
-    """Normalize `TaskSubmission.task_comments` (`list[str]`) into clean Markdown bullet lines."""
-    if isinstance(raw_comments, str):
-        return raw_comments.strip()
-    if not raw_comments:
-        return ""
-    lines = [c.strip() for c in raw_comments if isinstance(c, str) and c.strip()]
-    return "\n".join(f"- {ln}" for ln in lines)
-
-
-def record_task_submission_intent(
-    session_directory: Path,
-    previous: TaskRevision | None,
-    current: TaskRevision,
-) -> None:
-    """Persist operator comments and mid-run task revision deltas into `shared/operator_intent.md`."""
-    sub = current.task_submission
-    comments = format_task_comments(sub.task_comments)
-    if previous is None:
-        if comments:
-            record_operator_intent(
-                session_directory,
-                source=f"Task revision #{current.revision_number} (`task_comments`)",
-                note=comments,
-            )
-        return
-    prev_sub = previous.task_submission
-    prev_comments = format_task_comments(prev_sub.task_comments)
-    deltas: list[str] = []
-    if sub.goal.strip() != prev_sub.goal.strip():
-        deltas.append(f"- Updated `goal`: {sub.goal.strip()}")
-    if comments and comments != prev_comments:
-        deltas.append(f"Operator `task_comments`:\n{comments}")
-    if sub.constraints.stop_conditions != prev_sub.constraints.stop_conditions:
-        deltas.append(f"- Updated `stop_conditions`: {list(sub.constraints.stop_conditions)}")
-    if deltas:
-        record_operator_intent(
-            session_directory,
-            source=f"Task revision #{current.revision_number} update",
-            note="\n".join(deltas),
-        )
 
 
 async def resume_pool_workflow(workflow: TaskPoolWorkflow) -> TaskRevision:
@@ -1340,3 +1481,101 @@ def stop_pool_workflow(
         return {"stopping": True, "mode": "finished" if finish_task else "paused"}
     mode = workflow.request_operator_stop(reason, finish_task=finish_task)
     return {"stopping": True, "mode": mode, "reason": reason}
+
+
+def coordinator_prompts_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/.coordinator-prompts.jsonl` for cross-pane operator steering."""
+    return WorkflowRunner.runtime_directory(session_directory) / COORDINATOR_PROMPTS_FILENAME
+
+
+def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
+    """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and sync helpers."""
+    # Break import cycle with quota_recovery -> workflow_runtimes.
+    from forersi.workflow_runtimes.quota_recovery import (
+        spawn_detached_host_guardian,
+        stop_detached_recovery_helpers,
+    )
+
+    record_path = (
+        WorkflowRunner.runtime_directory(workflow.session_directory)
+        / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if record_path.is_file():
+        with suppress(OSError, ValueError):
+            original_stat = record_path.stat()
+            payload = json.loads(record_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                changed = False
+                if (
+                    payload.get("auto_resume_on_quota_reset")
+                    != workflow.config.auto_resume_on_quota_reset
+                ):
+                    payload["auto_resume_on_quota_reset"] = (
+                        workflow.config.auto_resume_on_quota_reset
+                    )
+                    changed = True
+                if payload.get("elastic_slots") != workflow.config.elastic_slots:
+                    payload["elastic_slots"] = workflow.config.elastic_slots
+                    changed = True
+                if changed:
+                    preserve_mtime = str(payload.get("state") or "") != WorkflowState.RUNNING.value
+                    write_private_text(
+                        record_path,
+                        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                    )
+                    if preserve_mtime:
+                        os.utime(
+                            record_path,
+                            ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+                        )
+    if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
+        spawn_detached_host_guardian(workflow.session_directory.name, workflow.session_directory)
+    elif not workflow.config.auto_resume_on_quota_reset:
+        stop_detached_recovery_helpers(workflow.session_directory)
+
+
+def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:
+    """Normalize `TaskSubmission.task_comments` (`list[str]`) into clean Markdown bullet lines."""
+    if isinstance(raw_comments, str):
+        return raw_comments.strip()
+    if not raw_comments:
+        return ""
+    lines = [
+        comment.strip() for comment in raw_comments if isinstance(comment, str) and comment.strip()
+    ]
+    return "\n".join(f"- {line}" for line in lines)
+
+
+def record_task_submission_intent(
+    session_directory: Path,
+    previous: TaskRevision | None,
+    current: TaskRevision,
+) -> None:
+    """Persist operator comments and mid-run task revision deltas into `shared/operator_intent.md`."""
+    submission = current.task_submission
+    comments = format_task_comments(submission.task_comments)
+    if previous is None:
+        if comments:
+            record_operator_intent(
+                session_directory,
+                source=f"Task revision #{current.revision_number} (`task_comments`)",
+                note=comments,
+            )
+        return
+    previous_submission = previous.task_submission
+    previous_comments = format_task_comments(previous_submission.task_comments)
+    deltas: list[str] = []
+    if submission.goal.strip() != previous_submission.goal.strip():
+        deltas.append(f"- Updated `goal`: {submission.goal.strip()}")
+    if comments and comments != previous_comments:
+        deltas.append(f"Operator `task_comments`:\n{comments}")
+    if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
+        deltas.append(
+            f"- Updated `stop_conditions`: {list(submission.constraints.stop_conditions)}"
+        )
+    if deltas:
+        record_operator_intent(
+            session_directory,
+            source=f"Task revision #{current.revision_number} update",
+            note="\n".join(deltas),
+        )

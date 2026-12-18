@@ -131,14 +131,22 @@ async def submit_exploration_item(
     chars or `3-8` English words using Arabic digits, without coined compound pileups or cryptic
     abbreviations), `description` (2-3 short everyday sentences without internal symbol dumps),
     `parent_exploration_ids` (ordered direct parent IDs where `parent_exploration_ids[0]` is the
-    primary parent whose checkout initializes the candidate workspace—for multi-parent merges, place
+    primary parent whose checkout initializes the candidate workspace; for multi-parent merges, place
     the chosen starting base first), `code_workspace_path` (absolute path for `#0`, or `null` to
     auto-allocate `<session>/workspaces/<id>-<name>`), `required_units` (minimum units required by
-    one candidate instance—`1` for single-device deliverables; `Experimenter` dynamically claims
-    extra idle units when parallelizing conditions), and `target_metrics`. Returns the registered
-    `exploration_id`, `code_workspace_path`, and `exploration_record_path`.
+    one candidate instance: `1` for single-device deliverables; `Experimenter` dynamically claims
+    extra idle units when parallelizing conditions), and `target_metrics`. For candidate branches
+    (`#1+`), immediately CoW-provisions the isolated workspace from `parent_exploration_ids[0]` and
+    returns `exploration_id`, `code_workspace_path`, `exploration_record_path`, and (during unified
+    turns) `record_draft_path` + `spec_draft_path` so you can implement, locally verify, and call
+    `submit_exploration_update` in the same turn.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
+    if explorer.current_exploration_item_id is not None:
+        raise ToolError(
+            f"Exploration #{explorer.current_exploration_item_id} is already registered in this turn; "
+            "implement inside its provisioned workspace and call `submit_exploration_update` instead."
+        )
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; no new exploration can be registered.")
     try:
@@ -285,6 +293,16 @@ async def submit_exploration_item(
             rollback.pop_all()
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
+    if exploration_item_id != BASELINE_ID and subflow is not None:
+        try:
+            await subflow.ensure_candidate_workspace_provisioned(exploration_item_id)
+        except OSError as error:
+            await subflow.retire_pending_direction(
+                exploration_item_id,
+                f"Workspace provisioning failed: {error}",
+            )
+            raise ToolError(str(error)) from error
+        exploration_item = exploration_pool.get(exploration_item_id)
     if slot is not None:
         slot.round_started_at = None
         slot.working_focus = None
@@ -296,11 +314,51 @@ async def submit_exploration_item(
     exploration_record_path = exploration_pool.exploration_record_path(
         exploration_item_id, name=item.name
     )
-    return {
+    result: dict[str, str] = {
         "exploration_id": exploration_item_id,
         "code_workspace_path": str(exploration_item.code_workspace_path or ""),
         "exploration_record_path": str(exploration_record_path),
     }
+    if exploration_item_id != BASELINE_ID:
+        if exploration_item.provisioned_from_parent_id:
+            result["provisioned_from_parent_id"] = exploration_item.provisioned_from_parent_id
+        if (
+            exploration_item.parent_exploration_ids
+            and exploration_item.provisioned_from_parent_id
+            and exploration_item.provisioned_from_parent_id
+            != exploration_item.parent_exploration_ids[0]
+        ):
+            result["primary_parent_fallback_warning"] = (
+                f"Requested primary parent #{exploration_item.parent_exploration_ids[0]} had no usable checkout; "
+                f"workspace fell back to #{exploration_item.provisioned_from_parent_id}. "
+                "Verify your merge plan or call switch_primary_parent before editing."
+            )
+        active_calls = explorer.active_step_calls
+        if (
+            active_calls is not None
+            and submit_exploration_update.__name__ in active_calls.expected.tools
+        ):
+            if explorer.record_draft_path is not None:
+                explorer.record_draft_path.unlink(missing_ok=True)
+            impl_record_draft = (
+                explorer.drafts_directory / f"item-{exploration_item_id}-record.md"
+            ).resolve()
+            impl_spec_draft = (
+                explorer.drafts_directory / f"item-{exploration_item_id}-spec.md"
+            ).resolve()
+            impl_record_draft.unlink(missing_ok=True)
+            impl_spec_draft.unlink(missing_ok=True)
+            explorer.record_draft_path = impl_record_draft
+            explorer.spec_draft_path = impl_spec_draft
+            result["record_draft_path"] = str(impl_record_draft)
+            result["spec_draft_path"] = str(impl_spec_draft)
+            result["next_step"] = (
+                "Workspace is provisioned and ready to edit. Continue in this same turn: implement and "
+                "locally verify your changes inside code_workspace_path, write implementation notes to "
+                "record_draft_path (and experiment_spec to spec_draft_path if has_experiment=true), "
+                "then call submit_exploration_update."
+            )
+    return result
 
 
 async def announce_exploration_focus(
@@ -341,6 +399,11 @@ async def report_no_viable_direction(
 ) -> dict[str, bool]:
     """End this direction search without creating an item. Explain why no distinct, feasible work remains."""
     explorer.require_tool_submission(report_no_viable_direction.__name__)
+    if explorer.current_exploration_item_id is not None:
+        raise ToolError(
+            f"Exploration #{explorer.current_exploration_item_id} is already registered in this turn; "
+            "finish it via `submit_exploration_update` instead of `report_no_viable_direction`."
+        )
     explorer.reported_no_viable_direction = True
     logger.info("{} found no viable direction: {}", explorer.get_full_name(), reason)
     return {"submitted": True}
@@ -415,7 +478,10 @@ async def submit_exploration_update(
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     exploration_item_id = explorer.current_exploration_item_id
-    assert exploration_item_id is not None
+    if exploration_item_id is None:
+        raise ToolError(
+            "Register a direction via `submit_exploration_item` before calling `submit_exploration_update`."
+        )
     exploration_pool = explorer.workflow.exploration_pool
     exploration_item = exploration_pool.get(exploration_item_id)
     if exploration_item.status != "exploring":
@@ -575,9 +641,9 @@ async def submit_exploration_update(
         if parents_changed:
             old_p = ", ".join(f"#{pid}" for pid in exploration_item.parent_exploration_ids)
             new_p = ", ".join(f"#{pid}" for pid in effective_parents)
-            record += f"\n**Reconciled parents:** {old_p} -> {new_p}\n"
+            record += f"\nReconciled parents: {old_p} -> {new_p}\n"
         for parent_id, entry in parent_entries.items():
-            record += f"\n**Finding about parent #{parent_id}:**\n\n{entry}\n"
+            record += f"\nFinding about parent #{parent_id}:\n\n{entry}\n"
         if exploration_item.experiment_result is not None:
             if not experiment_spec:
                 raise ValueError(
@@ -623,6 +689,7 @@ async def submit_exploration_update(
                 actor=explorer.agent_name,
             )
     explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
+    explorer.turn_submitted_update_id = exploration_item_id
     return {"exploration_id": exploration_item_id}
 
 
@@ -652,9 +719,24 @@ async def switch_primary_parent(
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; primary parent cannot be switched.")
     calls = explorer.active_step_calls
-    if calls is None or calls.expected.step != "exploration" or calls.has_expected_tool_calls():
+    in_implement_window = calls is not None and (
+        calls.expected.step == "exploration"
+        or (
+            calls.expected.step == "select_direction"
+            and explorer.current_exploration_item_id is not None
+        )
+    )
+    if (
+        not in_implement_window
+        or calls is None
+        or submit_exploration_update.__name__ in calls.successful_tools
+        or (
+            explorer.current_exploration_item_id is not None
+            and explorer.turn_submitted_update_id == explorer.current_exploration_item_id
+        )
+    ):
         raise ToolError(
-            "`switch_primary_parent` can only be called during the active `exploration` step before `submit_exploration_update`."
+            "`switch_primary_parent` can only be called during active implementation before `submit_exploration_update`."
         )
     item_id = explorer.current_exploration_item_id
     requested_id = exploration_id.strip().lstrip("#")
@@ -797,7 +879,7 @@ async def switch_primary_parent(
             item_id,
             update_fields,
             record_entry=(
-                f"\n**Primary parent switched to `#{new_primary_id}`** "
+                f"\nPrimary parent switched to `#{new_primary_id}` "
                 f"(parents: {prior_parents} -> {updated_parents}): {clean_reason}\n"
             ),
         )
@@ -831,8 +913,8 @@ async def submit_next_action(
     assigned `conclusion` `.md` file before calling this tool; pass a 1-2 sentence plain-language
     `analysis_summary`, `adopted_conditions` (`valid`-measured conditions where this node improves
     target metrics over `#0` and the frontier, or `[]` when banking any verified non-metric
-    milestone—such as `shared/` evaluation/diagnostic infrastructure, a verified conceptual or
-    theoretical paradigm, or a clean component/architectural foundation—without overwriting
+    milestone (such as `shared/` evaluation/diagnostic infrastructure, a verified conceptual or
+    theoretical paradigm, or a clean component/architectural foundation) without overwriting
     `best_value`), `publish` (`true` to promote any verified, durable milestone into `mature` via
     batch Checker review, `false` to self-retire), and `action`.
     """
@@ -921,7 +1003,7 @@ async def submit_next_action(
             publish=publish,
             conclusion_markdown=conclusion_record,
         )
-        record = f"\n**Next action — {action}:** {analysis_summary}\n"
+        record = f"\nNext action ({action}): {analysis_summary}\n"
         if conclusion_record:
             record += f"\n{conclusion_record}\n"
         update_fields: dict[str, object] = {

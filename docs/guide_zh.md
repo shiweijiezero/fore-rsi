@@ -15,7 +15,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Experimenter` 及伴随 `Checker`、`Watchdog` 子工作流协同在目标代码库上并行探索与实验验证。通用课题使用默认的 `--workflow task-default`，大模型推理定制使用 `--workflow task-inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
 - RSI 工作流（构建与演进任务工作流本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个任务工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程瓶颈，并在真实任务会话上验收产出可复用的新工作流目录。
-- 仓库维护工作流（整理重构仓库与四遍 PR 审查）：使用 `--workflow forersi-maintain`（与 `.agents/skills/forersi-maintain/SKILL.md` 一一对应；在 `fore-rsi` 仓库内使用 Antigravity、Codex、Claude Code、Pi 开发维护时首轮默认启用该规范），在隔离 Git worktree 中通过全套本地门禁与四遍完整模块盲审。
+- 仓库维护工作流（整理重构仓库与四遍 PR 审查）：使用 `--workflow forersi-maintain`（与 `.agents/skills/forersi-maintain/SKILL.md` 一一对应；在 `fore-rsi` 仓库内使用 Antigravity、Codex、Claude Code、Pi 开发维护时首轮默认启用该规范），在隔离 Git worktree 中通过 `scripts/verify_local.py` 本地验证与完整模块盲审。
 - 伴随子工作流（独立审查、巡检与知识编纂）：`sidecar-checker` 与 `sidecar-watchdog` 在任务工作流内自动挂载，也可配合 `--reference <session>` 独立运行；`--workflow sidecar-knowledge` 用于离线编纂或合流正式 `knowledge_base/`。
 
 ## 编写任务说明
@@ -27,8 +27,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | 目标与指标 | 目标系统或模型、量化指标、优化方向（越高越好或越低越好）及评测工况 |
 | 固定约束 | 所有方案必须遵守的前提，例如模型权重、数值精度、接口兼容性或部署资源上限 |
 | 实验资源 | 可用硬件或集群容量、可并发分配的设备槽位，以及实验结束后的清理核验要求 |
-| 评测方式 | 基线 `#0` 与完整验收使用的参考命令、数据集、随机种子、预热方式及质量检查项，以及可选的快速验证手段（Experimenter 会在开局准备一次宿主机共享环境与持久化缓存，后续各分支直接复用） |
-| 团队与预算 | 各角色并发配额（`Explorer`、`Checker`、`Experimenter`，以及默认每小时巡检一次的 `Watchdog`）、可选后端（`harness`）、模型、推理强度、单成员并发子代理上限（`max_subagents`，默认 `5`）、时间/Token/美元预算及全任务停止条件 |
+| 评测方式 | 基线 `#0` 与完整验收使用的参考命令、数据集、随机种子、预热方式及质量检查项，以及可选的快速验证手段（Experimenter 会在开局搭建宿主机共享环境、持久化缓存与快速初筛/探针脚本，并在后续轮次遇到更深层瓶颈或评测耗时上升时持续演进 `shared/` 评测工具） |
+| 团队与预算 | 各角色并发配额（`Explorer`、`Checker`、`Experimenter`，以及默认每 30 分钟巡检一次的 `Watchdog`）、可选后端（`harness`）、模型、推理强度、单成员并发子代理上限（`max_subagents`，默认 `5`）、时间/Token/美元预算及全任务停止条件 |
 
 ### 最小任务模板
 
@@ -132,26 +132,36 @@ Coordinator 会根据任务复杂度、本机可用后端与跨厂商交叉审�
 
 Coordinator 会把这条方向排进待探索队列，由下一名空闲的 Explorer 接手，不影响现有并发配额。
 
+### 查看账号余量
+
+按 `b` 打开「账号、模型与预算」。各账号下方会显示剩余百分比或余额、查询时间和服务商返回的重置时间，均为本地时间。服务商未返回的周期不会显示。各后端独立展示余量，不改变任务预算或调度策略。
+
+打开面板时会查询所有已安装且已登录的后端，包括尚未分配给角色的账号。启动或恢复本地任务前也可以查看余量。多个窗口共用本机私有缓存，最长五分钟。点击「刷新状态」可重新查询，切换已保存的账号会刷新对应后端。本地根会话仍在运行或可以恢复时，已完成的子会话也会显示额度。已完成的根会话、SSH 镜像和主机或路径与记录不符的副本会跳过本机查询。系统不会在后台轮询，也不会把账号余量写入会话用量记录。
+
+- Codex 通过本机应用服务器的 `account/rateLimits/read` 查询。Antigravity 通过 `agy usage --json` 查询，可分别显示 Gemini 和 Claude/GPT 的额度。
+- Claude Code 2.1.273 及以上版本在订阅支持时通过 `/usage` 查询。使用自定义启动程序、网关或云后端时跳过查询。
+- Pi 通过公开接口查询 [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/)、[OpenRouter](https://openrouter.ai/docs/api/reference/limits) 和 Moonshot（[国际站](https://platform.moonshot.ai/docs/api/balance)、[国内站](https://platform.moonshot.cn/docs/api/balance)）。`openrouter/key` 表示密钥剩余额度。密钥未设上限时，若有权限则显示账户余额。使用 `MOONSHOT_API_KEY` 时，如果只保存了一个 Moonshot 服务商，就使用该服务商的区域。其他情况下，请将 Pi 默认服务商设为 `moonshotai` 或 `moonshotai-cn` 来指定区域。Pi 跳过自定义路由、需要执行命令的密钥及 OAuth 令牌。
+
 ### 设置时间、Token、金额预算与停止条件
 
 你可以单独或组合设置时长、累计 Token、估算美元金额与指标停止条件，任一上限先达到即平稳收尾停机：
 
-- 时间预算（`time_budget`）：例如「总时间预算设为 6 小时」。从首个任务版本生效开始累计活跃运行时长，会话暂停期间不计时。
-- Token 预算（`token_budget`）：例如「总模型用量上限设为 5000 万 Token」。按全队去重后的累计输入加输出 Token 封顶，适合包月订阅、内网自建端点或未配置单价的模型。
-- 金额预算（`cost_budget`）：例如「模型总开销控制在 $50 以内」。按未缓存输入、缓存读写、输出和长上下文阶梯价实时累计美元成本；启用该项时所有在岗模型都需有单价配置（内置或写在 `pricing.toml` 中），否则 `submit_task` 会提示补充单价或改用 `token_budget`。
+- 时间预算（`time_budget`）：例如 "总时间预算设为 6 小时"。从首个任务版本生效开始累计活跃运行时长，会话暂停期间不计时。
+- Token 预算（`token_budget`）：例如 "总模型用量上限设为 5000 万 Token"。按全队去重后的累计输入加输出 Token 封顶，适合包月订阅、内网自建端点或未配置单价的模型。
+- 金额预算（`cost_budget`）：例如 "模型总开销控制在 $50 以内"。按未缓存输入、缓存读写、输出和长上下文阶梯价实时累计美元成本；启用该项时所有在岗模型都需有单价配置（内置或写在 `pricing.toml` 中），否则 `submit_task` 会提示补充单价或改用 `token_budget`。
 - 动态调整与续跑：中途修订任务不会清零已消耗额度。运行中可随时调高、调低（需高于已消耗值）或取消预算；因预算到点停机后，执行 `forersi resume` 并在 Coordinator 中调高上限即可从原断点继续跑。
-- 指标停止条件（`stop_conditions`）：例如「当某个方案通过 GSM8K 质量检查且 C16 输出吞吐较基线 #0 提升 15% 时结束任务」。须经 Checker 核实实验证据后才会触发全队收尾。
+- 指标停止条件（`stop_conditions`）：例如 "当某个方案通过 GSM8K 质量检查且 C16 输出吞吐较基线 #0 提升 15% 时结束任务"。须经 Checker 核实实验证据后才会触发全队收尾。
 
 ### 暂停、终止与异常自动恢复
 
 运行期间可随时在对话或终端中停下任务，遇到网络抖动或模型额度耗尽时系统也会自动保护现场：
 
-- 口头暂停或结项：告诉 Coordinator「先暂停工作流」，系统会停下执行并保留全部在途分支与断点；告诉 Coordinator「结束整个任务」，系统会归档未完分支并生成最终 `report.md`。
-- 网络重连与额度递补：遇到瞬时断网、流断开或短时限流（`429`）时，Agent 会按指数退避自动重连本地原对话，不丢上下文。如果同一角色配置了多款模型（或配置了 `quota: 0` 的后备模型），某款模型额度用尽（`402` 或订阅限额）时会自动把槽位递补给其余可用模型，原地接手在途分支与实验；只有当必选角色的全部模型都无可用额度或长时间断网时，系统才会暂停计时、保存全部断点并平稳进入 `stopped` 状态，恢复额度或执行 `forersi resume --model <新模型>` 后即可继续运行。
+- 口头暂停或结项：告诉 Coordinator "先暂停工作流"，系统会停下执行并保留全部在途分支与断点；告诉 Coordinator "结束整个任务"，系统会归档未完分支并生成最终 `report.md`。
+- 网络重连、额度递补与无人值守自动恢复：遇到瞬时断网、流断开或短时限流（`429`）时，Agent 会按指数退避自动重连本地原对话，不丢上下文。如果同一角色配置了多款模型（或配置了 `quota: 0` 的后备模型），某款模型额度用尽（`402` 或订阅限额）时会自动把槽位递补给其余可用模型，原地接手在途分支与实验；当必选角色的全部模型均耗尽额度时，系统会暂停计时、保存全部断点并平稳进入 `stopped` 状态，可随时执行 `forersi resume --model <新模型>` 继续，或开启 `--auto-resume-on-quota-reset`（亦可在 `账号与预算` 弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关）在跨小时或跨天滚动额度重置后自动从断点恢复运行，并对宿主机意外进程强杀（`SIGKILL` / OOM）执行自动拉起恢复。
 
-### 参考历史会话新开一轮实验
+### 跨机器继续运行或参考历史会话新开一轮实验
 
-上一轮会话跑了很多分支、想基于已有成果干干净净新开一轮时，用 `--reference` 传入一个或多个历史会话名：
+把 `<output-dir>/<session>/` 会话文件夹直接复制到另一台电脑后，把文件夹名或文件夹路径传给 `forersi --session ...` 或 `forersi resume --session ...` 即可打开或继续运行，无需额外的 `export` 或 `import` 命令。如果上一轮会话跑了很多分支、想基于已有成果干干净净新开一轮，可用 `--reference` 传入一个或多个历史会话名或历史会话目录路径：
 
 ```bash
 forersi --session sglang-round2 \
@@ -219,7 +229,7 @@ forersi --session sglang-next \
 }
 ```
 
-3. 在对话中告知 Coordinator（例如「探索项 #1 的实验报告已写好，请转交结果」），校验通过后结果会发回对应的 Explorer 继续分析。完整跑完 `#0` 同等工作量且零报错的正式工况填 `"status": "valid"`，完整跑完的局部快筛或微基准工况填 `"status": "reference"`（定性检查填 `"measurements": []`），崩溃、提前中止或被超时截断的正式工况填 `"status": "failed"` 且 `"value": null`。
+3. 在对话中告知 Coordinator（例如 "探索项 #1 的实验报告已写好，请转交结果"），校验通过后结果会发回对应的 Explorer 继续分析。完整跑完 `#0` 同等工作量且零报错的正式工况填 `"status": "valid"`，完整跑完的局部快筛或微基准工况填 `"status": "reference"`（定性检查填 `"measurements": []`），崩溃、提前中止或被超时截断的正式工况填 `"status": "failed"` 且 `"value": null`。
 
 ## 查看进展与实验结果
 
