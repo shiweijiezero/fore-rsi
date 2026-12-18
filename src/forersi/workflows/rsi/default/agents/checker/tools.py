@@ -112,6 +112,10 @@ class WorkflowCheckDecision(BaseModel):
     reason: RequiredText = Field(
         description="Concrete code-and-evidence justification or actionable rework instructions synthesizing Passes 1 and 2."
     )
+    followup_notes: list[str] = Field(
+        default_factory=list,
+        description="Optional non-blocking improvements permitted alongside `approved=True`.",
+    )
     confirmed_stop_condition: str | None = Field(
         default=None,
         description="Exact declared string from `constraints.stop_conditions` when `approved=True` satisfies one.",
@@ -311,9 +315,11 @@ def validate_workflow_check(
                 f"`confirmed_stop_condition` {clean_stop!r} does not match any declared "
                 f"`constraints.stop_conditions`: {list(declared)}."
             )
+    cleaned_followups = [item.strip() for item in decision.followup_notes if item and item.strip()]
     return decision.model_copy(
         update={
             "reason": decision.reason.strip(),
+            "followup_notes": cleaned_followups,
             "confirmed_stop_condition": clean_stop,
         }
     )

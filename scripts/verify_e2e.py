@@ -3853,9 +3853,7 @@ async def verify_submit_and_failure_reporting() -> None:
             async def stub_reset() -> None:
                 return None
 
-            async def stub_ask(
-                *_args: object, **_kwargs: object
-            ) -> ExtInterventionCheckDecision:
+            async def stub_ask(*_args: object, **_kwargs: object) -> ExtInterventionCheckDecision:
                 rt_probe = probe_checker.agent_runtime
                 if checker_harness == "codex":
                     perm_args = rt_probe.permission_settings()  # type: ignore[attr-defined]
@@ -3875,7 +3873,9 @@ async def verify_submit_and_failure_reporting() -> None:
                     )
                 else:
                     agy_probe_cmd, _ = build_agy_headless_command(
-                        rt_probe, Path("/usr/bin/agy"), "audit"  # type: ignore[arg-type]
+                        rt_probe,
+                        Path("/usr/bin/agy"),
+                        "audit",  # type: ignore[arg-type]
                     )
                     observed_during_review.append(
                         (
@@ -7129,9 +7129,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             async def immediate_operator_turn() -> None:
                 return None
 
-            async def record_runtime_send(
-                prompt: str, *, mode: str = "queue"
-            ) -> None:
+            async def record_runtime_send(prompt: str, *, mode: str = "queue") -> None:
                 nonlocal queued_dispatches
                 del prompt, mode
                 queued_dispatches += 1
@@ -7524,29 +7522,96 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected 1 proactive `triage_queue` wakeup, got {[s for s, _ in triage_prompts]}"
                 )
             first_menu_prompt = triage_prompts[0][1]
-            if "author_claim (unverified)=[" not in first_menu_prompt or first_menu_prompt.index(
+            if "author_claim" in first_menu_prompt or first_menu_prompt.index(
                 f"`#{strong_real_id}`"
             ) > first_menu_prompt.index(f"`#{weak_boast_id}`"):
                 raise AssertionError(
-                    "Weak Explorer's inflated `expected_value=99999` reordered `[unassessed]` candidates ahead of earlier arrivals!"
+                    "Expected Experimenter triage menu to withhold unverified `author_claim` and preserve arrival ordering for `[unassessed]` candidates!"
                 )
             if (
                 weak_junk_id in team.entries
                 or wf.exploration_pool.get(weak_junk_id).status != "retired"
                 or team.entries[strong_real_id].hint.assessed_gain_pct != 18.5
                 or team.entries[weak_boast_id].hint.assessed_gain_pct != -2.5
+                or not team.entries[strong_real_id].hint.assessed_dedupe_key
             ):
                 raise AssertionError(
-                    "Background `triage_queue` did not retire junk and persist Experimenter assessments."
+                    "Background `triage_queue` did not retire junk and persist Experimenter assessments with dedupe keys."
                 )
 
-            # Second tick with 0 unassessed items remaining must NOT re-wake `real_exp` while GPUs remain busy.
+            # Verify `disposition="defer"` on an unassessed item excludes it from background `triage_only`
+            # wakeups without trapping retries, and `disposition="bounce"` with default `retire=True`
+            # routes to fast-fix implementation (`status="exploring"` + `"returned_to_explorer"`).
+            bounce_probe_id = wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Pre-measurement Import Bug",
+                    description="Missing import caught before GPU launch.",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(ws),
+                    experiment_spec="bash run_bounce_probe.sh",
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            defer_unassessed_id = wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Speculative Heavy Multi-Node Candidate",
+                    description="Unassessed candidate deferred until capacity opens.",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(ws),
+                    experiment_spec="bash run_defer_probe.sh",
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            assert bounce_probe_id is not None and defer_unassessed_id is not None
+            team.queue_exploration_item_for_experiment(bounce_probe_id)
+            team.queue_exploration_item_for_experiment(defer_unassessed_id)
+            bounce_res = team.return_member_queued_experiment(
+                real_exp,
+                bounce_probe_id,
+                reason="Missing symbol import before benchmark startup.",
+                disposition="bounce",
+            )
+            if (
+                bounce_res.get("status") != "returned_to_explorer"
+                or bounce_res.get("disposition") != "bounce"
+                or wf.exploration_pool.get(bounce_probe_id).status != "exploring"
+                or bounce_probe_id not in wf.exploration.pending_implementation_items
+            ):
+                raise AssertionError(
+                    f"Expected `disposition='bounce'` (even with default `retire=True`) to bounce into fast-fix queue: {bounce_res!r}"
+                )
+            wf.exploration.pending_implementation_items.remove(bounce_probe_id)
+            wf.exploration.pending_implementation_feedback.pop(bounce_probe_id, None)
+            defer_res = team.return_member_queued_experiment(
+                real_exp,
+                defer_unassessed_id,
+                reason="Wait for multi-unit window before running speculative variant.",
+                disposition="defer",
+            )
+            if (
+                not defer_res.get("deferred")
+                or not team.entries[defer_unassessed_id].hint.deferred
+                or team.entries[defer_unassessed_id].hint.assessed_gain_pct is not None
+            ):
+                raise AssertionError(
+                    f"Expected `disposition='defer'` to park unassessed item cleanly without retiring: {defer_res!r}"
+                )
+
+            # Second tick with 0 non-deferred unassessed items remaining must NOT re-wake `real_exp` while GPUs remain busy.
             async with asyncio.TaskGroup() as tg:
                 team.dispatch_to_idle_experimenters(tg)
             if len(triage_prompts) != 1:
                 raise AssertionError(
-                    "Expected zero redundant `triage_queue` wakeups once queue is assessed."
+                    "Expected zero redundant `triage_queue` wakeups once remaining items are assessed or deferred."
                 )
+            team.return_member_queued_experiment(
+                real_exp,
+                defer_unassessed_id,
+                reason="Cleanup probe deferred item before launch wave.",
+                disposition="retire",
+            )
 
             # Verify checkpoint persistence of `assessed_gain_pct` / `assessed_rationale` / `assessed_by`.
             saved_hints = team.snapshot_queue_hints()
@@ -8725,7 +8790,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                 is_finish=False,
                 is_baseline=False,
                 conclusion="Verified +20% gain.",
-                probe_summary="Step-1 probe passed parity.",
+                probe_artifact_path=str(scratch / "node-1-probe.txt"),
             )
             finish_spec = PublicationCandidateSpec(
                 item_id="2",
@@ -8733,7 +8798,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                 is_finish=True,
                 is_baseline=False,
                 conclusion="Target reached.",
-                probe_summary="Step-1 probe verified stop condition.",
+                probe_artifact_path=str(scratch / "node-2-probe.txt"),
             )
             cand_entry = {
                 "spec": pub_spec,
@@ -11475,33 +11540,45 @@ async def verify_directory_workflow_and_live_switching() -> None:
             format_jsonl_sequence,
         )
         from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
+        from forersi.workflow_runtimes.checker_challenge import (
+            SocraticChallengeDecision,
+            build_challenge_prompt_context,
+            format_challenge_injection,
+            validate_socratic_challenge,
+        )
+        from forersi.workflow_runtimes.lead_checker_workflow import ResumableCycleSession
+        from forersi.workflow_runtimes.task_pool_workflow import (
+            append_decision_ledger_entry,
+            decision_ledger_file_path,
+        )
         from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
         from forersi.workflows.maintain.default.agents.checker.tools import (
+            BlindTechnicalReview,
             MaintenanceCheckDecision,
-            Pass1FunctionalReview,
-            Pass2ArchitectureAndAgnosticismReview,
-            Pass3CraftUiAndDocsReview,
+            validate_blind_technical_review,
             validate_maintenance_check,
-            validate_pass1_functional_review,
-            validate_pass2_architecture_review,
-            validate_pass3_craft_and_docs_review,
         )
         from forersi.workflows.maintain.default.agents.maintainer.tools import (
-            CraftAndSymmetrySelfAudit,
-            MaintenanceDeepIssueExcavation,
             MaintenanceTurnDecision,
-            WorktreeImplementationReport,
-            WorktreeVerificationReport,
+            ScopeAndDesignPlan,
+            WorktreeExecutionAndAudit,
             commit_maintenance_turn,
-            validate_craft_and_symmetry_self_audit,
-            validate_maintenance_deep_issue_excavation,
-            validate_worktree_implementation_report,
-            validate_worktree_verification_report,
+            validate_scope_and_design_plan,
+            validate_worktree_execution_and_audit,
         )
         from forersi.workflows.maintain.default.subflows.maintenance_subflow import (
             execute_maintenance_decision,
             resolve_finish_target_candidate,
         )
+        from forersi.workflows.maintain.gate import (
+            build_blind_review_bundle,
+            build_challenge_bundle,
+            classify_maintenance_scope,
+            collect_file_git_history,
+            compute_worktree_tree_fingerprint,
+            verify_receipt_matches_tree,
+        )
+        from forersi.workflows.principles import resolve_principle_paths
         from forersi.workflows.rsi.default.agents.checker.tools import (
             InnerEvidenceAndDynamicsAudit,
             WorkflowCodeAndCraftAudit,
@@ -12805,7 +12882,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
         shutil.rmtree(ws_live_mature, ignore_errors=True)
         for cleanup_id in ("91", "92", "93"):
-            with sqlite3.connect(cq_wf.session_directory / "explorations" / "lineage.sqlite3") as cleanup_conn:
+            with sqlite3.connect(
+                cq_wf.session_directory / "explorations" / "lineage.sqlite3"
+            ) as cleanup_conn:
                 cleanup_conn.execute(
                     "DELETE FROM explorations WHERE exploration_id = ?",
                     (cleanup_id,),
@@ -12958,7 +13037,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
         reloc_b0_git = reloc_b0_portable / ".git"
         if reloc_b0_git.is_file():
             reloc_b0_git.unlink()
-        subprocess.run(["git", "-C", str(reloc_b0_portable), "init"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "init"], check=True, capture_output=True
+        )
         subprocess.run(
             ["git", "-C", str(reloc_b0_portable), "config", "user.email", "test@forersi.local"],
             check=True,
@@ -12969,7 +13050,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             check=True,
             capture_output=True,
         )
-        subprocess.run(["git", "-C", str(reloc_b0_portable), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "add", "-A"], check=True, capture_output=True
+        )
         subprocess.run(
             ["git", "-C", str(reloc_b0_portable), "commit", "-m", "init portable"],
             check=True,
@@ -13871,42 +13954,213 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 "Expected `create_maintenance_candidate` to create an isolated Git worktree."
             )
-        checked_repo_excavation = validate_maintenance_deep_issue_excavation(
+        checked_plan = validate_scope_and_design_plan(
             repo_maint,
-            MaintenanceDeepIssueExcavation(
-                additional_inspected_files=[str(wt1_path / "README.md")],
-                earlier_missed_issues=["Initial draft left multi-repo phrasing in SKILL.md."],
-                deeper_root_cause="Reverted only incremental diff instead of re-reading initial draft.",
-                unified_fix_surfaces=["README.md"],
+            ScopeAndDesignPlan(
+                mode="evolve",
+                scope="major_structural",
+                repository_root=str(mini_repo),
+                inspected_primary_paths=[str(wt1_path / "README.md")],
+                historical_invariants="Checked git log -S and preserved blind Checker invariants.",
+                symmetric_surfaces=[
+                    "run/attach/standby/resume",
+                    "4 harnesses",
+                    "3 OSes",
+                    "EN/ZH docs",
+                ],
+                design_and_routes=(
+                    "Route A (self-contained live folder) beats Route C (export/import commands); "
+                    "2-step simulation confirms zero stale locks on crash."
+                ),
+                superseded_paths_to_delete=["legacy_shim.py"],
+                verification_plan=["pre-commit", "scripts/verify_e2e.py"],
             ),
         )
-        if not checked_repo_excavation.additional_inspected_files:
+        if checked_plan.scope != "major_structural" or not checked_plan.inspected_primary_paths:
             raise AssertionError(
-                "Expected `validate_maintenance_deep_issue_excavation` to verify files."
+                "Expected `validate_scope_and_design_plan` to validate plan paths."
             )
-        checked_implementation = validate_worktree_implementation_report(
+
+        # Verify wheel-packaged 2-tier principles resolver works cleanly inside and outside repo.
+        resolved_principles = resolve_principle_paths(
+            ("core", "eval", "oversight", "ui_copy", "code_style", "code_review", "decisions"),
+            repository_root=mini_repo,
+        )
+        if len(resolved_principles) < 6 or not all(p.is_file() for p in resolved_principles):
+            raise AssertionError(
+                f"Expected wheel-packaged principle files to resolve on disk, got {resolved_principles!r}"
+            )
+
+        # Verify shared Layer-3 `maintain.gate` classifier, tree-bound receipt check, file git history,
+        # and zero-poisoning challenge/blind bundles.
+        if (
+            classify_maintenance_scope(wt1_path, explicit_paths=["README.md"]).scope
+            != "small_local"
+            or classify_maintenance_scope(
+                wt1_path, explicit_paths=["src/forersi/workflow_runtimes/base_agent.py"]
+            ).scope
+            != "major_structural"
+        ):
+            raise AssertionError(
+                "Expected `classify_maintenance_scope` to distinguish `small_local` vs `major_structural`."
+            )
+        _, wt1_fp = compute_worktree_tree_fingerprint(wt1_path)
+        receipt_file = repo_wf.runtime_directory / "verify_receipt.json"
+        write_private_text(
+            receipt_file,
+            json.dumps(
+                {
+                    "passed": True,
+                    "tree_fingerprint": wt1_fp,
+                    "worktree": str(wt1_path),
+                }
+            ),
+        )
+        receipt_ok, _ = verify_receipt_matches_tree(wt1_path, receipt_file)
+        if not receipt_ok:
+            raise AssertionError("Expected fresh `maintain_gate` receipt to match clean worktree.")
+        # Verify `run_local_verification_gate` refuses to write a receipt inside the target Git worktree
+        # (which would self-mutate its SHA-256 fingerprint).
+        from forersi.workflows.maintain.gate import run_local_verification_gate
+
+        in_worktree_receipt_rejected = False
+        try:
+            run_local_verification_gate(
+                wt1_path,
+                skip_wheel_e2e=True,
+                receipt_path=wt1_path / "runtime_verify_receipt.json",
+            )
+        except ValueError:
+            in_worktree_receipt_rejected = True
+        if not in_worktree_receipt_rejected:
+            raise AssertionError(
+                "Expected `run_local_verification_gate` to reject `receipt_path` inside the target worktree."
+            )
+        # Verify Mode 3B `run_blind_maintenance_checker` forwards persisted `verification_receipts[cid]`.
+        repo_wf.checkpoint.verification_receipts[worktree1_candidate_id] = str(receipt_file)
+        forwarded_receipts: list[Path | None] = []
+        probe_maintain_checker = repo_wf.agent_roles["Checker"](
+            "checker-1",
+            repo_wf.workgroups.ensure("checkers"),
+            forersi.AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=repo_wf,
+        )
+
+        async def capture_receipt_review(
+            _rev: Any,
+            *,
+            decision: Any,
+            candidate: Any,
+            verification_receipt_path: Path | None = None,
+        ) -> MaintenanceCheckDecision:
+            _ = (decision, candidate)
+            forwarded_receipts.append(verification_receipt_path)
+            return MaintenanceCheckDecision(approved=True, reason="Receipt forwarded cleanly.")
+
+        probe_maintain_checker.review_maintenance_submission = capture_receipt_review  # type: ignore[method-assign]
+        from forersi.workflows.maintain.default.subflows.maintenance_subflow import (
+            run_blind_maintenance_checker,
+        )
+
+        await run_blind_maintenance_checker(
+            repo_wf,
+            repo_rev,
+            decision=MaintenanceTurnDecision(
+                action="promote_candidate",
+                candidate_id=worktree1_candidate_id,
+                analysis_summary="Verify receipt forwarding.",
+            ),
+            candidate=repo_wf.exploration_pool.get(worktree1_candidate_id),
+            workspace_id="",
+            checker=probe_maintain_checker,
+        )
+        if forwarded_receipts != [receipt_file.resolve()]:
+            raise AssertionError(
+                f"Expected `run_blind_maintenance_checker` to forward persisted receipt path, got {forwarded_receipts!r}"
+            )
+        git_history_map = collect_file_git_history(wt1_path, ["README.md"])
+        if "README.md" not in git_history_map or not any(
+            "chore: initial" in line for line in git_history_map["README.md"]
+        ):
+            raise AssertionError(
+                f"Expected `collect_file_git_history` to surface commit WHY for README.md: {git_history_map!r}"
+            )
+        challenge_bundle = build_challenge_bundle(
+            wt1_path,
+            goal="Verify challenge bundle passes file paths only.",
+            stage="pre_edit",
+            artifact_paths=[receipt_file],
+        )
+        blind_bundle = build_blind_review_bundle(
+            wt1_path,
+            goal="Verify blind bundle omits author self-praise.",
+            git_base="HEAD",
+            verify_receipt_path=receipt_file,
+        )
+        if (
+            "changed_paths" not in challenge_bundle
+            or "recent_history_by_file" not in challenge_bundle
+            or "recent_history_by_file" not in blind_bundle
+            or blind_bundle.get("verify_receipt_path") != str(receipt_file.resolve())
+        ):
+            raise AssertionError(
+                f"Expected `maintain_gate` bundles to embed git history and receipt path: {challenge_bundle!r} / {blind_bundle!r}"
+            )
+
+        # Verify shared workflow-neutral Mode-A Socratic Challenge contract (strictly file paths, max 3 questions).
+        challenge_ctx = build_challenge_prompt_context(
+            target_member="maintainers/maintainer-1",
+            trigger_reason="Pre-edit premise check",
+            transcript_paths=[wt1_path / "README.md"],
+            artifact_paths=[receipt_file],
+        )
+        if not challenge_ctx["transcript_paths"] or not challenge_ctx["artifact_paths"]:
+            raise AssertionError(
+                "Expected `build_challenge_prompt_context` to keep existing file paths."
+            )
+        too_many_questions_blocked = False
+        try:
+            validate_socratic_challenge(
+                SocraticChallengeDecision(
+                    inspected_paths=[str(wt1_path / "README.md")],
+                    questions=["Q1?", "Q2?", "Q3?", "Q4?"],
+                    focus_summary="Over-questioned probe.",
+                )
+            )
+        except McpToolError:
+            too_many_questions_blocked = True
+        if not too_many_questions_blocked:
+            raise AssertionError("Expected `validate_socratic_challenge` to cap questions at 3.")
+        validated_challenge = validate_socratic_challenge(
+            SocraticChallengeDecision(
+                inspected_paths=[str(wt1_path / "README.md")],
+                questions=["Did you check `git log -S` before deleting the legacy lock?"],
+                focus_summary="Check historical lock rationale before deletion.",
+            )
+        )
+        challenge_text = format_challenge_injection(
+            validated_challenge, challenger_label="checker-1"
+        )
+        if not challenge_text or "checker-1" not in challenge_text:
+            raise AssertionError(
+                "Expected `format_challenge_injection` to format non-empty notice."
+            )
+
+        checked_exec_with_defect = validate_worktree_execution_and_audit(
             repo_maint,
-            WorktreeImplementationReport(
+            WorktreeExecutionAndAudit(
                 candidate_id=worktree1_candidate_id,
                 touched_or_reviewed_files=[str(wt1_path / "README.md")],
                 deleted_paths=["legacy_shim.py"],
-                implementation_summary="Updated README and removed legacy shim.",
-            ),
-        )
-        checked_craft_with_defect = validate_craft_and_symmetry_self_audit(
-            repo_maint,
-            CraftAndSymmetrySelfAudit(
-                inspection_commands_run=["rg -n 'def _' src/"],
-                blank_slate_and_directory_audit="Single-owner directories verified.",
-                symmetric_and_cross_platform_audit="All 4 harnesses and 3 OSes verified.",
-                optimization_task_agnosticism_audit="Verified across inference, design, and Kaggle.",
-                code_style_and_docstrings_audit="Found one leftover _helper.",
-                ui_copy_and_bilingual_docs_audit="EN/ZH docs synced without bold.",
+                complete_modules_read=[str(wt1_path / "README.md")],
+                commands_executed=["rg -n 'def _' src/"],
+                verification_receipt_path=str(receipt_file),
+                all_local_gates_passed=True,
                 unresolved_defects=["Leftover `_helper` in module."],
+                summary_of_evidence="Updated README; one leftover `_helper` flagged.",
             ),
         )
-        repo_maint.current_implementation = checked_implementation
-        repo_maint.current_craft_audit = checked_craft_with_defect
+        repo_maint.current_execution = checked_exec_with_defect
         unresolved_promote_blocked = False
         try:
             commit_maintenance_turn(
@@ -13921,16 +14175,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
             unresolved_promote_blocked = True
         if not unresolved_promote_blocked:
             raise AssertionError(
-                "Expected `commit_maintenance_turn` to block `promote_candidate` when Step-5 `unresolved_defects` remain."
+                "Expected `commit_maintenance_turn` to block `promote_candidate` when `unresolved_defects` remain."
             )
 
         # In read-only `review_pr` mode, `promote_candidate` must succeed even when the PR under
         # review has real defects (`unresolved_defects`) or failing local gates (`all_local_gates_passed=False`).
         repo_wf.checkpoint.active_mode = "review_pr"
-        repo_maint.current_verification = WorktreeVerificationReport(
+        repo_maint.current_execution = WorktreeExecutionAndAudit(
             candidate_id=worktree1_candidate_id,
+            touched_or_reviewed_files=[str(wt1_path / "README.md")],
+            complete_modules_read=[str(wt1_path / "README.md")],
             commands_executed=["uvx pre-commit run --all-files"],
             all_local_gates_passed=False,
+            unresolved_defects=["PR fails pre-commit and contains `_helper`."],
             summary_of_evidence="PR fails pre-commit and contains `_helper`.",
         )
         promoted_pr_review = commit_maintenance_turn(
@@ -13944,9 +14201,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if promoted_pr_review.candidate_id != worktree1_candidate_id:
             raise AssertionError("Expected `review_pr` mode to permit promoting PR review reports.")
         repo_wf.checkpoint.active_mode = "evolve"
-        repo_maint.current_verification = None
-        repo_maint.current_craft_audit = None
-        repo_maint.current_implementation = None
+        repo_maint.current_execution = None
 
         # Verify `persist_cycle_step` refuses to overwrite cleared `pending_cycle_state` after live steering.
         repo_wf.checkpoint.steering_revision = 2
@@ -13957,72 +14212,101 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `persist_cycle_step` to skip stale pre-steering cycle writes after `steering_revision` advanced."
             )
 
-        from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
-        from forersi.workflows.maintain.default.agents.maintainer.tools import (
-            BlankSlateDesignPlan,
-            ModuleArchitectureSelfAudit,
-            validate_module_architecture_self_audit,
+        # Verify 4-harness compaction detection (`observe_turn_prompt_tokens`) and `ResumableCycleSession.write_state_card`.
+        repo_maint.observe_turn_prompt_tokens(80_000)
+        if repo_maint.compaction_detected_since_last_step:
+            raise AssertionError("Expected first observation not to trigger compaction notice.")
+        repo_maint.observe_turn_prompt_tokens(40_000)
+        if (
+            not repo_maint.compaction_detected_since_last_step
+            or not repo_maint.consume_compaction_notice()
+        ):
+            raise AssertionError(
+                "Expected >35% prompt token drop from >=60k to arm `compaction_detected_since_last_step`."
+            )
+        cycle_probe = ResumableCycleSession(
+            repo_wf,
+            repo_maint,
+            saved_cycle={},
+            started_steering_revision=repo_wf.checkpoint.steering_revision,
+            review_number=1,
+            review_path=wt1_path / "review.md",
         )
+        card_path = cycle_probe.write_state_card(["# State Card", "- Active candidate: #1"])
+        if not card_path.is_file() or card_path.stat().st_size > 1500:
+            raise AssertionError(
+                "Expected `write_state_card` to persist compact <=1.5 KB state card."
+            )
+
+        from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
         from forersi.workflows.rsi.default.agents.supervisor.tools import (
             WorkflowArchitectureAndCraftAudit,
             validate_workflow_architecture_and_craft_audit,
         )
 
-        # Verify `audit_fore_rsi_craft` deterministic hygiene gates across Layer 2 and Layer 3:
-        # 1) catches `_foo` private defs and undeleted `expected_deleted_paths`;
-        # 2) blocks `validate_module_architecture_self_audit` and `validate_workflow_architecture_and_craft_audit`
-        #    until `_foo` violations are removed and dead-code/ownership checks are completed.
+        # Verify `audit_fore_rsi_craft` deterministic hygiene gates:
+        # 1) catches `_foo` private defs, undeleted `expected_deleted_paths`, >900-char `.j2` lines, and bogus `__all__`;
+        # 2) blocks `validate_worktree_execution_and_audit` until `_foo` violations are removed.
         bad_mod = wt1_path / "bad_craft.py"
         write_private_text(
             bad_mod,
             "# SPDX-License-Identifier: Apache-2.0\n"
             "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            '__all__ = ["PrimaryService", "GhostExportNotDefined"]\n\n'
             "def _private_helper() -> int:\n"
             "    return 1\n\n"
             "class PrimaryService:\n"
             "    def run(self) -> int:\n"
             "        return _private_helper()\n",
         )
+        bad_j2 = wt1_path / "src" / "forersi" / "workflows" / "wall_probe.j2"
+        bad_j2.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(bad_j2, "x" * 950 + "\n")
         craft_probe = audit_fore_rsi_craft(
             wt1_path,
-            target_paths=[bad_mod],
+            target_paths=[bad_mod, bad_j2],
             expected_deleted_paths=["README.md"],
         )
         if (
-            len(craft_probe.hard_violations) < 2
-            or not any("_private_helper" in v for v in craft_probe.hard_violations)
+            not any("_private_helper" in v for v in craft_probe.hard_violations)
             or not any("README.md" in v for v in craft_probe.hard_violations)
+            or not any("GhostExportNotDefined" in v for v in craft_probe.hard_violations)
+            or not any("900" in v for v in craft_probe.hard_violations)
         ):
             raise AssertionError(
-                f"Expected `audit_fore_rsi_craft` to surface deterministic hard violations: {craft_probe!r}"
+                f"Expected `audit_fore_rsi_craft` to catch `_foo`, missing deletion, bogus `__all__`, and >900-char `.j2`: {craft_probe!r}"
             )
-        repo_maint.current_implementation = WorktreeImplementationReport(
-            candidate_id=worktree1_candidate_id,
-            touched_or_reviewed_files=[str(bad_mod)],
-            deleted_paths=[],
-            implementation_summary="Probe bad craft rejection.",
-        )
+        shutil.rmtree(wt1_path / "src", ignore_errors=True)
+        # Verify receipt fingerprint invalidates automatically after modifying worktree!
+        stale_receipt_ok, _ = verify_receipt_matches_tree(wt1_path, receipt_file)
+        if stale_receipt_ok:
+            raise AssertionError(
+                "Expected `verify_receipt_matches_tree` to reject stale receipt after worktree edit."
+            )
         arch_blocked = False
         try:
-            validate_module_architecture_self_audit(
+            validate_worktree_execution_and_audit(
                 repo_maint,
-                ModuleArchitectureSelfAudit(
-                    inspected_complete_modules=[str(bad_mod)],
-                    dead_and_redundant_code_cleanup_check="Traced callers across worktree.",
-                    single_owner_decomposition_check="Claimed clean despite `_private_helper`.",
-                    top_down_order_and_contracts_check="Claimed clean despite `_private_helper`.",
+                WorktreeExecutionAndAudit(
+                    candidate_id=worktree1_candidate_id,
+                    touched_or_reviewed_files=[str(bad_mod)],
+                    complete_modules_read=[str(bad_mod)],
+                    commands_executed=["ruff check"],
+                    all_local_gates_passed=True,
+                    summary_of_evidence="Claimed clean despite `_private_helper`.",
                 ),
             )
         except McpToolError:
             arch_blocked = True
         if not arch_blocked:
             raise AssertionError(
-                "Expected `validate_module_architecture_self_audit` to block `_private_helper` violation."
+                "Expected `validate_worktree_execution_and_audit` to block `_private_helper` violation."
             )
         write_private_text(
             bad_mod,
             "# SPDX-License-Identifier: Apache-2.0\n"
             "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            '__all__ = ["PrimaryService", "compute_length"]\n\n'
             "class PrimaryService:\n"
             '    """Own primary execution state cleanly at the top of the module."""\n\n'
             "    def run(self, session_directory: str) -> int:\n"
@@ -14030,70 +14314,57 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "def compute_length(session_directory: str) -> int:\n"
             "    return len(session_directory)\n",
         )
-        checked_arch_audit = validate_module_architecture_self_audit(
+        checked_clean_exec = validate_worktree_execution_and_audit(
             repo_maint,
-            ModuleArchitectureSelfAudit(
-                inspected_complete_modules=[str(bad_mod)],
-                dead_and_redundant_code_cleanup_check="Confirmed every method and helper has a live caller.",
-                single_owner_decomposition_check="Single-owner class with zero fragmentation or wrappers.",
-                top_down_order_and_contracts_check="PrimaryService placed above compute_length with full names.",
+            WorktreeExecutionAndAudit(
+                candidate_id=worktree1_candidate_id,
+                touched_or_reviewed_files=[str(bad_mod)],
+                complete_modules_read=[str(bad_mod)],
+                commands_executed=["ruff check"],
+                all_local_gates_passed=True,
+                summary_of_evidence="Clean module verified.",
             ),
         )
         bad_mod.unlink(missing_ok=True)
-        repo_maint.current_implementation = None
-        if not checked_arch_audit.inspected_complete_modules:
-            raise AssertionError("Expected clean `ModuleArchitectureSelfAudit` to pass.")
+        if not checked_clean_exec.complete_modules_read:
+            raise AssertionError("Expected clean `WorktreeExecutionAndAudit` to pass.")
 
-        validated_maintain_design = BlankSlateDesignPlan(
-            motivation_and_premise_valid=True,
-            user_intent_and_protected_invariants=(
-                "Expand terse prompt across symmetric views while preserving blind Checker review."
-            ),
-            routes_compared_and_forward_simulation=(
-                "Route A (self-contained live folder) beats Route C (export/import commands); "
-                "2-step simulation confirms zero stale locks on crash."
-            ),
-            historical_designs_and_pitfalls_checked=(
-                "Checked git log -S across workflows/ui/terminal and prior postmortems."
-            ),
-            owning_modules_and_directory_plan="Keep workflow_runtimes neutral and UI state single-owner.",
-            superseded_paths_to_delete=["Legacy ruler-named article path"],
-            verification_plan=["pre-commit", "cargo test", "scripts/verify_e2e.py"],
-        )
-        if not validated_maintain_design.routes_compared_and_forward_simulation:
-            raise AssertionError("Expected `BlankSlateDesignPlan` to require 3-route comparison.")
-
-        # Verify 4-pass `forersi-maintain` Checker cross-pass zero-defect enforcement, dirty-worktree
-        # Pass-1 modified-file coverage, Step-7 stray build-artifact rejection, and all prompt renders.
-        maintainer_pass1 = validate_pass1_functional_review(
+        # Verify 2-pass `forersi-maintain` Checker cross-pass zero-defect enforcement, dirty-worktree
+        # & committed-diff Pass-1 modified-file coverage, stray `dist/` rejection, and `followup_notes` allowance.
+        maintainer_pass1 = validate_blind_technical_review(
             repo_wf,
-            Pass1FunctionalReview(
-                premise_and_motivation_sound=True,
+            BlindTechnicalReview(
+                premise_and_scope_sound=True,
+                independent_reconstruction="Reconstructed README cleanup directly from diff and file.",
+                adversarial_probe_attempted="Checked clean worktree and missing-file handling.",
                 complete_modules_read=[str(wt1_path / "README.md")],
-                symmetric_paths_verified=True,
-                local_gates_verified=True,
-                pass1_findings="Functional and symmetric paths hold.",
-                pass1_defects=[],
+                historical_and_symmetry_verified=True,
+                blank_slate_and_agnostic_verified=True,
+                blocking_defects=[],
+                followup_notes=["Optional: add a quick usage example later."],
             ),
             base_directory=wt1_path,
         )
-        maintainer_pass2 = validate_pass2_architecture_review(
+        approved_with_followup = validate_maintenance_check(
             repo_wf,
-            Pass2ArchitectureAndAgnosticismReview(
-                inspected_files=[str(wt1_path / "README.md")],
-                historical_invariants_preserved=True,
-                blank_slate_and_directory_clean=True,
-                optimization_task_agnostic=True,
-                pass2_findings="Blank-slate and task-agnostic.",
-                pass2_defects=[],
+            MaintenanceCheckDecision(
+                approved=True,
+                checks_executed=["craft_audit --strict"],
+                code_style_and_docs_clean=True,
+                local_gates_verified=True,
+                blocking_defects=[],
+                followup_notes=["Non-blocking polish note."],
+                reason="Verified clean with optional follow-up note.",
             ),
+            pass1=maintainer_pass1,
             base_directory=wt1_path,
+            verification_receipt_path=receipt_file,
         )
+        if not approved_with_followup.approved or not approved_with_followup.followup_notes:
+            raise AssertionError(
+                "Expected `validate_maintenance_check` to permit `approved=True` alongside non-blocking `followup_notes`."
+            )
 
-        # Verify Pass 1 blocks `complete_modules_read` that ignores actual modified files in a dirty
-        # or locally committed candidate Git worktree, Step 7 and Pass 4 block stray `dist/`/`build/`
-        # artifacts in `evolve` mode, and `validate_maintenance_check` enforces zero-ceremony UX
-        # and causal-bound gates (without brittle AST constant-name scraping).
         dirty_probe_mod = wt1_path / "modified_probe_target.py"
         write_private_text(
             dirty_probe_mod,
@@ -14106,15 +14377,16 @@ async def verify_directory_workflow_and_live_switching() -> None:
         try:
             pass1_skip_diff_blocked = False
             try:
-                validate_pass1_functional_review(
+                validate_blind_technical_review(
                     repo_wf,
-                    Pass1FunctionalReview(
-                        premise_and_motivation_sound=True,
+                    BlindTechnicalReview(
+                        premise_and_scope_sound=True,
+                        independent_reconstruction="Read only README.md while ignoring modified Python file.",
+                        adversarial_probe_attempted="None on Python file.",
                         complete_modules_read=[str(wt1_path / "README.md")],
-                        symmetric_paths_verified=True,
-                        local_gates_verified=True,
-                        pass1_findings="Read only README.md while ignoring modified Python file.",
-                        pass1_defects=[],
+                        historical_and_symmetry_verified=True,
+                        blank_slate_and_agnostic_verified=True,
+                        blocking_defects=[],
                     ),
                     base_directory=wt1_path,
                 )
@@ -14122,43 +14394,45 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 pass1_skip_diff_blocked = True
             if not pass1_skip_diff_blocked:
                 raise AssertionError(
-                    "Expected `validate_pass1_functional_review` to block `complete_modules_read` "
+                    "Expected `validate_blind_technical_review` to block `complete_modules_read` "
                     "that omits all modified files in a dirty candidate worktree."
                 )
 
-            step7_stray_dist_blocked = False
+            stage2_stray_dist_blocked = False
             try:
-                validate_worktree_verification_report(
+                validate_worktree_execution_and_audit(
                     repo_maint,
-                    WorktreeVerificationReport(
+                    WorktreeExecutionAndAudit(
                         candidate_id=worktree1_candidate_id,
+                        touched_or_reviewed_files=[str(wt1_path / "README.md")],
+                        complete_modules_read=[str(wt1_path / "README.md")],
                         commands_executed=["uvx pre-commit run --all-files"],
                         all_local_gates_passed=True,
                         summary_of_evidence="Forgot to delete dist/.",
                     ),
                 )
             except McpToolError:
-                step7_stray_dist_blocked = True
-            if not step7_stray_dist_blocked:
+                stage2_stray_dist_blocked = True
+            if not stage2_stray_dist_blocked:
                 raise AssertionError(
-                    "Expected `validate_worktree_verification_report` to block leftover `dist/` in worktree."
+                    "Expected `validate_worktree_execution_and_audit` to block leftover `dist/` in worktree."
                 )
 
-            pass4_stray_dist_blocked = False
+            pass2_stray_dist_blocked = False
             try:
                 validate_maintenance_check(
                     repo_wf,
                     MaintenanceCheckDecision(
                         approved=True,
+                        checks_executed=["craft_audit"],
                         reason="Attempted approval while dist/ still exists.",
                     ),
                     pass1=maintainer_pass1,
-                    pass2=maintainer_pass2,
                     base_directory=wt1_path,
                 )
             except McpToolError:
-                pass4_stray_dist_blocked = True
-            if not pass4_stray_dist_blocked:
+                pass2_stray_dist_blocked = True
+            if not pass2_stray_dist_blocked:
                 raise AssertionError(
                     "Expected `validate_maintenance_check` to block `approved=True` when `dist/` remains in worktree."
                 )
@@ -14183,15 +14457,16 @@ async def verify_directory_workflow_and_live_switching() -> None:
             try:
                 pass1_committed_diff_blocked = False
                 try:
-                    validate_pass1_functional_review(
+                    validate_blind_technical_review(
                         repo_wf,
-                        Pass1FunctionalReview(
-                            premise_and_motivation_sound=True,
+                        BlindTechnicalReview(
+                            premise_and_scope_sound=True,
+                            independent_reconstruction="Skipped committed modified file.",
+                            adversarial_probe_attempted="None on committed file.",
                             complete_modules_read=[str(wt1_path / "README.md")],
-                            symmetric_paths_verified=True,
-                            local_gates_verified=True,
-                            pass1_findings="Skipped committed modified file.",
-                            pass1_defects=[],
+                            historical_and_symmetry_verified=True,
+                            blank_slate_and_agnostic_verified=True,
+                            blocking_defects=[],
                         ),
                         base_directory=wt1_path,
                     )
@@ -14199,7 +14474,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     pass1_committed_diff_blocked = True
                 if not pass1_committed_diff_blocked:
                     raise AssertionError(
-                        "Expected `validate_pass1_functional_review` to block `complete_modules_read` "
+                        "Expected `validate_blind_technical_review` to block `complete_modules_read` "
                         "that omits locally committed changes in the candidate worktree."
                     )
             finally:
@@ -14211,19 +14486,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
         finally:
             dirty_probe_mod.unlink(missing_ok=True)
             shutil.rmtree(stray_dist_dir, ignore_errors=True)
-        for failed_gate_kwargs in (
-            {
-                "pass1": maintainer_pass1.model_copy(
-                    update={"zero_ceremony_ux_and_crash_safe_state": False}
-                ),
-                "pass2": maintainer_pass2,
-            },
-            {
-                "pass1": maintainer_pass1,
-                "pass2": maintainer_pass2.model_copy(
-                    update={"no_arbitrary_caps_or_magic_ceilings": False}
-                ),
-            },
+        for failed_pass1 in (
+            maintainer_pass1.model_copy(update={"zero_ceremony_ux": False}),
+            maintainer_pass1.model_copy(update={"blank_slate_and_agnostic_verified": False}),
+            maintainer_pass1.model_copy(update={"blocking_defects": ["Unfixed defect"]}),
         ):
             gate_blocked = False
             try:
@@ -14231,45 +14497,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     repo_wf,
                     MaintenanceCheckDecision(
                         approved=True,
-                        reason="Attempted approval despite failing first-principles UX/bound check.",
+                        checks_executed=["craft_audit"],
+                        reason="Attempted approval despite failing Pass-1 check.",
                     ),
-                    **failed_gate_kwargs,
+                    pass1=failed_pass1,
                 )
             except McpToolError:
                 gate_blocked = True
             if not gate_blocked:
                 raise AssertionError(
-                    f"Expected `validate_maintenance_check` to block `approved=True` on {failed_gate_kwargs!r}."
+                    f"Expected `validate_maintenance_check` to block `approved=True` on {failed_pass1!r}."
                 )
-        maintainer_pass3_defect = validate_pass3_craft_and_docs_review(
-            repo_wf,
-            Pass3CraftUiAndDocsReview(
-                checks_executed=["rg -n '\\*\\*' docs/"],
-                code_style_and_docstrings_clean=True,
-                ui_copy_and_bilingual_docs_clean=False,
-                pass3_findings="Found bold emphasis in docs.",
-                pass3_defects=["Bold emphasis left in docs/guide.md"],
-            ),
-        )
-        rubber_stamp_blocked = False
-        try:
-            validate_maintenance_check(
-                repo_wf,
-                MaintenanceCheckDecision(
-                    approved=True, reason="Rubber-stamp despite Pass-3 defect."
-                ),
-                pass1=maintainer_pass1,
-                pass2=maintainer_pass2,
-                pass3=maintainer_pass3_defect,
-            )
-        except McpToolError:
-            rubber_stamp_blocked = True
-        if not rubber_stamp_blocked:
-            raise AssertionError(
-                "Expected 4-pass `validate_maintenance_check` to block `approved=True` when Pass 3 recorded defects."
-            )
         # In read-only `review_pr` and `audit` modes, when `Maintainer`'s report accurately caught all
-        # target defects (`pass1..3_defects=[]`) even though the target itself has `ui_copy_and_bilingual_docs_clean=False`,
+        # target defects (`blocking_defects=[]`) even though the target itself has `code_style_and_docs_clean=False`,
         # `validate_maintenance_check` must allow `approved=True` without deadlocking!
         for readonly_mode in ("review_pr", "audit"):
             repo_wf.checkpoint.active_mode = readonly_mode
@@ -14277,11 +14517,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 repo_wf,
                 MaintenanceCheckDecision(
                     approved=True,
+                    checks_executed=["rg -n '\\*\\*' docs/"],
+                    code_style_and_docs_clean=False,
+                    local_gates_verified=False,
+                    blocking_defects=[],
                     reason=f"Verified thorough read-only `{readonly_mode}` report.",
                 ),
                 pass1=maintainer_pass1,
-                pass2=maintainer_pass2,
-                pass3=maintainer_pass3_defect.model_copy(update={"pass3_defects": []}),
             )
             if not approved_readonly.approved:
                 raise AssertionError(f"Expected `{readonly_mode}` mode to approve clean report.")
@@ -14291,18 +14533,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "coordinator/system.j2",
             "maintainer/system.j2",
             "checker/system.j2",
-            "maintainer/audit_history.j2",
-            "maintainer/excavate_deeper_issues.j2",
-            "maintainer/plan_design.j2",
-            "maintainer/implement_worktree.j2",
-            "maintainer/audit_module_architecture.j2",
-            "maintainer/audit_craft_and_symmetry.j2",
-            "maintainer/execute_worktree.j2",
+            "maintainer/scope_and_design.j2",
+            "maintainer/execute_and_audit.j2",
             "maintainer/decide_turn.j2",
-            "checker/pass1_functional.j2",
-            "checker/pass2_architecture.j2",
-            "checker/pass3_craft_and_docs.j2",
-            "checker/pass4_verdict.j2",
+            "checker/pass1_technical.j2",
+            "checker/pass2_verdict.j2",
+            "principles/core_principles.j2",
+            "principles/socratic_challenge.j2",
         ):
             rendered_maintain_prompt = repo_wf.render_role_prompt(
                 maintain_template,
@@ -14314,17 +14551,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "operator_intent_path": wt1_path / "operator_intent.md",
                     "operator_intent_exists": False,
                     "coordinator_transcript_paths": (),
+                    "decision_ledger_path": decision_ledger_file_path(repo_wf.session_directory),
+                    "principle_paths": [str(p) for p in resolved_principles[:2]],
                     "feedback": None,
-                    "audit": {"mode": "evolve"},
-                    "excavation": checked_repo_excavation.model_dump(),
-                    "plan": validated_maintain_design.model_dump(),
-                    "implementation": checked_implementation.model_dump(),
-                    "architecture_audit": checked_arch_audit.model_dump(),
-                    "craft_audit": checked_craft_with_defect.model_dump(),
-                    "verification": {
-                        "candidate_id": worktree1_candidate_id,
-                        "all_local_gates_passed": True,
-                    },
+                    "plan": checked_plan.model_dump(),
+                    "execution": checked_clean_exec.model_dump(),
+                    "pre_edit_challenge": challenge_text,
                     "review_path": wt1_path / "review.md",
                     "workspaces_directory": repo_wf.workspaces_directory,
                     "pool_items": repo_wf.exploration_pool.list(),
@@ -14332,8 +14564,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "step_tool": "submit_step",
                     "tool": "submit_maintenance_check",
                     "pass1": maintainer_pass1.model_dump(),
-                    "pass2": maintainer_pass2.model_dump(),
-                    "pass3": maintainer_pass3_defect.model_dump(),
                     "is_finish": False,
                     "candidate": repo_wf.exploration_pool.get(worktree1_candidate_id),
                     "report_path": None,
@@ -14341,21 +14571,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "repository_root": str(mini_repo),
                     "allow_remote_pr_actions": False,
                     "stop_conditions": (),
+                    "verification_receipt_path": str(receipt_file),
+                    "target_member": "maintainers/maintainer-1",
+                    "trigger_reason": "Pre-edit premise check",
+                    "transcript_paths": [str(wt1_path / "README.md")],
+                    "artifact_paths": [str(receipt_file)],
                 },
             )
             if not rendered_maintain_prompt.strip():
                 raise AssertionError(f"Expected `{maintain_template}` to render non-empty text.")
             if (
-                maintain_template == "checker/pass1_functional.j2"
+                maintain_template == "checker/pass1_technical.j2"
                 and "AUTHOR_SELF_PRAISE_MUST_NOT_LEAK" in rendered_maintain_prompt
             ):
                 raise AssertionError(
-                    "Expected `checker/pass1_functional.j2` to omit author `analysis_summary` in `evolve` mode."
+                    "Expected `checker/pass1_technical.j2` to omit author `analysis_summary` in `evolve` mode."
                 )
 
-        # Verify `maintainer/decide_turn.j2` renders cleanly under `StrictUndefined` when `verification`
+        # Verify `maintainer/decide_turn.j2` renders cleanly under `StrictUndefined` when `execution`
         # is omitted (e.g., when `requires_new_worktree_execution=False`).
-        rendered_decide_without_verification = repo_wf.render_role_prompt(
+        rendered_decide_without_execution = repo_wf.render_role_prompt(
             "maintainer/decide_turn.j2",
             {
                 "revision": 1,
@@ -14363,12 +14598,121 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "repository_root": str(mini_repo),
                 "review_path": wt1_path / "review.md",
                 "stop_conditions": (),
-                "tool": "commit_maintenance_turn",
+                "tool": "submit_maintenance_turn",
             },
         )
-        if not rendered_decide_without_verification.strip():
+        if not rendered_decide_without_execution.strip():
             raise AssertionError(
-                "Expected `maintainer/decide_turn.j2` to render cleanly without `verification`."
+                "Expected `maintainer/decide_turn.j2` to render cleanly without `execution`."
+            )
+
+        # Verify `frontier_brief.md` tags unchecked zero-measurement retired nodes as unverified self-retirement.
+        from forersi.reporting.frontier_brief import write_frontier_brief
+
+        unverified_self_ret_id = cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Abandoned Branch Without Probe",
+                description="Self-retired without measurement or Checker review.",
+                parent_exploration_ids=["0"],
+                status="retired",
+                checker_name=None,
+            ),
+            task_revision_number=1,
+            record_entry="## Abandoned\n",
+        )
+        assert unverified_self_ret_id is not None
+        brief_path = write_frontier_brief(
+            cq_wf.exploration_pool, "Probe unverified self-retirement"
+        )
+        brief_txt = brief_path.read_text(encoding="utf-8")
+        if "[unverified self-retirement]" not in brief_txt and "[未复核单方退役]" not in brief_txt:
+            raise AssertionError(
+                f"Expected `frontier_brief.md` to tag unchecked zero-measurement retirement: {brief_txt[:400]!r}"
+            )
+
+        # Verify Layer-2 `.rsi-owner.json` blocks Watchdog `.workflow-switch` ONLY when pointing to a
+        # live RUNNING outer RSI session, and automatically cleans up stale/stopped markers.
+        from forersi.utils.process import process_create_time as live_process_create_time
+
+        live_rsi_outer_dir = ev_outputs / "live-rsi-outer-owner"
+        write_private_text(
+            live_rsi_outer_dir / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": live_rsi_outer_dir.name,
+                    "state": "running",
+                    "pid": os.getpid(),
+                    "process_created_at": live_process_create_time(psutil.Process(os.getpid())),
+                    "workflow_name": "rsi-default",
+                }
+            )
+            + "\n",
+        )
+        rsi_owner_marker = cq_wf.session_directory / "runtime" / ".rsi-owner.json"
+        write_private_text(
+            rsi_owner_marker,
+            json.dumps({"supervisor_session": str(live_rsi_outer_dir), "host_pid": os.getpid()})
+            + "\n",
+        )
+        rsi_switch_probe = cq_wf.session_directory / "runtime" / ".workflow-switch"
+        wd_auditor.pre_turn_mutable_snapshot = snapshot_watchdog_mutable_files(
+            cq_wf.session_directory
+        )
+        write_private_text(rsi_switch_probe, "/tmp/attempted-wd-switch\n")
+        rsi_owned_switch_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="intervene",
+                    summary="Attempt Watchdog `.workflow-switch` on an RSI-supervised session.",
+                    modified_paths=[str(rsi_switch_probe)],
+                ),
+            )
+        except McpToolError as exc:
+            rsi_owned_switch_blocked = ".rsi-owner.json" in str(exc) or "Supervisor" in str(exc)
+        finally:
+            rsi_switch_probe.unlink(missing_ok=True)
+            wd_auditor.clear_turn_mutable_snapshot()
+        if not rsi_owned_switch_blocked:
+            raise AssertionError(
+                "Expected live `.rsi-owner.json` to block Watchdog `.workflow-switch` mutations."
+            )
+        # Transition outer RSI session to STOPPED and verify `has_live_rsi_owner` auto-clears stale marker.
+        from forersi.workflow_runtimes.session_monitor import has_live_rsi_owner
+
+        write_private_text(
+            live_rsi_outer_dir / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": live_rsi_outer_dir.name,
+                    "state": "stopped",
+                    "workflow_name": "rsi-default",
+                }
+            )
+            + "\n",
+        )
+        if has_live_rsi_owner(cq_wf.session_directory) or rsi_owner_marker.exists():
+            raise AssertionError(
+                "Expected stopped outer RSI session `.rsi-owner.json` to be auto-cleaned as stale."
+            )
+
+        # Verify `ExplorerPool.can_start_new_direction` gates ONLY on `runbook_study_in_progress` (not #0 benchmark).
+        from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+        from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+
+        cq_wf.exploration = ExplorationSubflow(cq_wf, "")
+        cq_wf.experiments = ExperimentSubflow(cq_wf, "")
+        cq_wf.experiments.runbook_study_in_progress = True
+        cq_wf.runbook_path.unlink(missing_ok=True)
+        if cq_wf.needs_runbook_study() and cq_wf.exploration.can_start_new_direction():
+            raise AssertionError(
+                "Expected `ExplorerPool.can_start_new_direction` to hold Wave 1 during active runbook study."
+            )
+        cq_wf.experiments.runbook_study_in_progress = False
+        if not cq_wf.exploration.can_start_new_direction():
+            raise AssertionError(
+                "Expected `ExplorerPool.can_start_new_direction` to open immediately once runbook study finishes."
             )
 
         # Verify 3-pass `rsi-default` Checker cross-pass defect gate, `resolve_rsi_finish_candidate_id`,
@@ -14435,15 +14779,16 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `is_derived_summary_report_path` to distinguish derived reports from repository files."
             )
         for report_only_probe in (
-            lambda: validate_pass1_functional_review(
+            lambda: validate_blind_technical_review(
                 repo_wf,
-                Pass1FunctionalReview(
-                    premise_and_motivation_sound=True,
+                BlindTechnicalReview(
+                    premise_and_scope_sound=True,
+                    independent_reconstruction="Skimmed report.md only.",
+                    adversarial_probe_attempted="None.",
                     complete_modules_read=[str(report_only_file)],
-                    symmetric_paths_verified=True,
-                    local_gates_verified=True,
-                    pass1_findings="Skimmed report.md only.",
-                    pass1_defects=[],
+                    historical_and_symmetry_verified=True,
+                    blank_slate_and_agnostic_verified=True,
+                    blocking_defects=[],
                 ),
                 base_directory=wt1_path,
             ),
@@ -14723,15 +15068,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 )
         _ = MeasurementInvalidationSpec
         for bad_report in (
-            WorktreeVerificationReport(
+            WorktreeExecutionAndAudit(
                 candidate_id=worktree1_candidate_id,
+                touched_or_reviewed_files=[str(wt1_path / "README.md")],
+                complete_modules_read=[str(wt1_path / "README.md")],
                 commands_executed=["ruff check src"],
                 all_local_gates_passed=True,
                 remote_pr_action_taken="gh pr create --title test",
                 summary_of_evidence="Attempted unauthorized PR creation.",
             ),
-            WorktreeVerificationReport(
+            WorktreeExecutionAndAudit(
                 candidate_id=worktree1_candidate_id,
+                touched_or_reviewed_files=[str(wt1_path / "README.md")],
+                complete_modules_read=[str(wt1_path / "README.md")],
                 commands_executed=["ruff check src", "git push origin HEAD"],
                 all_local_gates_passed=True,
                 remote_pr_action_taken=None,
@@ -14740,7 +15089,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             unauth_pr_blocked = False
             try:
-                validate_worktree_verification_report(repo_maint, bad_report)
+                validate_worktree_execution_and_audit(repo_maint, bad_report)
             except McpToolError:
                 unauth_pr_blocked = True
             if not unauth_pr_blocked:
@@ -14811,6 +15160,15 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(
                 f"Expected retired `#2` worktree deleted and committed diff archived in `{wt2_patch}`."
             )
+        # Verify `retire_candidate` auto-appended a WHY entry to `shared/decision_ledger.md`.
+        maintain_ledger = decision_ledger_file_path(repo_wf.session_directory)
+        if not maintain_ledger.is_file() or f"#{wt2_cid}" not in maintain_ledger.read_text(
+            encoding="utf-8"
+        ):
+            raise AssertionError(
+                f"Expected `execute_maintenance_decision` to append retirement WHY entry to `{maintain_ledger}`."
+            )
+        _ = append_decision_ledger_entry
         remove_provisioned_workspace(wt1_path, mini_repo)
         wt_list_out = subprocess.run(
             ["git", "-C", str(mini_repo), "worktree", "list"],
@@ -15010,7 +15368,35 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `activate_workflow_directory` + `submit_supervision_turn(observing_candidate_id=...)` "
                 "to archive prior inner workflow and mark candidate `experimenting`."
             )
-        # Routine `observe` turns do not require writing a status-essay `report_path`!
+        # Verify Layer-2 `commit_supervision_turn` blocks switching `observe` from an unsettled
+        # `experimenting` candidate to another unsettled candidate (no silent zombie drafts),
+        # while still permitting safety rollback to `#0` (`mature`).
+        draft_switch_sub = await create_workflow_candidate(
+            name="UnsettledSwitchProbe",
+            description="Second unsettled candidate to verify single-active-candidate guard.",
+            parent_exploration_ids=["0"],
+            supervisor=supervisor,
+        )
+        draft_switch_cid = str(draft_switch_sub["candidate_id"])
+        supervisor.review_path = supervisor.reports.start_review("supervisor", 98)
+        zombie_switch_blocked = False
+        try:
+            await ask_with_payload(
+                supervisor,
+                SupervisionTurnDecision,
+                validate_fn=lambda dec: commit_supervision_turn(supervisor, dec),
+                action="observe",
+                active_inner_session=inner_live_name,
+                observing_candidate_id=draft_switch_cid,
+            )
+        except Exception as exc:
+            zombie_switch_blocked = "zombie" in str(exc) or "experimenting" in str(exc)
+        if not zombie_switch_blocked:
+            raise AssertionError(
+                "Expected `commit_supervision_turn` to block switching `observe` away from an unsettled `experimenting` candidate."
+            )
+        outer_wf.exploration_pool.update(draft_switch_cid, status="retired")
+        # Routine `observe` rollback back to `#0` (`mature`) clears active candidate observation cleanly.
         rollback_obs_path = supervisor.reports.start_review("supervisor", 99)
         supervisor.review_path = rollback_obs_path
         await ask_with_payload(
@@ -15245,7 +15631,18 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or outer_wf.task.recorded_stop is None
         ):
             raise AssertionError(
-                "Expected `promote_candidate` + `Checker` approval to settle `#1` as `mature` and confirm stop."
+                f"Expected approved promotion to settle mature and confirm stop condition: {settled_cand}"
+            )
+        rsi_ledger = decision_ledger_file_path(outer_wf.session_directory)
+        rsi_grad_handoff = outer_wf.session_directory / "shared" / "upstream_graduation.md"
+        if (
+            not rsi_ledger.is_file()
+            or f"#{cid}" not in rsi_ledger.read_text(encoding="utf-8")
+            or not rsi_grad_handoff.is_file()
+            or f"#{cid}" not in rsi_grad_handoff.read_text(encoding="utf-8")
+        ):
+            raise AssertionError(
+                "Expected Layer-2 promotion to write `shared/decision_ledger.md` and `shared/upstream_graduation.md`."
             )
         ev_report = write_task_report(outer_wf.exploration_pool, ev_rev.task_submission.goal)
         ev_report_txt = ev_report.read_text(encoding="utf-8")
@@ -19380,12 +19777,25 @@ async def verify_checker_pool_and_subagents() -> None:
                 raise AssertionError(
                     f"Expected cross-family Checker `gpt-5.4` for Claude author, got {ck_for_claude.agent_runtime.agent_config.model!r}"
                 )
+            # Persist a saved `codex` marker on disk for `checker-1` and verify cross-family rotation
+            # (`prefer_exclude_family="openai"`) STILL selects `claude/claude-opus-4-6` instead of
+            # letting saved-harness affinity pin back onto `codex/gpt-5.4`.
+            saved_codex_marker = (
+                sidecar_wf.session_directory
+                / "runtime"
+                / "harnesses"
+                / "codex"
+                / sidecar_wf.checker_workgroup_name
+                / ck_for_claude.agent_name
+                / "thread.id"
+            )
+            write_private_text(saved_codex_marker, "saved-codex-thread\n")
             ck_for_gpt = await ensure_distinct_checker_member(
                 sidecar_wf, "w1", prefer_exclude_family="openai"
             )
             if ck_for_gpt.agent_runtime.agent_config.model != "claude-opus-4-6":
                 raise AssertionError(
-                    f"Expected cross-family Checker rotation to `claude-opus-4-6` for OpenAI author, got {ck_for_gpt.agent_runtime.agent_config.model!r}"
+                    f"Expected cross-family Checker rotation to `claude-opus-4-6` despite saved `codex` history, got {ck_for_gpt.agent_runtime.agent_config.model!r}"
                 )
 
             # Scale Checker quota 2 -> 1 (`gpt-5.4`) and verify `sync_with_parent` retires surplus Claude member.
@@ -19538,7 +19948,8 @@ async def verify_checker_pool_and_subagents() -> None:
                     f"Expected fast solo Step-2 Checker review, got elapsed={solo_elapsed:.3f}s, verdict={solo_verdict}"
                 )
 
-            # 4) Concurrent `publish=True` candidates coalesce into one Step-2 `Checker` batch turn.
+            # 4a) Concurrent high-risk `publish=True` promotions run in dedicated solo `batch=1` Checker turns
+            #     so blind Checker never dilutes scrutiny across multiple frontier promotions.
             ws_3 = wf.workspaces_directory / "3-dup"
             ws_3.mkdir(parents=True, exist_ok=True)
             id3 = wf.exploration_pool.add(
@@ -19555,11 +19966,34 @@ async def verify_checker_pool_and_subagents() -> None:
             )
             assert id3 is not None
             batch_spec_History.clear()
+            rev_pub_a = asyncio.create_task(
+                wf.checker_sidecar.review_publication(
+                    claude_ex, id2, "Verified MoE overlap.", publish=True
+                )
+            )
+            rev_pub_b = asyncio.create_task(
+                wf.checker_sidecar.review_publication(
+                    second_claude_ex, id3, "Second promotion candidate.", publish=True
+                )
+            )
+            (pub_verdict_a, _), (pub_verdict_b, _) = await asyncio.gather(rev_pub_a, rev_pub_b)
+            if (
+                len(batch_spec_History) != 2
+                or set(batch_spec_History) != {(id2,), (id3,)}
+                or pub_verdict_a is None
+                or pub_verdict_b is None
+            ):
+                raise AssertionError(
+                    f"Expected high-risk `publish=True` promotions to execute as dedicated `batch=1` turns: batches={batch_spec_History}"
+                )
+
+            # 4b) Concurrent low-risk `publish=False` retirement audits coalesce into one Step-2 `Checker` batch turn.
+            batch_spec_History.clear()
             gpt_slot = wf.exploration.slot(gpt_ex.agent_name)
             gpt_slot.concluding_item = True
             rev_a = asyncio.create_task(
                 wf.checker_sidecar.review_publication(
-                    claude_ex, id2, "Verified MoE overlap.", publish=True
+                    claude_ex, id2, "Retire MoE branch cleanly.", publish=False
                 )
             )
             coalesce_deadline = time.monotonic() + 1.8
@@ -19573,7 +20007,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 await asyncio.sleep(0.01)
             rev_b = asyncio.create_task(
                 wf.checker_sidecar.review_publication(
-                    second_claude_ex, id3, "Claimed mature without C16.", publish=True
+                    second_claude_ex, id3, "Retire incomplete MoE branch.", publish=False
                 )
             )
             while not any(
@@ -19634,6 +20068,22 @@ async def verify_checker_pool_and_subagents() -> None:
             wf.exploration.slot(gpt_ex.agent_name).concluding_item = False
             sidecar_wf.agent_scheduler.create_agent = orig_sidecar_create  # type: ignore[method-assign]
             await wf.checker_sidecar.close()
+
+        # Verify `AttachedCheckerSidecar.close()` persists `STOPPED` (never `COMPLETED`), preventing
+        # `sidecar-checker-2/-3` directory splits on session resume.
+        from forersi.workflow_runtimes.run_state import WorkflowState
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        closed_checker_record = WorkflowRunner.read_workflow_session(
+            wf.session_directory / "subworkflows" / "sidecar-checker"
+        )
+        if (
+            closed_checker_record is None
+            or closed_checker_record.get("state") != WorkflowState.STOPPED.value
+        ):
+            raise AssertionError(
+                f"Expected `AttachedCheckerSidecar.close()` to persist `WorkflowState.STOPPED`, got {closed_checker_record!r}"
+            )
 
         # Exercise `delegate_subagent` end-to-end over loopback HTTP + stdio MCP (confirming `query_explorations` is absent).
         import forersi.agent_runtimes.tool_stdio as tool_stdio_mod
@@ -22045,7 +22495,7 @@ async def verify_checker_pool_and_subagents() -> None:
                             is_finish=False,
                             is_baseline=False,
                             conclusion="Verified.",
-                            probe_summary="Isolated Verifier passed.",
+                            probe_artifact_path=str(sub_sess / "node-1-probe.txt"),
                         ),
                         "item": settled_1,
                         "record_path": item1_rec_path,
@@ -25538,14 +25988,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
                             or not detect_unmarked_session_relocation(
                                 spec_check_sess,
-                                {"workflow_spec": "/old-sess/runtime/portable_workflow:BetaWorkflow"},
+                                {
+                                    "workflow_spec": "/old-sess/runtime/portable_workflow:BetaWorkflow"
+                                },
                             )
-                            or rebased_class_spec
-                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_class_spec != f"{portable_custom_wf.resolve()}:BetaWorkflow"
                             or rebased_prefer_portable_spec
                             != f"{portable_custom_wf.resolve()}:BetaWorkflow"
-                            or rebased_sibling_spec
-                            != f"{sibling_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_sibling_spec != f"{sibling_custom_wf.resolve()}:BetaWorkflow"
                             or rebased_dir_class_spec
                             != f"{portable_custom_wf.resolve()}:BetaWorkflow"
                             or loaded_portable_cls.workflow_name != "beta-e2e"
@@ -26508,11 +26958,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             for entry in atomic_dst.parent.iterdir()
                             if entry.name.startswith((".stage-", ".previous-"))
                         ]
-                        if (
-                            (atomic_dst / "workflow.py").read_text(encoding="utf-8")
-                            != "VERSION = 2\n"
-                            or leftover_staging
-                        ):
+                        if (atomic_dst / "workflow.py").read_text(
+                            encoding="utf-8"
+                        ) != "VERSION = 2\n" or leftover_staging:
                             raise AssertionError(
                                 f"Expected atomic directory swap to update content cleanly without staging leftovers: leftovers={leftover_staging!r}"
                             )
@@ -26554,10 +27002,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                         pre_rev1_runner.write_session_record(WorkflowState.STOPPED, None)
                         pre_rev1_after = json.loads(pre_rev1_record.read_text(encoding="utf-8"))
-                        if (
-                            pre_rev1_after.get("auto_resume_on_quota_reset") is not True
-                            or not is_quota_auto_resume_enabled(pre_rev1_sess)
-                        ):
+                        if pre_rev1_after.get(
+                            "auto_resume_on_quota_reset"
+                        ) is not True or not is_quota_auto_resume_enabled(pre_rev1_sess):
                             raise AssertionError(
                                 f"Expected pre-Revision-1 standby exit to preserve toggled `auto_resume_on_quota_reset`: record={pre_rev1_after!r}"
                             )
@@ -26827,9 +27274,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 mt_known_sigs,
                                 mt_rollout_cache,
                             )
-                            virtual_key_unindexed = (
-                                f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
-                            )
+                            virtual_key_unindexed = f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
                             virtual_key_symlink = (
                                 f"runtime/harnesses/codex/sessions/{codex_mt_rollout_symlink.name}"
                             )
@@ -26986,7 +27431,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             # Regression: `path_referenced_in_write_payloads` must NOT collide on
                             # bare filenames in external `#0` repos, cross-subtree `<parent>/<name>`
                             # matches, or prefix-matching filenames (`probe.py` vs `probe.py.bak`).
-                            ext_readme_path = str((port_root / "external_user_repo" / "README.md").resolve())
+                            ext_readme_path = str(
+                                (port_root / "external_user_repo" / "README.md").resolve()
+                            )
                             shared_readme_payload = json.dumps(
                                 {
                                     "name": "write_file",
@@ -27024,7 +27471,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             probe_bak_payload = json.dumps(
                                 {
                                     "name": "write_file",
-                                    "path": str((codex_mt_sess / "shared" / "probe.py.bak").resolve()),
+                                    "path": str(
+                                        (codex_mt_sess / "shared" / "probe.py.bak").resolve()
+                                    ),
                                 }
                             )
                             if (
@@ -27220,7 +27669,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
 
                             reloc_orphan_b = port_root / "machine-b-reloc-orphan"
-                            reloc_orphan_sidecar = reloc_orphan_b / "subworkflows" / "sidecar-watchdog"
+                            reloc_orphan_sidecar = (
+                                reloc_orphan_b / "subworkflows" / "sidecar-watchdog"
+                            )
                             reloc_broken_file = reloc_orphan_b / "shared" / "broken.py"
                             reloc_teammate_file = reloc_orphan_b / "shared" / "teammate.py"
                             write_private_text(reloc_broken_file, "GOOD_V1 = 1\n")
@@ -27296,14 +27747,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
                             write_private_text(reloc_broken_file, "AUDITOR_BROKEN = 99\n")
                             write_private_text(reloc_teammate_file, "TEAM_V2 = 2\n")
-                            reloc_rolled = port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
-                                reloc_orphan_sidecar,
-                                reloc_orphan_b,
+                            reloc_rolled = (
+                                port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
+                                    reloc_orphan_sidecar,
+                                    reloc_orphan_b,
+                                )
                             )
                             if (
                                 str(reloc_broken_file.resolve()) not in reloc_rolled
                                 or reloc_broken_file.read_text(encoding="utf-8") != "GOOD_V1 = 1\n"
-                                or reloc_teammate_file.read_text(encoding="utf-8") != "TEAM_V2 = 2\n"
+                                or reloc_teammate_file.read_text(encoding="utf-8")
+                                != "TEAM_V2 = 2\n"
                             ):
                                 raise AssertionError(
                                     f"Expected cross-machine relocated orphan rollback with `workers_active_at_snapshot=True` to revert Machine-A Auditor edit while keeping teammate edit: "
@@ -27347,22 +27801,44 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     (cd_shared_payload,),
                                 )
                                 or not path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "knowledge_base" / "knowledge" / "lesson.md").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess
+                                            / "knowledge_base"
+                                            / "knowledge"
+                                            / "lesson.md"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_kb_payload,),
                                 )
                                 or not path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "knowledge_base" / "meta-knowledge" / "rule.md").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess
+                                            / "knowledge_base"
+                                            / "meta-knowledge"
+                                            / "rule.md"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_meta_payload,),
                                 )
                                 or not path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "main.py").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess / "workspaces" / "1-exp" / "main.py"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_ws_member_payload,),
                                 )
                                 or path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "teammate.py").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess / "workspaces" / "1-exp" / "teammate.py"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_ws_member_payload,),
                                 )
@@ -27382,12 +27858,26 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 capture_output=True,
                             )
                             subprocess.run(
-                                ["git", "-C", str(ext_git_conc_repo), "config", "user.email", "t@local"],
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_git_conc_repo),
+                                    "config",
+                                    "user.email",
+                                    "t@local",
+                                ],
                                 check=True,
                                 capture_output=True,
                             )
                             subprocess.run(
-                                ["git", "-C", str(ext_git_conc_repo), "config", "user.name", "Test"],
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_git_conc_repo),
+                                    "config",
+                                    "user.name",
+                                    "Test",
+                                ],
                                 check=True,
                                 capture_output=True,
                             )
@@ -27465,11 +27955,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 AgentConfig(),
                                 workflow=ext_conc_wd,
                             )
-                            ext_conc_advanced = port_watchdog_baseline.advance_baseline_before_settlement(
-                                ext_conc_snap_1,
-                                ext_conc_sess,
-                                workflow=ext_conc_wd,
-                                auditor=ext_conc_auditor,
+                            ext_conc_advanced = (
+                                port_watchdog_baseline.advance_baseline_before_settlement(
+                                    ext_conc_snap_1,
+                                    ext_conc_sess,
+                                    workflow=ext_conc_wd,
+                                    auditor=ext_conc_auditor,
+                                )
                             )
                             ext_adv_manifest = json.loads(
                                 (
@@ -27532,7 +28024,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 ext_head_after_partial != ext_head_3
                                 or ext_git_conc_target.read_text(encoding="utf-8")
                                 != "TARGET_V3 = 3\n"
-                                or ext_git_conc_other.read_text(encoding="utf-8") != "OTHER_V3 = 3\n"
+                                or ext_git_conc_other.read_text(encoding="utf-8")
+                                != "OTHER_V3 = 3\n"
                             ):
                                 raise AssertionError(
                                     f"Expected partial external Git rollback to preserve concurrent commit HEAD_3 and revert only `target.py`: "
@@ -27688,7 +28181,15 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                         "Expected `cwd == external_workspace_root` attribution to catch top-level edits (including prose with `cd`) and relative subtree removals without false-matching `cd <other_dir>` commands."
                                     )
                                 subprocess.run(
-                                    ["git", "-C", str(cwd_ext_repo), "commit", "--allow-empty", "-m", "test"],
+                                    [
+                                        "git",
+                                        "-C",
+                                        str(cwd_ext_repo),
+                                        "commit",
+                                        "--allow-empty",
+                                        "-m",
+                                        "test",
+                                    ],
                                     check=True,
                                     capture_output=True,
                                 )
@@ -27773,7 +28274,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     explicit_output_dir=True,
                                 )
                                 existing_consumer_dir = other_explicit_out / "ref-consumer-sess"
-                                consumer_record = existing_consumer_dir / "runtime" / "workflow.json"
+                                consumer_record = (
+                                    existing_consumer_dir / "runtime" / "workflow.json"
+                                )
                                 write_private_text(
                                     consumer_record,
                                     json.dumps(
@@ -27792,15 +28295,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     )
                                     + "\n",
                                 )
-                                bound_ref_conflicts = WorkflowRunner.conflicting_new_session_options(
-                                    consumer_record,
-                                    WorkflowConfig(
-                                        workflow_name="task-default",
-                                        references=(bound_ref_name,),
-                                    ),
-                                    {"--reference"},
-                                    reference_output_dir=other_explicit_out,
-                                    explicit_output_dir=True,
+                                bound_ref_conflicts = (
+                                    WorkflowRunner.conflicting_new_session_options(
+                                        consumer_record,
+                                        WorkflowConfig(
+                                            workflow_name="task-default",
+                                            references=(bound_ref_name,),
+                                        ),
+                                        {"--reference"},
+                                        reference_output_dir=other_explicit_out,
+                                        explicit_output_dir=True,
+                                    )
                                 )
                                 self_ref_blocked = False
                                 try:
@@ -27826,7 +28331,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     self_ref_blocked = True
                                 if (
                                     not inspected_bound_ref.saved_record_exists
-                                    or inspected_bound_ref.session_directory != bound_ref_dir.resolve()
+                                    or inspected_bound_ref.session_directory
+                                    != bound_ref_dir.resolve()
                                     or len(resolved_refs) != 1
                                     or resolved_refs[0].directory != bound_ref_dir.resolve()
                                     or bound_ref_conflicts
@@ -28221,9 +28727,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 review_number=1,
                                 git_workspaces={str(ext_head_file_repo.resolve()): ext_head_v2},
                                 has_workflow_context=True,
-                                auditor_transcript_offsets={
-                                    str(ext_head_transcript.resolve()): 0
-                                },
+                                auditor_transcript_offsets={str(ext_head_transcript.resolve()): 0},
                             )
                             ext_head_detected = (
                                 port_watchdog_baseline.detect_changed_target_mutable_files(
@@ -28360,9 +28864,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                                 "CommandLine": json.dumps(
                                                     "git reset --hard HEAD~1"
                                                 ),
-                                                "Cwd": json.dumps(
-                                                    str(harness_wd_repo.resolve())
-                                                ),
+                                                "Cwd": json.dumps(str(harness_wd_repo.resolve())),
                                             },
                                         }
                                     ],
@@ -28461,7 +28963,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 / "manifest.json"
                             )
                             cross_host_ext_repo = str((port_root / "other-host-ext-repo").resolve())
-                            cross_host_in_sess = str((codex_mt_sess / "shared" / "keep.py").resolve())
+                            cross_host_in_sess = str(
+                                (codex_mt_sess / "shared" / "keep.py").resolve()
+                            )
                             write_private_text(
                                 cross_host_manifest,
                                 json.dumps(
@@ -28485,9 +28989,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 target_dir=codex_mt_sess,
                                 sidecar_session_dir=cross_host_sidecar,
                             )
-                            cross_host_marker = (
-                                codex_mt_sess / "runtime" / ".watchdog-audit-active"
-                            )
+                            cross_host_marker = codex_mt_sess / "runtime" / ".watchdog-audit-active"
                             cross_host_switch = codex_mt_sess / "runtime" / ".workflow-switch"
                             write_private_text(cross_host_switch, "task-default\n")
                             write_private_text(
@@ -28556,7 +29058,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             helper_child_pid: int | None = None
                             try:
                                 wait_deadline = time.monotonic() + 5.0
-                                while time.monotonic() < wait_deadline and not child_pid_file.is_file():
+                                while (
+                                    time.monotonic() < wait_deadline
+                                    and not child_pid_file.is_file()
+                                ):
                                     time.sleep(0.05)
                                 helper_child_pid = int(
                                     child_pid_file.read_text(encoding="utf-8").strip()
@@ -28735,12 +29240,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     expected_preserved_inspected = [
                         str(reloc_tgt_a / "explorations" / "lineage.sqlite3"),
                         str(
-                            reloc_tgt_a
-                            / "runtime"
-                            / "harnesses"
-                            / "pi"
-                            / "explorer-1"
-                            / "s.jsonl"
+                            reloc_tgt_a / "runtime" / "harnesses" / "pi" / "explorer-1" / "s.jsonl"
                         ),
                     ]
                     builtin_watchdog_spec = str(

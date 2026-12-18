@@ -76,6 +76,7 @@ EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     }
 )
 MAX_AGENTS_MD_BYTES = 23_500
+MAX_TEMPLATE_LINE_CHARS = 900
 MIN_EMBEDDED_PYTHON_SCRIPT_LINES = 25
 
 
@@ -210,6 +211,15 @@ def audit_fore_rsi_craft(
                 hard_violations.append(
                     f"`{rel_path}:{error.lineno}` invalid Jinja2 syntax: {error.message}"
                 )
+            if is_fore_rsi_repo and rel_path.startswith("src/forersi/workflows/"):
+                for lineno, raw_line in enumerate(source_text.splitlines(), 1):
+                    if len(raw_line) > MAX_TEMPLATE_LINE_CHARS:
+                        hard_violations.append(
+                            f"`{rel_path}:{lineno}` exceeds {MAX_TEMPLATE_LINE_CHARS}-char "
+                            f"single-line prompt ceiling ({len(raw_line)} chars); split walls "
+                            "into concise bullets."
+                        )
+                        break
             if is_fore_rsi_repo and rel_path.startswith("src/forersi/reporting/"):
                 check_source_banned_buzzwords(
                     rel_path, source_text, hard_violations=hard_violations
@@ -407,6 +417,67 @@ def audit_python_hygiene(
                 "string literal (invisible to Ruff, `ty`, and dead-code checks); extract a "
                 "standalone typed `.py` module."
             )
+    if not in_knowledge_base:
+        check_module_dunder_all_exports(rel_path, tree, hard_violations=hard_violations)
+
+
+def check_module_dunder_all_exports(
+    rel_path: str,
+    tree: ast.Module,
+    *,
+    hard_violations: list[str],
+) -> None:
+    """Verify static string entries in module `__all__` resolve to defined, imported, or `__getattr__` symbols."""
+    declared_all: list[tuple[int, str]] = []
+    defined_names: set[str] = set()
+    has_module_getattr = False
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined_names.add(node.name)
+            if node.name == "__getattr__":
+                has_module_getattr = True
+        elif isinstance(node, ast.ClassDef):
+            defined_names.add(node.name)
+        elif isinstance(node, ast.TypeAlias):
+            defined_names.add(node.name.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                defined_names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    return
+                defined_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defined_names.add(target.id)
+                    if target.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                declared_all.append((elt.lineno, elt.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined_names.add(node.target.id)
+        elif isinstance(node, ast.If):
+            for sub in ast.walk(node):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    defined_names.add(sub.name)
+                elif isinstance(sub, ast.Import):
+                    for alias in sub.names:
+                        defined_names.add(alias.asname or alias.name.split(".", 1)[0])
+                elif isinstance(sub, ast.ImportFrom):
+                    for alias in sub.names:
+                        defined_names.add(alias.asname or alias.name)
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    defined_names.add(sub.id)
+    if has_module_getattr or not declared_all:
+        return
+    for lineno, symbol in declared_all:
+        if symbol not in defined_names:
+            hard_violations.append(
+                f"`{rel_path}:{lineno}` exports `{symbol}` in `__all__` without a top-level "
+                "definition or import."
+            )
 
 
 def check_source_banned_buzzwords(
@@ -447,12 +518,19 @@ def audit_markdown_document(
         "CONTRIBUTING_zh.md",
         "README.md",
         "README_zh.md",
-    } or rel_path.startswith(("docs/", "tasks/", ".agents/skills/forersi-maintain/"))
+    } or rel_path.startswith(
+        (
+            "docs/",
+            "tasks/",
+            ".agents/skills/forersi-maintain/",
+            "src/forersi/workflows/principles/",
+        )
+    )
     if not is_repo_doc:
         return
-    if rel_path.startswith("docs/") and "SPDX-License-Identifier: Apache-2.0" not in "\n".join(
-        source_text.splitlines()[:8]
-    ):
+    if rel_path.startswith(
+        ("docs/", "src/forersi/workflows/principles/")
+    ) and "SPDX-License-Identifier: Apache-2.0" not in "\n".join(source_text.splitlines()[:8]):
         hard_violations.append(
             f"`{rel_path}` is missing `<!-- SPDX-License-Identifier: Apache-2.0 -->` header."
         )
@@ -462,7 +540,7 @@ def audit_markdown_document(
         "CONTRIBUTING_zh.md",
         "README.md",
         "README_zh.md",
-    } or rel_path.startswith(("docs/", "tasks/"))
+    } or rel_path.startswith(("docs/", "tasks/", "src/forersi/workflows/principles/"))
     bold_flagged = False
     buzzword_flagged = False
     in_code_fence = False

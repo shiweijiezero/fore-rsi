@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem, Explorat
 from forersi.workflow_runtimes.session_monitor import summarize_session_agent_conversations
 from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
+from forersi.workflows.principles import resolve_principle_paths
 
 from ..agents.checker import CheckerAgent, PublicationCandidateSpec
 from ..agents.checker.tools import PublicationCheck, validate_publication_check
@@ -114,7 +115,7 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             break
         assert cand.exploration_id is not None
         audit_id = str(idx)
-        probe_summary: str | None = None
+        probe_artifact_path: str | None = None
         if cand.exploration_id != BASELINE_ID:
             probe_decision = await run_standalone_verifier_turn(
                 workflow,
@@ -125,7 +126,6 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
                 candidate=cand,
                 conversation_records=mapped_convs,
             )
-            probe_summary = probe_decision.probe_summary
             if not probe_decision.passed:
                 rejected_count += 1
                 record_standalone_audit_item(
@@ -139,6 +139,11 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
                     checker_model=None,
                 )
                 continue
+            from ..attach import write_verifier_fact_artifact
+
+            probe_artifact_path = str(
+                write_verifier_fact_artifact(workflow, cand.exploration_id, probe_decision)
+            )
 
         spec = PublicationCandidateSpec(
             item_id=cand.exploration_id,
@@ -146,7 +151,7 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             is_finish=False,
             is_baseline=cand.exploration_id == BASELINE_ID,
             conclusion=cand.analysis_summary or cand.description,
-            probe_summary=probe_summary,
+            probe_artifact_path=probe_artifact_path,
         )
         checker, submission = await workflow.run_resilient_checker_turn(
             workspace_id,
@@ -230,7 +235,6 @@ async def run_standalone_verifier_turn(
                 target_pool=target_pool,
                 revision=target_revision,
                 candidate=candidate,
-                conclusion=candidate.analysis_summary or candidate.description,
                 publish=True,
                 is_finish=False,
                 verification_workspace=verify_dir,
@@ -269,7 +273,7 @@ async def run_readonly_publication_audit(
 ):
     """Run blind `Checker` publication verification without mutating a read-only `--reference` DB."""
     assert isinstance(target_revision, TaskRevision)
-    await checker.agent_runtime.reset_conversation()
+    await checker.reset_conversation()
     item = target_pool.get(spec.item_id)
     item_dir = target_pool.item_directory(spec.item_id, item.name)
     record_path = (item_dir / item.exploration_record_path).resolve()
@@ -304,6 +308,9 @@ async def run_readonly_publication_audit(
             if (intent_p := (target_dir / "shared" / "operator_intent.md").resolve()).is_file()
             else None
         ),
+        "principle_paths": [
+            str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
+        ],
         "conversation_records": conversation_records,
         "pool_items": target_pool.list(),
         "tool": PublicationCheck.tool_name,

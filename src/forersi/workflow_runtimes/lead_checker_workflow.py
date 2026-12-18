@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
@@ -882,6 +882,12 @@ class ResumableCycleSession:
         self.started_steering_revision = started_steering_revision
         self.review_number = review_number
         self.review_path = review_path
+        self.state_card_path = (
+            workflow.session_directory
+            / workflow.config.RUNTIME_DIR_NAME
+            / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
+            / "cycle_state_card.md"
+        ).resolve()
         self.user_header = workflow.render_role_prompt(
             "common/user.j2",
             {
@@ -890,6 +896,17 @@ class ResumableCycleSession:
             },
         )
         self.header_emitted = False
+
+    def write_state_card(self, lines: Sequence[str], *, max_bytes: int = 1500) -> Path:
+        """Persist a compact <=1.5 KB `cycle_state_card.md` for incremental steps and compaction recovery."""
+        raw_text = "\n".join(line.rstrip() for line in lines if line is not None).strip() + "\n"
+        encoded = raw_text.encode("utf-8")
+        if len(encoded) > max_bytes:
+            trimmed = encoded[: max_bytes - 24].decode("utf-8", errors="ignore").rstrip()
+            raw_text = f"{trimmed}\n...(truncated)\n"
+        self.state_card_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(self.state_card_path, raw_text)
+        return self.state_card_path
 
     async def run_step[ModelT: BaseModel](
         self,
@@ -926,9 +943,18 @@ class ResumableCycleSession:
                         self.saved_cycle,
                         expected_steering_revision=self.started_steering_revision,
                     )
-        prompt = self.prefix_user_header_once(
-            self.workflow.render_role_prompt(template, dict(context))
-        )
+        rendered_step = self.workflow.render_role_prompt(template, dict(context))
+        if self.agent.consume_compaction_notice() and self.state_card_path.is_file():
+            with suppress(OSError):
+                card_text = self.state_card_path.read_text(encoding="utf-8").strip()
+                if card_text:
+                    rendered_step = merge_prompts(
+                        [
+                            f"[Context compacted or reconnected — active cycle state card (`{self.state_card_path}`)]\n{card_text}",
+                            rendered_step,
+                        ]
+                    )
+        prompt = self.prefix_user_header_once(rendered_step)
         result = await self.agent.ask(
             prompt,
             model_cls,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Continuous warm `VerifierAgent` running isolated adversarial and parity probes on candidates."""
+"""Fresh-context `VerifierAgent` running isolated adversarial and parity probes on candidates."""
 
 from __future__ import annotations
 
@@ -34,18 +34,18 @@ __all__ = [
 
 
 class VerifierAgent(BaseAgent):
-    """Stateful adversarial verifier probing candidate checkouts in isolated verification directories.
+    """Fresh-context adversarial verifier probing candidate checkouts in isolated directories.
 
-    `Verifier` keeps one continuous auto-compacted conversation across candidate verifications so
-    domain invariants, parity harnesses, and edge-case probe fixtures compound across rounds while
-    every probe runs inside an isolated clone under `<sidecar>/workspaces/<n>-verify-node-<id>/`:
+    `Verifier` resets its conversation before every candidate probe so confirmation bias never
+    compounds across nodes, while reusable probe scripts and caches live on disk under `shared/`
+    and `shared_cache` and every probe runs in `<sidecar>/workspaces/<n>-verify-node-<id>/`:
 
         receive candidate `#ID` (`publish=True` or `is_finish=True`)
             --> inspect complete diffs across all `parent_workspaces`, `record.md`, & raw `artifacts/`
             --> run fast adversarial / holdout / workload-parity probes in `verification_workspace`
             --> `ask(VerificationProbeDecision)`:
                   +-- `passed=False` --> bounce in 1 turn (`approved=False`) without waking `Checker`
-                  +-- `passed=True`  --> forward `probe_summary` to blind cross-family `Checker`
+                  +-- `passed=True`  --> save raw factual probe log (`probe_artifact_path`) for blind `Checker`
     """
 
     role_name = "Verifier"
@@ -90,7 +90,6 @@ class VerifierAgent(BaseAgent):
         target_pool: ExplorationPool,
         revision: TaskRevision,
         candidate: ExplorationItem,
-        conclusion: str,
         publish: bool,
         is_finish: bool,
         verification_workspace: Path | None,
@@ -101,6 +100,9 @@ class VerifierAgent(BaseAgent):
         item_id = candidate.exploration_id
         self.active_candidate_id = item_id
         self.sync_accessible_directories()
+        # Reset conversation on every probe so warm confirmation bias never compounds across nodes;
+        # reusable probe scripts and caches live on disk under `shared/` and `shared_cache`.
+        await self.reset_conversation()
         try:
             item_dir = target_pool.item_directory(item_id, candidate.name)
             record_path = (item_dir / candidate.exploration_record_path).resolve()
@@ -125,7 +127,6 @@ class VerifierAgent(BaseAgent):
                 ),
                 "record_path": record_path,
                 "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
-                "conclusion": conclusion,
                 "publish": publish,
                 "is_finish": is_finish,
                 "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),

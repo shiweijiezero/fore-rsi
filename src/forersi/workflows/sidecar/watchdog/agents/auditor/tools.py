@@ -23,7 +23,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_BASE_DIR_NAME,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
+from forersi.workflow_runtimes.session_monitor import (
+    filter_non_report_primary_paths,
+    has_live_rsi_owner,
+)
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflows.maintain.craft_audit import BANNED_DOC_BUZZWORD_RE, INLINE_CODE_SPAN_RE
 
@@ -537,6 +540,21 @@ def commit_watchdog_audit(
             "quota/resource rebalancing, or `requested_directions`); use `action='observe'` for "
             "observational reviews and peer `nudges`."
         )
+
+    if has_live_rsi_owner(
+        target_dir,
+        runtime_dir_name=workflow.config.RUNTIME_DIR_NAME,
+    ):
+        switch_file = (target_dir / workflow.config.RUNTIME_DIR_NAME / ".workflow-switch").resolve()
+        if any(
+            normalize_rollback_path(Path(raw_p)) == normalize_rollback_path(switch_file)
+            for raw_p in cleaned_modified_paths
+        ):
+            raise ToolError(
+                "This session is supervised by Layer-2 `rsi-default` (`.rsi-owner.json` active): "
+                "`Supervisor` exclusively owns `runtime/.workflow-switch` to avoid L1/L2 double-"
+                "writes. Revert `.workflow-switch` and record workflow recommendations in your review."
+            )
 
     target_knowledge_base_dir = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
     if (

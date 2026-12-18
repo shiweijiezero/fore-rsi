@@ -16,6 +16,7 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.principles import resolve_principle_paths
 
 from ..auditor.baseline_store import resolve_watchdog_target_path
 from ..auditor.tools import WatchdogAuditDecision, target_knowledge_was_modified
@@ -86,7 +87,7 @@ class CheckerAgent(BaseAgent):
         )
         self.sync_accessible_directories()
         try:
-            await self.agent_runtime.reset_conversation()
+            await self.reset_conversation()
             knowledge_base_modified = (
                 target_knowledge_base_dir is not None
                 and target_knowledge_base_dir.is_dir()
@@ -94,11 +95,16 @@ class CheckerAgent(BaseAgent):
                     decision.modified_paths, target_knowledge_base_dir
                 )
             )
+            # Omit `draft_report_path` persuasion essay from blind Checker so Checker inspects
+            # primary target files and `modified_paths` independently without narrative priming.
+            _ = draft_report_path
+            principle_paths = [
+                str(path) for path in resolve_principle_paths(("oversight", "eval", "ui_copy"))
+            ]
             context = {
                 "revision": revision.revision_number,
                 "task_file": self.workflow.resolve_target_task_file(target_session_dir, revision),
                 "target_session_dir": target_session_dir.resolve(),
-                "draft_report_path": draft_report_path.resolve(),
                 "decision": decision.model_dump(mode="json", exclude_none=True),
                 "modified_paths": list(decision.modified_paths),
                 "target_knowledge_base_dir": (
@@ -106,6 +112,7 @@ class CheckerAgent(BaseAgent):
                     if target_knowledge_base_dir is not None
                     else None
                 ),
+                "principle_paths": principle_paths,
                 "target_context": target_context,
                 "tool": InterventionCheckDecision.tool_name,
             }

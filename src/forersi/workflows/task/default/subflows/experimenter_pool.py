@@ -756,6 +756,7 @@ class ExperimenterPoolBase:
                 cid
                 for cid in waiting_candidates
                 if self.entries[cid].hint.assessed_gain_pct is None
+                and not self.entries[cid].hint.deferred
             ]
             triage_candidates = [
                 m
@@ -1109,6 +1110,8 @@ class ExperimenterPoolBase:
                 finally:
                     self.runbook_study_in_progress = False
                     self.dispatch_requested.set()
+                    if hasattr(self.workflow, "exploration"):
+                        self.workflow.exploration.wake_dispatcher()
             return member
 
         launch = asyncio.create_task(create_and_seed())

@@ -1,0 +1,19 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Blind Review Pass 2: Craft, bilingual docs, local verification gates, and final verdict (`mode={{ maintenance_mode | default("evolve") }}`).
+- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
+{% if candidate is defined and candidate %}- Candidate `#{{ candidate.exploration_id }}`: worktree `{{ candidate.code_workspace_path }}`
+{% endif %}{% if verification_receipt_path is defined and verification_receipt_path %}- Verification receipt path: `{{ verification_receipt_path }}`
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | join("`, `") }}` (proposed: `{{ confirmed_stop_condition | default(none) }}`)
+{% endif %}{% set p1_blocking = pass1_blocking_defects | default([]) %}{% set p1_followups = pass1_followup_notes | default([]) %}- Pass-1 blocking defects: `{{ p1_blocking | length }}`{% if p1_blocking %} (`{{ p1_blocking | join("; ") }}`){% endif %}
+- Pass-1 non-blocking follow-up notes: `{{ p1_followups | length }}`
+
+Actions:
+- Run concrete `craft_audit --strict`, `rg`, and file checks for naming (zero `_foo`), top-down layout, SPDX headers, ASCII flow docstrings, UI/copy clarity, zero banned buzzwords, zero `**` bold in repo Markdown docs, and EN/ZH doc sync.
+- Confirm local verification gates hold on the exact worktree state, zero `dist/`/`build/`/`*.egg-info` artifacts remain, and zero unauthorized remote `git push`/`gh pr` commands ran.
+- Set `approved=true` ONLY when Pass 1 and Pass 2 have zero `blocking_defects` and all gates pass (non-empty `followup_notes` are allowed with `approved=true`).
+
+Submit via `{{ tool }}`.

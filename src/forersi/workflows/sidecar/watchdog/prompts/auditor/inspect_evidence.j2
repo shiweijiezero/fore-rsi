@@ -3,20 +3,22 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Watchdog Review #{{ review_number }}: Step 1/5 (Hard Contract, Quality Standard, `Checker` Gatekeeping & Completion Parity Audit) for task revision {{ revision }} (`{{ task_file }}`).
-- Target session root: `{{ target_session_dir }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`)
-- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
-{% if target_snapshot is defined and target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`
+Watchdog Review #{{ review_number }}: Step 1/5 (Plane 1: Entry Framing, Wave-0 Infra, Hard Contracts & `Checker` Gatekeeping) for revision {{ revision }} (`{{ task_file }}`).
+- Target session root: `{{ target_session_dir }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`, `allow_workflow_switch={{ (allow_workflow_switch | default(true)) | tojson }}`)
+- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`{% if urgent_incident_mode is defined and urgent_incident_mode %} [URGENT INCIDENT MODE: prioritize fast stabilization over long literature dives]{% endif %}
+{% if principle_paths is defined and principle_paths %}- Relevant principle files: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if target_snapshot is defined and target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`
 {% endif %}{% if live_queues is defined and live_queues %}- Live queue & streak telemetry: `{{ live_queues | tojson }}`
-{% endif %}{% if target_context is defined and target_context %}- Target session paths, recent nodes, usage, resets, & transcripts: `{{ target_context | tojson }}`
+{% endif %}{% if target_context is defined and target_context %}- Target session paths, recent nodes, usage, resets, & transcripts (provided once in Step 1): `{{ target_context | tojson }}`
 {% endif %}{% if feedback is defined and feedback %}
 `Checker` or operator feedback:
 {{ feedback }}
 {% endif %}
 
-Do NOT rely on `report.md`, `frontier_brief.md`, `record.md`, `experiment_report.md`, or prior `watchdog/` summaries. Read underlying primary files on disk right now (`inspected_paths` must include raw primary files, never derived reports alone) as the strictest quality and standard guarantor on the team:
-1. Read `{{ task_file }}`, any `operator_intent_path` and `coordinator_transcript_paths`, raw `artifacts/`, `shared/` evaluation harnesses, `lineage.sqlite3`, candidate `workspaces/` / `workspace.patch`, and worker + `subworkflows/sidecar-checker/` transcripts.
-2. Audit hard task and `operator_intent.md` standards (`contract_and_intent_audit`, `evaluation_complete_and_accurate`, `inaccurate_node_ids`, `tainted_mature_node_ids`):
-   - Verify `#0` and candidate evaluations execute 100% of the target workload or deliverable criteria under identical rules without premature timeouts, mismatched baselines, validation/holdout leakage, prohibited precompiled/hardcoded shortcuts in place of editable source generation, or unverified UI/visual claims, listing distorted measurements in `inaccurate_node_ids` (`evaluation_complete_and_accurate=false`).
-   - Audit every `mature` promotion (including `adopted_conditions=[]` foundations and qualitative `design` milestones) to verify `sidecar-checker` did not rubber-stamp any tainted baseline, rule violation, monkey-patch, or unreadable deliverable, listing any tainted non-`#0` `mature` nodes in `tainted_mature_node_ids` for demotion.
-3. Identify any fixable script, startup, or environment failure abandoned without repair and re-run (`abandoned_fixable_failure_ids`), record every concrete contract, `Checker`, or evaluation flaw in `discovered_issues` (any entry triggers Step 4 deep excavation), and submit `{{ step_tool }}`.
+{% include "principles/core_principles.j2" %}
+
+Step 1 checklist (read primary files on disk directly; never rely on derived reports alone):
+1. Inspect `{{ task_file }}`, `operator_intent_path`, `coordinator_transcript_paths`, raw `artifacts/`, `shared/` scripts (`target_profile.md`, `experiment_runbook.md`), `lineage.sqlite3`, candidate workspaces/patches, and worker + `subworkflows/sidecar-checker/` transcripts.
+2. Entry & infra checks: verify Coordinator framing and cross-family model diversity (`Checker` vs workers), Wave-0 runbook + `#0` smoke/lock readiness, and zero Explorer GPU poaching or NFS/process contention.
+3. Hard contracts & `Checker` drift: verify 100% `#0` workload parity (list distorted runs in `inaccurate_node_ids`), inspect `sidecar-checker` approval rate/depth and every `mature` node (list tainted non-`#0` `mature` nodes in `tainted_mature_node_ids`), and flag abandoned fixable failures (`abandoned_fixable_failure_ids`).
+4. Record every defect in `discovered_issues` and submit `{{ step_tool }}`.

@@ -33,7 +33,7 @@ uv tool install --python 3.13 -e .
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |
 | `src/forersi/utils/` | 跨工作流命名空间的分层 Jinja2 提示词模板渲染（`prompt_renderer.py`）、原子安全文件写入（`paths.py`）与跨平台进程生命周期工具（`process.py`）。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游第三方 crate 与补丁）。 |
-| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`ci-cd`）与示例任务。 |
+| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`code-review`、`ci-cd`）与示例任务。 |
 
 ## 代码与文档规范
 
@@ -87,7 +87,7 @@ uv build
 
 描述格式请使用 [中文 PR 模板](.github/PULL_REQUEST_TEMPLATE_zh.md) 或 [英文 PR 模板](.github/PULL_REQUEST_TEMPLATE.md)，保留 `TLDR`、`目的` 和 `验证` 并删去无关章节。每个 Pull Request 只做一件事，把改动动机与实现做法分开写清楚。若改动涉及公开 SDK 接口、CLI 参数、会话存储结构、角色生命周期或常驻 CI 任务，请先开 Issue 或标题为 `[Proposal] RFC: <简短标题>` 的提案与维护者对齐。
 
-尚未准备好接受完整评审时，请先设为草稿状态。提交者需对所提交的全部代码负责（包括 AI 辅助生成的代码）：请逐行核对改动内容、确认许可证合规，并在验证一栏只写实际跑过的命令、环境与结果，不贴大段原始日志。
+尚未准备好接受完整评审时，请先设为草稿状态。提交者需对所提交的全部代码负责（包括 AI 辅助生成的代码）：在提交或评审 Pull Request 前，请按 [docs/code-review_zh.md](docs/code-review_zh.md) 执行第一性原理自我审查与四轮深度审查，逐行核对改动内容、确认许可证合规，并在验证一栏只写实际跑过的命令、环境与结果，不贴大段原始日志。
 
 ## 分支与提交信息
 

@@ -81,7 +81,7 @@ class CheckerAgent(BaseAgent):
         tree_diff: KnowledgeTreeDiff | None,
     ) -> KnowledgeCheckDecision:
         """Run a fresh-context independent audit on `candidate` (`promote_batch`) or `finish`."""
-        await self.agent_runtime.reset_conversation()
+        await self.reset_conversation()
         self.active_candidate_id = candidate.exploration_id if candidate is not None else None
         try:
             record_path = None

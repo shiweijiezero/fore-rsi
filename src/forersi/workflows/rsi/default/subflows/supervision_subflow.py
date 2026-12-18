@@ -16,7 +16,9 @@ from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
+from forersi.workflow_runtimes.checker_challenge import format_challenge_injection
 from forersi.workflow_runtimes.session_monitor import SessionSnapshot
+from forersi.workflow_runtimes.task_pool_workflow import append_decision_ledger_entry
 from forersi.workflow_runtimes.workspace_patches import (
     archive_retired_workspace,
     reclaim_retired_workspaces,
@@ -25,7 +27,7 @@ from forersi.workflow_runtimes.workspace_patches import (
 from ..agents.checker import CheckerAgent
 from ..agents.checker.tools import WorkflowCheckDecision
 from ..agents.supervisor import SupervisionTurnDecision, SupervisorAgent
-from ..agents.supervisor.tools import resolve_parent_workspace_path
+from ..agents.supervisor.tools import WorkflowDesignPlan, resolve_parent_workspace_path
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
@@ -104,12 +106,38 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.operator_interrupt.clear()
         cycle_completed = False
 
+        async def run_pre_edit_design_challenge(
+            design_plan: WorkflowDesignPlan,
+            plan_artifact_path: Path,
+            *,
+            current_supervisor=supervisor,
+            current_revision=revision,
+        ) -> str | None:
+            _ = design_plan
+            transcripts = tuple(current_supervisor.agent_runtime.conversation_files())
+            active_checker, challenge = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                lambda checker_agent: checker_agent.challenge_design(
+                    current_revision,
+                    target_member=current_supervisor.get_full_name(),
+                    trigger_reason="Pre-edit RSI workflow design check before modifying candidate files",
+                    transcript_paths=transcripts,
+                    artifact_paths=(plan_artifact_path,),
+                ),
+                retry_delay_seconds=20.0,
+            )
+            return format_challenge_injection(
+                challenge,
+                challenger_label=active_checker.agent_name,
+            )
+
         try:
             decision = await supervisor.run_supervision_turn(
                 revision,
                 wake_reasons=wake_reasons,
                 inner_snapshot=inner_snapshot,
                 feedback=feedback,
+                pre_edit_challenge=run_pre_edit_design_challenge,
             )
             transient_failures = 0
             workflow.checkpoint.supervisor_review_number = supervisor.review_number
@@ -245,6 +273,13 @@ async def execute_supervision_decision(
             measurements=settled_measurements,
             record_entry=f"\n## Retired by Supervisor\n\n{decision.analysis_summary}\n",
         )
+        append_decision_ledger_entry(
+            workflow.session_directory,
+            candidate_id=decision.candidate_id,
+            title=candidate.name,
+            outcome="retired",
+            rationale=decision.analysis_summary or "Retired falsified workflow candidate.",
+        )
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
         reclaim_retired_workspaces(
@@ -328,6 +363,11 @@ async def execute_supervision_decision(
                 if measurement.status == "valid"
             )
         )
+        followup_block = ""
+        if verdict.followup_notes:
+            notes = "\n".join(f"- {note}" for note in verdict.followup_notes if note.strip())
+            if notes:
+                followup_block = f"\n\n### Non-Blocking Follow-up Notes\n\n{notes}"
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="mature",
@@ -344,11 +384,20 @@ async def execute_supervision_decision(
             adopted_conditions=adopted_conditions,
             record_entry=(
                 f"\n## Independent Checker Audit (APPROVED — MATURE)\n\n"
-                f"{verdict.reason}\n\n"
+                f"{verdict.reason}{followup_block}\n\n"
                 f"### Supervisor Settlement Summary\n\n"
                 f"{decision.analysis_summary}\n"
             ),
         )
+        append_decision_ledger_entry(
+            workflow.session_directory,
+            candidate_id=decision.candidate_id,
+            title=candidate.name,
+            outcome="promoted",
+            rationale=decision.analysis_summary or "Promoted verified workflow candidate.",
+            invariant_note=verdict.reason,
+        )
+        workflow.write_upstream_graduation_handoff()
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
         if verdict.confirmed_stop_condition:

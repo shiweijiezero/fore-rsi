@@ -24,7 +24,10 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.base_agent import AgentTransientTurnError
+from forersi.workflow_runtimes.base_agent import (
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
 from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import (
@@ -962,8 +965,47 @@ class ExplorationSubflow(ExplorerPoolBase):
             )
             next_round = NewExplorationRound(required_parent_exploration_id=required_parent)
 
-            # Routine non-published conclusions self-retire directly without waking Checker sidecar!
+            # Routine non-published conclusions self-retire directly, EXCEPT high-spend (>20m)
+            # zero-measurement abandonments get one brief cross-family Mode-A Socratic check first.
             if not is_baseline and not publish and action != "finish":
+                item_snapshot = pool.get(exploration_item_id)
+                elapsed_node_s = (
+                    max(0.0, self.workflow.task.elapsed_seconds - slot.round_started_at)
+                    if slot.round_started_at is not None
+                    else 0.0
+                )
+                if (
+                    not item_snapshot.measurements
+                    and elapsed_node_s >= 1200.0
+                    and slot.finish_review_attempts == 0
+                    and self.workflow.checker_sidecar is not None
+                ):
+                    rec_path = pool.exploration_record_path(
+                        exploration_item_id, name=item_snapshot.name
+                    )
+                    challenge_note: str | None = None
+                    try:
+                        challenge_note = await self.workflow.checker_sidecar.challenge_member(
+                            explorer,
+                            target_member=explorer.get_full_name(),
+                            trigger_reason=(
+                                f"Explorer spent {int(elapsed_node_s // 60)}m on #{exploration_item_id} "
+                                "and is self-retiring with zero measurements (`publish=False`)"
+                            ),
+                            artifact_paths=(rec_path,),
+                            topics=("eval", "oversight"),
+                            node_ids=(exploration_item_id,),
+                        )
+                    except (AgentQuotaExhaustedError, AgentTransientTurnError) as challenge_err:
+                        logger.warning(
+                            "Skipping advisory self-retirement Socratic challenge on #{}: {}",
+                            exploration_item_id,
+                            challenge_err,
+                        )
+                    if challenge_note:
+                        feedback = challenge_note
+                        slot.finish_review_attempts += 1
+                        continue
                 pool.update(
                     exploration_item_id,
                     record_entry=f"\n**Retired after Explorer self-check:** {conclusion}\n",
@@ -1067,17 +1109,24 @@ class ExplorationSubflow(ExplorerPoolBase):
         label = (
             "Published mature" if publish else ("Progress" if made_progress else "No new progress")
         )
+        raw_followups = review.get("followup_notes") or ()
+        followup_block = ""
+        if raw_followups:
+            followup_lines = "\n".join(f"- {note}" for note in raw_followups if str(note).strip())
+            if followup_lines:
+                followup_block = f"\n\n**Non-blocking follow-up notes:**\n{followup_lines}\n"
+        record_note = f"\n**{label}:** {reason}\n{followup_block}"
         current_status = pool.get(exploration_item_id).status
         if is_baseline:
             if current_status != "mature":
-                pool.append_record(BASELINE_ID, f"\n**{label}:** {reason}\n")
+                pool.append_record(BASELINE_ID, record_note)
                 pool.update(BASELINE_ID, status="mature")
             settle_baseline(self, exclude=explorer)
         else:
             if current_status not in ("mature", "retired"):
                 pool.update(
                     exploration_item_id,
-                    record_entry=f"\n**{label}:** {reason}\n",
+                    record_entry=record_note,
                     status="mature" if publish else "retired",
                 )
             if publish or made_progress:

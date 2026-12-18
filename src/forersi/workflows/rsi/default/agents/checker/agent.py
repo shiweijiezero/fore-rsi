@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,6 +13,12 @@ from typing import TYPE_CHECKING
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.checker_challenge import (
+    SOCRATIC_CHALLENGE_TEMPLATE,
+    SocraticChallengeDecision,
+    build_challenge_prompt_context,
+    validate_socratic_challenge,
+)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.session_monitor import (
@@ -21,10 +28,13 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     coordinator_transcript_paths,
+    decision_ledger_file_path,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.principles import resolve_principle_paths
 
+from ..supervisor.tools import measure_workflow_prompt_volume
 from .tools import (
     InnerEvidenceAndDynamicsAudit,
     WorkflowCheckDecision,
@@ -62,6 +72,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     step_models = (
+        SocraticChallengeDecision,
         WorkflowCodeAndCraftAudit,
         InnerEvidenceAndDynamicsAudit,
         WorkflowCheckDecision,
@@ -93,6 +104,48 @@ class CheckerAgent(BaseAgent):
         """Attribute audit token spend to the candidate workflow currently under review."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
 
+    async def challenge_design(
+        self,
+        revision: TaskRevision,
+        *,
+        target_member: str,
+        trigger_reason: str,
+        transcript_paths: Sequence[Path],
+        artifact_paths: Sequence[Path],
+    ) -> SocraticChallengeDecision:
+        """Run a fresh-context Mode-A Socratic challenge on Supervisor's design plan (paths only)."""
+        await self.reset_conversation()
+        outer_intent = operator_intent_file_path(self.workflow.session_directory)
+        decision_ledger = decision_ledger_file_path(self.workflow.session_directory)
+        principle_paths = resolve_principle_paths(("oversight", "eval", "code_style", "ui_copy"))
+        all_artifacts = [
+            *artifact_paths,
+            *([decision_ledger] if decision_ledger.is_file() else ()),
+        ]
+        context = build_challenge_prompt_context(
+            target_member=target_member,
+            trigger_reason=trigger_reason,
+            task_file=revision.revision_file_path,
+            operator_intent_path=outer_intent,
+            principle_paths=principle_paths,
+            transcript_paths=transcript_paths,
+            artifact_paths=all_artifacts,
+        )
+        prompt = self.workflow.render_role_prompt(SOCRATIC_CHALLENGE_TEMPLATE, context)
+        return await self.ask(
+            prompt,
+            SocraticChallengeDecision,
+            step="socratic_challenge",
+            validate=lambda item: validate_socratic_challenge(
+                item,
+                base_directory=self.workflow.session_directory,
+            ),
+            retry_prompt=(
+                f"Read the listed primary files and submit 0 to 3 sharp premise questions via "
+                f"`{SocraticChallengeDecision.tool_name}`."
+            ),
+        )
+
     async def review_workflow_submission(
         self,
         revision: TaskRevision,
@@ -102,29 +155,26 @@ class CheckerAgent(BaseAgent):
         inner_snapshot: SessionSnapshot | None,
     ) -> WorkflowCheckDecision:
         """Run a fresh-context 3-pass independent audit on `candidate` (`promote_candidate`) or `finish`."""
-        await self.agent_runtime.reset_conversation()
+        await self.reset_conversation()
         self.active_candidate_id = candidate.exploration_id if candidate is not None else None
         try:
-            record_path = None
             candidate_dir: Path | None = None
             inherited_prompt_directories: list[str] = []
-            if candidate is not None and candidate.exploration_id is not None:
-                item_directory = self.workflow.exploration_pool.item_directory(
-                    candidate.exploration_id,
-                    candidate.name,
-                )
-                record_path = (item_directory / candidate.exploration_record_path).resolve()
-                if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir():
-                    candidate_dir = Path(candidate.code_workspace_path).resolve()
-                    with suppress(Exception):
-                        loaded_class = load_workflow_class_from_directory(candidate_dir)
-                        for prompt_dir in getattr(loaded_class, "prompts_dirs", ()):
-                            resolved_prompt_dir = Path(prompt_dir).resolve()
-                            if (
-                                resolved_prompt_dir.is_dir()
-                                and not resolved_prompt_dir.is_relative_to(candidate_dir)
-                            ):
-                                inherited_prompt_directories.append(str(resolved_prompt_dir))
+            if (
+                candidate is not None
+                and candidate.exploration_id is not None
+                and candidate.code_workspace_path
+                and Path(candidate.code_workspace_path).is_dir()
+            ):
+                candidate_dir = Path(candidate.code_workspace_path).resolve()
+                with suppress(Exception):
+                    loaded_class = load_workflow_class_from_directory(candidate_dir)
+                    for prompt_dir in getattr(loaded_class, "prompts_dirs", ()):
+                        resolved_prompt_dir = Path(prompt_dir).resolve()
+                        if resolved_prompt_dir.is_dir() and not resolved_prompt_dir.is_relative_to(
+                            candidate_dir
+                        ):
+                            inherited_prompt_directories.append(str(resolved_prompt_dir))
 
             self.workflow.sync_inner_session_candidate_bindings()
             candidate_sessions = (
@@ -155,19 +205,32 @@ class CheckerAgent(BaseAgent):
                 )
             )
             outer_intent_path = operator_intent_file_path(self.workflow.session_directory)
+            decision_ledger = decision_ledger_file_path(self.workflow.session_directory)
+            principle_paths = [
+                str(path)
+                for path in resolve_principle_paths(("oversight", "eval", "code_style", "ui_copy"))
+            ]
+            baseline_path = self.workflow.baseline_workspace_path()
+            prompt_volume = (
+                measure_workflow_prompt_volume(candidate_dir, baseline_directory=baseline_path)
+                if candidate_dir is not None
+                else None
+            )
+            # Zero-poisoning Mode B: deliberately omit candidate `record.md`, `analysis_summary`,
+            # and `experiment_summary` so blind Checker judges raw workflow code and inner logs directly.
             base_context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
                 "operator_intent_path": outer_intent_path if outer_intent_path.is_file() else None,
+                "decision_ledger_path": str(decision_ledger) if decision_ledger.is_file() else None,
+                "principle_paths": principle_paths,
                 "coordinator_transcript_paths": coordinator_transcript_paths(
                     self.workflow.session_directory
                 ),
                 "is_finish": decision.action == "finish",
                 "candidate": candidate,
-                "record_path": record_path,
                 "inherited_prompt_directories": tuple(inherited_prompt_directories),
-                "analysis_summary": decision.analysis_summary,
-                "experiment_summary": decision.experiment_summary,
+                "prompt_volume": prompt_volume,
                 "proposed_measurements": [
                     measurement.model_dump(mode="json") for measurement in decision.measurements
                 ],
@@ -177,10 +240,8 @@ class CheckerAgent(BaseAgent):
                 "output_directory": self.workflow.session_directory.parent.resolve(),
                 "managed_inner_sessions": tuple(self.workflow.checkpoint.managed_inner_sessions),
                 "candidate_inner_sessions": dict(self.workflow.checkpoint.candidate_inner_sessions),
-                "inner_snapshot": inner_snapshot.to_dict() if inner_snapshot is not None else None,
-                "inner_context": inner_context,
                 "spend_telemetry": self.workflow.combined_spend_telemetry(),
-                "baseline_path": self.workflow.baseline_workspace_path(),
+                "baseline_path": baseline_path,
                 "pool_items": self.workflow.exploration_pool.list(),
             }
             user_header = self.workflow.render_role_prompt(
@@ -218,7 +279,11 @@ class CheckerAgent(BaseAgent):
                 "checker/pass2_inner_evidence.j2",
                 {
                     **base_context,
-                    "pass1": pass1.model_dump(),
+                    "inner_snapshot": inner_snapshot.to_dict()
+                    if inner_snapshot is not None
+                    else None,
+                    "inner_context": inner_context,
+                    "pass1": {"code_and_prompt_defects": pass1.code_and_prompt_defects},
                     "step_tool": InnerEvidenceAndDynamicsAudit.tool_name,
                 },
             )
@@ -241,8 +306,16 @@ class CheckerAgent(BaseAgent):
                 "checker/check_workflow.j2",
                 {
                     **base_context,
-                    "pass1": pass1.model_dump(),
-                    "pass2": pass2.model_dump(),
+                    "pass1": {
+                        "blank_slate_and_three_way_split_clean": pass1.blank_slate_and_three_way_split_clean,
+                        "optimization_task_agnostic_and_craft_clean": pass1.optimization_task_agnostic_and_craft_clean,
+                        "code_and_prompt_defects": pass1.code_and_prompt_defects,
+                    },
+                    "pass2": {
+                        "evaluation_workload_parity_verified": pass2.evaluation_workload_parity_verified,
+                        "substantive_velocity_and_synthesis_verified": pass2.substantive_velocity_and_synthesis_verified,
+                        "evidence_and_dynamics_defects": pass2.evidence_and_dynamics_defects,
+                    },
                     "tool": WorkflowCheckDecision.tool_name,
                 },
             )

@@ -19,6 +19,7 @@ from forersi.workflow_runtimes.knowledge_base import (
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
+    has_live_rsi_owner,
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -26,6 +27,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.principles import resolve_principle_paths
 
 from .baseline_snapshot import (
     advance_baseline_before_settlement,
@@ -240,17 +242,33 @@ class AuditorAgent(BaseAgent):
                     getattr(exploration_subflow, "ready_to_conclude", ())
                 )
 
-        base_context: dict[str, object] = {
+        is_rsi_supervised = has_live_rsi_owner(
+            target_session_dir,
+            runtime_dir_name=self.workflow.config.RUNTIME_DIR_NAME,
+        )
+        allow_workflow_switch = not is_rsi_supervised
+        urgent_incident_mode = any(
+            token in reason.lower()
+            for reason in wake_reasons
+            for token in ("fast_crash", "consecutive", "low_utilization", "hardware", "stall")
+        )
+        principle_paths = [
+            str(path) for path in resolve_principle_paths(("oversight", "eval", "ui_copy"))
+        ]
+        # Pass the heavy `target_context` snapshot ONLY in Step 1; Steps 2..5 receive a compact
+        # `<=1.5 KB` `cycle_state_card.md` path + step deltas, eliminating 4x prompt bloat.
+        shared_step_context: dict[str, object] = {
             "revision": revision.revision_number,
             "task_file": target_task_file,
             "review_number": self.review_number,
             "draft_report_path": draft_report_path.resolve(),
             "target_session_dir": target_session_dir.resolve(),
             "is_attached": parent is not None,
+            "allow_workflow_switch": allow_workflow_switch,
+            "urgent_incident_mode": urgent_incident_mode,
             "wake_reasons": wake_reasons,
-            "target_snapshot": target_snapshot.to_dict() if target_snapshot else None,
-            "target_context": target_context,
-            "live_queues": live_queues,
+            "principle_paths": principle_paths,
+            "state_card_path": str(cycle.state_card_path),
             "feedback": feedback,
             "tool": WatchdogAuditDecision.tool_name,
         }
@@ -260,7 +278,13 @@ class AuditorAgent(BaseAgent):
                 "evidence",
                 WatchdogEvidenceAudit,
                 template="auditor/inspect_evidence.j2",
-                context={**base_context, "step_tool": WatchdogEvidenceAudit.tool_name},
+                context={
+                    **shared_step_context,
+                    "target_snapshot": target_snapshot.to_dict() if target_snapshot else None,
+                    "target_context": target_context,
+                    "live_queues": live_queues,
+                    "step_tool": WatchdogEvidenceAudit.tool_name,
+                },
                 step=f"watchdog_evidence_{self.review_number}",
                 validate=lambda item: validate_watchdog_evidence_audit(
                     self,
@@ -273,6 +297,15 @@ class AuditorAgent(BaseAgent):
                 ),
             )
             self.current_evidence = evidence
+            cycle.write_state_card(
+                [
+                    f"# Watchdog Cycle #{self.review_number} State Card",
+                    f"- Target: `{target_session_dir.resolve()}` (`attached={parent is not None}`, `allow_workflow_switch={allow_workflow_switch}`)",
+                    f"- Wake reasons: {', '.join(wake_reasons)}",
+                    f"- Step 1 parity ok: {evidence.evaluation_complete_and_accurate} | inaccurate={evidence.inaccurate_node_ids} | tainted_mature={evidence.tainted_mature_node_ids}",
+                    f"- Step 1 summary: {evidence.evidence_summary[:320]}",
+                ]
+            )
 
             self.workflow.checkpoint.current_stage = "ceiling_benchmark"
             ceiling = await cycle.run_step(
@@ -280,8 +313,8 @@ class AuditorAgent(BaseAgent):
                 WatchdogCeilingAndExternalBenchmark,
                 template="auditor/benchmark_ceiling.j2",
                 context={
-                    **base_context,
-                    "evidence": evidence.model_dump(),
+                    **shared_step_context,
+                    "evidence_summary": evidence.evidence_summary,
                     "step_tool": WatchdogCeilingAndExternalBenchmark.tool_name,
                 },
                 step=f"watchdog_ceiling_{self.review_number}",
@@ -299,18 +332,28 @@ class AuditorAgent(BaseAgent):
                 WatchdogDynamicsDiagnosis,
                 template="auditor/diagnose_dynamics.j2",
                 context={
-                    **base_context,
-                    "evidence": evidence.model_dump(),
-                    "ceiling": ceiling.model_dump(),
+                    **shared_step_context,
+                    "live_queues": live_queues,
+                    "evidence_issues": evidence.discovered_issues,
+                    "high_ceiling_paradigms": ceiling.high_ceiling_paradigms_to_inject,
                     "step_tool": WatchdogDynamicsDiagnosis.tool_name,
                 },
                 step=f"watchdog_dynamics_{self.review_number}",
                 validate=lambda item: validate_watchdog_dynamics_diagnosis(self, item),
                 retry_prompt=(
-                    f"Diagnose all 4 research dynamics dimensions and submit `{WatchdogDynamicsDiagnosis.tool_name}`."
+                    f"Diagnose all role-health, portfolio, ROI, and knowledge dimensions and submit `{WatchdogDynamicsDiagnosis.tool_name}`."
                 ),
             )
             self.current_diagnosis = diagnosis
+            cycle.write_state_card(
+                [
+                    f"# Watchdog Cycle #{self.review_number} State Card",
+                    f"- Target: `{target_session_dir.resolve()}` (`allow_workflow_switch={allow_workflow_switch}`)",
+                    f"- Step 1: inaccurate={evidence.inaccurate_node_ids}, tainted_mature={evidence.tainted_mature_node_ids}, issues={len(evidence.discovered_issues)}",
+                    f"- Step 2 paradigms: {ceiling.high_ceiling_paradigms_to_inject[:3]}",
+                    f"- Step 3: unstaffed={diagnosis.unstaffed_or_neglected_objectives}, unmerged={diagnosis.unmerged_leader_ids}, shallow={diagnosis.stagnating_in_shallow_tweaks}",
+                ]
+            )
 
             any_issue_discovered = bool(
                 evidence.discovered_issues
@@ -333,10 +376,10 @@ class AuditorAgent(BaseAgent):
                     WatchdogDeepIssueExcavation,
                     template="auditor/excavate_deeper_issues.j2",
                     context={
-                        **base_context,
-                        "evidence": evidence.model_dump(),
-                        "ceiling": ceiling.model_dump(),
-                        "diagnosis": diagnosis.model_dump(),
+                        **shared_step_context,
+                        "evidence_issues": evidence.discovered_issues,
+                        "ceiling_issues": ceiling.discovered_issues,
+                        "diagnosis_issues": diagnosis.discovered_issues,
                         "step_tool": WatchdogDeepIssueExcavation.tool_name,
                     },
                     step=f"watchdog_excavation_{self.review_number}",
@@ -364,14 +407,18 @@ class AuditorAgent(BaseAgent):
                 WatchdogAuditDecision,
                 template="auditor/review.j2",
                 context={
-                    **base_context,
-                    "evidence": evidence.model_dump(),
-                    "ceiling": ceiling.model_dump(),
-                    "diagnosis": diagnosis.model_dump(),
-                    "excavation": (
-                        self.current_excavation.model_dump()
+                    **shared_step_context,
+                    "live_queues": live_queues,
+                    "inaccurate_node_ids": evidence.inaccurate_node_ids,
+                    "tainted_mature_node_ids": evidence.tainted_mature_node_ids,
+                    "high_ceiling_paradigms": ceiling.high_ceiling_paradigms_to_inject,
+                    "unstaffed_or_neglected_objectives": diagnosis.unstaffed_or_neglected_objectives,
+                    "unmerged_leader_ids": diagnosis.unmerged_leader_ids,
+                    "stagnating_in_shallow_tweaks": diagnosis.stagnating_in_shallow_tweaks,
+                    "planned_actions": (
+                        self.current_excavation.planned_actions
                         if self.current_excavation is not None
-                        else None
+                        else []
                     ),
                 },
                 step=f"watchdog_review_{self.review_number}",

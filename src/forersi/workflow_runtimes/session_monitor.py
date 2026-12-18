@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -21,6 +22,8 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
+
+import psutil
 
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
@@ -31,6 +34,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.utils.paths import prune_covered_directories
+from forersi.utils.process import process_create_time
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -42,6 +46,7 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "RSI_OWNER_MARKER_FILENAME",
     "SessionMonitor",
     "SessionSnapshot",
     "build_monitored_session_context",
@@ -49,12 +54,14 @@ __all__ = [
     "collect_target_accessible_directories",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
+    "has_live_rsi_owner",
     "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
+RSI_OWNER_MARKER_FILENAME = ".rsi-owner.json"
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
@@ -691,3 +698,67 @@ def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[
                             }
                         )
     return session_info, live_agents
+
+
+def has_live_rsi_owner(
+    target_session_dir: Path,
+    *,
+    runtime_dir_name: str = WorkflowConfig.RUNTIME_DIR_NAME,
+    cleanup_stale: bool = True,
+) -> bool:
+    """Return True only when `<target>/runtime/.rsi-owner.json` points to a live RUNNING RSI session.
+
+    Automatically removes stale markers left behind after an outer `rsi-default` session finishes,
+    stops, crashes, or is deleted so standalone `sidecar-watchdog` immediately regains `.workflow-switch`.
+    """
+    marker_path = target_session_dir / runtime_dir_name / RSI_OWNER_MARKER_FILENAME
+    if not marker_path.is_file():
+        return False
+
+    def clear_stale() -> bool:
+        if cleanup_stale:
+            with suppress(OSError):
+                marker_path.unlink(missing_ok=True)
+        return False
+
+    try:
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return clear_stale()
+    if not isinstance(payload, dict):
+        return clear_stale()
+
+    raw_supervisor = str(payload.get("supervisor_session") or "").strip()
+    if not raw_supervisor:
+        return clear_stale()
+    supervisor_dir = Path(raw_supervisor).expanduser()
+    if not supervisor_dir.is_dir():
+        return clear_stale()
+
+    try:
+        outer_record = WorkflowRunner.read_workflow_session(supervisor_dir)
+    except (OSError, KeyError, ValueError, TypeError):
+        return clear_stale()
+    if outer_record is None or str(outer_record.get("state") or "").lower() != "running":
+        return clear_stale()
+
+    raw_pid = payload.get("host_pid")
+    if (
+        isinstance(raw_pid, int)
+        and not isinstance(raw_pid, bool)
+        and raw_pid > 0
+        and raw_pid != os.getpid()
+    ):
+        try:
+            proc = psutil.Process(raw_pid)
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return clear_stale()
+            recorded_created = payload.get("host_pid_created_at")
+            if (
+                isinstance(recorded_created, (int, float))
+                and abs(process_create_time(proc) - float(recorded_created)) > 2.0
+            ):
+                return clear_stale()
+        except (psutil.Error, OSError):
+            return clear_stale()
+    return True

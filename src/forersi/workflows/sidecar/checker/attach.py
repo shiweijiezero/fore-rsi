@@ -12,13 +12,16 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage_store import TokenUsage
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     infer_model_family,
@@ -29,8 +32,11 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
     BaseAgent,
 )
+from forersi.workflow_runtimes.checker_challenge import format_challenge_injection
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
+from forersi.workflows.principles import PrincipleTopic
 
 from .agents.checker import CheckerAgent, PublicationCandidateSpec
 from .agents.checker.tools import ConclusionValidator
@@ -52,6 +58,8 @@ __all__ = [
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
 MAX_PUBLICATION_BATCH_SIZE = 4
 BATCH_COALESCE_WINDOW_SECONDS = 2.0
+FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
+FAST_APPROVAL_DRIFT_STREAK = 3
 
 
 @dataclass(slots=True)
@@ -72,9 +80,9 @@ class AttachedCheckerSidecar:
         `review_reference_adoption` / `#0` `review_publication`
             --> fast 1-step blind cross-family `Checker` review
         candidate `#1+` `review_publication` (`publish=True` or `is_finish=True`)
-            --> Step 1: warm `VerifierAgent` inside isolated `<sidecar>/workspaces/<n>-verify-node-<id>/`
+            --> Step 1: fresh-context `VerifierAgent` inside isolated `<sidecar>/workspaces/<n>-verify-node-<id>/`
                   +-- `passed=False` --> bounce immediately in 1 turn (`approved=False`)
-                  +-- `passed=True`  --> enqueue onto coalesced Step 2 blind `Checker` batch queue
+                  +-- `passed=True`  --> save raw probe log (`probe_artifact_path`) and enqueue dedicated Step 2 blind `Checker`
             --> Step 2: fresh-context cross-family `CheckerAgent` (`reset_conversation`)
                   --> two-phase `stage_task_stop` / `commit_publication_check` / `apply_task_stop`
     """
@@ -110,6 +118,7 @@ class AttachedCheckerSidecar:
         self.batch_worker_task: asyncio.Task[None] | None = None
         self.synced_revision_number: int = -1
         self.synced_prompts_dirs: tuple[Path, ...] = ()
+        self.consecutive_fast_approvals: int = 0
         self.closing = False
 
     def notify_concluder_progress(self) -> None:
@@ -148,11 +157,18 @@ class AttachedCheckerSidecar:
                     sub_base.prior_state = WorkflowState.STOPPED
                 self.subworkflow = sub_base
 
+            existing_record = (
+                subworkflows_directory(self.parent.session_directory)
+                / ATTACHED_SIDECAR_NAME
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.SESSION_RECORD_NAME
+            )
             self.runner_task = asyncio.create_task(
                 self.parent.run_subworkflow(
                     SidecarCheckerWorkflow,
                     task=submission,
                     name=ATTACHED_SIDECAR_NAME,
+                    resume=True if existing_record.is_file() else None,
                     configure_workflow=configure,
                 )
             )
@@ -264,6 +280,51 @@ class AttachedCheckerSidecar:
             approved, reason = verdict
             return approved, reason, checker.agent_name, checker_model
 
+    async def challenge_member(
+        self,
+        target_agent: BaseAgent | None,
+        *,
+        target_member: str,
+        trigger_reason: str,
+        transcript_paths: Sequence[Path | str] = (),
+        artifact_paths: Sequence[Path | str] = (),
+        topics: Sequence[PrincipleTopic] = ("eval", "oversight"),
+        node_ids: Sequence[str] = (),
+    ) -> str | None:
+        """Run a brief fresh cross-family Mode-A Socratic challenge using strictly file paths."""
+        if self.parent.task.should_stop or self.parent.shutting_down or self.closing:
+            return None
+        sub_wf = await self.ensure_started()
+        revision = self.parent.task.current_task
+        if revision is None:
+            return None
+        target_family = agent_model_family(target_agent)
+        effective_transcripts = list(transcript_paths)
+        if not effective_transcripts and target_agent is not None:
+            effective_transcripts.extend(target_agent.agent_runtime.conversation_files())
+        async with self.checker_lock:
+            usage_before = sub_wf.collect_usage().total
+            try:
+                checker, challenge = await self.run_distinct_checker_turn(
+                    sub_wf,
+                    prefer_exclude_family=target_family,
+                    invoke=lambda active_checker: active_checker.challenge_member(
+                        target_session_dir=self.parent.session_directory,
+                        revision=revision,
+                        target_member=target_member,
+                        trigger_reason=trigger_reason,
+                        transcript_paths=effective_transcripts,
+                        artifact_paths=artifact_paths,
+                        topics=topics,
+                    ),
+                )
+            finally:
+                self.attribute_sidecar_delta(sub_wf, usage_before, node_ids)
+            return format_challenge_injection(
+                challenge,
+                challenger_label=checker.agent_name,
+            )
+
     async def review_publication(
         self,
         explorer: BaseAgent,
@@ -279,7 +340,7 @@ class AttachedCheckerSidecar:
 
         sub_wf = await self.ensure_started()
         is_baseline = item_id == BASELINE_ID
-        probe_summary: str | None = None
+        probe_artifact_path: str | None = None
 
         if not is_baseline and (publish or is_finish):
             probe_decision = await self.run_candidate_verifier_step(
@@ -302,7 +363,8 @@ class AttachedCheckerSidecar:
                     },
                     False,
                 )
-            probe_summary = probe_decision.probe_summary
+            probe_artifact = write_verifier_fact_artifact(sub_wf, item_id, probe_decision)
+            probe_artifact_path = str(probe_artifact)
 
         req = PendingPublicationRequest(
             author=explorer,
@@ -312,7 +374,7 @@ class AttachedCheckerSidecar:
                 is_finish=is_finish,
                 is_baseline=is_baseline,
                 conclusion=conclusion,
-                probe_summary=probe_summary,
+                probe_artifact_path=probe_artifact_path,
             ),
         )
         self.pending_publications.append(req)
@@ -320,7 +382,7 @@ class AttachedCheckerSidecar:
         return await req.future
 
     async def close(self) -> None:
-        """Drain or cancel pending review futures and shut down the resident `SidecarCheckerWorkflow`."""
+        """Drain or cancel pending review futures and stop the resident `SidecarCheckerWorkflow` cleanly."""
         self.closing = True
         self.batch_event.set()
         self.concluder_progress_event.set()
@@ -335,6 +397,9 @@ class AttachedCheckerSidecar:
                 await self.batch_worker_task
             self.batch_worker_task = None
         if self.subworkflow is not None:
+            # Mark resident sidecar STOPPED (never terminal COMPLETED) so `forersi resume`
+            # always reuses `subworkflows/sidecar-checker/` in place without spawning `-2/-3`.
+            self.subworkflow.request_operator_stop("Parent session stopping")
             self.subworkflow.attached_close_event.set()
         if self.runner_task is not None:
             with suppress(asyncio.CancelledError):
@@ -380,7 +445,6 @@ class AttachedCheckerSidecar:
                         target_pool=self.parent.exploration_pool,
                         revision=revision,
                         candidate=candidate,
-                        conclusion=conclusion,
                         publish=publish,
                         is_finish=is_finish,
                         verification_workspace=verify_dir,
@@ -422,8 +486,13 @@ class AttachedCheckerSidecar:
                 await self.batch_event.wait()
                 continue
 
+            front_spec = self.pending_publications[0].spec
+            front_is_high_risk = not front_spec.is_baseline and (
+                front_spec.publish or front_spec.is_finish
+            )
             if (
-                len(self.pending_publications) < MAX_PUBLICATION_BATCH_SIZE
+                not front_is_high_risk
+                and len(self.pending_publications) < MAX_PUBLICATION_BATCH_SIZE
                 and self.active_concluders_checker is not None
                 and self.active_concluders_checker()
             ):
@@ -440,8 +509,17 @@ class AttachedCheckerSidecar:
                 head = self.pending_publications[0]
                 if head.spec.item_id in seen_item_ids:
                     break
+                # Keep high-risk `mature` promotion or `finish` claims strictly dedicated (`batch=1`)
+                # so blind Checker gives full code-and-artifact scrutiny to every frontier promotion.
+                is_high_risk = not head.spec.is_baseline and (
+                    head.spec.publish or head.spec.is_finish
+                )
+                if batch and is_high_risk:
+                    break
                 seen_item_ids.add(head.spec.item_id)
                 batch.append(self.pending_publications.popleft())
+                if is_high_risk:
+                    break
             if not batch:
                 continue
 
@@ -474,8 +552,9 @@ class AttachedCheckerSidecar:
                 else {}
             )
             usage_before = sub_wf.collect_usage().total
+            turn_started = monotonic()
             try:
-                _, (results_by_id, stop_conf) = await self.run_distinct_checker_turn(
+                active_checker, (results_by_id, stop_conf) = await self.run_distinct_checker_turn(
                     sub_wf,
                     prefer_exclude_family=author_family,
                     invoke=lambda active_checker: active_checker.review_publication_batch(
@@ -494,6 +573,15 @@ class AttachedCheckerSidecar:
                 return
             finally:
                 self.attribute_sidecar_delta(sub_wf, usage_before, node_ids)
+            elapsed_seconds = monotonic() - turn_started
+            await self.check_fast_approval_drift(
+                sub_wf,
+                revision=revision,
+                checker=active_checker,
+                specs=specs,
+                results_by_id=results_by_id,
+                elapsed_seconds=elapsed_seconds,
+            )
 
             stopped_by_checker = False
             if stop_conf is not None:
@@ -596,6 +684,73 @@ class AttachedCheckerSidecar:
                     nid, TokenUsage()
                 ).add(share)
             self.parent.refresh_from_subworkflow_usage()
+
+    async def check_fast_approval_drift(
+        self,
+        sub_wf: SidecarCheckerWorkflow,
+        *,
+        revision: TaskRevision,
+        checker: CheckerAgent,
+        specs: Sequence[PublicationCandidateSpec],
+        results_by_id: dict[str, dict[str, Any]],
+        elapsed_seconds: float,
+    ) -> None:
+        """Detect consecutive rubber-stamp approvals and run a meta-challenge on `Checker`'s own transcript."""
+        promotable_specs = [
+            spec for spec in specs if not spec.is_baseline and (spec.publish or spec.is_finish)
+        ]
+        if not promotable_specs:
+            return
+        any_rejected = any(
+            not (results_by_id.get(spec.item_id) or {}).get("approved") for spec in promotable_specs
+        )
+        if any_rejected or elapsed_seconds >= FAST_APPROVAL_SECONDS_THRESHOLD:
+            self.consecutive_fast_approvals = 0
+            return
+        self.consecutive_fast_approvals += len(promotable_specs)
+        if self.consecutive_fast_approvals < FAST_APPROVAL_DRIFT_STREAK:
+            return
+        self.consecutive_fast_approvals = 0
+        transcripts = tuple(checker.agent_runtime.conversation_files())
+        if not transcripts:
+            return
+        logger.warning(
+            "Checker fast-approval drift detected ({} consecutive promotions under {:.0f}s); "
+            "running meta-challenge on {}.",
+            FAST_APPROVAL_DRIFT_STREAK,
+            FAST_APPROVAL_SECONDS_THRESHOLD,
+            checker.get_full_name(),
+        )
+        with suppress(Exception):
+            checker_family = agent_model_family(checker)
+            _, meta = await self.run_distinct_checker_turn(
+                sub_wf,
+                prefer_exclude_family=checker_family,
+                invoke=lambda peer_checker: peer_checker.challenge_member(
+                    target_session_dir=self.parent.session_directory,
+                    revision=revision,
+                    target_member=checker.get_full_name(),
+                    trigger_reason=(
+                        f"Checker fast-approval drift ({FAST_APPROVAL_DRIFT_STREAK} consecutive "
+                        f"promotions under {int(FAST_APPROVAL_SECONDS_THRESHOLD)}s)"
+                    ),
+                    transcript_paths=transcripts,
+                    topics=("oversight", "eval"),
+                ),
+            )
+            if meta.questions:
+                joined_questions = " | ".join(meta.questions)
+                logger.warning(
+                    "Checker meta-challenge flagged potential rubber-stamp drift: {}",
+                    joined_questions,
+                )
+                request_wd = getattr(self.parent, "request_watchdog_review", None)
+                if callable(request_wd):
+                    request_wd(
+                        f"Checker fast-approval drift ({FAST_APPROVAL_DRIFT_STREAK} consecutive "
+                        f"promotions under {int(FAST_APPROVAL_SECONDS_THRESHOLD)}s); peer "
+                        f"meta-challenge flagged: {joined_questions}"
+                    )
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
         """Return active parent/overlay prompt directories for `checker/` and `verifier/` overrides."""
@@ -702,7 +857,7 @@ def has_alternative_checker_family(
         if alloc.quota == 0:
             continue
         harness = canonical_harness_name(alloc.harness or sub_wf.config.harness_or_default)
-        if (harness, alloc.model) in sub_wf.agent_scheduler.exhausted_models:
+        if sub_wf.agent_scheduler.is_pair_exhausted(harness, alloc.model):
             continue
         fam = infer_model_family(harness, alloc.model)
         if fam is not None and fam != exclude_family:
@@ -716,3 +871,26 @@ def agent_model_family(agent: BaseAgent | None) -> str | None:
         return None
     cfg = agent.agent_runtime.agent_config
     return infer_model_family(canonical_harness_name(cfg.harness), cfg.model)
+
+
+def write_verifier_fact_artifact(
+    sub_wf: SidecarCheckerWorkflow,
+    item_id: str,
+    probe_decision: Any,
+) -> Path:
+    """Persist factual Step-1 `Verifier` file list and probe notes to disk for path-only reference."""
+    artifact_dir = (sub_wf.session_directory / "verification_artifacts").resolve()
+    artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    artifact_path = artifact_dir / f"node-{item_id}-probe.txt"
+    lines = [
+        f"node_id: #{item_id}",
+        f"passed: {probe_decision.passed}",
+        "inspected_primary_paths:",
+        *(f"  - {path}" for path in probe_decision.inspected_primary_paths),
+        "",
+        "factual_probe_log:",
+        str(probe_decision.probe_summary).strip(),
+        "",
+    ]
+    write_private_text(artifact_path, "\n".join(lines))
+    return artifact_path

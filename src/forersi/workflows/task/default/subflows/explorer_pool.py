@@ -357,10 +357,12 @@ class ExplorerPoolBase:
         return existing
 
     def can_start_new_direction(self) -> bool:
-        """Apply async queue backpressure once a full replacement wave of unstarted items waits."""
+        """Gate Wave-1 until Wave-0 runbook study settles, then apply async queue backpressure."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
+        if self.workflow.needs_runbook_study() and exp_subflow.runbook_study_in_progress:
+            return False
         waiting = len(exp_subflow.unassigned_waiting_ids)
         if waiting == 0:
             return True

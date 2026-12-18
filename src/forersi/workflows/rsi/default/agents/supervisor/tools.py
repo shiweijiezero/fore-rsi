@@ -59,6 +59,7 @@ __all__ = [
     "WorkflowDesignPlan",
     "commit_supervision_turn",
     "create_workflow_candidate",
+    "measure_workflow_prompt_volume",
     "require_candidate_item",
     "resolve_parent_workspace_path",
     "validate_deep_issue_excavation",
@@ -1091,6 +1092,29 @@ def commit_supervision_turn(
                 "`action='promote_candidate'` (audited by `Checker`) before calling `finish`."
             )
 
+    resolved_observed_id = clean_observed_id
+    observed_item_target = (
+        require_candidate_item(workflow, clean_observed_id)
+        if clean_observed_id is not None
+        else None
+    )
+    if prior_observed_id and prior_observed_id != clean_observed_id:
+        previous_observed_item: ExplorationItem | None = None
+        with suppress(ToolError):
+            previous_observed_item = require_candidate_item(workflow, prior_observed_id)
+        if (
+            previous_observed_item is not None
+            and previous_observed_item.status == "experimenting"
+            and raw_decision.action == "observe"
+            and observed_item_target is not None
+            and observed_item_target.status not in ("mature", "retired")
+        ):
+            raise ToolError(
+                f"Candidate #{prior_observed_id} is still actively deployed (`experimenting`); "
+                f"settle it via `promote_candidate` or `retire_candidate` before switching "
+                f"`observe` to #{clean_observed_id} (never leave silent zombie drafts)."
+            )
+
     published_report_path: str | None = None
     raw_report = (
         raw_decision.report_path.strip()
@@ -1114,14 +1138,9 @@ def commit_supervision_turn(
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
 
-    resolved_observed_id = clean_observed_id
-    if prior_observed_id and prior_observed_id != clean_observed_id:
-        with suppress(ToolError):
-            previous_observed_item = require_candidate_item(workflow, prior_observed_id)
-            if previous_observed_item.status == "experimenting":
-                workflow.exploration_pool.update(prior_observed_id, status="exploring")
     if clean_observed_id is not None:
-        observed_item = require_candidate_item(workflow, clean_observed_id)
+        assert observed_item_target is not None
+        observed_item = observed_item_target
         supervisor_config = supervisor.agent_runtime.agent_config
         if clean_inner_session:
             workflow.record_candidate_inner_session(
@@ -1211,6 +1230,42 @@ def verify_workflow_directory(workflow_directory: Path) -> type[BaseWorkflow]:
             + "; ".join(craft_report.hard_violations)
         )
     return workflow_class
+
+
+def measure_workflow_prompt_volume(
+    workflow_directory: Path,
+    *,
+    baseline_directory: Path | None = None,
+    max_line_chars: int = 900,
+) -> dict[str, object]:
+    """Measure total `.j2` template bytes and flag >900-char single-line walls vs baseline."""
+    prompts_dir = workflow_directory / "prompts"
+    template_files = sorted(prompts_dir.rglob("*.j2")) if prompts_dir.is_dir() else []
+    total_bytes = 0
+    long_lines: list[str] = []
+    for template_path in template_files:
+        text = template_path.read_text(encoding="utf-8", errors="replace")
+        total_bytes += len(text.encode("utf-8"))
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            if len(raw_line) > max_line_chars:
+                rel = template_path.relative_to(workflow_directory).as_posix()
+                long_lines.append(f"{rel}:{lineno} ({len(raw_line)} chars)")
+                break
+    baseline_bytes: int | None = None
+    delta_bytes: int | None = None
+    if baseline_directory is not None and (baseline_directory / "prompts").is_dir():
+        baseline_bytes = sum(
+            len(path.read_text(encoding="utf-8", errors="replace").encode("utf-8"))
+            for path in (baseline_directory / "prompts").rglob("*.j2")
+        )
+        delta_bytes = total_bytes - baseline_bytes
+    return {
+        "template_count": len(template_files),
+        "total_bytes": total_bytes,
+        "baseline_bytes": baseline_bytes,
+        "delta_bytes": delta_bytes,
+        "long_lines": long_lines,
+    }
 
 
 def require_candidate_item(workflow: RsiDefaultWorkflow, candidate_id: str) -> ExplorationItem:

@@ -14,12 +14,19 @@ from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.checker_challenge import (
+    SOCRATIC_CHALLENGE_TEMPLATE,
+    SocraticChallengeDecision,
+    build_challenge_prompt_context,
+    validate_socratic_challenge,
+)
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
 )
+from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 from ..verifier.agent import describe_workspace_verification, resolve_parent_workspaces
 from .tools import (
@@ -53,7 +60,7 @@ class CheckerAgent(BaseAgent):
     """
 
     role_name = "Checker"
-    step_models = (PublicationCheck, ReferenceCheckDecision)
+    step_models = (PublicationCheck, ReferenceCheckDecision, SocraticChallengeDecision)
 
     def __init__(
         self,
@@ -97,6 +104,46 @@ class CheckerAgent(BaseAgent):
         """Attribute blind audit token spend across the candidate `#ID`(s) in the active batch."""
         return self.active_node_ids
 
+    async def challenge_member(
+        self,
+        *,
+        target_session_dir: Path,
+        revision: TaskRevision,
+        target_member: str,
+        trigger_reason: str,
+        transcript_paths: Sequence[Path | str] = (),
+        artifact_paths: Sequence[Path | str] = (),
+        topics: Sequence[PrincipleTopic] = ("eval", "oversight"),
+    ) -> SocraticChallengeDecision:
+        """Run a fresh-context Mode-A Socratic challenge passing strictly on-disk file paths."""
+        self.sync_accessible_directories()
+        await self.reset_conversation()
+        intent_path = (target_session_dir / "shared" / "operator_intent.md").resolve()
+        principle_paths = resolve_principle_paths(topics)
+        context = build_challenge_prompt_context(
+            target_member=target_member,
+            trigger_reason=trigger_reason,
+            task_file=revision.revision_file_path,
+            operator_intent_path=intent_path,
+            principle_paths=principle_paths,
+            transcript_paths=transcript_paths,
+            artifact_paths=artifact_paths,
+        )
+        prompt = self.workflow.render_role_prompt(SOCRATIC_CHALLENGE_TEMPLATE, context)
+        return await self.ask(
+            prompt,
+            SocraticChallengeDecision,
+            step="socratic_challenge",
+            validate=lambda item: validate_socratic_challenge(
+                item,
+                base_directory=target_session_dir,
+            ),
+            retry_prompt=(
+                f"Read the listed primary files and submit 0 to 3 sharp questions via "
+                f"`{SocraticChallengeDecision.tool_name}`."
+            ),
+        )
+
     async def review_reference_adoption(
         self,
         *,
@@ -107,7 +154,7 @@ class CheckerAgent(BaseAgent):
     ) -> tuple[bool, str]:
         """Run a fresh-context blind audit on a proposed `--reference` frontier adoption plan."""
         self.sync_accessible_directories()
-        await self.agent_runtime.reset_conversation()
+        await self.reset_conversation()
         self.active_node_ids = ("0",)
         try:
             context = {
@@ -158,7 +205,7 @@ class CheckerAgent(BaseAgent):
     ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
         """Run a fresh-context blind audit on `specs` and commit verified verdicts to `target_pool`."""
         self.sync_accessible_directories()
-        await self.agent_runtime.reset_conversation()
+        await self.reset_conversation()
         self.active_node_ids = tuple(spec.item_id for spec in specs)
         try:
             candidates_ctx: list[dict[str, object]] = []
@@ -184,6 +231,9 @@ class CheckerAgent(BaseAgent):
             target_profile = target_shared / "target_profile.md"
             runbook_path = target_shared / "experiment_runbook.md"
             operator_intent = target_shared / "operator_intent.md"
+            principle_paths = [
+                str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
+            ]
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
@@ -195,6 +245,7 @@ class CheckerAgent(BaseAgent):
                 "target_profile_path": target_profile if target_profile.is_file() else None,
                 "runbook_path": runbook_path if runbook_path.is_file() else None,
                 "operator_intent_path": operator_intent if operator_intent.is_file() else None,
+                "principle_paths": principle_paths,
                 "conversation_records": dict(conversation_records or {}),
                 "pool_items": target_pool.list(),
                 "tool": PublicationCheck.tool_name,

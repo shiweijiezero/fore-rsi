@@ -58,6 +58,8 @@ class ExperimentQueueHint(BaseModel):
     assessed_gain_pct: float | None = None
     assessed_rationale: str | None = None
     assessed_by: str | None = None
+    assessed_dedupe_key: str | None = None
+    deferred: bool = False
 
     @property
     def is_non_default(self) -> bool:
@@ -66,6 +68,7 @@ class ExperimentQueueHint(BaseModel):
             self.priority != "normal"
             or self.evaluation_mode is not None
             or self.assessed_gain_pct is not None
+            or self.deferred
         )
 
 

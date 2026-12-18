@@ -282,6 +282,8 @@ class BaseAgent:
         self.model_verified = False
         self.state = AgentState.READY
         self.active_step_name: str | None = None
+        self.last_observed_prompt_tokens: int = 0
+        self.compaction_detected_since_last_step: bool = False
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -831,8 +833,37 @@ class BaseAgent:
             if not reconnected:
                 await self.set_state(AgentState.FAILED)
                 raise typed_error from error
+            self.compaction_detected_since_last_step = True
             self.state = AgentState.READY
             return attempt
+
+    def observe_turn_prompt_tokens(self, current_prompt_tokens: int) -> bool:
+        """Detect harness-agnostic context compaction when per-turn prompt tokens drop sharply.
+
+        Returns `True` and arms `compaction_detected_since_last_step` whenever `last_observed_prompt_tokens`
+        was at least 60,000 and `current_prompt_tokens` drops below 65% of that watermark.
+        """
+        if current_prompt_tokens <= 0:
+            return False
+        prior = self.last_observed_prompt_tokens
+        compacted = prior >= 60_000 and current_prompt_tokens < int(prior * 0.65)
+        self.last_observed_prompt_tokens = current_prompt_tokens
+        if compacted:
+            self.compaction_detected_since_last_step = True
+            logger.info(
+                "Detected likely context compaction on {} ({} -> {} prompt tokens); "
+                "re-anchoring state card on next step.",
+                self.get_full_name(),
+                prior,
+                current_prompt_tokens,
+            )
+        return compacted
+
+    def consume_compaction_notice(self) -> bool:
+        """Return whether compaction or reconnect occurred since the previous step and clear the flag."""
+        was_compacted = self.compaction_detected_since_last_step
+        self.compaction_detected_since_last_step = False
+        return was_compacted
 
     async def send_message(
         self,
@@ -1010,6 +1041,8 @@ class BaseAgent:
             return False
         reset = await self.agent_runtime.reset_conversation()
         if reset:
+            self.last_observed_prompt_tokens = 0
+            self.compaction_detected_since_last_step = False
             self.base_workflow.publish_agent_states()
         return reset
 

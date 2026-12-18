@@ -33,7 +33,7 @@ Edits to Python modules under `src/forersi/` take effect immediately on `forersi
 | `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (exploration graph, agent team, overview, cost, message space, and knowledge tabs). |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering across workflow namespaces (`prompt_renderer.py`), atomic private file writes (`paths.py`), and cross-platform process utilities (`process.py`). |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
-| `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
+| `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `code-review`, `ci-cd`) and maintained task examples. |
 
 ## Code and Documentation Conventions
 
@@ -89,7 +89,7 @@ Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) (or [Chinese template](.
 
 When user-visible behavior, commands, configuration, or status output changes, update the paired English and Chinese documentation and examples together. Keep the pull request in Draft status until it is ready for full review.
 
-Contributors are responsible for all submitted code, including AI-assisted changes. Review every changed line, verify provenance and licensing, and report only commands, environments, and validation results that actually ran without copying raw execution logs. Never commit secrets, model credentials, private server addresses, personal absolute paths, or local runtime outputs.
+Contributors are responsible for all submitted code, including AI-assisted changes. Before opening or reviewing a pull request, run the first-principles self-review and four-pass review workflow in [docs/code-review.md](docs/code-review.md): verify every changed line, confirm provenance and licensing, and report only commands, environments, and validation results that actually ran without copying raw execution logs. Never commit secrets, model credentials, private server addresses, personal absolute paths, or local runtime outputs.
 
 ## Branches and Commit Messages
 

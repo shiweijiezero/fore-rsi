@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
+
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
@@ -39,7 +41,8 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     active_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
     allow_remote_pr_actions: bool = False
-    current_stage: str = "history_and_impact"
+    current_stage: str = "scope_and_design"
+    verification_receipts: dict[str, str] = Field(default_factory=dict)
 
 
 def forersi_maintain_checkpoint_path(session_directory: Path) -> Path:

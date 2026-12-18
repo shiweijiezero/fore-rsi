@@ -20,11 +20,15 @@
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar, cast
+
+import psutil
 
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
@@ -35,7 +39,8 @@ from forersi.agent_runtimes.usage import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.process import process_create_time
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -46,11 +51,13 @@ from forersi.workflow_runtimes.quota_recovery import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
+    RSI_OWNER_MARKER_FILENAME,
     SessionMonitor,
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .agents import CheckerAgent, CoordinatorAgent, SupervisorAgent
@@ -231,11 +238,74 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         """Record a detached inner session started or switched by this outer evolution session."""
         if (normalized := self.normalize_inner_session_ref(session_ref)) is None:
             return
-        cleaned, _ = normalized
+        cleaned, _resolved_name = normalized
         if cleaned not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(cleaned)
         if make_active:
             self.checkpoint.active_inner_session = cleaned
+        # Mark inner runtime ownership so Layer-1 Watchdog automatically yields `.workflow-switch`
+        # exclusively to Layer-2 `Supervisor`, preventing L1/L2 double-write collisions.
+        with suppress(ValueError, OSError):
+            _, _, target_directory = resolve_monitored_session_target(
+                self.session_directory.parent.resolve(),
+                cleaned,
+            )
+            if target_directory.is_dir():
+                owner_marker = (
+                    target_directory / WorkflowConfig.RUNTIME_DIR_NAME / RSI_OWNER_MARKER_FILENAME
+                )
+                owner_marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                pid_created_at: float | None = None
+                with suppress(psutil.Error, OSError):
+                    pid_created_at = process_create_time(psutil.Process(os.getpid()))
+                write_private_text(
+                    owner_marker,
+                    json.dumps(
+                        {
+                            "supervisor_session": str(self.session_directory.resolve()),
+                            "host_pid": os.getpid(),
+                            "host_pid_created_at": pid_created_at,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                )
+
+    def write_upstream_graduation_handoff(self) -> Path:
+        """Publish `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
+        handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
+        handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mature_derived = [
+            item
+            for item in self.exploration_pool.list()
+            if item.exploration_id != BASELINE_ID and item.status == "mature"
+        ]
+        ledger_path = decision_ledger_file_path(self.session_directory)
+        lines = [
+            "# Upstream Graduation Handoff",
+            "",
+            f"- Outer RSI session: `{self.session_directory.resolve()}`",
+            f"- Decision rationale ledger: `{ledger_path}`",
+            "",
+            "## Verified Mature Workflow Candidates",
+            "",
+        ]
+        if not mature_derived:
+            lines.append("- None promoted yet.")
+        else:
+            for item in mature_derived:
+                patch_path = (
+                    self.exploration_pool.item_directory(item.exploration_id or "", item.name)
+                    / "workspace.patch"
+                )
+                lines.append(
+                    f"- `#{item.exploration_id}` {item.name}: dir=`{item.code_workspace_path}`"
+                    + (f", patch=`{patch_path}`" if patch_path.is_file() else "")
+                )
+                if item.analysis_summary:
+                    lines.append(f"  - Summary: {' '.join(item.analysis_summary.split())[:260]}")
+        write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")
+        return handoff_path
 
     def record_candidate_inner_session(
         self,
@@ -438,8 +508,43 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     )
                     spawn_detached_session_resume(snapshot.session_name, inner_directory.parent)
 
+    def clear_rsi_owner_markers(self) -> None:
+        """Remove `.rsi-owner.json` from managed inner sessions owned by this outer RSI session."""
+        own_session_str = str(self.session_directory.resolve())
+        inner_refs = (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        )
+        for session_ref in inner_refs:
+            cleaned = session_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(ValueError, OSError):
+                _, _, target_directory = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    cleaned,
+                )
+                marker = (
+                    target_directory / WorkflowConfig.RUNTIME_DIR_NAME / RSI_OWNER_MARKER_FILENAME
+                )
+                if not marker.is_file():
+                    continue
+                owner = None
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    parsed = json.loads(marker.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        owner = str(parsed.get("supervisor_session") or "").strip()
+                if owner is None or owner == own_session_str:
+                    marker.unlink(missing_ok=True)
+
+    async def close_workflow(self) -> None:
+        """Release `.rsi-owner.json` markers on managed inner sessions before closing."""
+        self.clear_rsi_owner_markers()
+        await super().close_workflow()
+
     async def stop_managed_inner_sessions(self) -> None:
         """Stop still-running detached inner sessions when the outer RSI session stops or concludes."""
+        self.clear_rsi_owner_markers()
         if not self.checkpoint.managed_inner_sessions:
             return
 

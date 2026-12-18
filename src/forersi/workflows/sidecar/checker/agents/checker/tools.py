@@ -63,7 +63,7 @@ class PublicationCandidateSpec(BaseModel):
     is_finish: bool = False
     is_baseline: bool = False
     conclusion: str = ""
-    probe_summary: str | None = None
+    probe_artifact_path: str | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -100,6 +100,18 @@ class PublicationVerdict(BaseModel):
             "(truncated workload, wrong condition/dataset, leaked target, or broken parity) and must "
             "be downgraded to `status='failed'`."
         ),
+    )
+    independent_reconstruction: str = Field(
+        default="",
+        description="Independent reconstruction from raw diffs and logs of what changed and why it works.",
+    )
+    adversarial_probe_attempted: str = Field(
+        default="",
+        description="Concrete boundary, parity, or failure probe attempted to challenge the candidate.",
+    )
+    followup_notes: list[str] = Field(
+        default_factory=list,
+        description="Optional non-blocking improvements permitted alongside `approved=True`.",
     )
     reason: RequiredText = Field(
         description=(
@@ -305,6 +317,9 @@ def commit_publication_check(
             "made_progress": verdict.made_progress,
             "adopted_conditions": adopted,
             "invalidate_measurements": verdict.invalidate_measurements,
+            "independent_reconstruction": verdict.independent_reconstruction,
+            "adversarial_probe_attempted": verdict.adversarial_probe_attempted,
+            "followup_notes": [n.strip() for n in verdict.followup_notes if n and n.strip()],
             "reason": verdict.reason,
         }
     return results_by_id, submission.stop_confirmation
