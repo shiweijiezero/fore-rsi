@@ -207,44 +207,51 @@ def path_referenced_in_write_payloads(
     """Return `True` when `path_text` or a non-bucket ancestor dir is targeted by an `Auditor` write payload."""
     if not write_payloads:
         return False
-    resolved_path = Path(path_text)
-    normalized_full = normalize_slashes_for_path_match(path_text)
+    normalized_full = path_text.replace("\\", "/")
+    normalized_target = str(resolved_target).replace("\\", "/").rstrip("/")
+    case_insensitive = os.name == "nt" or (
+        len(normalized_full) >= 2 and normalized_full[0].isalpha() and normalized_full[1] == ":"
+    )
     tokens: list[str] = [normalized_full]
     relative_posix = ""
     with suppress(ValueError):
-        relative_posix = resolved_path.relative_to(resolved_target).as_posix()
-        if relative_posix and relative_posix not in tokens:
-            tokens.append(relative_posix)
-    if relative_posix and "/" in relative_posix:
-        parent_suffix = f"{resolved_path.parent.name}/{resolved_path.name}"
-        if parent_suffix not in tokens:
-            tokens.append(parent_suffix)
-    elif resolved_path.name and resolved_path.name not in tokens:
-        tokens.append(resolved_path.name)
+        relative_posix = Path(path_text).relative_to(resolved_target).as_posix()
+    if not relative_posix and normalized_target:
+        target_prefix = f"{normalized_target}/"
+        if case_insensitive:
+            if normalized_full.lower().startswith(target_prefix.lower()):
+                relative_posix = normalized_full[len(target_prefix) :]
+        elif normalized_full.startswith(target_prefix):
+            relative_posix = normalized_full[len(target_prefix) :]
+    if relative_posix and relative_posix not in tokens:
+        tokens.append(relative_posix)
 
     ancestor_tokens = collect_boundary_ancestor_tokens(
         relative_posix,
         resolved_target=resolved_target,
     )
 
-    case_insensitive = os.name == "nt" or (
-        len(normalized_full) >= 2 and normalized_full[0].isalpha() and normalized_full[1] == ":"
+    token_patterns = tuple(
+        re.compile(
+            rf"(?:^|(?<=[\s\"'`,;(=>]))(?:\./)?{re.escape(token.lower() if case_insensitive else token)}"
+            rf"(?=$|[\s\"'`,;)|&>\]}}])"
+        )
+        for token in tokens
     )
-    match_tokens = [token.lower() for token in tokens] if case_insensitive else tokens
     ancestor_patterns = tuple(
         re.compile(
-            rf"(?:^|(?<=[\s\"'`,;(=]))(?:\./)?{re.escape(ancestor.lower() if case_insensitive else ancestor)}"
+            rf"(?:^|(?<=[\s\"'`,;(=>]))(?:\./)?{re.escape(ancestor.lower() if case_insensitive else ancestor)}"
             rf"/*(?=$|[\s\"'`,;)|&>\]}}])"
         )
         for ancestor in ancestor_tokens
     )
     for payload in write_payloads:
-        normalized_payload = normalize_slashes_for_path_match(payload)
-        haystack = normalized_payload.lower() if case_insensitive else normalized_payload
-        if any(token in haystack for token in match_tokens):
-            return True
-        if any(pattern.search(haystack) for pattern in ancestor_patterns):
-            return True
+        for decoded_text in extract_decoded_payload_strings(payload):
+            haystack = decoded_text.lower() if case_insensitive else decoded_text
+            if any(pattern.search(haystack) for pattern in token_patterns):
+                return True
+            if any(pattern.search(haystack) for pattern in ancestor_patterns):
+                return True
     return False
 
 
@@ -291,7 +298,7 @@ def collect_boundary_ancestor_tokens(
     parts = [part for part in relative_posix.split("/") if part]
     if len(parts) < 3:
         return ()
-    normalized_target = normalize_slashes_for_path_match(str(resolved_target)).rstrip("/")
+    normalized_target = str(resolved_target).replace("\\", "/").rstrip("/")
     ancestors: list[str] = []
     for depth in range(2, len(parts)):
         rel_ancestor = "/".join(parts[:depth])
@@ -438,11 +445,31 @@ def is_potentially_mutating_shell_command(command_text: str) -> bool:
     return bool(first_token == "git" and GIT_OUTPUT_FLAG_RE.search(stripped))
 
 
-def normalize_slashes_for_path_match(text: str) -> str:
-    """Collapse escaped or native backslashes to forward slashes without turning JSON `\"` into `/`."""
-    unescaped_quotes = re.sub(
-        r'(\\+)"',
-        lambda match: ("/" if len(match.group(1)) >= 2 else "") + '"',
-        text,
-    )
-    return re.sub(r"\\+", "/", unescaped_quotes)
+def extract_decoded_payload_strings(payload: str) -> list[str]:
+    """Decode JSON-serialized tool-call payloads into plain normalized strings without escape artifacts."""
+    strings: list[str] = []
+
+    def collect(node: object, depth: int) -> None:
+        if isinstance(node, str):
+            stripped = node.strip()
+            if depth < 3 and stripped and stripped[0] in {'"', "{", "["}:
+                try:
+                    decoded = json.loads(stripped)
+                except ValueError:
+                    decoded = None
+                if isinstance(decoded, (str, dict, list)):
+                    collect(decoded, depth + 1)
+                    return
+            strings.append(node.replace("\\", "/"))
+            return
+        if isinstance(node, list):
+            for item in node:
+                collect(item, depth)
+            return
+        if isinstance(node, dict):
+            for child in node.values():
+                if isinstance(child, (str, dict, list)):
+                    collect(child, depth)
+
+    collect(payload, 0)
+    return strings

@@ -26530,6 +26530,73 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 raise AssertionError(
                                     f"Expected quoted trailing-slash recursive deletion to attribute child file: agy={quoted_rm_payloads!r}, bash={bash_quoted_payloads!r}"
                                 )
+                            # Regression: `path_referenced_in_write_payloads` must NOT collide on
+                            # bare filenames in external `#0` repos, cross-subtree `<parent>/<name>`
+                            # matches, or prefix-matching filenames (`probe.py` vs `probe.py.bak`).
+                            ext_readme_path = str((port_root / "external_user_repo" / "README.md").resolve())
+                            shared_readme_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str((codex_mt_sess / "shared" / "README.md").resolve()),
+                                }
+                            )
+                            ws_shared_notes_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str(
+                                        (
+                                            codex_mt_sess
+                                            / "workspaces"
+                                            / "1-fix"
+                                            / "shared"
+                                            / "notes.md"
+                                        ).resolve()
+                                    ),
+                                }
+                            )
+                            ws_sub_eval_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str(
+                                        (
+                                            codex_mt_sess
+                                            / "workspaces"
+                                            / "1-fix"
+                                            / "sub"
+                                            / "eval.py"
+                                        ).resolve()
+                                    ),
+                                }
+                            )
+                            probe_bak_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str((codex_mt_sess / "shared" / "probe.py.bak").resolve()),
+                                }
+                            )
+                            if (
+                                path_referenced_in_write_payloads(
+                                    ext_readme_path, codex_mt_sess, (shared_readme_payload,)
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((codex_mt_sess / "shared" / "notes.md").resolve()),
+                                    codex_mt_sess,
+                                    (ws_shared_notes_payload,),
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((codex_mt_sess / "shared" / "sub" / "eval.py").resolve()),
+                                    codex_mt_sess,
+                                    (ws_sub_eval_payload,),
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((codex_mt_sess / "shared" / "probe.py").resolve()),
+                                    codex_mt_sess,
+                                    (probe_bak_payload,),
+                                )
+                            ):
+                                raise AssertionError(
+                                    "Expected `path_referenced_in_write_payloads` to reject external bare-filename, cross-subtree, and prefix-filename collisions."
+                                )
 
                             # Regression: Same-path cross-host copy (different `host_name`, identical
                             # directory path) must filter external repos from `manifest.json`, reject
@@ -26765,7 +26832,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 "draft_report_path": str(
                                     reloc_wd_a / "watchdog" / "auditor-1-review-1.md"
                                 ),
-                                "evidence": {"summary": "Cached standalone Step 1"},
+                                "evidence": {
+                                    "summary": "Audited src/forersi/workflows/sidecar/watchdog/workflow.py and verified /explorations/ records.",
+                                    "inspected_paths": [
+                                        str(reloc_tgt_a / "explorations" / "lineage.sqlite3"),
+                                        str(
+                                            reloc_tgt_a
+                                            / "runtime"
+                                            / "harnesses"
+                                            / "pi"
+                                            / "explorer-1"
+                                            / "s.jsonl"
+                                        ),
+                                    ],
+                                },
                             },
                         ),
                     )
@@ -26793,6 +26873,69 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         cache_directory=port_root / "machine-c-cache",
                     )
                     reloc_wd_wf_c.restore_saved_checkpoint()
+                    # Verify relocation rebased `draft_report_path` while preserving free-text prose
+                    # and cross-session `inspected_paths` untouched, and that built-in paths containing
+                    # `/watchdog/` (like `sidecar/watchdog/workflow.py`) do not falsely rebase or flag relocation.
+                    from forersi.sessions.remote_responder import (
+                        remote_path_has_session_internal_marker,
+                    )
+                    from forersi.workflow_runtimes.session_location import (
+                        detect_unmarked_session_relocation,
+                    )
+                    from forersi.workflow_runtimes.session_portability import (
+                        rebase_node_workflow_source,
+                    )
+
+                    rebased_wd_cycle = reloc_wd_wf_c.checkpoint.pending_cycle_state
+                    rebased_wd_evidence = rebased_wd_cycle.get("evidence")
+                    expected_preserved_prose = "Audited src/forersi/workflows/sidecar/watchdog/workflow.py and verified /explorations/ records."
+                    expected_preserved_inspected = [
+                        str(reloc_tgt_a / "explorations" / "lineage.sqlite3"),
+                        str(
+                            reloc_tgt_a
+                            / "runtime"
+                            / "harnesses"
+                            / "pi"
+                            / "explorer-1"
+                            / "s.jsonl"
+                        ),
+                    ]
+                    builtin_watchdog_spec = str(
+                        (
+                            Path(forersi.__file__).resolve().parent
+                            / "workflows"
+                            / "sidecar"
+                            / "watchdog"
+                            / "workflow.py"
+                        ).resolve()
+                    )
+                    rebased_builtin_source = rebase_node_workflow_source(
+                        builtin_watchdog_spec,
+                        session_root=reloc_wd_c,
+                        prefer_portable=False,
+                        workflow_source_map={},
+                        output_root=machine_c_outputs,
+                    )
+                    if (
+                        rebased_wd_cycle.get("draft_report_path")
+                        != str((reloc_wd_c / "watchdog" / "auditor-1-review-1.md").resolve())
+                        or not isinstance(rebased_wd_evidence, dict)
+                        or rebased_wd_evidence.get("summary") != expected_preserved_prose
+                        or rebased_wd_evidence.get("inspected_paths")
+                        != expected_preserved_inspected
+                        or rebased_builtin_source != builtin_watchdog_spec
+                        or detect_unmarked_session_relocation(
+                            reloc_wd_c,
+                            {"workflow_spec": builtin_watchdog_spec},
+                        )
+                        or remote_path_has_session_internal_marker(
+                            builtin_watchdog_spec, reloc_wd_c
+                        )
+                    ):
+                        raise AssertionError(
+                            f"Expected cycle rebasing to preserve prose/cross-session paths and never misclassify built-in `/watchdog/` workflow paths: "
+                            f"cycle={rebased_wd_cycle!r}, source={rebased_builtin_source!r}"
+                        )
                     resolved_tgt_dir_c = reloc_wd_wf_c.resolve_target_session_dir()
                     snap_tgt_c = SessionMonitor(machine_c_outputs).snapshot(str(resolved_tgt_dir_c))
                     assert snap_tgt_c is not None
@@ -26827,7 +26970,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         win_resolved_tgt != reloc_tgt_c.resolve()
                         or resolved_tgt_dir_c != reloc_tgt_c.resolve()
                         or standalone_cycle_c.saved_cycle.get("evidence")
-                        != {"summary": "Cached standalone Step 1"}
+                        != {
+                            "summary": expected_preserved_prose,
+                            "inspected_paths": expected_preserved_inspected,
+                        }
                     ):
                         raise AssertionError(
                             f"Expected relocated standalone `SidecarWatchdogWorkflow` to resolve `reloc_tgt_c` and preserve cached Step 1, got win={win_resolved_tgt}, resolved={resolved_tgt_dir_c}, cycle={standalone_cycle_c.saved_cycle}"

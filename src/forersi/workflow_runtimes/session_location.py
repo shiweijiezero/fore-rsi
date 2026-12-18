@@ -35,7 +35,6 @@ __all__ = [
     "is_relocated_session_directory",
     "is_valid_terminal_session_name",
     "owns_native_harness_storage",
-    "rebase_nested_session_paths",
     "rebase_session_internal_path",
     "rebase_task_file_path",
     "rebase_workflow_spec",
@@ -213,13 +212,23 @@ def rebase_workspace_path_string(
     return raw_path
 
 
-def rebase_session_internal_path(raw_path: str, session_directory: Path) -> str:
-    """Rebase any machine-absolute path targeting a session-internal subtree onto `session_directory`."""
+def rebase_session_internal_path(
+    raw_path: str,
+    session_directory: Path,
+    *,
+    include_watchdog_reports: bool = False,
+) -> str:
+    """Rebase an absolute path targeting a session-internal runtime subtree onto `session_directory`."""
     cleaned = raw_path.strip()
-    if not cleaned:
+    if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        return raw_path
+    normalized = cleaned.replace("\\", "/")
+    is_absolute_path = normalized.startswith("/") or (
+        len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+    )
+    if not is_absolute_path:
         return raw_path
     session_root = session_directory.resolve()
-    normalized = cleaned.replace("\\", "/")
     if (
         session_root.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         and f"/{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/" in normalized
@@ -229,7 +238,7 @@ def rebase_session_internal_path(raw_path: str, session_directory: Path) -> str:
             return str(
                 (session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / subworkflow_tail).resolve()
             )
-    for marker, relative_prefix in (
+    markers: list[tuple[str, Path]] = [
         (
             f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/",
             Path(WorkflowConfig.RUNTIME_DIR_NAME) / WorkflowConfig.HARNESSES_DIR_NAME,
@@ -242,9 +251,10 @@ def rebase_session_internal_path(raw_path: str, session_directory: Path) -> str:
             f"/{WorkflowConfig.RUNTIME_DIR_NAME}/task/",
             Path(WorkflowConfig.RUNTIME_DIR_NAME) / "task",
         ),
-        ("/watchdog/", Path("watchdog")),
-        ("/explorations/", Path("explorations")),
-    ):
+    ]
+    if include_watchdog_reports:
+        markers.append(("/watchdog/", Path("watchdog")))
+    for marker, relative_prefix in markers:
         if marker in normalized:
             tail = normalized.rsplit(marker, 1)[1]
             if tail:
@@ -260,19 +270,6 @@ def rebase_session_internal_path(raw_path: str, session_directory: Path) -> str:
                 (session_root / WorkflowConfig.RUNTIME_DIR_NAME / portable_dir / tail).resolve()
             )
     return raw_path
-
-
-def rebase_nested_session_paths(value: object, session_root: Path) -> object:
-    """Recursively rebase session-internal path strings inside checkpoint/cycle JSON payloads."""
-    if isinstance(value, str):
-        return rebase_session_internal_path(value, session_root)
-    if isinstance(value, list):
-        return [rebase_nested_session_paths(item, session_root) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: rebase_nested_session_paths(child, session_root) for key, child in value.items()
-        }
-    return value
 
 
 def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:

@@ -1270,16 +1270,22 @@ def remote_is_foreign_os_path(raw_path: str) -> bool:
 
 
 def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -> bool:
-    """Return whether `raw_path` targets a ForeRSI-internal subtree matching `rebase_session_internal_path`."""
-    normalized = raw_path.replace("\\", "/")
+    """Return whether `raw_path` targets a ForeRSI-internal runtime subtree matching `rebase_session_internal_path`."""
+    cleaned = raw_path.strip()
+    if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        return False
+    normalized = cleaned.replace("\\", "/")
+    is_absolute_path = normalized.startswith("/") or (
+        len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+    )
+    if not is_absolute_path:
+        return False
     if session_root.parent.name != "subworkflows" and "/subworkflows/" in normalized:
         return bool(normalized.rsplit("/subworkflows/", 1)[1])
     for marker in (
         "/runtime/harnesses/",
         "/runtime/workflow_archive/",
         "/runtime/task/",
-        "/watchdog/",
-        "/explorations/",
     ):
         if marker in normalized and normalized.rsplit(marker, 1)[1]:
             return True

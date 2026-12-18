@@ -677,7 +677,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             review_number = saved_number
             reports_store = WatchdogReports(self.session_directory)
             rebased_candidate = Path(
-                rebase_session_internal_path(saved_path, self.session_directory)
+                rebase_session_internal_path(
+                    saved_path,
+                    self.session_directory,
+                    include_watchdog_reports=True,
+                )
             )
             try:
                 is_local_report = rebased_candidate.resolve().is_relative_to(

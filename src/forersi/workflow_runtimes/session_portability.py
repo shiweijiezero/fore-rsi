@@ -42,7 +42,6 @@ from forersi.workflow_runtimes.session_location import (
     is_foreign_os_path,
     is_inside,
     is_valid_terminal_session_name,
-    rebase_nested_session_paths,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
@@ -1023,8 +1022,20 @@ def rebase_workflow_checkpoint_file(
 
     raw_cycle = payload.get("pending_cycle_state")
     if isinstance(raw_cycle, dict):
-        rebased_cycle = rebase_nested_session_paths(raw_cycle, session_root)
-        if rebased_cycle != raw_cycle:
+        rebased_cycle = dict(raw_cycle)
+        cycle_changed = False
+        for report_path_key in ("draft_report_path", "review_path"):
+            raw_report_path = rebased_cycle.get(report_path_key)
+            if isinstance(raw_report_path, str) and raw_report_path.strip():
+                rebased_report = rebase_session_internal_path(
+                    raw_report_path,
+                    session_root,
+                    include_watchdog_reports=True,
+                )
+                if rebased_report != raw_report_path:
+                    rebased_cycle[report_path_key] = rebased_report
+                    cycle_changed = True
+        if cycle_changed:
             payload["pending_cycle_state"] = rebased_cycle
             changed = True
 
