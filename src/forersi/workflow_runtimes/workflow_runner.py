@@ -565,6 +565,7 @@ class WorkflowRunner:
                         explicit_output_dir=explicit_output_dir,
                         allow_new_directory=False,
                         bind_storage=False,
+                        allow_bound_fallback=True,
                     )
                 except (OSError, ValueError):
                     reference_failed = True
@@ -610,6 +611,7 @@ class WorkflowRunner:
                     explicit_output_dir=explicit_output_dir,
                     allow_new_directory=False,
                     bind_storage=False,
+                    allow_bound_fallback=True,
                 )
             except (OSError, ValueError, RuntimeError) as error:
                 raise ValueError(
@@ -629,6 +631,7 @@ class WorkflowRunner:
                         cache_dir=cache_dir,
                         allow_new_directory=False,
                         bind_storage=False,
+                        allow_bound_fallback=True,
                     )
                 except (OSError, ValueError, RuntimeError):
                     pass

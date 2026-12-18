@@ -193,6 +193,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                     explicit_output_dir=explicit_output_dir,
                     allow_new_directory=False,
                     bind_storage=False,
+                    allow_bound_fallback=True,
                 )
             except (OSError, ValueError) as error:
                 print(f"forersi: {error}", file=sys.stderr)

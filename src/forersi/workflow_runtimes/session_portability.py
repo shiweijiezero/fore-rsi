@@ -96,6 +96,7 @@ def inspect_cli_session_target(
     explicit_output_dir: bool = False,
     allow_new_directory: bool = False,
     bind_storage: bool = True,
+    allow_bound_fallback: bool = False,
 ) -> ResolvedSessionTarget:
     """Inspect `--session` or `--reference` (`name | dir_path`) without rebasing files or mutating SQLite.
 
@@ -105,7 +106,7 @@ def inspect_cli_session_target(
             +-- explicit directory path (`/`, `\\`, `~`, `.`)
             |       --> `inspect_explicit_session_directory` (leaf-name & collision rules)
             +-- bare session name
-                    --> `inspect_named_session_target` (binding -> `<output_dir>/<name>` -> `<cwd>/<name>`)
+                    --> `inspect_named_session_target` (binding -> `<output_dir>/<name>` -> optional bound fallback -> `<cwd>/<name>`)
         --> return `ResolvedSessionTarget` (committed later by `materialize_cli_session_target`)
     """
     # Break import cycle with sessions.manager -> workflow_runner -> session_portability.
@@ -121,6 +122,7 @@ def inspect_cli_session_target(
             explicit_output_dir=explicit_output_dir,
             bind_storage=bind_storage,
             allow_cwd_lookup=False,
+            allow_bound_fallback=allow_bound_fallback,
         )
 
     cleaned = raw_session.strip()
@@ -146,6 +148,7 @@ def inspect_cli_session_target(
         explicit_output_dir=explicit_output_dir,
         bind_storage=bind_storage,
         allow_cwd_lookup=True,
+        allow_bound_fallback=allow_bound_fallback,
     )
 
 
@@ -179,6 +182,7 @@ def resolve_cli_session_target(
     explicit_output_dir: bool = False,
     allow_new_directory: bool = False,
     bind_storage: bool = True,
+    allow_bound_fallback: bool = False,
 ) -> tuple[str, Path]:
     """Resolve `--session` or `--reference` (`name | dir_path`) on disk.
 
@@ -192,6 +196,7 @@ def resolve_cli_session_target(
         explicit_output_dir=explicit_output_dir,
         allow_new_directory=allow_new_directory,
         bind_storage=bind_storage,
+        allow_bound_fallback=allow_bound_fallback,
     )
     return materialize_cli_session_target(inspected, cache_dir=cache_dir)
 
@@ -419,6 +424,7 @@ def inspect_named_session_target(
     explicit_output_dir: bool,
     bind_storage: bool,
     allow_cwd_lookup: bool,
+    allow_bound_fallback: bool = False,
 ) -> ResolvedSessionTarget:
     """Resolve a plain session name across `sessions.sqlite3`, `<output_dir>/<name>`, and `<cwd>/<name>`."""
     if bind_storage and not is_valid_terminal_session_name(session_name):
@@ -428,6 +434,7 @@ def inspect_named_session_target(
         )
 
     stale_bound_plain: Path | None = None
+    live_bound_target: ResolvedSessionTarget | None = None
     bound_output = active_bindings.get(session_name)
     if bound_output is not None:
         resolved_bound = bound_output.resolve()
@@ -449,6 +456,14 @@ def inspect_named_session_target(
                     "omit --output-dir to open that session, choose a new --session name, "
                     "or delete the existing session first."
                 )
+            if allow_bound_fallback:
+                live_bound_target = ResolvedSessionTarget(
+                    session_name=session_name,
+                    output_dir=resolved_bound,
+                    session_directory=bound_session_dir,
+                    saved_record_exists=True,
+                    bind_storage=bind_storage,
+                )
         else:
             stale_bound_plain = bound_output
 
@@ -465,6 +480,9 @@ def inspect_named_session_target(
             rebase_on_materialize=True,
             stale_bound_output=stale_bound_plain,
         )
+
+    if live_bound_target is not None:
+        return live_bound_target
 
     if allow_cwd_lookup and not explicit_output_dir:
         cwd_candidate = (Path.cwd() / session_name).resolve()

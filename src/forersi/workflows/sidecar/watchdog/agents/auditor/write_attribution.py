@@ -103,6 +103,9 @@ GIT_HEAD_MUTATION_RE = re.compile(
     r"\bgit\b.*\b(?:commit|reset|checkout|switch|merge|rebase|cherry-pick|revert|pull|am|update-ref|branch\s+-[fM])\b",
     re.IGNORECASE,
 )
+SHELL_CD_TARGET_RE = re.compile(r"(?:^|[;&|(\s])(?:cd|pushd)\s+(?:--?\s+)?([^\s;&|)]+)")
+SHELL_BARE_CD_RE = re.compile(r"(?:^|[;&|(])\s*cd\s*(?:$|[;&|)])")
+GIT_DASH_C_TARGET_RE = re.compile(r"\bgit\s+-C\s+([^\s;&|)]+)", re.IGNORECASE)
 TOP_LEVEL_MUTABLE_BUCKETS: frozenset[str] = frozenset(
     {
         "shared",
@@ -273,6 +276,12 @@ def path_referenced_in_write_payloads(
         )
         for ancestor in ancestor_tokens
     )
+    cwd_direct_patterns = collect_cwd_external_direct_patterns(
+        path_text,
+        external_workspace_roots=external_workspace_roots,
+        resolved_cwd=resolved_cwd,
+        case_insensitive=case_insensitive,
+    )
     paired_root_patterns = collect_paired_root_match_patterns(
         path_text,
         relative_posix=relative_posix,
@@ -292,8 +301,20 @@ def path_referenced_in_write_payloads(
                 return True
             if any(pattern.search(haystack) for pattern in ancestor_patterns):
                 return True
-        if paired_root_patterns and haystacks:
+        if (paired_root_patterns or cwd_direct_patterns) and haystacks:
             combined_haystack = "\n".join(haystacks)
+            if (
+                cwd_direct_patterns
+                and resolved_cwd is not None
+                and not payload_targets_directory_away_from_cwd(
+                    payload,
+                    combined_haystack,
+                    resolved_cwd,
+                    case_insensitive=case_insensitive,
+                )
+                and any(pattern.search(combined_haystack) for pattern in cwd_direct_patterns)
+            ):
+                return True
             for root_patterns, member_patterns in paired_root_patterns:
                 if any(pattern.search(combined_haystack) for pattern in root_patterns) and any(
                     pattern.search(combined_haystack) for pattern in member_patterns
@@ -338,7 +359,17 @@ def git_head_mutated_in_write_payloads(
         if not GIT_HEAD_MUTATION_RE.search(combined):
             continue
         haystack = combined.lower() if case_insensitive else combined
-        if cwd_is_root or any(pattern.search(haystack) for pattern in root_patterns):
+        if (
+            cwd_is_root
+            and resolved_cwd is not None
+            and not payload_targets_directory_away_from_cwd(
+                payload,
+                haystack,
+                resolved_cwd,
+                case_insensitive=case_insensitive,
+                check_git_dash_c=True,
+            )
+        ) or any(pattern.search(haystack) for pattern in root_patterns):
             return True
     return False
 
@@ -542,6 +573,92 @@ def collect_paired_root_match_patterns(
                         root_tokens.append(cwd_root)
             append_pair(root_tokens, ext_rel)
     return tuple(pairs)
+
+
+def collect_cwd_external_direct_patterns(
+    path_text: str,
+    *,
+    external_workspace_roots: Sequence[Path],
+    resolved_cwd: Path | None,
+    case_insensitive: bool,
+) -> tuple[re.Pattern[str], ...]:
+    """Return relative file/ancestor patterns when `resolved_cwd` itself is an external `#0` workspace root."""
+    if resolved_cwd is None or not external_workspace_roots:
+        return ()
+    candidate = Path(path_text)
+    patterns: list[re.Pattern[str]] = []
+    seen_tokens: set[str] = set()
+    for raw_root in external_workspace_roots:
+        resolved_root = raw_root.expanduser().resolve()
+        if resolved_root != resolved_cwd:
+            continue
+        try:
+            ext_rel = candidate.relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        if not ext_rel or ext_rel == ".":
+            continue
+        if ext_rel not in seen_tokens:
+            seen_tokens.add(ext_rel)
+            patterns.append(
+                compile_boundary_path_pattern(ext_rel, case_insensitive=case_insensitive)
+            )
+        ext_parts = [part for part in ext_rel.split("/") if part]
+        for depth in range(1, len(ext_parts)):
+            sub_ancestor = "/".join(ext_parts[:depth])
+            if sub_ancestor not in seen_tokens:
+                seen_tokens.add(sub_ancestor)
+                patterns.append(
+                    compile_boundary_path_pattern(
+                        sub_ancestor,
+                        case_insensitive=case_insensitive,
+                        allow_trailing_slash=True,
+                    )
+                )
+    return tuple(patterns)
+
+
+def payload_targets_directory_away_from_cwd(
+    payload: str,
+    combined_haystack: str,
+    resolved_cwd: Path,
+    *,
+    case_insensitive: bool,
+    check_git_dash_c: bool = False,
+) -> bool:
+    """Return `True` when a shell payload redirects working directory (`cd`/`pushd`/`git -C`) away from `resolved_cwd`."""
+    normalized_cwd = str(resolved_cwd).replace("\\", "/").rstrip("/")
+    if case_insensitive:
+        normalized_cwd = normalized_cwd.lower()
+
+    shell_text = combined_haystack
+    try:
+        parsed_payload = json.loads(payload)
+    except ValueError:
+        parsed_payload = None
+    if isinstance(parsed_payload, dict):
+        extracted = extract_shell_command_text(parsed_payload)
+        if not extracted:
+            # Non-shell structured write tool call (e.g. `edit_file` prose mentioning `cd docs`).
+            return False
+        shell_text = extracted.lower() if case_insensitive else extracted
+
+    if SHELL_BARE_CD_RE.search(shell_text):
+        return True
+    patterns: tuple[re.Pattern[str], ...] = (
+        (SHELL_CD_TARGET_RE, GIT_DASH_C_TARGET_RE) if check_git_dash_c else (SHELL_CD_TARGET_RE,)
+    )
+    for pattern in patterns:
+        for match in pattern.finditer(shell_text):
+            raw_destination = match.group(1).strip("\"'").replace("\\", "/").rstrip("/")
+            if case_insensitive:
+                raw_destination = raw_destination.lower()
+            if not raw_destination or raw_destination in {".", "./"}:
+                continue
+            if raw_destination == normalized_cwd:
+                continue
+            return True
+    return False
 
 
 def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:

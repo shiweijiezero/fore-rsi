@@ -26562,6 +26562,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             # deletions (`rm -rf "shared/sub/"`) MUST attribute child files.
                             from forersi.workflows.sidecar.watchdog.agents.auditor.write_attribution import (
                                 extract_write_payloads_from_json,
+                                git_head_mutated_in_write_payloads,
                                 path_referenced_in_write_payloads,
                             )
 
@@ -27185,6 +27186,312 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     f"Expected partial external Git rollback to preserve concurrent commit HEAD_3 and revert only `target.py`: "
                                     f"head={ext_head_after_partial!r} vs {ext_head_3!r}, target={ext_git_conc_target.read_text(encoding='utf-8')!r}, other={ext_git_conc_other.read_text(encoding='utf-8')!r}"
                                 )
+
+                            # Regression: When `cwd == external_workspace_root` (default `cd /repo && forersi`),
+                            # top-level relative file edits (`edit_file("pyproject.toml")`, `echo x >> ./pyproject.toml`),
+                            # relative subtree removals (`rm -rf src/forersi`), and empty commits
+                            # (`git commit --allow-empty -m test`) MUST all be attributed while
+                            # `cd outputs/sess/shared && echo x > pyproject.toml` must NOT false-match `/repo/pyproject.toml`.
+                            cwd_ext_repo = port_root / "cwd-is-ext-repo"
+                            cwd_ext_pyproject = cwd_ext_repo / "pyproject.toml"
+                            cwd_ext_pkg_file = cwd_ext_repo / "src" / "forersi" / "mod.py"
+                            cwd_ext_sess = cwd_ext_repo / "outputs" / "cwd-ext-sess"
+                            cwd_ext_sidecar = cwd_ext_sess / "subworkflows" / "sidecar-watchdog"
+                            write_private_text(cwd_ext_pyproject, "[project]\nname = 'demo'\n")
+                            write_private_text(cwd_ext_pkg_file, "MOD = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "config", "user.email", "t@local"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "config", "user.name", "Test"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "commit", "-m", "base"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            cwd_ext_base_head = subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            cwd_ext_transcript = (
+                                cwd_ext_sidecar
+                                / "runtime"
+                                / "harnesses"
+                                / "pi"
+                                / "auditors"
+                                / "auditor-1"
+                                / "session-empty.jsonl"
+                            )
+                            write_private_text(
+                                cwd_ext_transcript,
+                                json.dumps(
+                                    {
+                                        "type": "message",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [
+                                                {
+                                                    "type": "toolCall",
+                                                    "id": "call-empty",
+                                                    "name": "bash",
+                                                    "arguments": {
+                                                        "command": "git commit --allow-empty -m test"
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    }
+                                )
+                                + "\n",
+                            )
+                            saved_cwd_for_ext_root = Path.cwd()
+                            try:
+                                os.chdir(cwd_ext_repo)
+                                edit_top_payload = json.dumps(
+                                    {"name": "edit_file", "path": "pyproject.toml"}
+                                )
+                                echo_top_payload = json.dumps(
+                                    {"name": "bash", "command": "echo x >> ./pyproject.toml"}
+                                )
+                                rm_rel_sub_payload = json.dumps(
+                                    {"name": "bash", "command": "rm -rf src/forersi"}
+                                )
+                                cd_away_top_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "cd outputs/cwd-ext-sess/shared && echo x > pyproject.toml",
+                                    }
+                                )
+                                edit_with_cd_prose_payload = json.dumps(
+                                    {
+                                        "name": "edit_file",
+                                        "arguments": {
+                                            "path": "pyproject.toml",
+                                            "replacement": "# Run cd docs && make",
+                                        },
+                                    }
+                                )
+                                cd_away_git_commit_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "arguments": {
+                                            "command": "cd outputs/cwd-ext-sess/workspaces/1 && git commit --allow-empty -m branch"
+                                        },
+                                    }
+                                )
+                                if (
+                                    not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (edit_top_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (edit_with_cd_prose_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (echo_top_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pkg_file.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (rm_rel_sub_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (cd_away_top_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        cwd_ext_repo.resolve(),
+                                        (cd_away_git_commit_payload,),
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `cwd == external_workspace_root` attribution to catch top-level edits (including prose with `cd`) and relative subtree removals without false-matching `cd <other_dir>` commands."
+                                    )
+                                subprocess.run(
+                                    ["git", "-C", str(cwd_ext_repo), "commit", "--allow-empty", "-m", "test"],
+                                    check=True,
+                                    capture_output=True,
+                                )
+                                cwd_ext_snap = RelocMutableSnapshot(
+                                    target_directory=str(cwd_ext_sess.resolve()),
+                                    source_target_directory=str(cwd_ext_sess.resolve()),
+                                    review_number=1,
+                                    git_workspaces={str(cwd_ext_repo.resolve()): cwd_ext_base_head},
+                                    has_workflow_context=True,
+                                    auditor_transcript_offsets={
+                                        str(cwd_ext_transcript.resolve()): 0
+                                    },
+                                )
+                                empty_commit_detected = (
+                                    port_watchdog_baseline.detect_changed_target_mutable_files(
+                                        cwd_ext_snap,
+                                        cwd_ext_sess,
+                                        sidecar_session_dir=cwd_ext_sidecar,
+                                    )
+                                )
+                                if str(cwd_ext_repo.resolve()) not in empty_commit_detected:
+                                    raise AssertionError(
+                                        f"Expected empty commit in external `#0` repo (`cwd == repo`) to be attributed by `detect_changed_target_mutable_files`: detected={empty_commit_detected!r}"
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_ext_root)
+
+                            # Regression: `--reference <bound-name>` paired with explicit
+                            # `--output-dir <other-dir>` must resolve the live bound reference
+                            # cleanly across validation, conflict checking, and self-reference guards.
+                            from forersi.cli.validation import validate_config
+                            from forersi.config import Config
+                            from forersi.sessions.manager import bind_session_storage
+                            from forersi.workflow_runtimes.session_portability import (
+                                inspect_cli_session_target,
+                            )
+
+                            bound_ref_out = port_root / "bound-ref-home"
+                            other_explicit_out = port_root / "other-explicit-out"
+                            other_explicit_out.mkdir(parents=True, exist_ok=True)
+                            bound_ref_name = f"bound-ref-{uuid4().hex[:8]}"
+                            bound_ref_dir = bound_ref_out / bound_ref_name
+                            write_private_text(
+                                bound_ref_dir / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": bound_ref_name,
+                                        "workflow_name": "task-default",
+                                        "workflow_spec": "task-default",
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            bind_session_storage(bound_ref_name, bound_ref_out)
+                            try:
+                                inspected_bound_ref = inspect_cli_session_target(
+                                    bound_ref_name,
+                                    output_dir=other_explicit_out,
+                                    explicit_output_dir=True,
+                                    bind_storage=False,
+                                    allow_bound_fallback=True,
+                                )
+                                inspected_without_fallback = inspect_cli_session_target(
+                                    bound_ref_name,
+                                    output_dir=other_explicit_out,
+                                    explicit_output_dir=True,
+                                    bind_storage=False,
+                                )
+                                if (
+                                    inspected_without_fallback.saved_record_exists
+                                    or inspected_without_fallback.session_directory
+                                    != (other_explicit_out / bound_ref_name).resolve()
+                                ):
+                                    raise AssertionError(
+                                        "Expected default `inspect_cli_session_target(..., explicit_output_dir=True, bind_storage=False)` "
+                                        f"not to cross into another bound directory: {inspected_without_fallback!r}"
+                                    )
+                                resolved_refs = WorkflowRunner.resolve_reference_sessions(
+                                    (bound_ref_name,),
+                                    other_explicit_out,
+                                    explicit_output_dir=True,
+                                )
+                                existing_consumer_dir = other_explicit_out / "ref-consumer-sess"
+                                consumer_record = existing_consumer_dir / "runtime" / "workflow.json"
+                                write_private_text(
+                                    consumer_record,
+                                    json.dumps(
+                                        {
+                                            "session_name": "ref-consumer-sess",
+                                            "workflow_name": "task-default",
+                                            "workflow_spec": "task-default",
+                                            "references": [
+                                                {
+                                                    "name": bound_ref_name,
+                                                    "directory": str(bound_ref_dir.resolve()),
+                                                }
+                                            ],
+                                            "state": "stopped",
+                                        }
+                                    )
+                                    + "\n",
+                                )
+                                bound_ref_conflicts = WorkflowRunner.conflicting_new_session_options(
+                                    consumer_record,
+                                    WorkflowConfig(
+                                        workflow_name="task-default",
+                                        references=(bound_ref_name,),
+                                    ),
+                                    {"--reference"},
+                                    reference_output_dir=other_explicit_out,
+                                    explicit_output_dir=True,
+                                )
+                                self_ref_blocked = False
+                                try:
+                                    validate_config(
+                                        Config(
+                                            output_dir=other_explicit_out,
+                                            session=str(bound_ref_dir),
+                                            workflow=WorkflowConfig(
+                                                workflow_name="task-default",
+                                                references=(bound_ref_name,),
+                                            ),
+                                        ),
+                                        [
+                                            "--output-dir",
+                                            str(other_explicit_out),
+                                            "--session",
+                                            str(bound_ref_dir),
+                                            "--reference",
+                                            bound_ref_name,
+                                        ],
+                                    )
+                                except SystemExit:
+                                    self_ref_blocked = True
+                                if (
+                                    not inspected_bound_ref.saved_record_exists
+                                    or inspected_bound_ref.session_directory != bound_ref_dir.resolve()
+                                    or len(resolved_refs) != 1
+                                    or resolved_refs[0].directory != bound_ref_dir.resolve()
+                                    or bound_ref_conflicts
+                                    or not self_ref_blocked
+                                ):
+                                    raise AssertionError(
+                                        f"Expected bound `--reference` under explicit `--output-dir` to resolve, avoid false conflicts, and block self-reference: "
+                                        f"inspected={inspected_bound_ref!r}, refs={resolved_refs!r}, conflicts={bound_ref_conflicts!r}, self_ref_blocked={self_ref_blocked!r}"
+                                    )
+                            finally:
+                                from forersi.sessions.manager import open_session_index
+
+                                with open_session_index() as cleanup_idx:
+                                    cleanup_idx.execute(
+                                        "DELETE FROM sessions WHERE session_name = ?",
+                                        (bound_ref_name,),
+                                    )
 
                             # Regression: Same-path cross-host copy (different `host_name`, identical
                             # directory path) must filter external repos from `manifest.json`, reject

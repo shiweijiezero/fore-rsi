@@ -363,6 +363,11 @@ def detect_changed_target_mutable_files(
         )
         if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
     )
+    external_git_roots = {
+        workspace_root
+        for raw_root in baseline_snapshot.git_workspaces
+        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+    }
     source_target_directory = baseline_snapshot.source_target_directory
 
     attributed: list[str] = []
@@ -382,7 +387,11 @@ def detect_changed_target_mutable_files(
             and baseline_snapshot.has_workflow_context
             and has_readable_transcript
         ):
-            if path_referenced_in_write_payloads(
+            resolved_candidate = Path(path).resolve()
+            if (
+                resolved_candidate in external_git_roots
+                and git_head_mutated_in_write_payloads(resolved_candidate, write_payloads)
+            ) or path_referenced_in_write_payloads(
                 path,
                 resolved_target,
                 write_payloads,
