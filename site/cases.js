@@ -97,7 +97,6 @@ window.FORERSI_SITE_COPY = {
     mmGated: "blocked / leaked path",
     mmBeforeTag: "BEFORE / BOTTLENECK",
     mmAfterTag: "AFTER / VERIFIED MECHANISM",
-    mmReplay: "Replay animation",
     mmOpenDoc: "Open task template →",
     ctaTitle: "Start from a built-in template or your own repository",
     ctaDesc:
@@ -278,7 +277,6 @@ forersi stop --session sglang-throughput`,
     mmGated: "被拦截的作弊 / 泄漏路径",
     mmBeforeTag: "优化前 / 瓶颈与风险",
     mmAfterTag: "优化后 / 实验验证机制",
-    mmReplay: "重播动画",
     mmOpenDoc: "查看任务模板 →",
     ctaTitle: "从示例任务或自有代码库开始",
     ctaDesc:

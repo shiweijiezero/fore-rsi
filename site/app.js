@@ -40,7 +40,6 @@
   let quickKey = "cpu";
   let interactiveCurveProg = 1.0;
   let curveAnimId = 0;
-  let modalIdx = 0;
   let modalAnimId = 0;
 
   /* Native 28-second walkthrough playback state (first paint shows active branches; honors reduced motion) */
@@ -1287,7 +1286,6 @@
     const dlg = document.getElementById("mech-modal");
     const m = MECHS[idx] || MECHS[0];
     if (!dlg || !m) return;
-    modalIdx = idx;
     document.getElementById("mm-kicker").textContent = m.kicker[lang];
     document.getElementById("mm-title").textContent = m.title[lang];
     document.getElementById("mm-before").textContent = m.before[lang];
@@ -1324,18 +1322,12 @@
 
   const mmDialog = document.getElementById("mech-modal");
   const mmClose = document.getElementById("mm-close");
-  const mmReplay = document.getElementById("mm-replay");
   if (mmClose && mmDialog) {
     mmClose.addEventListener("click", function () { mmDialog.close(); });
   }
   if (mmDialog) {
     mmDialog.addEventListener("click", function (ev) {
       if (ev.target === mmDialog) mmDialog.close();
-    });
-  }
-  if (mmReplay) {
-    mmReplay.addEventListener("click", function () {
-      animateModal(MECHS[modalIdx] || MECHS[0]);
     });
   }
 

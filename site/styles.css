@@ -352,8 +352,7 @@ html[lang="zh-CN"] .hero-title {
   transition: background-color 0.14s, border-color 0.14s, color 0.14s;
 }
 
-.btn-cta-primary.btn-sm,
-.btn-cta-secondary.btn-sm {
+.btn-cta-primary.btn-sm {
   height: 32px;
   padding: 0 14px;
   font-size: 12.8px;
@@ -1957,7 +1956,7 @@ html[lang="zh-CN"] .hero-title {
 
 .md-foot {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-end;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
