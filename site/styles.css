@@ -340,6 +340,7 @@ html[lang="zh-CN"] .hero-title {
   height: 38px;
   padding: 0 18px;
   border-radius: 8px;
+  font-family: inherit;
   font-size: 13.8px;
   font-weight: 600;
   text-decoration: none;
@@ -1672,6 +1673,118 @@ button.sb-nav {
   font-family: inherit;
 }
 
+.nav-text-btn {
+  border: 0;
+  background: none;
+  padding: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* WeChat Community Group Dialog */
+.wx-dialog {
+  max-width: 396px;
+  width: calc(100% - 32px);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 0;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 28px 72px -16px rgba(17, 19, 24, 0.36);
+}
+
+.wx-dialog::backdrop {
+  background: rgba(17, 19, 24, 0.52);
+  backdrop-filter: blur(3px);
+}
+
+.wx-inner {
+  padding: 24px 26px 22px;
+}
+
+.wx-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.wx-kicker {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--brand);
+  margin-bottom: 4px;
+}
+
+.wx-head h3 {
+  margin: 0;
+  font-family: var(--display);
+  font-size: 20px;
+  font-weight: 740;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.wx-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--ink-2);
+  font-size: 13px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.wx-close:hover {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.wx-qr-frame {
+  display: flex;
+  justify-content: center;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+}
+
+.wx-qr-img {
+  display: block;
+  width: 224px;
+  max-width: 100%;
+  height: auto;
+}
+
+.wx-note {
+  margin: 14px 0 16px;
+  font-size: 13.4px;
+  line-height: 1.58;
+  color: var(--ink-2);
+}
+
+.wx-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.wx-disc-btn {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12.8px;
+}
+
 /* Grounded Editorial Footer */
 .footer {
   background: var(--bg-alt);
@@ -1713,14 +1826,23 @@ button.sb-nav {
   color: var(--ink);
 }
 
-.footer-col a {
+.footer-col a,
+.footer-col .footer-link-btn {
+  font-family: inherit;
   font-size: 13.4px;
+  line-height: 1.45;
   color: var(--ink-2);
   text-decoration: none;
+  text-align: left;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
   transition: color 0.14s;
 }
 
-.footer-col a:hover {
+.footer-col a:hover,
+.footer-col .footer-link-btn:hover {
   color: var(--brand);
 }
 
@@ -2008,7 +2130,8 @@ button.sb-nav {
   .install-command {
     padding: 4px 4px 4px 10px;
   }
-  .footer-col a {
+  .footer-col a,
+  .footer-col .footer-link-btn {
     min-height: 28px;
     display: inline-flex;
     align-items: center;

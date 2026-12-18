@@ -48,6 +48,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       <div class="nav-right">
         <a href="./docs/" id="nav-docs-mobile" class="nav-mobile-docs" data-i18n="navDocsShort">Docs</a>
         <a href="https://pypi.org/project/forersi/" target="_blank" rel="noopener" class="nav-text-link mono">PyPI</a>
+        <button type="button" class="nav-text-link nav-text-btn" data-wechat-open data-i18n="navWechat">WeChat</button>
         <button type="button" class="nav-lang-btn" id="lang-toggle" aria-label="Switch language">简体中文</button>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-github">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
@@ -462,6 +463,28 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     </section>
   </main>
 
+  <!-- WeChat Community Group Dialog -->
+  <dialog class="wx-dialog" id="wechat-modal" aria-labelledby="wx-title">
+    <div class="wx-inner">
+      <div class="wx-head">
+        <div>
+          <span class="wx-kicker mono" data-i18n="wxKicker">COMMUNITY</span>
+          <h3 id="wx-title" data-i18n="wxTitle">ForeRSI WeChat Group</h3>
+        </div>
+        <button type="button" class="wx-close" id="wx-close" aria-label="Close">✕</button>
+      </div>
+      <div class="wx-qr-frame">
+        <img src="assets/wechat-group.png" alt="ForeRSI WeChat community group QR code" class="wx-qr-img" width="584" height="894" loading="lazy">
+      </div>
+      <p class="wx-note" data-i18n="wxNote">
+        Scan in WeChat to join the community group. Current QR expires Dec 25, 2026; ask in GitHub Discussions for the latest invite if expired.
+      </p>
+      <div class="wx-foot">
+        <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="btn-cta-secondary wx-disc-btn" data-i18n="wxDiscussions">GitHub Discussions →</a>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Grounded Multi-Column Footer -->
   <footer class="footer">
     <div class="frame-inner footer-grid">
@@ -492,6 +515,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         <h4 data-i18n="footColProj">Project</h4>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" data-i18n="footDiscussions">Discussions</a>
+        <button type="button" class="footer-link-btn" data-wechat-open data-i18n="footWechat">WeChat Group</button>
         <a href="https://github.com/shiweijiezero/fore-rsi/issues" target="_blank" rel="noopener" data-i18n="footIssues">Issues</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/CHANGELOG.md" target="_blank" rel="noopener" data-i18n="footChangelog">Changelog</a>
         <a href="./docs/contributing/" id="foot-contrib" data-i18n="footContrib">Contributing</a>
