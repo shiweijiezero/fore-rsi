@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationSubmission,
+    OptimizationRelations,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workspace_patches import (
@@ -390,6 +391,15 @@ async def submit_reference_adoption(
     }
 
 
+def relation_record(relations: OptimizationRelations) -> str:
+    """Describe a replacement for the node history, including explicit withdrawals."""
+    if not relations:
+        return "\nOptimization relations cleared.\n"
+    return "\n### Optimization relations\n\n" + "".join(
+        f"- {relation.summary}\n" for relation in relations
+    )
+
+
 async def submit_exploration_update(
     exploration_id: RequiredText,
     has_experiment: bool = True,
@@ -399,6 +409,7 @@ async def submit_exploration_update(
     parent_notes: list[ParentNote] | None = None,
     supersede_queued_ids: list[SingleLineText] | None = None,
     parent_exploration_ids: list[RequiredText] | None = None,
+    optimization_relations: OptimizationRelations | None = None,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -412,6 +423,8 @@ async def submit_exploration_update(
     secondary sources (adding cherry-picked completed retired nodes or omitting dropped secondary
     parents while keeping the provisioned primary parent first), and pass `supersede_queued_ids`
     to withdraw any of your own still-queued weaker branches when compute slots are scarce.
+    Supply up to two scoped `optimization_relations` checked against the implementation. A fresh
+    submission replaces earlier claims. Leave out if none apply. Reserve confirmation for conclusion.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     exploration_item_id = explorer.current_exploration_item_id
@@ -572,6 +585,8 @@ async def submit_exploration_update(
                 heading = "Exploration submission"
 
         record = f"\n## {heading}\n\n{record_text}\n"
+        if optimization_relations is not None or exploration_item.optimization_relations:
+            record += relation_record(optimization_relations or [])
         if parents_changed:
             old_p = ", ".join(f"#{pid}" for pid in exploration_item.parent_exploration_ids)
             new_p = ", ".join(f"#{pid}" for pid in effective_parents)
@@ -589,6 +604,7 @@ async def submit_exploration_update(
                 record_entry=record,
                 required_units=effective_units,
                 target_metrics=target_metrics,
+                optimization_relations=optimization_relations,
                 parent_exploration_ids=effective_parents if parents_changed else None,
                 submitted_workspace_fingerprint=submitted_fingerprint,
                 parent_entries=parent_entries or None,
@@ -597,6 +613,7 @@ async def submit_exploration_update(
             extra: dict[str, object] = {
                 "experiment_spec": experiment_spec,
                 "required_units": effective_units,
+                "optimization_relations": optimization_relations or [],
                 "submitted_workspace_fingerprint": submitted_fingerprint,
             }
             if parents_changed:
@@ -822,6 +839,7 @@ async def submit_next_action(
     analysis_summary: RequiredText,
     adopted_conditions: list[SingleLineText],
     publish: bool,
+    optimization_relations: OptimizationRelations | None = None,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -835,6 +853,8 @@ async def submit_next_action(
     theoretical paradigm, or a clean component/architectural foundation—without overwriting
     `best_value`), `publish` (`true` to promote any verified, durable milestone into `mature` via
     batch Checker review, `false` to self-retire), and `action`.
+    Replace `optimization_relations` after review, omit to preserve or pass [] to clear. Confirmation
+    requires a valid measured condition, a matched control and direct evidence.
     """
     explorer.require_tool_submission(submit_next_action.__name__)
     item_id = explorer.current_exploration_item_id
@@ -893,7 +913,6 @@ async def submit_next_action(
                 and item.code_workspace_path
                 and not has_recorded_fingerprint
             ):
-                release_empty_checkout(item.code_workspace_path, explorer.workspaces_directory)
                 clear_empty_workspace = True
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
         if unknown := set(adopted_conditions).difference(adoptable_conditions):
@@ -928,6 +947,9 @@ async def submit_next_action(
             "analysis_summary": analysis_summary,
             "adopted_conditions": dedup_adopted,
         }
+        if optimization_relations is not None:
+            record += relation_record(optimization_relations)
+            update_fields["optimization_relations"] = optimization_relations
         if clear_empty_workspace:
             update_fields["code_workspace_path"] = None
         pool.update(
@@ -935,6 +957,8 @@ async def submit_next_action(
             update_fields,
             record_entry=record,
         )
+        if clear_empty_workspace:
+            release_empty_checkout(item.code_workspace_path, explorer.workspaces_directory)
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
     explorer.next_action = ConclusionDecision(

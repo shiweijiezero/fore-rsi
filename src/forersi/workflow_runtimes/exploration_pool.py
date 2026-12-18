@@ -23,7 +23,7 @@ from os.path import samestat
 from pathlib import Path
 from stat import S_ISREG
 from textwrap import indent
-from typing import Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import quote
 
 from pydantic import (
@@ -34,6 +34,7 @@ from pydantic import (
     PositiveInt,
     ValidationError,
     field_validator,
+    model_validator,
 )
 from rich.cells import cell_len
 
@@ -67,6 +68,8 @@ __all__ = [
     "ExplorationItemStatus",
     "ExplorationPool",
     "ExplorationSubmission",
+    "OptimizationRelation",
+    "OptimizationRelations",
     "SessionProgress",
     "format_compact_duration",
     "format_seconds",
@@ -110,6 +113,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "required_units",
         "target_metrics",
         "experiment_summary",
+        "optimization_relations",
         "measurements",
         "analysis_summary",
         "adopted_conditions",
@@ -124,6 +128,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
     }
 )
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "optimization_relations": "TEXT NOT NULL DEFAULT '[]'",
     "required_parent_exploration_id": "TEXT",
     "provisioned_from_parent_id": "TEXT",
     "explorer_model": "TEXT",
@@ -150,7 +155,7 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     code_workspace_path=:code_workspace_path,
     submitted_workspace_fingerprint=:submitted_workspace_fingerprint,
     verified_workspace_fingerprint=:verified_workspace_fingerprint,
-    experiment_spec=:experiment_spec,
+    experiment_spec=:experiment_spec, optimization_relations=:optimization_relations,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
     prior_stage_unit_durations=:prior_stage_unit_durations,
@@ -255,9 +260,43 @@ class ExplorationSubmission(BaseModel):
     )
 
 
+class OptimizationRelation(BaseModel):
+    """A scoped, advisory claim about two mechanisms, independent of code ancestry."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    source: SingleLineText = Field(max_length=80, description="Source mechanism and node if known.")
+    target: SingleLineText = Field(max_length=80, description="Affected mechanism or conclusion.")
+    kind: Literal[
+        "prerequisite", "influence", "overlap", "complement", "conflict", "independent", "unknown"
+    ]
+    scope: SingleLineText = Field(max_length=120, description="Version and workload.")
+    state: Literal["unknown", "hypothesis", "supported", "confirmed", "refuted"] = "unknown"
+    evidence: SingleLineText = Field(max_length=160, description="Evidence location or gap.")
+    follow_up: SingleLineText = Field(max_length=120, description="Next check or resume condition.")
+    condition: SingleLineText | None = Field(
+        default=None, description="Measured condition for a confirmed claim."
+    )
+    control: SingleLineText | None = Field(
+        default=None, max_length=120, description="Matched control for a confirmed claim."
+    )
+
+    @property
+    def summary(self) -> str:
+        """Render one concise line for the node record, menu and future direction choices."""
+        control = f" ({self.condition} vs {self.control})" if self.state == "confirmed" else ""
+        return (
+            f"{self.source} -> {self.target} | {self.kind} | {self.scope} | "
+            f"{self.state}: {self.evidence}{control} | {self.follow_up}"
+        )
+
+
+OptimizationRelations = Annotated[list[OptimizationRelation], Field(max_length=2)]
+
+
 class ExplorationItem(ExplorationSubmission):
     """Registered exploration graph node enriched with workflow status, measurements, and conclusions."""
 
+    optimization_relations: OptimizationRelations = Field(default_factory=list)
     exploration_id: RequiredText | None = Field(
         default=None,
         description="Assigned by the exploration pool on registration, starting at '0'.",
@@ -361,6 +400,24 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
     )
+
+    @model_validator(mode="after")
+    def check_optimization_relations(self) -> Self:
+        """Validate against the current measurements inside the pool's write transaction."""
+        relations = self.optimization_relations
+        if len({(r.source, r.target, r.scope) for r in relations}) != len(relations):
+            raise ValueError("Provide only one judgement per source, target and scope.")
+        for relation in relations:
+            if relation.state == "confirmed" and (
+                not self.analysis_summary
+                or not relation.control
+                or relation.condition not in self.adoptable_conditions
+                or self.drifted_during_measurement()
+            ):
+                raise ValueError(
+                    "Confirm only at conclusion with a matched control and a valid measured condition."
+                )
+        return self
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -620,7 +677,7 @@ class ExplorationPool:
                     parent_exploration_ids, required_parent_exploration_id,
                     provisioned_from_parent_id, code_workspace_path,
                     submitted_workspace_fingerprint, verified_workspace_fingerprint,
-                    experiment_spec,
+                    experiment_spec, optimization_relations,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     prior_stage_unit_durations, experiment_duration_seconds,
                     experiment_unit_seconds, required_units, target_metrics, experiment_result,
@@ -633,7 +690,7 @@ class ExplorationPool:
                            :parent_exploration_ids, :required_parent_exploration_id,
                            :provisioned_from_parent_id, :code_workspace_path,
                            :submitted_workspace_fingerprint, :verified_workspace_fingerprint,
-                           :experiment_spec,
+                           :experiment_spec, :optimization_relations,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :prior_stage_unit_durations, :experiment_duration_seconds,
                            :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
@@ -877,6 +934,7 @@ class ExplorationPool:
         record_entry: str,
         required_units: int | None = None,
         target_metrics: builtins.list[MetricTarget] | None = None,
+        optimization_relations: OptimizationRelations | None = None,
         parent_exploration_ids: builtins.list[str] | None = None,
         submitted_workspace_fingerprint: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
@@ -905,6 +963,7 @@ class ExplorationPool:
             changes: dict[str, object] = {
                 "status": "exploring",
                 "experiment_spec": experiment_spec,
+                "optimization_relations": optimization_relations or [],
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
@@ -1046,6 +1105,7 @@ class ExplorationPool:
             changes: dict[str, object] = {
                 "status": "exploring",
                 "experiment_spec": None,
+                "optimization_relations": [],
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
@@ -1238,6 +1298,9 @@ class ExplorationPool:
                     "status": new_status,
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
+                    # Controls can reference other conditions or stages in free text. Keep
+                    # the history, but require a fresh review after any evidence is invalidated.
+                    "optimization_relations": [],
                     "prior_stage_evaluations": new_prior_evals,
                     "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
@@ -1382,6 +1445,7 @@ class ExplorationPool:
                     "status": "retired",
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
+                    "optimization_relations": [],
                     "prior_stage_evaluations": updated_prior_evaluations,
                     "adopted_conditions": [],
                 }
@@ -1436,6 +1500,38 @@ class ExplorationPool:
                 write_private_text(progress, after_progress)
                 undo.callback(write_private_text, progress, before_progress)
         return True
+
+    def recent_optimization_relations(self) -> builtins.list[str]:
+        """Return at most four scoped findings from settled nodes, newest first."""
+        with self.cache_lock:
+            try:
+                items = self.refresh_snapshot_cache(require_db=False)
+            except FileNotFoundError:
+                return []
+            settled = sorted(
+                (
+                    item
+                    for item in reversed(items)
+                    if item.optimization_relations
+                    and item.analysis_summary
+                    and not item.branch_stop_reason
+                    and item.status in ("mature", "retired")
+                    and not item.reused_from
+                    and not item.cleanup_pending
+                ),
+                key=lambda item: item.completed_at_seconds or 0,
+                reverse=True,
+            )
+            findings: dict[tuple[str, str, str], str] = {}
+            for item in settled:
+                for relation in item.optimization_relations:
+                    key = (relation.source, relation.target, relation.scope)
+                    findings.setdefault(
+                        key, f"#{item.exploration_id} ({item.status}) {relation.summary}"
+                    )
+                    if len(findings) == 4:
+                        return list(findings.values())
+            return list(findings.values())
 
     def active_items_summary(
         self, *, exclude_id: str | None = None
@@ -1911,6 +2007,7 @@ class ExplorationPool:
                 experiment_unit_seconds INTEGER,
                 required_units INTEGER NOT NULL DEFAULT 1,
                 target_metrics TEXT NOT NULL DEFAULT '[]',
+                optimization_relations TEXT NOT NULL DEFAULT '[]',
                 experiment_summary TEXT,
                 measurements TEXT NOT NULL DEFAULT '[]',
                 analysis_summary TEXT,
@@ -2116,6 +2213,9 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
+    if item.optimization_relations:
+        sections.append("\n## Optimization relations\n\n")
+        sections.extend(f"- {relation.summary}\n" for relation in item.optimization_relations)
     if item.branch_stop_reason:
         sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
     if item.cleanup_pending:
@@ -2180,6 +2280,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
         "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
+        "optimization_relations": json.dumps(
+            [relation.model_dump(mode="json") for relation in item.optimization_relations],
+            ensure_ascii=False,
+        ),
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
         "estimated_seconds": item.estimated_seconds,
         "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
@@ -2225,6 +2329,7 @@ def item_from_row(
         "prior_stage_durations",
         "prior_stage_unit_durations",
         "prior_stage_evaluations",
+        "optimization_relations",
         "target_metrics",
         "measurements",
         "adopted_conditions",

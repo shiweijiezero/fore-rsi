@@ -246,6 +246,7 @@ class ExplorerAgent(BaseAgent):
                 explorer_lane=explorer_lane,
                 selecting_peers=selecting_peers,
                 active_items=self.workflow.exploration_pool.active_items_summary(),
+                recent_relations=self.workflow.exploration_pool.recent_optimization_relations(),
                 unmerged_component_leaders=find_unmerged_component_leaders(
                     self.workflow.exploration_pool
                 ),

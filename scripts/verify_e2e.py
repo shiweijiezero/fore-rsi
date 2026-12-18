@@ -89,6 +89,7 @@ async def verify_end_to_end(
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
+    verify_optimization_relations()
     await verify_submit_and_failure_reporting()
     await verify_multi_parent_merge_and_fingerprint_gates()
     await verify_multi_gpu_experimenter_dispatch()
@@ -2366,6 +2367,101 @@ async def verify_agy_post_error_retry_state_machine() -> None:
                 raise AssertionError(f"Unexpected remaining conversation summaries: {remaining!r}")
 
 
+def verify_optimization_relations() -> None:
+    """Exercise migration, cancellation and invalidated evidence without external services."""
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.exploration_pool import (
+        ExplorationItem,
+        ExplorationPool,
+        OptimizationRelation,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pool = ExplorationPool(root)
+        pool.add(ExplorationItem(name="Base", description="Legacy"), task_revision_number=1)
+        with closing(sqlite3.connect(pool.database_path)) as db:
+            db.execute("ALTER TABLE explorations DROP COLUMN optimization_relations")
+        if ExplorationPool(root, read_only=True).get("0").optimization_relations:
+            raise AssertionError("Legacy read-only sessions must default to no relations.")
+        pool = ExplorationPool(root)
+        condition = "batch-" + "x" * 128
+        claim = OptimizationRelation(
+            source="layout",
+            target="prefetch",
+            kind="overlap",
+            scope="v1, batch",
+            state="confirmed",
+            evidence="matched comparison",
+            condition=condition,
+            control="same batch without prefetch",
+            follow_up="Check after layout changes.",
+        )
+        pool.update(
+            "0",
+            status="mature",
+            analysis_summary="Reviewed.",
+            experiment_result="Measured.",
+            measurements=[
+                ExperimentMetricResult(
+                    condition=condition,
+                    metric="time",
+                    unit="ms",
+                    direction="lower",
+                    status="valid",
+                    value=1.0,
+                    evidence="time.json",
+                )
+            ],
+            optimization_relations=[claim],
+        )
+        cancelled_id = pool.add(
+            ExplorationItem(
+                name="Cancelled",
+                description="Retired without a conclusion",
+                status="retired",
+                parent_exploration_ids=["0"],
+                optimization_relations=[claim.model_copy(update={"state": "hypothesis"})],
+            ),
+            task_revision_number=1,
+        )
+        if pool.recent_optimization_relations() != [f"#0 (mature) {claim.summary}"]:
+            raise AssertionError("A cancelled proposal displaced a reviewed relation.")
+        pool.update(
+            cancelled_id,
+            analysis_summary="Pending approval.",
+            branch_stop_reason="Review aborted.",
+        )
+        if pool.recent_optimization_relations() != [f"#0 (mature) {claim.summary}"]:
+            raise AssertionError("An aborted review displaced a settled relation.")
+        reviewed_id = pool.add(
+            ExplorationItem(
+                name="Reviewed",
+                description="Reproduce the measured comparison.",
+                parent_exploration_ids=["0"],
+                status="mature",
+                analysis_summary="Confirmed in review.",
+                experiment_result="Measured.",
+                measurements=pool.get("0").measurements,
+                optimization_relations=[claim],
+            ),
+            task_revision_number=1,
+        )
+        pool.demote_mature_item(reviewed_id, "Did not meet the workload contract.")
+        if pool.get(reviewed_id).optimization_relations:
+            raise AssertionError("Demotion retained a claim based on rejected evidence.")
+        pool.invalidate_measurements("0", "Workload changed.")
+        try:
+            pool.update("0", optimization_relations=[claim])
+        except ValueError as error:
+            if "matched control" not in str(error):
+                raise
+        else:
+            raise AssertionError("Reconfirmed stale evidence after invalidation.")
+        if pool.recent_optimization_relations() or pool.get("0").optimization_relations:
+            raise AssertionError("Invalidated evidence survived in the node or direction prompt.")
+
+
 async def verify_submit_and_failure_reporting() -> None:
     """Verify `.md`-draft Explorer/Experimenter submissions, incompatible-session lifecycle, and `stop_reason`."""
     import forersi
@@ -2378,6 +2474,7 @@ async def verify_submit_and_failure_reporting() -> None:
         ExperimentReportSubmission,
         MetricTarget,
     )
+    from forersi.workflow_runtimes.exploration_pool import OptimizationRelation
     from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
@@ -2705,11 +2802,30 @@ async def verify_submit_and_failure_reporting() -> None:
             ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
             attempt_number=1,
         )
-        await submit_exploration_update(
-            exploration_id=cand_id,
-            has_experiment=False,
-            explorer=ex_agent,
+        relation = OptimizationRelation(
+            source="batched dispatch",
+            target="queue depth ranking",
+            kind="influence",
+            scope="scheduler v1, c16",
+            state="hypothesis",
+            evidence="scheduler.py dispatch loop",
+            follow_up="Compare two depths on the same scheduler.",
         )
+        from forersi.agent_runtimes.tool_mcp import create_tool_mcp, register_agent_tool
+
+        server = create_tool_mcp(
+            [register_agent_tool(submit_exploration_update, explorer=ex_agent)]
+        )
+        payload = {
+            "exploration_id": cand_id,
+            "has_experiment": False,
+            "optimization_relations": [relation.model_dump(mode="json")],
+        }
+        await server.call_tool("submit_exploration_update", payload)
+        if wf.exploration_pool.get(cand_id).optimization_relations != [relation]:
+            raise AssertionError("MCP failed to deserialize the scoped relation.")
+        if wf.exploration_pool.recent_optimization_relations():
+            raise AssertionError("An in-flight claim was shared as a settled finding.")
         rendered_conclude = wf.render_role_prompt(
             "explorer/conclude_exploration.j2",
             {
@@ -2725,7 +2841,8 @@ async def verify_submit_and_failure_reporting() -> None:
             },
         )
         if (
-            '"advance_experiment"' not in rendered_conclude
+            relation.summary not in rendered_conclude
+            or '"advance_experiment"' not in rendered_conclude
             or '"retry_experiment"' in rendered_conclude
         ):
             raise AssertionError(
@@ -2834,13 +2951,53 @@ async def verify_submit_and_failure_reporting() -> None:
         await submit_exploration_update(
             exploration_id=cand_id,
             has_experiment=True,
+            optimization_relations=[relation],
+            explorer=ex_agent,
+        )
+        before_review = wf.exploration_pool.get(cand_id)
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=cand_id,
+                action="start_new_round",
+                analysis_summary="No matched measurement.",
+                adopted_conditions=[],
+                publish=False,
+                optimization_relations=[relation.model_copy(update={"state": "confirmed"})],
+                explorer=ex_agent,
+            )
+        except ToolError as error:
+            if "matched control" not in str(error):
+                raise
+        else:
+            raise AssertionError("Accepted confirmation without measured controls.")
+        if wf.exploration_pool.get(cand_id) != before_review:
+            raise AssertionError("An invalid review changed the stored node.")
+        refuted = relation.model_copy(
+            update={
+                "state": "refuted",
+                "evidence": "scheduler.py bypasses the queue for c16",
+                "follow_up": "Release the deferred comparison.",
+            }
+        )
+        await submit_next_action(
+            exploration_id=cand_id,
+            action="start_new_round",
+            analysis_summary="Dispatch bypasses the queue.",
+            adopted_conditions=[],
+            publish=False,
+            optimization_relations=[refuted],
             explorer=ex_agent,
         )
         cand_record = wf.exploration_pool.exploration_record_path(
             cand_id, name="Staged Scheduler"
         ).read_text(encoding="utf-8")
         if (
-            advanced.prior_stage_durations != [0]
+            advanced.optimization_relations
+            or advanced.prior_stage_durations != [0]
             or advanced.status != "exploring"
             or "**Archived stage 1 (unmeasured milestone) summary:** Stage 1 scaffold ready"
             not in cand_record
@@ -2848,6 +3005,18 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(f"Unexpected unmeasured multi-stage progression state: {advanced}")
         wf.exploration_pool.update(cand_id, status="retired")
+
+        reopened = type(wf.exploration_pool)(wf.session_directory, read_only=True)
+        reviewed = reopened.get(cand_id)
+        if (
+            reviewed.optimization_relations != [refuted]
+            or reviewed.experiment_spec != before_review.experiment_spec
+            or reopened.recent_optimization_relations()
+            != [f"#{cand_id} (retired) {refuted.summary}"]
+            or relation.summary not in cand_record
+            or refuted.summary not in cand_record
+        ):
+            raise AssertionError("Reopening lost the review, experiment request or claim history.")
 
         # Verify multi-parent primary-parent ordering, patch-base reconstruction, BFS ancestor
         # fallback, `switch_primary_parent` (with `target_metrics` sync, ancestor pruning, and
@@ -8553,6 +8722,7 @@ def verify_builtin_workflows_and_prompts() -> None:
     import forersi
     from forersi import WorkflowConfig
     from forersi.workflow_runtimes import ExplorationItem
+    from forersi.workflow_runtimes.exploration_pool import OptimizationRelation
     from forersi.workflow_runtimes.knowledge_base import (
         knowledge_template_path,
         validate_knowledge_markdown,
@@ -8638,8 +8808,18 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "`TaskInferenceWorkflow` did not resolve `task/inference/prompts/explorer/system.j2`."
             )
 
+        relation = OptimizationRelation(
+            source="batched dispatch",
+            target="queue depth ranking",
+            kind="influence",
+            scope="scheduler v1, c16",
+            state="hypothesis",
+            evidence="scheduler.py dispatch loop",
+            follow_up="Compare two depths on the same scheduler.",
+        )
         sample_item = ExplorationItem(
             exploration_id="1",
+            optimization_relations=[relation],
             name="Fused DeltaNet",
             description="Specialize recurrent step kernel",
             parent_exploration_ids=["0"],
@@ -8653,6 +8833,7 @@ def verify_builtin_workflows_and_prompts() -> None:
         )
         for wf in (default_wf, inference_wf):
             base_explorer_ctx: dict[str, object] = {
+                "recent_relations": [f"#1 (mature) {relation.summary}"],
                 "task_file": scratch / "task.md",
                 "workspaces_directory": wf.workspaces_directory,
                 "shared_cache": wf.shared_cache,
@@ -9192,7 +9373,19 @@ def verify_builtin_workflows_and_prompts() -> None:
                         f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
                     )
             if (
-                "Pending Candidate Menu" not in renders["experimenter/run_experiment_menu"]
+                any(
+                    relation.summary not in renders[key]
+                    for key in (
+                        "explorer/select_direction",
+                        "explorer/exploration",
+                        "explorer/conclude_exploration",
+                        "experimenter/run_experiment_menu",
+                        "experimenter/run_experiment",
+                    )
+                )
+                or "Run 1-GPU numerical & latency harness."
+                not in renders["experimenter/run_experiment"]
+                or "Pending Candidate Menu" not in renders["experimenter/run_experiment_menu"]
                 or "claim_experiment" not in renders["experimenter/run_experiment_menu"]
                 or "return_queued_experiment" not in renders["experimenter/run_experiment_menu"]
             ):
