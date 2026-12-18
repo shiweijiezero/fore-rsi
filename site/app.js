@@ -32,7 +32,7 @@
   })();
 
   let installKey = "uv";
-  let stageMode = "interactive"; // "interactive" (live DAG inspector) | "video" (native vector walkthrough)
+  let stageMode = "video"; // "video" (auto-playing native vector walkthrough) | "interactive" (live DAG inspector)
   let scenarioIdx = 0;
   let upperTab = "dag"; // "dag" | "curve" | "team"
   let lowerTab = "overview"; // "overview" | "node" | "knowledge" | "cost"
@@ -43,11 +43,13 @@
   let modalIdx = 0;
   let modalAnimId = 0;
 
-  /* Native 28-second walkthrough playback state */
+  /* Native 28-second walkthrough playback state (first paint shows active branches; honors reduced motion) */
+  const prefersReducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const WT_DURATION = 28.0;
-  let wtTime = 0.0;
-  let wtPlaying = true;
+  let wtTime = prefersReducedMotion ? 16.5 : 8.4;
+  let wtPlaying = !prefersReducedMotion;
   let wtLastTs = 0;
+  let wbInView = true;
 
   function clamp01(v) {
     return v < 0 ? 0 : (v > 1 ? 1 : v);
@@ -433,7 +435,7 @@
 
     // Act 1: Live terminal typing
     if (cross < 1) {
-      const chars = Math.floor(clamp01((t - 0.25) / 2.2) * W.cmd.length);
+      const chars = Math.floor(clamp01((t + 0.35) / 2.2) * W.cmd.length);
       document.getElementById("wt-typed-cmd").textContent = W.cmd.slice(0, chars);
       document.getElementById("wt-cursor").style.opacity = Math.floor(t * 2.6) % 2 === 0 ? "1" : "0.18";
       let logsHtml = "";
@@ -661,7 +663,7 @@
   };
 
   function tickWalkthrough(ts) {
-    if (stageMode === "video" && wtPlaying) {
+    if (stageMode === "video" && wtPlaying && wbInView && !document.hidden) {
       if (wtLastTs > 0) {
         const dt = Math.min(0.1, (ts - wtLastTs) / 1000);
         wtTime = (wtTime + dt) % WT_DURATION;
@@ -683,10 +685,6 @@
     document.querySelectorAll("[data-i18n]").forEach(function (el) {
       const k = el.getAttribute("data-i18n");
       if (L[k] !== undefined) el.textContent = L[k];
-    });
-    document.querySelectorAll("[data-i18n-html]").forEach(function (el) {
-      const k = el.getAttribute("data-i18n-html");
-      if (L[k] !== undefined) el.innerHTML = L[k];
     });
 
     const heroTitleEl = document.getElementById("hero-title");
@@ -758,7 +756,7 @@
         "</button>"
       );
     }).join("");
-    wrap.innerHTML = scBtns + vidBtn;
+    wrap.innerHTML = vidBtn + scBtns;
 
     wrap.querySelectorAll(".sc-tab").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -1212,13 +1210,6 @@
     if (wb) wb.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
-  const jumpRsiBtn = document.getElementById("jump-rsi-wb");
-  if (jumpRsiBtn) {
-    jumpRsiBtn.addEventListener("click", function () {
-      jumpToScenarioById("rsi");
-    });
-  }
-
   const jumpQuantumBtn = document.getElementById("jump-quantum-wb");
   if (jumpQuantumBtn) {
     jumpQuantumBtn.addEventListener("click", function (ev) {
@@ -1304,21 +1295,25 @@
     const docLink = document.getElementById("mm-doc-link");
     if (docLink && COPY[lang].urls[m.docKey]) {
       docLink.href = COPY[lang].urls[m.docKey];
-      docLink.textContent = m.docKey === "wf" ? COPY[lang].mmOpenWf : COPY[lang].mmOpenDoc;
+      docLink.textContent = COPY[lang].mmOpenDoc;
     }
     const allBars = (m.barsBefore || []).concat(m.barsAfter || []);
     const legOverhead = document.getElementById("mm-leg-overhead");
     if (legOverhead) {
       legOverhead.hidden = !allBars.some(function (b) { return b.kind !== "useful" && b.kind !== "gated"; });
     }
+    const overheadText = document.getElementById("mm-overhead-text");
+    if (overheadText) {
+      overheadText.textContent = m.overheadLabel ? loc(m.overheadLabel) : COPY[lang].mmOverhead;
+    }
     const legGated = document.getElementById("mm-leg-gated");
     if (legGated) {
       legGated.hidden = !allBars.some(function (b) { return b.kind === "gated"; });
     }
-    renderModalTimeline(m, 0);
+    renderModalTimeline(m, prefersReducedMotion ? 1 : 0);
     if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
     else dlg.setAttribute("open", "open");
-    animateModal(m);
+    if (!prefersReducedMotion) animateModal(m);
   }
 
   document.querySelectorAll("[data-mech]").forEach(function (btn) {
@@ -1380,20 +1375,56 @@
   })();
 
   syncStaticCopy();
+  if ("IntersectionObserver" in window) {
+    const wbEl = document.getElementById("workbench");
+    if (wbEl) {
+      const wbObs = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            wbInView = entry.isIntersecting;
+            if (wbInView) wtLastTs = 0;
+          });
+        },
+        { threshold: 0.01 }
+      );
+      wbObs.observe(wbEl);
+    }
+  }
   window.requestAnimationFrame(tickWalkthrough);
 
-  /* Empirical Trajectory Bar Cascade */
-  (function initTrajectoryMotion() {
+  /* Zero-Click Metric Count-Up on Scroll (Everything stays visible at all times) */
+  (function initMetricCountUp() {
     const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced || !("IntersectionObserver" in window)) return;
 
-    const vh = window.innerHeight || 900;
+    function animateStatNumber(el) {
+      if (!el || el.dataset.counted === "1") return;
+      const raw = (el.textContent || "").trim();
+      const match = raw.match(/^([+-]?)(\d+(?:\.\d+)?)(.*)$/);
+      if (!match) return;
+      el.dataset.counted = "1";
+      const prefix = match[1];
+      const target = parseFloat(match[2]);
+      const suffix = match[3];
+      const decimals = (match[2].split(".")[1] || "").length;
+      const t0 = performance.now();
+      const dur = 680;
+      function frame(ts) {
+        const p = easeOut((ts - t0) / dur);
+        const cur = (target * p).toFixed(decimals);
+        el.textContent = prefix + cur + suffix;
+        if (p < 1) window.requestAnimationFrame(frame);
+        else el.textContent = raw;
+      }
+      window.requestAnimationFrame(frame);
+    }
+
     const trajCards = document.querySelectorAll(".traj-card");
     const trajObs = new IntersectionObserver(
       function (entries) {
         entries.forEach(function (entry) {
           if (entry.isIntersecting) {
-            entry.target.classList.add("bars-in");
+            animateStatNumber(entry.target.querySelector(".stat-big"));
             trajObs.unobserve(entry.target);
           }
         });
@@ -1401,13 +1432,7 @@
       { threshold: 0.2 }
     );
     trajCards.forEach(function (card) {
-      const rect = card.getBoundingClientRect();
-      if (rect.top > vh * 0.92) {
-        card.classList.add("bars-armed");
-        trajObs.observe(card);
-      } else {
-        card.classList.add("bars-in");
-      }
+      trajObs.observe(card);
     });
   })();
 })();

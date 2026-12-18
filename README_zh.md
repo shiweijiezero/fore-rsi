@@ -5,9 +5,9 @@
   </picture>
 </h1>
 
-<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向多 Agent 团队的递归自我改进（RSI）框架</p>
+<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向 Agent 团队的递归自我改进（RSI）框架</p>
 
-<p align="center"><a href="README.md">English</a> | 简体中文 · <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> · <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a></p>
+<p align="center"><a href="README.md">English</a> | 简体中文 | <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a></p>
 
 ForeRSI 将多个 Agent 组织成分工明确的协作团队，针对需要多轮探索和实验验证的复杂任务，在三个层次上持续改进：
 
