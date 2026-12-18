@@ -31,10 +31,10 @@ from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.knowledge_trees import validate_knowledge_tree
 
 __all__ = [
-    "BANNED_DOC_BUZZWORD_RE",
-    "INLINE_CODE_SPAN_RE",
     "CraftAuditReport",
     "audit_fore_rsi_craft",
+    "discover_git_changed_paths",
+    "find_stray_build_artifacts",
 ]
 
 ALLOWED_FRAMEWORK_PRIVATE_METHODS: frozenset[str] = frozenset(
@@ -289,6 +289,24 @@ def discover_git_changed_paths(root_directory: Path, git_base: str | None = None
                 if candidate.is_file():
                     discovered.add(candidate)
     return sorted(discovered)
+
+
+def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
+    """Return relative names of leftover temporary build/packaging directories in `worktree_root`."""
+    resolved = worktree_root.expanduser().resolve()
+    if not resolved.is_dir():
+        return []
+    stray: list[str] = []
+    for candidate_name in ("dist", "build", "_site"):
+        if (resolved / candidate_name).exists():
+            stray.append(candidate_name)
+    for egg_info in sorted(resolved.glob("*.egg-info")):
+        stray.append(egg_info.name)
+    src_directory = resolved / "src"
+    if src_directory.is_dir():
+        for egg_info in sorted(src_directory.glob("*.egg-info")):
+            stray.append(f"src/{egg_info.name}")
+    return stray
 
 
 def resolve_audit_targets(

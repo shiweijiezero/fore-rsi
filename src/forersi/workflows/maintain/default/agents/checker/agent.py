@@ -230,6 +230,7 @@ class CheckerAgent(BaseAgent):
                     pass1=pass1,
                     pass2=pass2,
                     pass3=pass3,
+                    base_directory=audit_base,
                 ),
                 retry_prompt=(
                     f"Verify local gates and PR authorization and submit your consistent verdict via `{MaintenanceCheckDecision.tool_name}`."

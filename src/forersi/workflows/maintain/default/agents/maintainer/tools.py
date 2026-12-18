@@ -26,7 +26,10 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     resolve_git_common_dir,
 )
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    find_stray_build_artifacts,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -1031,24 +1034,6 @@ def validate_worktree_verification_report(
             )
     maintainer.active_candidate_id = candidate_id
     return report.model_copy(update={"candidate_id": candidate_id})
-
-
-def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
-    """Return relative names of leftover temporary build/packaging directories in `worktree_root`."""
-    resolved = worktree_root.expanduser().resolve()
-    if not resolved.is_dir():
-        return []
-    stray: list[str] = []
-    for candidate_name in ("dist", "build"):
-        if (resolved / candidate_name).exists():
-            stray.append(candidate_name)
-    for egg_info in sorted(resolved.glob("*.egg-info")):
-        stray.append(egg_info.name)
-    src_directory = resolved / "src"
-    if src_directory.is_dir():
-        for egg_info in sorted(src_directory.glob("*.egg-info")):
-            stray.append(f"src/{egg_info.name}")
-    return stray
 
 
 def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:

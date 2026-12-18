@@ -11571,6 +11571,71 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 raise AssertionError(
                     "Expected `validate_worktree_verification_report` to block leftover `dist/` in worktree."
                 )
+
+            pass4_stray_dist_blocked = False
+            try:
+                validate_maintenance_check(
+                    repo_wf,
+                    MaintenanceCheckDecision(
+                        approved=True,
+                        reason="Attempted approval while dist/ still exists.",
+                    ),
+                    pass1=maintainer_pass1,
+                    pass2=maintainer_pass2,
+                    base_directory=wt1_path,
+                )
+            except McpToolError:
+                pass4_stray_dist_blocked = True
+            if not pass4_stray_dist_blocked:
+                raise AssertionError(
+                    "Expected `validate_maintenance_check` to block `approved=True` when `dist/` remains in worktree."
+                )
+
+            # Verify Pass 1 also catches locally committed candidate worktree changes (not only dirty files).
+            wt1_base_head = subprocess.run(
+                ["git", "-C", str(wt1_path), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(wt1_path), "add", str(dirty_probe_mod.name)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(wt1_path), "commit", "-m", "probe committed diff"],
+                check=True,
+                capture_output=True,
+            )
+            try:
+                pass1_committed_diff_blocked = False
+                try:
+                    validate_pass1_functional_review(
+                        repo_wf,
+                        Pass1FunctionalReview(
+                            premise_and_motivation_sound=True,
+                            complete_modules_read=[str(wt1_path / "README.md")],
+                            symmetric_paths_verified=True,
+                            local_gates_verified=True,
+                            pass1_findings="Skipped committed modified file.",
+                            pass1_defects=[],
+                        ),
+                        base_directory=wt1_path,
+                    )
+                except McpToolError:
+                    pass1_committed_diff_blocked = True
+                if not pass1_committed_diff_blocked:
+                    raise AssertionError(
+                        "Expected `validate_pass1_functional_review` to block `complete_modules_read` "
+                        "that omits locally committed changes in the candidate worktree."
+                    )
+            finally:
+                subprocess.run(
+                    ["git", "-C", str(wt1_path), "reset", "--hard", wt1_base_head],
+                    check=True,
+                    capture_output=True,
+                )
         finally:
             dirty_probe_mod.unlink(missing_ok=True)
             shutil.rmtree(stray_dist_dir, ignore_errors=True)
