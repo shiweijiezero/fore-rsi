@@ -43,6 +43,7 @@ from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, u
 from forersi.sessions.manager import unbind_session_storage
 from forersi.sessions.remote_responder import REMOTE_PROTOCOL_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
+from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
 from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -63,6 +64,7 @@ HOST_SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
 MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
+MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".client-kitty",
@@ -80,10 +82,10 @@ class RemoteSessionMirror:
     Lifecycle flow:
         start(resume_remote)
             --> spawn `ssh -T <target> python3 -u -c <remote_responder.py>`
-            --> await initial `delta` frame --> materialize local mirror & SQLite online backup
-            --> rebase paths (`rebase_relocated_session_directory`)
+            --> await initial `delta` batch (`batch_complete=True`) --> materialize mirror & SQLite
+            --> purge unlisted stale files & rebase (`rebase_relocated_session_directory`)
         run_sync_loop()
-            +-- read incoming `delta` frames --> atomic local updates & transcript pane refreshes
+            +-- read incoming `delta` batches --> atomic local updates & transcript pane refreshes
             +-- poll `.stop-request` / `.resume-request` / `revision_<N>.json` / quota pref --> send
         close()
             --> send `quit` & terminate SSH subprocess cleanly
@@ -111,6 +113,11 @@ class RemoteSessionMirror:
         self.entry_archive_path: Path | None = None
         self.live_coordinator_pane_id: str | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
+        self.pending_initial_paths: set[str] | None = None
+        self.pending_batch_changed_paths: set[str] = set()
+        self.batch_in_progress = False
+        self.pane_sync_task: asyncio.Task[None] | None = None
+        self.pane_sync_pending = False
 
     async def start(self, *, resume_remote: bool = False) -> bool:
         """Connect over SSH, apply the initial session snapshot locally, and return whether live."""
@@ -120,7 +127,7 @@ class RemoteSessionMirror:
             "session": self.remote_session_name,
             "output_dir": self.remote_output_dir,
         }
-        last_error: RuntimeError | None = None
+        last_error: Exception | None = None
         first_frame: dict[str, object] | None = None
         for python_executable in remote_python_candidates():
             command = [
@@ -142,19 +149,38 @@ class RemoteSessionMirror:
                     self.process, ssh_target=self.ssh_target
                 )
                 break
-            except RuntimeError as error:
+            except (RuntimeError, ValueError) as error:
                 last_error = error
                 await self.close()
+            except BaseException:
+                await self.close()
+                raise
         if first_frame is None:
             raise last_error or RuntimeError(f"SSH connection to {self.ssh_target} failed.")
-        if first_frame.get("type") == "error":
-            await self.close()
-            raise RuntimeError(str(first_frame.get("message") or "Remote SSH sync failed."))
-        if first_frame.get("type") != "delta":
-            await self.close()
-            raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
+        try:
+            if first_frame.get("type") == "error":
+                raise RuntimeError(str(first_frame.get("message") or "Remote SSH sync failed."))
+            if first_frame.get("type") != "delta":
+                raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
 
-        await asyncio.to_thread(self.apply_delta_frame, first_frame, initial=True)
+            current_frame = first_frame
+            while True:
+                await asyncio.to_thread(self.apply_delta_frame, current_frame, initial=True)
+                if bool(current_frame.get("batch_complete", True)):
+                    break
+                assert self.process is not None
+                current_frame = await read_next_protocol_frame(
+                    self.process, ssh_target=self.ssh_target
+                )
+                if current_frame.get("type") == "error":
+                    raise RuntimeError(
+                        str(current_frame.get("message") or "Remote SSH sync failed.")
+                    )
+                if current_frame.get("type") != "delta":
+                    raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
+        except BaseException:
+            await self.close()
+            raise
         return self.remote_session_is_live()
 
     def remote_session_is_live(self) -> bool:
@@ -163,25 +189,26 @@ class RemoteSessionMirror:
         return record is not None and str(record.get("state")) == WorkflowState.RUNNING.value
 
     def apply_delta_frame(self, frame: Mapping[str, object], *, initial: bool = False) -> set[str]:
-        """Decompress and apply one `delta` frame onto `self.mirror_directory`, returning updated paths."""
+        """Decompress and apply one `delta` frame onto `self.mirror_directory`, returning batch updates."""
         raw_updates = frame.get("updates")
         raw_removed = frame.get("removed")
-        changed_paths: set[str] = set()
-        if initial:
+        batch_complete = bool(frame.get("batch_complete", True))
+        if initial and self.pending_initial_paths is None:
             self.synced_revisions.clear()
             self.synced_preferences.clear()
-            expected_initial_paths = (
-                {str(key) for key in raw_updates} if isinstance(raw_updates, Mapping) else set()
-            )
-            purge_unlisted_mirror_files(self.mirror_directory, expected_initial_paths)
+            self.pending_initial_paths = set()
+            self.pending_batch_changed_paths.clear()
+        if self.pending_initial_paths is not None and isinstance(raw_updates, Mapping):
+            self.pending_initial_paths.update(str(key) for key in raw_updates)
 
+        frame_changed_paths: set[str] = set()
         if isinstance(raw_removed, list):
             for entry in raw_removed:
                 target = resolve_safe_mirror_path(self.mirror_directory, str(entry))
                 if target is not None and target.is_file():
                     with suppress(OSError):
                         target.unlink(missing_ok=True)
-                    changed_paths.add(str(entry))
+                    frame_changed_paths.add(str(entry))
 
         if isinstance(raw_updates, Mapping):
             for relative_posix, encoded_blob in raw_updates.items():
@@ -205,9 +232,22 @@ class RemoteSessionMirror:
                     if is_mirrored_task_revision_path(relative_string):
                         self.synced_revisions.add(relative_string)
                     write_private_bytes(target, raw_bytes)
-                changed_paths.add(relative_string)
+                frame_changed_paths.add(relative_string)
 
-        needs_rebase = initial or any(
+        self.pending_batch_changed_paths.update(frame_changed_paths)
+        if not batch_complete:
+            self.batch_in_progress = True
+            return set()
+
+        self.batch_in_progress = False
+        changed_paths = set(self.pending_batch_changed_paths)
+        self.pending_batch_changed_paths.clear()
+        completed_initial = self.pending_initial_paths is not None
+        if self.pending_initial_paths is not None:
+            purge_unlisted_mirror_files(self.mirror_directory, self.pending_initial_paths)
+            self.pending_initial_paths = None
+
+        needs_rebase = completed_initial or any(
             path.endswith(
                 (
                     "workflow.json",
@@ -227,7 +267,7 @@ class RemoteSessionMirror:
         for subworkflow_name, target_root in iter_mirror_workflow_roots(self.mirror_directory):
             prefix = f"subworkflows/{subworkflow_name}/" if subworkflow_name else ""
             if (
-                initial
+                completed_initial
                 or f"{prefix}runtime/workflow.json" in changed_paths
                 or any(path.startswith(f"{prefix}runtime/task/revision_") for path in changed_paths)
             ):
@@ -251,6 +291,8 @@ class RemoteSessionMirror:
 
     async def forward_local_controls(self) -> None:
         """Forward revisions, preferences, and prompts before lifecycle pause/resume/terminate."""
+        if self.batch_in_progress:
+            return
         workflow_roots = iter_mirror_workflow_roots(self.mirror_directory)
         for subworkflow_name, target_root in workflow_roots:
             task_directory = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
@@ -327,7 +369,7 @@ class RemoteSessionMirror:
                 )
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
-        """Synchronize sidebar panes whenever member transcripts, states, or workflow liveness change."""
+        """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
         if self.mounted_workspace_id is None:
             return
         if (
@@ -336,7 +378,21 @@ class RemoteSessionMirror:
             and not any(path.startswith("runtime/harnesses/") for path in changed_paths)
         ):
             return
-        await self.synchronize_member_panes()
+        self.schedule_member_pane_sync()
+
+    def schedule_member_pane_sync(self) -> None:
+        """Coalesce background member pane hydration so large rosters never block TUI startup."""
+        if self.mounted_workspace_id is None:
+            return
+        self.pane_sync_pending = True
+        if self.pane_sync_task is None or self.pane_sync_task.done():
+            self.pane_sync_task = asyncio.create_task(self.drain_member_pane_sync())
+
+    async def drain_member_pane_sync(self) -> None:
+        """Run serialized `synchronize_member_panes()` passes until no further refreshes are queued."""
+        while self.pane_sync_pending:
+            self.pane_sync_pending = False
+            await self.synchronize_member_panes()
 
     async def synchronize_member_panes(self) -> None:
         """Mount interactive `InnerCoordinatorConsole` (when live) and hydrated member panes."""
@@ -465,6 +521,7 @@ class RemoteSessionMirror:
         """Pump incoming SSH delta frames and local control requests until the viewer closes."""
         if self.process is None:
             return
+        self.schedule_member_pane_sync()
         reader_task: asyncio.Task[dict[str, object]] | None = None
         try:
             while self.process.returncode is None:
@@ -478,8 +535,13 @@ class RemoteSessionMirror:
                     frame = reader_task.result()
                     reader_task = None
                     if frame.get("type") == "delta":
-                        changed = await asyncio.to_thread(self.apply_delta_frame, frame)
-                        await self.refresh_member_panes(changed)
+                        changed = await asyncio.to_thread(
+                            self.apply_delta_frame,
+                            frame,
+                            initial=bool(frame.get("initial", False)),
+                        )
+                        if changed:
+                            await self.refresh_member_panes(changed)
         except (EOFError, RuntimeError, OSError) as error:
             logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
         finally:
@@ -487,9 +549,23 @@ class RemoteSessionMirror:
                 reader_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await reader_task
+            await self.cancel_member_pane_sync()
+
+    async def cancel_member_pane_sync(self) -> None:
+        """Cancel any in-flight background member pane hydration task cleanly."""
+        self.pane_sync_pending = False
+        active_task, self.pane_sync_task = self.pane_sync_task, None
+        if active_task is not None and not active_task.done():
+            active_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await active_task
 
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
+        self.pending_initial_paths = None
+        self.pending_batch_changed_paths.clear()
+        self.batch_in_progress = False
+        await self.cancel_member_pane_sync()
         if self.process is None:
             return
         active_process = self.process
@@ -576,7 +652,7 @@ async def run_oneshot_remote_query(
         spawn `ssh -T <ssh_target>` (`python3` -> `python` fallback) & pipe compressed responder line
           --> read first `FORERSI_SYNC:` frame --> await process exit --> raise on `error` frame
     """
-    last_error: RuntimeError | None = None
+    last_error: Exception | None = None
     frame: dict[str, object] | None = None
     responder_line = encode_remote_responder_stdin_line()
     for python_executable in remote_python_candidates():
@@ -598,11 +674,23 @@ async def run_oneshot_remote_query(
                 process.stdin.close()
             frame = await read_next_protocol_frame(process, ssh_target=ssh_target)
             break
-        except RuntimeError as error:
+        except (RuntimeError, ValueError) as error:
             last_error = error
         finally:
-            with suppress(Exception):
+            try:
                 await asyncio.wait_for(process.wait(), timeout=2.0)
+            except BaseException:
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.terminate()
+                    with suppress(Exception):
+                        await asyncio.wait_for(process.wait(), timeout=2.0)
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        with suppress(Exception):
+                            await process.wait()
+                raise
     if frame is None:
         raise last_error or RuntimeError(f"Remote query to {ssh_target} failed.")
     if frame.get("type") == "error":
@@ -619,8 +707,8 @@ async def read_next_protocol_frame(
     assert process.stdout is not None
     prefix_bytes = REMOTE_PROTOCOL_PREFIX.encode("utf-8")
     while True:
-        raw_line = await process.stdout.readline()
-        if not raw_line:
+        raw_line = await read_stream_line(process.stdout, max_line_bytes=MAX_PROTOCOL_FRAME_BYTES)
+        if not raw_line or not raw_line.endswith(b"\n"):
             stderr_text = ""
             if process.stderr is not None:
                 with suppress(Exception):
