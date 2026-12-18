@@ -596,7 +596,11 @@ class ExplorerPoolBase:
             is not None
         )
         needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
-            s.stage == "select_direction" and s.item_id is None for s in working_slots
+            s.stage == "select_direction"
+            and s.item_id is None
+            and s.paused_error is None
+            and not s.proposing_direction
+            for s in working_slots
         )
         search_open = (
             has_dormant_claimable
@@ -1423,7 +1427,11 @@ class ExplorerPoolBase:
         )
 
         needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
-            s.is_working_slot() and s.stage == "select_direction" and s.item_id is None
+            s.is_working_slot()
+            and s.stage == "select_direction"
+            and s.item_id is None
+            and s.paused_error is None
+            and not s.proposing_direction
             for s in self.slots.values()
         )
         for slot in ordered_slots:

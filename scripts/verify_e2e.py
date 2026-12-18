@@ -12724,6 +12724,96 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         finally:
             await cleanup_wave0_wf(stop_retire_wf)
 
+        # 6f. Resumed session with pre-existing `experiment_runbook.md` must NOT flip
+        # `is_wave0_runbook_blocking` to True or park Explorers if `experiment_runbook.md` is
+        # transiently truncated/removed mid-session or across `Experimenter` `quota: 1 -> 0 -> 1`.
+        resumed_rb_wf, resumed_rb_roles = await build_wave0_wf(
+            root,
+            cache,
+            "resumed-runbook-mid-session-edit",
+            explorer_quota=1,
+            include_experimenter=True,
+            units={"cpu0": "cpu0"},
+        )
+        write_private_text(resumed_rb_wf.target_profile_path, "# Saved Target Profile\n")
+        write_private_text(resumed_rb_wf.runbook_path, "# Saved Experiment Runbook\n")
+        resumed_rb_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Base 0",
+                description="Settled baseline",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(git_base),
+            ),
+            task_revision_number=1,
+        )
+        resumed_rb_wf.exploration.baseline_settled = True
+        wire_wave0_agents(resumed_rb_wf)
+        try:
+            resumed_rb_wf.experiments.running = True
+            started_exp = await resumed_rb_wf.experiments.start_experimenter()
+            assert started_exp is not None
+            resumed_rb_wf.experiments.members.append(started_exp)
+            if (
+                not resumed_rb_wf.experiments.runbook_study_attempted
+                or resumed_rb_wf.experiments.is_wave0_runbook_blocking
+            ):
+                raise AssertionError(
+                    "Expected resumed Experimenter start with existing runbook to mark "
+                    "`runbook_study_attempted=True` and keep `is_wave0_runbook_blocking=False`."
+                )
+            # Simulate mid-session `cat > shared/experiment_runbook.md` truncation (0 bytes) and removal.
+            write_private_text(resumed_rb_wf.runbook_path, "")
+            if (
+                resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                or not resumed_rb_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected mid-session runbook truncation not to block Wave-1+ exploration."
+                )
+            resumed_rb_wf.runbook_path.unlink(missing_ok=True)
+            # Simulate `Experimenter` `quota: 1 -> 0 -> 1` dormant reactivation with empty runbook.
+            resumed_rb_wf.experiments.members.remove(started_exp)
+            resumed_rb_wf.experiments.dormant_members.append(started_exp)
+            async with resumed_rb_wf.agent_scheduler.role_quota_update(
+                {
+                    **resumed_rb_roles,
+                    "Experimenter": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                    ],
+                }
+            ):
+                pass
+            resumed_rb_wf.experiments.runbook_study_attempted = False
+            if (
+                resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                or not resumed_rb_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected dormant Experimenter member not to trigger Wave-0 runbook blocking."
+                )
+            async with resumed_rb_wf.agent_scheduler.role_quota_update(resumed_rb_roles):
+                pass
+            reactivated_exp = await resumed_rb_wf.experiments.start_experimenter()
+            if (
+                reactivated_exp is not started_exp
+                or resumed_rb_wf.experiments.is_wave0_runbook_blocking
+            ):
+                raise AssertionError(
+                    f"Expected dormant Experimenter reactivation without Wave-0 deadlock, got {reactivated_exp!r}"
+                )
+            resumed_rb_wf.experiments.members.append(reactivated_exp)
+            if (
+                resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                or not resumed_rb_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected reactivated Experimenter not to trigger Wave-0 runbook blocking."
+                )
+        finally:
+            resumed_rb_wf.experiments.running = False
+            await cleanup_wave0_wf(resumed_rb_wf)
+
     with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
         root = Path(tmp_str)
         cache = root / "cache"

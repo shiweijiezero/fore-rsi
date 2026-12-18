@@ -162,6 +162,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.calibration_history: list[dict[str, object]] = []
         self.challenged_retirement_ids: set[str] = set()
         self.background_io_tasks: set[asyncio.Task[object]] = set()
+        self.draining_background_io = False
         self.last_low_utilization_alert_at = 0.0
         self.dispatch_requested = asyncio.Event()
         self.tracking_changed = asyncio.Event()
@@ -274,11 +275,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
         finally:
             self.running = False
             if self.background_io_tasks:
-                for bg_task in tuple(self.background_io_tasks):
-                    if not bg_task.done():
-                        bg_task.cancel()
-                await asyncio.gather(*tuple(self.background_io_tasks), return_exceptions=True)
-                self.background_io_tasks.clear()
+                self.draining_background_io = True
+                try:
+                    await asyncio.gather(*tuple(self.background_io_tasks), return_exceptions=True)
+                finally:
+                    self.draining_background_io = False
+                    self.background_io_tasks.clear()
             self.exploration_pool.set_experiment_blocker(None, set())
             if self.workflow.is_resumable_shutdown:
                 changed = False
@@ -1673,7 +1675,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
             return
 
         async def run_reclaim() -> None:
+            if self.workflow.shutting_down or self.draining_background_io:
+                return
             async with self.reclaim_lock:
+                if self.workflow.shutting_down or self.draining_background_io:
+                    return
                 try:
                     await asyncio.to_thread(
                         reclaim_retired_workspaces,

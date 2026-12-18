@@ -561,7 +561,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         stop = self.task.stop_decision
         if stop is not None:
             return stop.is_budget_limit
-        return self.shutting_down
+        return self.shutting_down or self.stop_requested.is_set()
 
     def active_required_roles(self) -> tuple[type[BaseAgent], ...]:
         """Return required team roles (`Explorer`, `Checker`, plus `Experimenter` when configured)."""

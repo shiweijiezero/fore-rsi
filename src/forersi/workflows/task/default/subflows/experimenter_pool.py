@@ -1101,6 +1101,8 @@ class ExperimenterPoolBase:
             not self.running
             or self.is_stopping()
             or self.runbook_study_attempted
+            or bool(self.members)
+            or bool(self.dormant_members)
             or not self.workflow.needs_runbook_study()
         ):
             return False
@@ -1170,6 +1172,7 @@ class ExperimenterPoolBase:
         for dormant in tuple(self.dormant_members):
             if await self.workflow.agent_scheduler.reactivate_agent(dormant):
                 self.dormant_members.remove(dormant)
+                self.runbook_study_attempted = True
                 return dormant
             cfg = dormant.agent_runtime.agent_config
             if (
@@ -1219,6 +1222,8 @@ class ExperimenterPoolBase:
                 and not self.runbook_study_attempted
                 and not self.runbook_study_in_progress
             )
+            if not self.workflow.needs_runbook_study():
+                self.runbook_study_attempted = True
             if should_study_runbook:
                 self.runbook_study_attempted = True
                 self.runbook_study_in_progress = True
