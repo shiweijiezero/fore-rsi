@@ -11,6 +11,7 @@ requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = [
     "LICENSE",
+    "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
     "terminal/LICENSE",
     "terminal/vendor/libghostty-vt/LICENSE",
     "terminal/vendor/portable-pty/LICENSE.md",
@@ -93,6 +94,7 @@ namespaces = false
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.ui.tui" = ["assets/*.png"]
 "forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
+"forersi.workflows.principles" = ["*.j2", "*.md"]
 "forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "forersi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",

@@ -325,7 +325,9 @@ def should_yield_target_profile_wait(
     if slot.direction_feedback is not None:
         return False
     return (
-        subflow.next_claimable_conclusion_id(slot.explorer_name, excluded_ids=set()) is not None
+        subflow.next_claimable_baseline_publication_id(slot.explorer_name, excluded_ids=set())
+        is not None
+        or subflow.next_claimable_conclusion_id(slot.explorer_name, excluded_ids=set()) is not None
         or subflow.next_claimable_implementation_id(
             slot.explorer_name, excluded_ids=set(), fast_fix_only=True
         )

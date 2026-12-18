@@ -7,7 +7,7 @@
 
 <p align="center"><strong>The best user of AI is AI itself.</strong><br>A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
-<p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> · <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a></p>
+<p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
 
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
@@ -115,31 +115,30 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference/sglang-throughput.md) with the built-in `task-inference` workflow from the ForeRSI root:
+Run the built-in CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task directly from any directory on any laptop with no GPU, no repository clone, and no website signup required:
 
 ```bash
-forersi --session sglang-throughput \
-  --workflow task-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput.md
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu
 ```
 
-Each startup option can be customized or omitted to use its default:
+Common startup options can be added or omitted to use their defaults:
 
 - `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
+- `--task`: Built-in starter task name (`house-prices-cpu`, `house-prices-cpu_zh`) or a local Markdown task file.
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
 Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
-To run a self-contained tabular modeling benchmark locally without GPUs, see [Kaggle House Prices Regression](tasks/kaggle/house-prices-cpu.md) (`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu.md`). To describe your task interactively instead of passing a file, omit `--task`:
+To run ForeRSI on your own repository without a task file, open that project directory and omit `--task`:
 
 ```bash
 forersi --session my-task
 ```
 
-This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
+This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. For GPU workloads, see the [SGLang throughput task](tasks/inference/sglang-throughput.md) (`forersi --session sglang-throughput --workflow task-inference --task tasks/inference/sglang-throughput.md`) and [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
 
 ### Detach and inspect progress
 
@@ -149,10 +148,10 @@ Check session status or reopen the workspace from your shell:
 
 ```bash
 forersi list
-forersi --session sglang-throughput
+forersi --session house-prices
 ```
 
-When `sglang-throughput` already exists, `forersi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating `outputs/sglang-throughput/report.md`.
+When `house-prices` already exists, `forersi --session house-prices` opens `Work progress` in the terminal while continuously updating `outputs/house-prices/report.md`.
 
 ### Stop, resume, or delete a session
 
@@ -160,13 +159,13 @@ Pause a running session while retaining its checkpoints, reports, and logs, resu
 
 ```bash
 # Stop the workflow and terminal server, keeping checkpoints and session data
-forersi stop --session sglang-throughput
+forersi stop --session house-prices
 
 # Resume a stopped, interrupted, failed, or completed session
-forersi resume --session sglang-throughput
+forersi resume --session house-prices
 
 # Stop the session and remove its session outputs and agent conversations (preserving shared cache)
-forersi delete --session sglang-throughput
+forersi delete --session house-prices
 ```
 
 ## How ForeRSI works
@@ -197,7 +196,7 @@ In the built-in general workflow, five roles divide the work:
 | Explorer | Researches the problem and prior evidence, proposes and implements candidates, and concludes each branch from measured results |
 | Checker | Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints and evidence |
 | Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
-| Watchdog | Acts as the team's 5-step strategic quality gate, surveying external SOTA and true ceilings, checking task contracts and measurement parity, nudging teammates, and directly repairing shared harnesses, workspaces, or the session knowledge base with blind Checker verification |
+| Watchdog | Monitors raw trajectories, task rules, and measurement parity, sends targeted teammate guidance, fixes current-session shared scripts and pool state via isolated staging plus blind Checker review, and maintains the session knowledge base |
 
 ### Workflow layer: supervise and refine workflows
 
@@ -225,7 +224,7 @@ When workflow iteration uncovers broadly useful capabilities, humans and agents 
 | `task-default` | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, paired with companion `Checker` and `Watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
 | `task-inference` | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
 | `rsi-default` | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
-| `forersi-maintain` | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with standalone `.agents/skills/forersi-maintain/SKILL.md`) for consolidating discoveries into clean ForeRSI code or executing four-pass full-module PR reviews |
+| `forersi-maintain` | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py`) for consolidating discoveries into clean ForeRSI code or executing blind PR reviews |
 | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Companion verification, trajectory supervision, and knowledge-curation workflows that run attached inside task sessions or standalone against `--reference` sessions |
 | `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
 
@@ -238,15 +237,20 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
-| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering Kaggle House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
+| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering bundled CPU House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Community and Contributing
 
 - Discussions: Ask questions, propose workflow ideas, or share runs in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions).
+- WeChat Group: Scan the QR code below to join the ForeRSI WeChat community group.
 - Issues and Showcase: File structured bug reports, feature or workflow proposals, or reproducible benchmark reports via [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose).
 - Release history: Track changes across versions in [CHANGELOG.md](CHANGELOG.md).
 - Contributing and policies: Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, review the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md), and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
+
+<p align="center">
+  <img src="docs/assets/wechat-group.png" alt="ForeRSI WeChat community group QR code" width="220">
+</p>
 
 ## Citation
 

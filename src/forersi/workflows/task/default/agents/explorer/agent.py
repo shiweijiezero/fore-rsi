@@ -12,6 +12,7 @@ and probe findings compound over the session, reading `frontier_brief.md`, `shar
 `knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
 """
 
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -57,7 +58,8 @@ class ExplorerAgent(BaseAgent):
         [Wave-0 cold start] `explorer-1` `prepare_baseline` (`#0`) || `explorer-2` `study_framework`
                             (`target_profile.md`, when quota >= 2; else `explorer-1` after `#0` queues or concludes)
                             --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
-        [explorer-k] `propose_direction` --> `explore_item` --> [async experiment queue] --> `conclude_exploration`
+        [explorer-k] `propose_direction` (1-turn register + implement fast path, or fallback `explore_item`)
+                     --> [async experiment queue] --> `conclude_exploration`
     """
 
     role_name = "Explorer"
@@ -80,6 +82,7 @@ class ExplorerAgent(BaseAgent):
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
         self.submitted_evaluation_mode: EvaluationMode | None = None
+        self.turn_submitted_update_id: str | None = None
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         self.unadopted_reflection: dict[str, object] | None = None
@@ -224,17 +227,21 @@ class ExplorerAgent(BaseAgent):
         feedback: str | None,
         required_parent_exploration_id: str | None,
     ) -> str | None:
-        """Propose a candidate direction and return its registered item ID, or `None` if none remains.
+        """Select, register, and (in the same turn) implement a candidate node, or return `None`.
 
         Called concurrently across workgroups by `ExplorationSubflow.select_direction`:
             prompt `select_direction.j2`
-                +-- writes `<wg>-<agent>-record.md` & calls `submit_exploration_item` --> item ID
-                +-- calls `report_no_viable_direction`                                --> `None`
-                +-- attempts exhausted without tool call                              --> `None`
+                +-- `submit_exploration_item` (provisions workspace immediately)
+                |     --> edit + local preflight + `submit_exploration_update` (1-turn fast path)
+                |     --> or return after registration for fallback `implement_item`
+                +-- calls `report_no_viable_direction` --> `None`
+                +-- attempts exhausted without tool call --> `None`
         """
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
+        self.submitted_evaluation_mode = None
+        self.turn_submitted_update_id = None
         try:
             prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
             selecting_peers = (
@@ -259,8 +266,16 @@ class ExplorerAgent(BaseAgent):
             if await self.request_step(
                 "select_direction",
                 submit_exploration_item,
+                submit_exploration_update,
                 report_no_viable_direction,
                 record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+                is_step_complete=lambda: (
+                    self.reported_no_viable_direction
+                    or (
+                        self.current_exploration_item_id is not None
+                        and self.turn_submitted_update_id == self.current_exploration_item_id
+                    )
+                ),
                 exploration_item_id=required_parent_exploration_id,
                 feedback=feedback,
                 explorer_name=self.agent_name,
@@ -281,10 +296,7 @@ class ExplorerAgent(BaseAgent):
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
         self.submitted_evaluation_mode = None
-        ancestors = sorted(
-            self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
-            key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
-        )
+        self.turn_submitted_update_id = None
         return await self.request_step(
             "exploration",
             submit_exploration_update,
@@ -292,7 +304,6 @@ class ExplorerAgent(BaseAgent):
             spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
             feedback=feedback,
             exploration_item_id=exploration_item_id,
-            ancestor_ids=ancestors,
         )
 
     async def conclude_exploration(
@@ -327,6 +338,7 @@ class ExplorerAgent(BaseAgent):
         record_draft_path: Path,
         spec_draft_path: Path | None = None,
         exploration_item_id: str | None = None,
+        is_step_complete: Callable[[], bool] | None = None,
         **context: object,
     ) -> bool:
         """Prepare `.md` draft paths under `runtime/workflow/drafts/`, render prompt, and await MCP call.
@@ -334,7 +346,7 @@ class ExplorerAgent(BaseAgent):
         Step execution flow:
             clear stale `.md` draft(s) --> render prompt with task, cache, pool item & `.md` paths
                 --> `request_submission` (keeps `.md` draft files intact across validation retries)
-                --> unlink consumed `.md` draft(s) on success & clear draft pointers on exit
+                --> unlink `.md` draft(s) and clear draft pointers on exit (success, non-submission, or error)
         """
         name = tool.__name__
         self.drafts_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -442,11 +454,30 @@ class ExplorerAgent(BaseAgent):
             if step in ("prepare_baseline", "select_direction", "exploration")
             else step_prompt
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.frontier_brief_path,
+                    self.workflow.target_profile_path,
+                    self.workflow.runbook_path,
+                    record_draft_path if record_draft_path.is_file() else None,
+                )
+                if path is not None and path.is_file()
+            ]
+            if reanchor_paths:
+                prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        prompt,
+                    ]
+                )
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path
         self.spec_draft_path = spec_draft_path
-        submitted = False
+        retry_note: str
         if not alternatives:
             retry_note = (
                 f"Ensure `{record_draft_path}`"
@@ -455,8 +486,9 @@ class ExplorerAgent(BaseAgent):
             )
         elif step == "select_direction":
             retry_note = (
-                f"Ensure `{record_draft_path}` is written and call `{name}` with valid arguments, "
-                f"or call `{choices[1]}` if no viable direction remains."
+                f"Ensure `{record_draft_path}` is written and call `{name}` (then implement and call "
+                f"`{submit_exploration_update.__name__}` in this same turn), or call "
+                f"`{report_no_viable_direction.__name__}` if no viable direction remains."
             )
         else:
             choice_list = ", ".join(f"`{choice}`" for choice in choices)
@@ -465,16 +497,21 @@ class ExplorerAgent(BaseAgent):
                 f"and call one of: {choice_list}."
             )
         try:
-            submitted = await self.request_submission(
+            return await self.request_submission(
                 prompt,
                 expected,
                 retry_prompt=retry_note,
+                is_step_complete=is_step_complete,
             )
-            return submitted
         finally:
+            active_record_draft = self.record_draft_path
+            active_spec_draft = self.spec_draft_path
             self.record_draft_path = None
             self.spec_draft_path = None
-            if submitted:
-                record_draft_path.unlink(missing_ok=True)
-                if spec_draft_path is not None:
-                    spec_draft_path.unlink(missing_ok=True)
+            record_draft_path.unlink(missing_ok=True)
+            if spec_draft_path is not None:
+                spec_draft_path.unlink(missing_ok=True)
+            if active_record_draft is not None and active_record_draft != record_draft_path:
+                active_record_draft.unlink(missing_ok=True)
+            if active_spec_draft is not None and active_spec_draft != spec_draft_path:
+                active_spec_draft.unlink(missing_ok=True)

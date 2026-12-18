@@ -317,7 +317,7 @@ class ExperimenterAgent(BaseAgent):
             else {}
         )
         leader_ids = frontier_leader_exploration_ids(exploration_pool) if menu_item_ids else set()
-        frontier_best = build_frontier_metric_reference(all_items_by_id)
+        calibration_ledger = build_experimenter_calibration_ledger(self.workflow)
         ranked_menu: list[tuple[tuple[int, int, float, int], dict[str, object]]] = []
         for arrival_idx, candidate_id in enumerate(menu_item_ids):
             if candidate_id in assigned_id_set:
@@ -326,10 +326,6 @@ class ExperimenterAgent(BaseAgent):
             if entry is None or not entry.is_team_waiting:
                 continue
             cand_item = all_items_by_id.get(candidate_id) or exploration_pool.get(candidate_id)
-            ancestors = sorted(
-                exploration_pool.ancestor_ids(candidate_id),
-                key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
-            )
             retired_ancs = retired_non_leader_ancestors(
                 exploration_pool,
                 candidate_id,
@@ -351,7 +347,6 @@ class ExperimenterAgent(BaseAgent):
                 if (lvl := unit_warm_level(team, cand_item, unit, free_set, now)) >= 1
             )
             is_requested = entry.hint.priority == "high"
-            author_claims = format_author_target_claims(cand_item, frontier_best)
             assess_bucket, neg_assessed_gain = experimenter_assessment_sort_key(entry.hint)
             sort_key = (0 if is_requested else 1, assess_bucket, neg_assessed_gain, arrival_idx)
             ranked_menu.append(
@@ -359,7 +354,6 @@ class ExperimenterAgent(BaseAgent):
                     sort_key,
                     {
                         "exploration_item": cand_item,
-                        "ancestor_ids": ancestors,
                         "retired_ancestors": retired_ancs,
                         "exploration_record_path": exploration_pool.exploration_record_path(
                             candidate_id, name=cand_item.name
@@ -373,11 +367,11 @@ class ExperimenterAgent(BaseAgent):
                         ),
                         "evaluation_mode": entry.hint.evaluation_mode,
                         "requested_direction": is_requested,
+                        "deferred": entry.hint.deferred,
                         "coalescing_capacity": bool(entry.deferred_by),
                         "assessed_gain_pct": entry.hint.assessed_gain_pct,
                         "assessed_rationale": entry.hint.assessed_rationale,
                         "assessed_by": entry.hint.assessed_by,
-                        "author_claims": author_claims,
                         "warm_free_units": [
                             {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
                             for neg_lvl, u, last_id in warm_units
@@ -401,6 +395,7 @@ class ExperimenterAgent(BaseAgent):
             if isinstance(item := m["exploration_item"], ExplorationItem)
             and item.exploration_id is not None
             and m.get("assessed_gain_pct") is None
+            and not m.get("deferred")
         )
         if triage_only and not triage_target_ids:
             return None
@@ -429,12 +424,13 @@ class ExperimenterAgent(BaseAgent):
                         "menu_mode": menu_mode,
                         "triage_only": triage_only,
                         "menu_entries": menu_entries,
+                        "calibration_ledger": calibration_ledger,
                         "wave_index": wave_index,
                         "wave_size": wave_size,
                         "wave_peers": list(wave_peers),
                         "artifacts_directory": primary["artifacts_directory"],
                         "exploration_item": primary["exploration_item"],
-                        "ancestor_ids": primary["ancestor_ids"],
+                        "ancestor_ids": primary.get("ancestor_ids", []),
                         "exploration_record_path": primary["exploration_record_path"],
                         "report_path": primary["report_path"],
                         "report_markdown_path": primary["report_markdown_path"],
@@ -470,6 +466,24 @@ class ExperimenterAgent(BaseAgent):
                 ),
             ]
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.runbook_path,
+                    self.workflow.frontier_brief_path,
+                    primary.get("exploration_record_path"),
+                )
+                if isinstance(path, Path) and path.is_file()
+            ]
+            if reanchor_paths:
+                current_prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        current_prompt,
+                    ]
+                )
 
         def unsettled_ids() -> list[str]:
             owned_targets = [
@@ -491,6 +505,7 @@ class ExperimenterAgent(BaseAgent):
                 if (entry := team.entries.get(cid)) is not None
                 and entry.is_team_waiting
                 and entry.hint.assessed_gain_pct is None
+                and not entry.hint.deferred
             ]
 
         def is_turn_complete() -> bool:
@@ -508,7 +523,7 @@ class ExperimenterAgent(BaseAgent):
                 return (
                     f"Finish pre-experiment queue triage for remaining unassessed candidate(s) {unassessed}: "
                     f"inspect each candidate's workspace diff, `record.md` probe evidence, and bottleneck ceiling "
-                    f"(never trusting Explorer `author_claim` blindly), then retire duplicates/low-ceiling ideas via "
+                    f"(never trusting an Explorer's unverified self-claim blindly), then retire duplicates/low-ceiling ideas via "
                     f"`{return_tool}(exploration_id=..., reason=..., retire=True)`, fast-bounce fixable pre-measurement "
                     f"defects via `{return_tool}(exploration_id=..., reason=..., retire=False)`, or record your "
                     f"independent expected frontier gain via `{assess_tool}(exploration_id=..., expected_gain_pct=..., rationale=...)`."
@@ -609,7 +624,12 @@ class ExperimenterAgent(BaseAgent):
         for item_id in due_ids:
             entry = team.entries.get(item_id)
             run = entry.running if entry is not None and entry.phase == "running" else None
-            if run is None or (not run.pid_exited and now < run.next_check_at):
+            backed_off = (
+                entry is not None
+                and entry.retry_not_before > 0.0
+                and now < entry.retry_not_before
+            )
+            if run is None or backed_off or (not run.pid_exited and now < run.next_check_at):
                 self.turn_settled_ids.add(item_id)
         all_runs = describe_member_runs(team, self)
         due_set = {item_id for item_id in due_ids if item_id not in self.turn_settled_ids}
@@ -633,12 +653,30 @@ class ExperimenterAgent(BaseAgent):
                 "free_units": list(free_units(team)),
                 "allocations": resource_assignments(team),
                 "queued_experiments": queued_experiment_summaries(team, self),
-                "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
+                # Omit full pool catalog on routine status polls (keep empty tuple for StrictUndefined).
+                "comparison_catalog": (),
                 "tool": report_tool,
                 "track_tool": track_tool,
                 "return_tool": return_tool,
             },
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.runbook_path,
+                    self.workflow.frontier_brief_path,
+                )
+                if path.is_file()
+            ]
+            if reanchor_paths:
+                current_prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        current_prompt,
+                    ]
+                )
 
         def unsettled_due_ids() -> list[str]:
             return [
@@ -787,34 +825,6 @@ class ExperimenterAgent(BaseAgent):
         )
 
 
-type FrontierMetricMap = dict[tuple[str, str, str], tuple[float, str]]
-
-
-def build_frontier_metric_reference(
-    items_by_id: dict[str, ExplorationItem],
-) -> FrontierMetricMap:
-    """Return strongest measured `(best_value, exploration_id)` per `(condition, metric, direction)`."""
-    best: FrontierMetricMap = {}
-    for target_status in ("valid", "reference"):
-        for item_id, item in items_by_id.items():
-            if item.status == "rejected":
-                continue
-            for m in item.measurements:
-                if m.status != target_status or m.value is None:
-                    continue
-                key = (m.condition, m.metric, m.direction)
-                if target_status == "reference" and key in best:
-                    continue
-                cur = best.get(key)
-                if (
-                    cur is None
-                    or (m.direction == "higher" and m.value > cur[0])
-                    or (m.direction == "lower" and m.value < cur[0])
-                ):
-                    best[key] = (float(m.value), item_id)
-    return best
-
-
 def experimenter_assessment_sort_key(hint: "ExperimentQueueHint") -> tuple[int, float]:
     """Order candidates strictly by Experimenter `assessed_gain_pct` (never Explorer self-claims).
 
@@ -822,7 +832,10 @@ def experimenter_assessment_sort_key(hint: "ExperimentQueueHint") -> tuple[int, 
         - bucket `0`: Experimenter-verified positive expected gain (`assessed_gain_pct > 0`, descending)
         - bucket `1`: unassessed new arrivals (`assessed_gain_pct is None`, arrival FIFO preserved)
         - bucket `2`: Experimenter-assessed dominated items (`assessed_gain_pct <= 0`, descending)
+        - bucket `3`: explicitly deferred low-priority items (`deferred=True`)
     """
+    if hint.deferred:
+        return 3, -(hint.assessed_gain_pct or 0.0)
     gain = hint.assessed_gain_pct
     if gain is None:
         return 1, 0.0
@@ -831,29 +844,14 @@ def experimenter_assessment_sort_key(hint: "ExperimentQueueHint") -> tuple[int, 
     return 2, -gain
 
 
-def format_author_target_claims(
-    item: ExplorationItem,
-    frontier_best: FrontierMetricMap,
-) -> list[str]:
-    """Format Explorer `item.target_metrics` vs `frontier_best` strictly as unverified read-only context."""
-    claims: list[str] = []
-    for target in item.target_metrics:
-        if target.expected_value is None:
-            claims.append(f"{target.condition}/{target.metric} ({target.unit}, {target.direction})")
-            continue
-        exp_val = float(target.expected_value)
-        ref = frontier_best.get((target.condition, target.metric, target.direction))
-        if ref is None:
-            claims.append(
-                f"{target.condition}/{target.metric}={exp_val:g} ({target.unit}, {target.direction})"
-            )
-            continue
-        best_val, best_id = ref
-        raw_delta = (exp_val - best_val) if target.direction == "higher" else (best_val - exp_val)
-        denom = abs(best_val) if abs(best_val) > 1e-12 else 1.0
-        pct = (raw_delta / denom) * 100.0
-        sign = "+" if pct > 0 else ""
-        claims.append(
-            f"{target.condition}/{target.metric}={exp_val:g} ({sign}{pct:.1f}% vs #{best_id}={best_val:g})"
-        )
-    return claims
+def build_experimenter_calibration_ledger(
+    workflow: "TaskDefaultWorkflow",
+    *,
+    limit: int = 8,
+) -> list[dict[str, object]]:
+    """Return recent `(predicted_pct vs actual_vs_frontier_pct)` calibration rows to curb estimate inflation."""
+    team = workflow.experiments
+    history = getattr(team, "calibration_history", ())
+    if not history:
+        return []
+    return [dict(entry) for entry in history[-limit:]]
