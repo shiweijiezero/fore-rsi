@@ -161,23 +161,24 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "badge": "Docs",
         "home": "Home",
         "search_placeholder": "Search documentation…",
+        "search_label": "Search documentation",
         "search_empty": "No matching documentation sections found.",
         "lang_switch": "简体中文",
         "copy": "Copy",
         "copied": "Copied",
         "copy_md": "Copy Markdown",
         "copied_md": "Copied Markdown",
-        "view_gh": "View source ↗",
+        "view_gh": "View source",
         "toc": "On this page",
         "prev": "Previous",
         "next": "Next",
-        "q1_t": "Quickstart →",
+        "q1_t": "Quickstart",
         "q1_d": "Install ForeRSI with uv and launch your first multi-agent session.",
-        "q2_t": "Kaggle House Prices →",
+        "q2_t": "Kaggle House Prices",
         "q2_d": "Run multi-branch feature engineering, anti-leakage review, and model ensembling locally.",
-        "q3_t": "User Guide →",
+        "q3_t": "User Guide",
         "q3_d": "Write task specs, mix CLI backends, and steer running teams.",
-        "q4_t": "Custom Workflows →",
+        "q4_t": "Custom Workflows",
         "q4_d": "Extend roles, step schemas, and validation hooks in Python.",
     },
     "zh": {
@@ -185,23 +186,24 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "badge": "文档",
         "home": "首页",
         "search_placeholder": "搜索文档章节与命令…",
+        "search_label": "搜索文档",
         "search_empty": "未找到匹配的文档内容。",
         "lang_switch": "English",
         "copy": "复制",
         "copied": "已复制",
         "copy_md": "复制 Markdown",
         "copied_md": "已复制 Markdown",
-        "view_gh": "查看源码 ↗",
+        "view_gh": "查看源码",
         "toc": "本页目录",
         "prev": "上一篇",
         "next": "下一篇",
-        "q1_t": "快速开始 →",
+        "q1_t": "快速开始",
         "q1_d": "使用 uv 安装 ForeRSI 并启动第一个多 Agent 协作会话。",
-        "q2_t": "Kaggle 房价预测 →",
+        "q2_t": "Kaggle 房价预测",
         "q2_d": "在本地跑通多分支特征工程、防数据泄漏独立审查与模型融合。",
-        "q3_t": "用户指南 →",
+        "q3_t": "用户指南",
         "q3_d": "编写任务文件、按角色混搭 CLI 后端并在运行中调控团队。",
-        "q4_t": "自定义工作流 →",
+        "q4_t": "自定义工作流",
         "q4_d": "基于 Python SDK 扩展自定义角色、工具与校验钩子。",
     },
 }
@@ -498,7 +500,7 @@ def render_doc_page(
   </div>
 
   <div class="search-backdrop" id="search-backdrop" hidden>
-    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="{html.escape(ui["search_label"])}">
       <div class="search-input-bar">
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#64748b" stroke-width="1.8">
           <circle cx="8.8" cy="8.8" r="5.5"/><path d="M13 13l4 4" stroke-linecap="round"/>
@@ -540,12 +542,6 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
         text = re.sub(
             r"<p align=\"center\">\s*<img src=\"docs/assets/forersi-demo[^\"]*\"[^>]*>\s*</p>",
             video_block,
-            text,
-        )
-        img_name = "improvement-loop_zh.png" if lang == "zh" else "improvement-loop.png"
-        text = re.sub(
-            r"<p align=\"center\">\s*<picture>[\s\S]*?improvement-loop[\s\S]*?</picture>\s*</p>",
-            f"![Improvement loop](docs/assets/{img_name})",
             text,
         )
 
@@ -813,14 +809,14 @@ def build_pager_html(
         ptitle = prev_spec.title_en if lang == "en" else prev_spec.title_zh
         left = (
             f'<a class="pager-card prev" href="{root_prefix}{page_rel_url(lang, prev_spec.slug)}">'
-            f'<span class="pager-dir">← {html.escape(ui["prev"])}</span>'
+            f'<span class="pager-dir"><span aria-hidden="true">←</span> {html.escape(ui["prev"])}</span>'
             f'<span class="pager-title">{html.escape(ptitle)}</span></a>'
         )
     if next_spec is not None:
         ntitle = next_spec.title_en if lang == "en" else next_spec.title_zh
         right = (
             f'<a class="pager-card next" href="{root_prefix}{page_rel_url(lang, next_spec.slug)}">'
-            f'<span class="pager-dir">{html.escape(ui["next"])} →</span>'
+            f'<span class="pager-dir">{html.escape(ui["next"])} <span aria-hidden="true">→</span></span>'
             f'<span class="pager-title">{html.escape(ntitle)}</span></a>'
         )
     return f'<nav class="docs-pager" aria-label="Pagination">{left}{right}</nav>'

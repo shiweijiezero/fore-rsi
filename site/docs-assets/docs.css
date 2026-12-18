@@ -592,7 +592,6 @@ body {
 .tok-com { color: #64748b; }
 .tok-kw  { color: #1d4ed8; font-weight: 600; }
 .tok-flg { color: #0369a1; }
-.tok-str { color: #15803d; }
 
 /* Mermaid Diagram Card */
 .mermaid-card {

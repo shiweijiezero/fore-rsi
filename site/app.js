@@ -82,6 +82,10 @@
     return val;
   }
 
+  function nodeAriaLabel(lines) {
+    return (lines || []).filter(Boolean).join(" ");
+  }
+
   const SIDEBAR_GROUP_ZH = {
     global: "全局",
     explorers: "探索池",
@@ -249,7 +253,7 @@
       const gy = Math.min(botY - 8, baseY + 15);
       const isSel = selId && gp.id === selId;
       out +=
-        '<g class="g-node" data-nid="' + esc(gp.id) + '" style="cursor:pointer">' +
+        '<g class="g-node" data-nid="' + esc(gp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(gp.label)) + '" style="cursor:pointer">' +
           (isSel ? '<circle cx="' + gx + '" cy="' + gy + '" r="9.5" fill="#dc2626" opacity="0.12"/>' : "") +
           '<path d="M ' + (gx - 4) + " " + (gy - 4) + " L " + (gx + 4) + " " + (gy + 4) + " M " + (gx + 4) + " " + (gy - 4) + " L " + (gx - 4) + " " + (gy + 4) + '" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round"/>' +
           '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#dc2626">' + esc(loc(gp.label)) + "</text>" +
@@ -266,7 +270,7 @@
       const tx = idx === valid.length - 1 ? vx + 10 : (idx === 0 ? vx - 2 : vx);
       out +=
         '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="' + botY + '" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="1" stroke-dasharray="2 2"/>' +
-        '<g class="g-node" data-nid="' + esc(vp.id) + '" style="cursor:pointer">';
+        '<g class="g-node" data-nid="' + esc(vp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(vp.label)) + '" style="cursor:pointer">';
       if (isSel || isWin) {
         out += '<circle cx="' + vx + '" cy="' + vy + '" r="9.5" fill="' + (isWin ? "#0d9468" : "#1668dc") + '" opacity="0.15"/>';
       }
@@ -427,6 +431,8 @@
     const isTerm = t < WT_TERM_SWAP;
     const wtNavTm = document.getElementById("wt-nav-tm");
     const wtNavWp = document.getElementById("wt-nav-wp");
+    const wtMobTm = document.getElementById("wt-mob-tm");
+    const wtMobWp = document.getElementById("wt-mob-wp");
     if (wtNavTm) {
       wtNavTm.className = "sb-nav" + (isTerm ? " active" : "");
       wtNavTm.setAttribute("aria-pressed", String(isTerm));
@@ -434,6 +440,16 @@
     if (wtNavWp) {
       wtNavWp.className = "sb-nav" + (!isTerm ? " active" : "");
       wtNavWp.setAttribute("aria-pressed", String(!isTerm));
+    }
+    if (wtMobTm) {
+      wtMobTm.textContent = ">_ " + W.term;
+      wtMobTm.classList.toggle("active", isTerm);
+      wtMobTm.setAttribute("aria-pressed", String(isTerm));
+    }
+    if (wtMobWp) {
+      wtMobWp.textContent = W.wp;
+      wtMobWp.classList.toggle("active", !isTerm);
+      wtMobWp.setAttribute("aria-pressed", String(!isTerm));
     }
     document.getElementById("wt-sb-state").textContent = isTerm ? W.run1 : (t < 15.8 ? W.run2 : W.run3);
 
@@ -528,7 +544,8 @@
         ["cost", W.dTabs[3]],
       ];
       const ltabsHtml = dTabsSynced.map(function (pair, idx) {
-        return '<button type="button" class="t-tab' + (idx === activeLowerIdx ? " active" : "") + '" data-wt-lower="' + pair[0] + '">' + esc(pair[1]) + "</button>";
+        const isAct = idx === activeLowerIdx;
+        return '<button type="button" class="t-tab' + (isAct ? " active" : "") + '" role="tab" aria-selected="' + String(isAct) + '" data-wt-lower="' + pair[0] + '">' + esc(pair[1]) + "</button>";
       }).join("");
       if (ltabsHtml !== lastWtLtabsHtml) {
         document.getElementById("wt-ltabs").innerHTML = ltabsHtml;
@@ -608,7 +625,7 @@
           const dotColor = isWin ? "#0b7550" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#64748b"));
           const yOff = ((1 - p) * 8).toFixed(1);
 
-          out += '<g class="g-node" data-nid="' + n.idx + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
+          out += '<g class="g-node" data-nid="' + n.idx + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
           out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
           if (isWin) {
             out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
@@ -619,8 +636,8 @@
           out +=
             '<rect width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.6" : "1.15") + '"/>' +
             '<circle cx="13" cy="17.5" r="2.6" fill="' + dotColor + '"/>' +
-            '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
-            '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text>" +
+            '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text> " +
+            '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text> " +
             '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
             '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + bBg + '"/>' +
             '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
@@ -716,7 +733,9 @@
 
     const activeChap = isTerm ? 0 : (t < 15.8 ? 1 : (t < 23.8 ? 2 : 3));
     document.querySelectorAll("#video-chapters .v-chap").forEach(function (b, idx) {
-      b.classList.toggle("active", idx === activeChap);
+      const isAct = idx === activeChap;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-pressed", String(isAct));
     });
     const vidStage = document.getElementById("video-stage");
     if (vidStage) vidStage.classList.toggle("is-paused", !wtPlaying);
@@ -789,18 +808,30 @@
     });
 
     const a11yPairs = [
+      ["primary-nav", L.a11yPrimaryNav],
       ["wt-progress-track", L.wtProgressLabel],
       ["wx-close", L.closeLabel],
       ["install-methods", L.a11yInstallMethods],
       ["scenario-tabs", L.a11yScenarioTabs],
+      ["wt-mobile-view", L.a11yWorkspaceView],
+      ["tui-mobile-view", L.a11yWorkspaceView],
       ["wt-upper-tabbar", L.a11yWtViews],
+      ["wt-svg", L.a11yWtSvg],
+      ["wt-ltabs", L.a11yDetailViews],
       ["upper-tabbar", L.a11yWpViews],
+      ["tui-svg", L.a11yTuiSvg],
       ["lower-tabbar", L.a11yDetailViews],
+      ["cli-band", L.a11yCliBand],
       ["qs-tabs", L.a11yQsTabs],
+      ["wx-thumb-btn", L.a11yWxThumb],
     ];
     a11yPairs.forEach(function (pair) {
       const el = document.getElementById(pair[0]);
       if (el && pair[1]) el.setAttribute("aria-label", pair[1]);
+    });
+    ["wx-thumb-img", "wx-qr-img"].forEach(function (imgId) {
+      const img = document.getElementById(imgId);
+      if (img && L.wxQrAlt) img.setAttribute("alt", L.wxQrAlt);
     });
 
     const heroTitleEl = document.getElementById("hero-title");
@@ -1011,13 +1042,13 @@
       const lines = n.card[lang];
 
       nodes +=
-        '<g class="g-node" data-nid="' + esc(n.id) + '" transform="translate(' + n.x + "," + ny + ')">' +
+        '<g class="g-node" data-nid="' + esc(n.id) + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" transform="translate(' + n.x + "," + ny + ')">' +
           '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
           (sel ? '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#1668dc" stroke-width="1.35" stroke-opacity="0.32"/>' : "") +
           '<rect class="n-box" width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel || isWin ? "1.6" : "1.15") + '"' + (n.kind === "rejected" ? ' stroke-dasharray="3.5 2.5"' : "") + "/>" +
           '<circle cx="13" cy="17" r="2.6" fill="' + dotColor + '"/>' +
-          '<text x="21" y="21" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
-          '<text x="12" y="38" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text>" +
+          '<text x="21" y="21" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text> " +
+          '<text x="12" y="38" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text> " +
           '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
           '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + badgeBg + '"/>' +
           '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + metricFg + '">' + esc(lines[2]) + "</text>" +
@@ -1160,16 +1191,20 @@
     const isTerm = interactiveView === "term";
     const wpBtn = document.getElementById("tui-nav-wp");
     const tmBtn = document.getElementById("tui-nav-tm");
+    const mobWpBtn = document.getElementById("tui-mob-wp");
+    const mobTmBtn = document.getElementById("tui-mob-tm");
     const wpPanel = document.getElementById("tui-wp-panel");
     const tmPanel = document.getElementById("tui-term-panel");
-    if (wpBtn) {
-      wpBtn.classList.toggle("active", !isTerm);
-      wpBtn.setAttribute("aria-pressed", String(!isTerm));
-    }
-    if (tmBtn) {
-      tmBtn.classList.toggle("active", isTerm);
-      tmBtn.setAttribute("aria-pressed", String(isTerm));
-    }
+    [wpBtn, mobWpBtn].forEach(function (btn) {
+      if (!btn) return;
+      btn.classList.toggle("active", !isTerm);
+      btn.setAttribute("aria-pressed", String(!isTerm));
+    });
+    [tmBtn, mobTmBtn].forEach(function (btn) {
+      if (!btn) return;
+      btn.classList.toggle("active", isTerm);
+      btn.setAttribute("aria-pressed", String(isTerm));
+    });
     if (wpPanel) {
       wpPanel.hidden = isTerm;
       wpPanel.inert = isTerm;
@@ -1197,6 +1232,8 @@
   function renderWorkbench() {
     const sc = SCENARIOS[scenarioIdx];
     document.getElementById("sb-session").textContent = sc.session;
+    const mobSess = document.getElementById("tui-mob-session");
+    if (mobSess) mobSess.textContent = sc.session;
     document.getElementById("sb-state").textContent = sc.state[lang];
 
     document.getElementById("sb-tree").innerHTML = sc.sidebar.map(function (g) {
@@ -1232,13 +1269,6 @@
         : upperTab === "curve"
           ? renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui")
           : renderTeam(sc);
-    svg.querySelectorAll(".g-node").forEach(function (el) {
-      el.addEventListener("click", function () {
-        selectedNodeId = el.getAttribute("data-nid");
-        lowerTab = "node";
-        renderWorkbench();
-      });
-    });
 
     renderDetailPane(sc);
     syncInteractiveView(sc);
@@ -1262,15 +1292,6 @@
         const svg = document.getElementById("tui-svg");
         if (svg) {
           svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
-          svg.querySelectorAll(".g-node").forEach(function (el) {
-            el.addEventListener("click", function () {
-              window.cancelAnimationFrame(curveAnimId);
-              selectedNodeId = el.getAttribute("data-nid");
-              lowerTab = "node";
-              interactiveCurveProg = 1.0;
-              renderWorkbench();
-            });
-          });
         }
       }
       if (p < 1 && upperTab === "curve" && stageMode === "interactive") {
@@ -1383,40 +1404,72 @@
     }
   });
 
-  const wtNavWpBtn = document.getElementById("wt-nav-wp");
-  const wtNavTmBtn = document.getElementById("wt-nav-tm");
-  if (wtNavWpBtn) {
-    wtNavWpBtn.addEventListener("click", function () {
+  ["wt-nav-wp", "wt-mob-wp"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
       if (wtTime < WT_TERM_SWAP) wtTime = 16.4;
       wtPlaying = false;
       wtLastTs = 0;
       renderWalkthroughFrame(wtTime);
       ensureWalkthroughLoop();
     });
-  }
-  if (wtNavTmBtn) {
-    wtNavTmBtn.addEventListener("click", function () {
+  });
+  ["wt-nav-tm", "wt-mob-tm"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
       wtTime = 4.8;
       wtPlaying = false;
       wtLastTs = 0;
       renderWalkthroughFrame(wtTime);
       ensureWalkthroughLoop();
     });
-  }
+  });
 
-  // Clickable Work progress / Terminal sidebar nav inside interactive workbench
-  const tuiNavWpBtn = document.getElementById("tui-nav-wp");
-  const tuiNavTmBtn = document.getElementById("tui-nav-tm");
-  if (tuiNavWpBtn) {
-    tuiNavWpBtn.addEventListener("click", function () {
+  // Clickable Work progress / Terminal sidebar & mobile switcher inside interactive workbench
+  ["tui-nav-wp", "tui-mob-wp"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
       interactiveView = "wp";
       syncInteractiveView(SCENARIOS[scenarioIdx]);
     });
-  }
-  if (tuiNavTmBtn) {
-    tuiNavTmBtn.addEventListener("click", function () {
+  });
+  ["tui-nav-tm", "tui-mob-tm"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
       interactiveView = "term";
       syncInteractiveView(SCENARIOS[scenarioIdx]);
+    });
+  });
+
+  const tuiSvgEl = document.getElementById("tui-svg");
+  if (tuiSvgEl) {
+    function activateInteractiveNode(nid, restoreFocus) {
+      if (nid === null || nid === undefined) return;
+      window.cancelAnimationFrame(curveAnimId);
+      selectedNodeId = nid;
+      lowerTab = "node";
+      interactiveCurveProg = 1.0;
+      renderWorkbench();
+      if (restoreFocus) {
+        const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(nid).replace(/"/g, "") + '"]');
+        if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
+      }
+    }
+    tuiSvgEl.addEventListener("click", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (!nodeEl) return;
+      activateInteractiveNode(nodeEl.getAttribute("data-nid"), false);
+    });
+    tuiSvgEl.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (!nodeEl) return;
+      ev.preventDefault();
+      activateInteractiveNode(nodeEl.getAttribute("data-nid"), true);
     });
   }
 
@@ -1444,6 +1497,16 @@
 
   const wtSvgEl = document.getElementById("wt-svg");
   if (wtSvgEl) {
+    wtSvgEl.addEventListener("focusin", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (nodeEl && wtPlaying) {
+        wtPlaying = false;
+        stopWalkthroughLoop();
+        const vidStage = document.getElementById("video-stage");
+        if (vidStage) vidStage.classList.add("is-paused");
+        updateLiveToggleUi();
+      }
+    });
     wtSvgEl.addEventListener("pointerdown", function (ev) {
       const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
       wtDownNid = nodeEl ? nodeEl.getAttribute("data-nid") : null;
@@ -1454,6 +1517,19 @@
       wtDownNid = null;
       if (nid === null || nid === undefined) return;
       enterInteractiveFromWalkthrough(nid, "node");
+    });
+    wtSvgEl.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (!nodeEl) return;
+      ev.preventDefault();
+      const nid = nodeEl.getAttribute("data-nid");
+      if (nid === null || nid === undefined) return;
+      enterInteractiveFromWalkthrough(nid, "node");
+      if (tuiSvgEl) {
+        const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(nid).replace(/"/g, "") + '"]');
+        if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
+      }
     });
   }
 

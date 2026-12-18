@@ -122,7 +122,10 @@
   const trigger = document.getElementById("search-trigger");
   const input = document.getElementById("search-input");
   const resultsBox = document.getElementById("search-results");
+  const docsTopbar = document.querySelector(".docs-topbar");
+  const docsShell = document.querySelector(".docs-shell");
   let indexCache = null;
+  let lastFocusedEl = null;
 
   function ensureIndex() {
     if (indexCache) return Promise.resolve(indexCache);
@@ -181,16 +184,31 @@
 
   function openSearch() {
     if (!backdrop || !input) return;
+    if (backdrop.hidden) {
+      lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     backdrop.hidden = false;
+    if (docsTopbar) docsTopbar.inert = true;
+    if (docsShell) docsShell.inert = true;
     input.value = "";
+    input.focus();
     ensureIndex().then(function (items) {
-      renderHits("", items);
-      input.focus();
+      if (!backdrop.hidden) {
+        renderHits(input.value, items);
+      }
     });
   }
 
   function closeSearch() {
-    if (backdrop) backdrop.hidden = true;
+    if (!backdrop || backdrop.hidden) return;
+    backdrop.hidden = true;
+    if (docsTopbar) docsTopbar.inert = false;
+    if (docsShell) docsShell.inert = false;
+    const restoreTarget = lastFocusedEl && lastFocusedEl.isConnected ? lastFocusedEl : trigger;
+    lastFocusedEl = null;
+    if (restoreTarget && typeof restoreTarget.focus === "function") {
+      restoreTarget.focus();
+    }
   }
 
   if (trigger) {

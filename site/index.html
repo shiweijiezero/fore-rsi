@@ -39,7 +39,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         </a>
       </div>
 
-      <nav class="nav" aria-label="Primary">
+      <nav class="nav" id="primary-nav" aria-label="Primary">
         <a href="#results" data-i18n="navWhy">Results</a>
         <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
         <a href="./docs/" id="nav-docs" data-i18n="navDocs">Documentation</a>
@@ -132,6 +132,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 </div>
               </aside>
 
+              <div class="mobile-view-bar" id="wt-mobile-view" role="group" aria-label="Workspace view">
+                <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name">sglang-throughput</span></span>
+                <div class="mv-seg">
+                  <button type="button" class="mv-btn" id="wt-mob-wp" aria-pressed="false">Work progress</button>
+                  <button type="button" class="mv-btn active" id="wt-mob-tm" aria-pressed="true">&gt;_ Terminal</button>
+                </div>
+              </div>
+
               <div class="wt-main">
                 <!-- Act 1: Live Terminal Launch -->
                 <div class="wt-layer" id="wt-layer-term">
@@ -155,7 +163,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                   <div class="tui-graph-stage wt-graph-stage">
                     <svg id="wt-svg" viewBox="0 0 1020 340" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ForeRSI live vector walkthrough"></svg>
                   </div>
-                  <div class="tui-tabbar lower" id="wt-ltabs"></div>
+                  <div class="tui-tabbar lower" id="wt-ltabs" role="tablist" aria-label="Session details"></div>
                   <div class="tui-detail wt-detail" id="wt-detail-box"></div>
                 </div>
               </div>
@@ -167,10 +175,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
             <div class="video-bar">
               <div class="video-chapters" id="video-chapters">
-                <button type="button" class="v-chap active" data-vtime="0" data-i18n="vCh1">1. Launch</button>
-                <button type="button" class="v-chap" data-vtime="7.8" data-i18n="vCh2">2. Parallel branches</button>
-                <button type="button" class="v-chap" data-vtime="16.2" data-i18n="vCh3">3. Trunk merge</button>
-                <button type="button" class="v-chap" data-vtime="23.8" data-i18n="vCh4">4. Team &amp; knowledge</button>
+                <button type="button" class="v-chap active" aria-pressed="true" data-vtime="0" data-i18n="vCh1">1. Launch</button>
+                <button type="button" class="v-chap" aria-pressed="false" data-vtime="7.8" data-i18n="vCh2">2. Parallel branches</button>
+                <button type="button" class="v-chap" aria-pressed="false" data-vtime="16.2" data-i18n="vCh3">3. Trunk merge</button>
+                <button type="button" class="v-chap" aria-pressed="false" data-vtime="23.8" data-i18n="vCh4">4. Team &amp; knowledge</button>
               </div>
             </div>
           </div>
@@ -191,6 +199,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <div class="sb-meta mono" data-i18n="sbMeta">isolated branches</div>
               </div>
             </aside>
+
+            <div class="mobile-view-bar" id="tui-mobile-view" role="group" aria-label="Workspace view">
+              <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name" id="tui-mob-session">sglang-throughput</span></span>
+              <div class="mv-seg">
+                <button type="button" class="mv-btn active" id="tui-mob-wp" aria-pressed="true" data-i18n="tuiWp">Work progress</button>
+                <button type="button" class="mv-btn" id="tui-mob-tm" aria-pressed="false">&gt;_ <span data-i18n="tuiTerm">Terminal</span></button>
+              </div>
+            </div>
 
             <div class="tui-content">
               <div class="tui-wp-panel" id="tui-wp-panel">
@@ -232,7 +248,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     </section>
 
     <!-- Single-Row Native Agent CLI Compatibility Bar -->
-    <section class="cli-band" aria-label="Supported agent CLIs">
+    <section class="cli-band" id="cli-band" aria-label="Supported agent CLIs">
       <div class="frame-inner cli-band-inner">
         <span class="cli-band-label" data-i18n="beTitle">Works natively with your local agent CLIs</span>
         <div class="cli-four-grid">
@@ -289,8 +305,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="traj-foot">
-              <a href="#workbench" class="traj-jump-link" data-jump-sc="sglang" data-jump-tab="dag" data-i18n="trInspect">Inspect graph ↑</a>
-              <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">Task template →</a>
+              <a href="#workbench" class="traj-jump-link" data-jump-sc="sglang" data-jump-tab="dag" data-i18n="trInspect">Inspect graph</a>
+              <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">Task template</a>
             </div>
           </article>
 
@@ -327,8 +343,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="traj-foot">
-              <a href="#workbench" class="traj-jump-link" data-jump-sc="quantum" data-jump-tab="dag" data-i18n="trInspect">Inspect graph ↑</a>
-              <a href="#workbench" data-jump-sc="quantum" data-jump-tab="curve" data-i18n="trCurve">Progress curve ↑</a>
+              <a href="#workbench" class="traj-jump-link" data-jump-sc="quantum" data-jump-tab="dag" data-i18n="trInspect">Inspect graph</a>
+              <a href="#workbench" data-jump-sc="quantum" data-jump-tab="curve" data-i18n="trCurve">Progress curve</a>
             </div>
           </article>
 
@@ -365,8 +381,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="traj-foot">
-              <a href="#workbench" class="traj-jump-link" data-jump-sc="kaggle" data-jump-tab="dag" data-i18n="trInspect">Inspect graph ↑</a>
-              <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Task template →</a>
+              <a href="#workbench" class="traj-jump-link" data-jump-sc="kaggle" data-jump-tab="dag" data-i18n="trInspect">Inspect graph</a>
+              <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Task template</a>
             </div>
           </article>
         </div>
@@ -405,7 +421,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <a href="./docs/guide/" id="link-guide" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d1Title">User Guide</strong>
-                  <span class="doc-arrow">→</span>
+                  <span class="doc-arrow" aria-hidden="true">→</span>
                 </div>
                 <span data-i18n="d1Desc">Workflow choice, task specs, live steering &amp; reports.</span>
               </a>
@@ -413,7 +429,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <a href="./docs/workflows/" id="link-wf" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d2Title">Workflows &amp; SDK</strong>
-                  <span class="doc-arrow">→</span>
+                  <span class="doc-arrow" aria-hidden="true">→</span>
                 </div>
                 <span data-i18n="d2Desc">Build and reuse custom workflows with the Python SDK.</span>
               </a>
@@ -421,7 +437,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <a href="./docs/cli/" id="link-cli" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d3Title">CLI Reference</strong>
-                  <span class="doc-arrow">→</span>
+                  <span class="doc-arrow" aria-hidden="true">→</span>
                 </div>
                 <span data-i18n="d3Desc">Commands, per-role model flags &amp; session states.</span>
               </a>
@@ -429,7 +445,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <a href="./docs/tasks/" id="link-tasks" class="doc-card">
                 <div class="doc-card-top">
                   <strong data-i18n="d4Title">Example Tasks</strong>
-                  <span class="doc-arrow">→</span>
+                  <span class="doc-arrow" aria-hidden="true">→</span>
                 </div>
                 <span data-i18n="d4Desc">Kaggle CPU ML, SGLang GPU inference &amp; workflow RSI.</span>
               </a>
@@ -476,11 +492,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="wx-head-link" data-i18n="footDiscussions">Discussions</a>
             </div>
             <div class="wx-inline-body">
-              <button type="button" class="wx-thumb-btn" data-wechat-open aria-label="WeChat group QR code">
-                <img src="assets/wechat-group.png" alt="ForeRSI WeChat community group QR code" class="wx-thumb-img" width="584" height="894" loading="lazy">
+              <button type="button" class="wx-thumb-btn" id="wx-thumb-btn" data-wechat-open aria-label="Open WeChat group QR code">
+                <img src="assets/wechat-group.png" id="wx-thumb-img" alt="ForeRSI WeChat community group QR code" class="wx-thumb-img" width="584" height="894" loading="lazy">
               </button>
               <div class="wx-inline-copy">
-                <h4 data-i18n="wxTitle">ForeRSI WeChat Group</h4>
+                <h3 data-i18n="wxTitle">ForeRSI WeChat Group</h3>
                 <p data-i18n="wxNote">Scan in WeChat to join the community group.</p>
               </div>
             </div>
@@ -501,13 +517,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         <button type="button" class="wx-close" id="wx-close" aria-label="Close"><span aria-hidden="true">✕</span></button>
       </div>
       <div class="wx-qr-frame">
-        <img src="assets/wechat-group.png" alt="ForeRSI WeChat community group QR code" class="wx-qr-img" width="584" height="894" loading="lazy">
+        <img src="assets/wechat-group.png" id="wx-qr-img" alt="ForeRSI WeChat community group QR code" class="wx-qr-img" width="584" height="894" loading="lazy">
       </div>
       <p class="wx-note" data-i18n="wxNote">
         Scan in WeChat to join the community group.
       </p>
       <div class="wx-foot">
-        <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="btn-cta-secondary wx-disc-btn" data-i18n="wxDiscussions">GitHub Discussions →</a>
+        <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="btn-cta-secondary wx-disc-btn" data-i18n="wxDiscussions">GitHub Discussions</a>
       </div>
     </div>
   </dialog>
