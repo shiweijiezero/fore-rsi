@@ -1593,6 +1593,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.record_settlement_telemetry(exploration_item_id, published=publish)
             if publish and not stopped_by_checker and not self.is_stopping():
                 broadcast_mature_node_notice(self, exploration_item_id, exclude_explorer=explorer)
+            await self.reclaim_workspaces_if_needed()
 
         slot.consecutive_aborted_rounds = 0
         if stopped_by_checker or self.is_stopping():
@@ -1786,9 +1787,12 @@ class ExplorationSubflow(ExplorerPoolBase):
         return self.next_unconstrained_round()
 
     async def reclaim_workspaces_if_needed(self) -> None:
-        """Archive `workspace.patch` and reclaim unreferenced `retired`/`rejected` checkouts."""
+        """Snapshot Git lineage refs, archive diffs, and reclaim eligible settled checkouts."""
         if not any(
-            it.status in ("retired", "rejected") and it.code_workspace_path
+            it.status in ("mature", "retired", "rejected")
+            and not it.cleanup_pending
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
             for it in self.workflow.exploration_pool.list()
         ):
             return
