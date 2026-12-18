@@ -77,9 +77,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           <div class="hero-controls">
             <div class="install-shell">
               <div class="install-methods" role="tablist" aria-label="Install method">
-                <button type="button" class="im-btn active" data-im="uv">uv</button>
-                <button type="button" class="im-btn" data-im="pip">pip</button>
-                <button type="button" class="im-btn im-src" data-im="src" data-i18n="imSource">source</button>
+                <button type="button" class="im-btn active" role="tab" aria-selected="true" data-im="uv">uv</button>
+                <button type="button" class="im-btn" role="tab" aria-selected="false" data-im="pip">pip</button>
               </div>
               <div class="install-command">
                 <span class="install-cmd-text">
@@ -108,10 +107,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <div class="bezel-left">
               <div class="scenario-track" id="scenario-tabs" role="tablist" aria-label="Example sessions"></div>
             </div>
-            <span class="scenario-hint">
-              <span class="hint-dot"></span>
-              <span id="wb-hint-text" data-i18n="vidHint">Auto-playing live trace; click any tab to inspect interactively</span>
-            </span>
+            <button type="button" class="live-toggle" id="live-toggle" aria-pressed="true">
+              <span class="hint-dot" aria-hidden="true"></span>
+              <span id="live-toggle-text">Live</span>
+            </button>
           </div>
 
           <!-- 100% Native Vector Retina Live Walkthrough Player (Auto-plays on load) -->
@@ -123,8 +122,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                   <span>▾ <span>sglang-throughput</span></span>
                   <span class="sb-dot"></span>
                 </div>
-                <div class="sb-nav" id="wt-nav-wp">▣ <span id="wt-lbl-wp">Work progress</span></div>
-                <div class="sb-nav" id="wt-nav-tm">&gt;_ <span id="wt-lbl-tm">Terminal</span></div>
+                <button type="button" class="sb-nav" id="wt-nav-wp">▣ <span id="wt-lbl-wp">Work progress</span></button>
+                <button type="button" class="sb-nav" id="wt-nav-tm">&gt;_ <span id="wt-lbl-tm">Terminal</span></button>
                 <div class="sb-tree" id="wt-sb-tree"></div>
                 <div class="sb-foot">
                   <div class="sb-state" id="wt-sb-state">● Running 03:05:12</div>
@@ -148,9 +147,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                     <div class="mh-right" id="wt-mh-r"></div>
                   </div>
                   <div class="tui-tabbar">
-                    <span class="t-tab active" id="wt-utab-exp">Exploration graph</span>
-                    <span class="t-tab" id="wt-utab-curve">Progress curve</span>
-                    <span class="t-tab" id="wt-utab-team">Agent team</span>
+                    <button type="button" class="t-tab active" id="wt-utab-exp">Exploration graph</button>
+                    <button type="button" class="t-tab" id="wt-utab-curve">Progress curve</button>
+                    <button type="button" class="t-tab" id="wt-utab-team">Agent team</button>
                   </div>
                   <div class="tui-graph-stage wt-graph-stage">
                     <svg id="wt-svg" viewBox="0 0 1020 340" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ForeRSI live vector walkthrough"></svg>
@@ -161,7 +160,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               </div>
             </div>
 
-            <div class="wt-progress-track" id="wt-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="28" aria-valuenow="0">
+            <div class="wt-progress-track" id="wt-progress-track" role="progressbar" aria-label="Walkthrough progress" aria-valuemin="0" aria-valuemax="28" aria-valuenow="0">
               <div class="wt-progress-fill" id="wt-progress-fill"></div>
             </div>
 
@@ -172,7 +171,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <button type="button" class="v-chap" data-vtime="16.2" data-i18n="vCh3">3. Trunk merge</button>
                 <button type="button" class="v-chap" data-vtime="23.8" data-i18n="vCh4">4. Team &amp; knowledge</button>
               </div>
-              <button type="button" class="copy-btn" id="video-toggle" data-i18n="vPause">Pause</button>
             </div>
           </div>
 
@@ -228,52 +226,25 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       <div class="frame-inner cli-band-inner">
         <span class="cli-band-label" data-i18n="beTitle">Works natively with your local agent CLIs</span>
         <div class="cli-four-grid">
-          <div class="cli-tile compact">
-            <div class="cli-brand-row">
-              <span class="cli-avatar">π</span>
-              <span class="cli-name">Pi CLI</span>
-            </div>
-            <code>--harness pi</code>
-          </div>
-
-          <div class="cli-tile compact">
-            <div class="cli-brand-row">
-              <span class="cli-avatar">◈</span>
-              <span class="cli-name">OpenAI Codex</span>
-            </div>
-            <code>--harness codex</code>
-          </div>
-
-          <div class="cli-tile compact">
-            <div class="cli-brand-row">
-              <span class="cli-avatar">✦</span>
-              <span class="cli-name">Claude Code</span>
-            </div>
-            <code>--harness claude</code>
-          </div>
-
-          <div class="cli-tile compact">
-            <div class="cli-brand-row">
-              <span class="cli-avatar">▲</span>
-              <span class="cli-name">Google Antigravity</span>
-            </div>
-            <code>--harness agy</code>
-          </div>
+          <div class="cli-tile"><span class="cli-name">Pi CLI</span></div>
+          <div class="cli-tile"><span class="cli-name">OpenAI Codex</span></div>
+          <div class="cli-tile"><span class="cli-name">Claude Code</span></div>
+          <div class="cli-tile"><span class="cli-name">Google Antigravity</span></div>
         </div>
       </div>
     </section>
 
-    <!-- High-Contrast Obsidian Empirical Results & Comparison Stage -->
+    <!-- High-Contrast Obsidian Empirical Results Stage -->
     <section class="section band-obsidian" id="results">
       <div class="frame-inner">
         <div class="section-intro">
-          <h2 data-i18n="whyTitle">From serial edits to compounding wins</h2>
+          <h2 data-i18n="whyTitle">Verified gains across real tasks</h2>
           <p data-i18n="whyDesc">
-            Separate parallel exploration, warm benchmarking, and blind review so verified gains compound.
+            Parallel branches explore independently, benchmark on shared environments, and merge only verified wins.
           </p>
         </div>
 
-        <!-- Three Cross-Domain Empirical Progression Cards (Lead with Proof) -->
+        <!-- Three Cross-Domain Empirical Progression Cards -->
         <div class="traj-grid">
           <!-- Card 1: LLM Serving Optimization -->
           <article class="traj-card">
@@ -289,26 +260,26 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="bar-list">
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="tr1B0">#0 TP2 BF16 baseline</span><code class="mono">67.7 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill base" style="width: 50.2%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="tr1B1">#1 Adaptive MTP step</span><code class="mono">112.8 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 83.7%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="tr1B2">#4 CUDA supergraph</span><code class="mono">118.4 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 87.9%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><strong data-i18n="tr1B3">#5 Merged trunk (#1 + #4)</strong><code class="mono win">134.7 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
               </div>
             </div>
 
             <div class="traj-foot">
-              <button type="button" class="traj-mech-link" data-mech="0" data-i18n="mechInspect">Mechanism →</button>
+              <a href="#workbench" class="traj-jump-link" data-jump-sc="sglang" data-jump-tab="dag" data-i18n="trInspect">Inspect graph ↑</a>
               <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">Task template →</a>
             </div>
           </article>
@@ -327,33 +298,33 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="bar-list">
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="trqB0">#0 Official baseline</span><code class="mono">1.0×</code></div>
                 <div class="bar-track"><div class="bar-fill base" style="width: 5%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="trqB1">#18 Tower-field &amp; QROM</span><code class="mono">12.9×</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 38.4%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="trqB2">#29 3-circuit source merge</span><code class="mono">31.5×</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 93.8%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><strong data-i18n="trqB3">#38 Unified IR optimization</strong><code class="mono win">33.6×</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
               </div>
             </div>
 
             <div class="traj-foot">
-              <button type="button" class="traj-mech-link" data-mech="1" data-i18n="mechInspect">Mechanism →</button>
-              <a href="#workbench" id="jump-quantum-wb" data-i18n="trqLink">Inspect graph ↑</a>
+              <a href="#workbench" class="traj-jump-link" data-jump-sc="quantum" data-jump-tab="dag" data-i18n="trInspect">Inspect graph ↑</a>
+              <a href="#workbench" data-jump-sc="quantum" data-jump-tab="curve" data-i18n="trCurve">Progress curve ↑</a>
             </div>
           </article>
 
-          <!-- Card 3: Kaggle Tabular Modeling -->
+          <!-- Card 3: Tabular Modeling on Local CPU -->
           <article class="traj-card">
-            <span class="traj-kicker mono" data-i18n="tr2Tag">Kaggle / House Prices (CPU)</span>
+            <span class="traj-kicker mono" data-i18n="tr2Tag">Ames Housing / CPU</span>
             <div class="traj-top">
               <div class="traj-title-wrap">
                 <h3 data-i18n="tr2Title">Holdout error log&#8209;RMSE</h3>
@@ -365,71 +336,58 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="bar-list">
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="tr2B0">#0 Ridge baseline</span><code class="mono">0.1462</code></div>
                 <div class="bar-track"><div class="bar-fill base" style="width: 94%"></div></div>
               </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr2B1">#2 Pre-split encoding</span><code class="mono rej" data-i18n="tr2B1Val">Checker ✕</code></div>
+              <div>
+                <div class="bar-meta"><span data-i18n="tr2B1">#2 Pre-split encoding</span><code class="mono rej" data-i18n="tr2B1Val">Leakage blocked ✕</code></div>
                 <div class="bar-track rej-track"><div class="bar-fill rej" style="width: 100%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><span data-i18n="tr2B2">#3 Ratios &amp; fold GBDT</span><code class="mono">0.1186</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 76.2%"></div></div>
               </div>
-              <div class="bar-row">
+              <div>
                 <div class="bar-meta"><strong data-i18n="tr2B3">#4 Out-of-fold blend</strong><code class="mono win">0.1142</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 73.4%"></div></div>
               </div>
             </div>
 
             <div class="traj-foot">
-              <button type="button" class="traj-mech-link" data-mech="2" data-i18n="mechInspect">Mechanism →</button>
+              <a href="#workbench" class="traj-jump-link" data-jump-sc="kaggle" data-jump-tab="dag" data-i18n="trInspect">Inspect graph ↑</a>
               <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Task template →</a>
             </div>
           </article>
         </div>
 
-        <!-- Side-by-Side Editorial Contrast Table (Zero Flowchart Fatigue) -->
-        <div class="vs-panel">
-          <div class="vs-head">
-            <span class="mono" data-i18n="vsColDim">Dimension</span>
-            <span class="mono bad"><i aria-hidden="true">✕</i><span data-i18n="cmpBadTag">Single-agent linear session</span></span>
-            <span class="mono good"><i aria-hidden="true">✓</i><span data-i18n="cmpGoodTag">ForeRSI Agent Team</span></span>
+        <!-- Three-Pillar Architectural Summary -->
+        <div class="pillars-grid">
+          <div class="pillar-item">
+            <h3 data-i18n="pil1Title">Isolated parallel branches</h3>
+            <p data-i18n="pil1Body">Test distinct approaches side by side in isolated workspaces and merge complementary wins into one trunk.</p>
           </div>
-          <div class="vs-row">
-            <div class="vs-dim" data-i18n="vsD1">Exploration</div>
-            <div class="vs-bad"><i aria-hidden="true">✕</i><span data-i18n="vsB1">One branch at a time; context resets repeat dead ends</span></div>
-            <div class="vs-good"><i aria-hidden="true">✓</i><span data-i18n="vsG1">Multiple isolated branches test distinct ideas in parallel</span></div>
+          <div class="pillar-item">
+            <h3 data-i18n="pil2Title">Shared benchmarks &amp; blind review</h3>
+            <p data-i18n="pil2Body">Measure every candidate on shared setups and review full code in a fresh context to stop leakage and regressions.</p>
           </div>
-          <div class="vs-row">
-            <div class="vs-dim" data-i18n="vsD2">Verification</div>
-            <div class="vs-bad"><i aria-hidden="true">✕</i><span data-i18n="vsB2">Self-grading relaxes checks under time pressure</span></div>
-            <div class="vs-good"><i aria-hidden="true">✓</i><span data-i18n="vsG2">Shared benchmark runner and fresh-context blind review</span></div>
-          </div>
-          <div class="vs-row">
-            <div class="vs-dim" data-i18n="vsD3">Oversight &amp; memory</div>
-            <div class="vs-bad"><i aria-hidden="true">✕</i><span data-i18n="vsB3">Lessons disappear as soon as a chat ends</span></div>
-            <div class="vs-good"><i aria-hidden="true">✓</i><span data-i18n="vsG3">Continuous global oversight that curates reusable domain knowledge</span></div>
-          </div>
-          <div class="vs-row">
-            <div class="vs-dim" data-i18n="vsD4">Long runs &amp; evolution</div>
-            <div class="vs-bad"><i aria-hidden="true">✕</i><span data-i18n="vsB4">Static prompts; stalls on quota limits or SSH drops</span></div>
-            <div class="vs-good"><i aria-hidden="true">✓</i><span data-i18n="vsG4">Self-evolving workflows, multi-day auto-resume, and remote SSH viewing</span></div>
+          <div class="pillar-item">
+            <h3 data-i18n="pil3Title">Long-horizon self-evolution</h3>
+            <p data-i18n="pil3Body">Run unattended for days with auto-resume and remote SSH viewing, turning run lessons into faster reusable workflows.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Quickstart, Documentation Links, and Horizontal Citation Surface -->
+    <!-- Quickstart, Documentation Links, and Compact Citation -->
     <section class="section" id="quickstart">
       <div class="frame-inner">
         <div class="qs-layout">
           <div class="qs-copy">
             <div>
-              <h2 data-i18n="qsTitle">Launch an automated RSI session in one command</h2>
+              <h2 data-i18n="qsTitle">Start your first run</h2>
               <p data-i18n="qsDesc">
-                Pass a Markdown task spec via --task or steer live in the workspace; detach anytime.
+                Try the bundled CPU task locally with no GPU, or point ForeRSI at your own repository; detach anytime.
               </p>
             </div>
 
@@ -471,10 +429,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           <!-- Single-Surface Obsidian Quickstart Terminal -->
           <div class="qs-terminal">
             <div class="qs-tabs" id="qs-tabs" role="tablist" aria-label="Quickstart commands">
-              <button type="button" class="q-tab active" data-q="cpu" data-i18n="qCpu">House Prices (CPU)</button>
-              <button type="button" class="q-tab" data-q="inference" data-i18n="qInf">SGLang Inference</button>
-              <button type="button" class="q-tab" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
-              <button type="button" class="q-tab" data-q="session" data-i18n="qSess">SSH &amp; Migration</button>
+              <button type="button" class="q-tab active" role="tab" aria-selected="true" data-q="cpu" data-i18n="qCpu">House Prices (CPU)</button>
+              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="inference" data-i18n="qInf">SGLang Inference</button>
+              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
+              <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="session" data-i18n="qSess">SSH &amp; Migration</button>
             </div>
             <div class="qs-meta">
               <span id="qs-summary"></span>
@@ -484,28 +442,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           </div>
         </div>
 
-        <!-- Balanced Launch Row & Full-Width Horizontal Citation Card -->
-        <div class="launch-surface">
-          <div class="launch-top">
-            <div class="launch-main">
-              <span class="launch-kicker mono" data-i18n="ctaBadge">Linux / macOS / Windows</span>
-              <h3 data-i18n="ctaTitle">Start from a built-in template or your own repository</h3>
-              <p data-i18n="ctaDesc">
-                Run bundled CPU ML, SGLang GPU inference, or workflow RSI out of the box, or point straight at your repo.
-              </p>
-            </div>
-            <div class="launch-actions">
-              <a href="./docs/tasks/" id="cta-cpu-link" class="btn-cta-primary" data-i18n="ctaBtn1">Explore Example Tasks →</a>
-              <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-cta-secondary" data-i18n="ctaBtn3">Star on GitHub</a>
-            </div>
+        <!-- Compact Citation Card -->
+        <div class="cite-card">
+          <div class="cite-head">
+            <span class="mono cite-title" data-i18n="bibLabel">BibTeX Citation</span>
+            <button type="button" class="copy-btn" id="bib-copy" data-i18n="copy">Copy</button>
           </div>
-
-          <div class="cite-card">
-            <div class="cite-head">
-              <span class="mono cite-title" data-i18n="bibLabel">BibTeX Citation</span>
-              <button type="button" class="copy-btn" id="bib-copy" data-i18n="copy">Copy</button>
-            </div>
-            <pre class="cite-pre mono"><code id="bib-code">@software{forersi2026,
+          <pre class="cite-pre mono"><code id="bib-code">@software{forersi2026,
   title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
   author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and Haolun Ma and Jiarun Liu and
              Jiayao Gong and Ting Zhu and Senyu Yang and Xinlei Pu and Kehao Miao and Junle Chen and
@@ -514,43 +457,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
   version = {0.1.0},
   url     = {https://github.com/shiweijiezero/fore-rsi}
 }</code></pre>
-          </div>
         </div>
       </div>
     </section>
   </main>
-
-  <!-- Engineering Mechanism Breakdown Dialog -->
-  <dialog class="mech-dialog" id="mech-modal" aria-labelledby="mm-title">
-    <div class="md-inner">
-      <div class="md-head">
-        <div>
-          <span class="traj-kicker mono" id="mm-kicker">MECHANISM</span>
-          <h3 id="mm-title"></h3>
-        </div>
-        <button type="button" class="md-close" id="mm-close" aria-label="Close">✕</button>
-      </div>
-      <div class="md-stage" id="mm-svg-box"></div>
-      <div class="md-legend mono">
-        <span><i class="md-dot emerald"></i><span data-i18n="mmUseful">verified useful execution</span></span>
-        <span id="mm-leg-overhead"><i class="md-dot amber"></i><span id="mm-overhead-text" data-i18n="mmOverhead">host sync &amp; padding overhead</span></span>
-        <span id="mm-leg-gated"><i class="md-dot crimson"></i><span data-i18n="mmGated">blocked / leaked path</span></span>
-      </div>
-      <div class="md-cols">
-        <div class="md-col">
-          <span class="mono md-tag" data-i18n="mmBeforeTag">BEFORE / BOTTLENECK</span>
-          <p id="mm-before"></p>
-        </div>
-        <div class="md-col good">
-          <span class="mono md-tag emerald" data-i18n="mmAfterTag">AFTER / VERIFIED MECHANISM</span>
-          <p id="mm-after"></p>
-        </div>
-      </div>
-      <div class="md-foot">
-        <a href="./docs/" id="mm-doc-link" class="btn-cta-primary btn-sm" data-i18n="mmOpenDoc">Open task template →</a>
-      </div>
-    </div>
-  </dialog>
 
   <!-- Grounded Multi-Column Footer -->
   <footer class="footer">

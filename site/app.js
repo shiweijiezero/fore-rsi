@@ -12,12 +12,10 @@
   const WALK = window.FORERSI_WALKTHROUGH;
   const SCENARIOS = window.FORERSI_SCENARIOS;
   const CURVES = window.FORERSI_CURVES || {};
-  const MECHS = window.FORERSI_MECHANISMS || [];
 
   const INSTALL_MAP = {
     uv: "uv tool install --python 3.13 forersi",
     pip: "pip install forersi",
-    src: "uv tool install --python 3.13 -e .",
   };
 
   let lang = (function () {
@@ -40,7 +38,6 @@
   let quickKey = "cpu";
   let interactiveCurveProg = 1.0;
   let curveAnimId = 0;
-  let modalAnimId = 0;
 
   /* Native 28-second walkthrough playback state (first paint shows active branches; honors reduced motion) */
   const prefersReducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
@@ -48,7 +45,13 @@
   let wtTime = prefersReducedMotion ? 16.5 : 8.4;
   let wtPlaying = !prefersReducedMotion;
   let wtLastTs = 0;
+  let wtRafId = 0;
   let wbInView = true;
+  let wtDownNid = null;
+  let lastWtSbHtml = "";
+  let lastWtLtabsHtml = "";
+  let lastWtSvgHtml = "";
+  let lastWtDetailHtml = "";
 
   function clamp01(v) {
     return v < 0 ? 0 : (v > 1 ? 1 : v);
@@ -102,13 +105,15 @@
   }
 
   function copyToClipboard(text, btn) {
-    if (!navigator.clipboard) return;
+    if (!navigator.clipboard || !navigator.clipboard.writeText) return;
     navigator.clipboard.writeText(text).then(function () {
+      if (btn._copyTimer) window.clearTimeout(btn._copyTimer);
       btn.textContent = COPY[lang].copied;
-      setTimeout(function () {
+      btn._copyTimer = window.setTimeout(function () {
         btn.textContent = COPY[lang].copy;
+        btn._copyTimer = 0;
       }, 1400);
-    });
+    }).catch(function () {});
   }
 
   function highlightShell(raw) {
@@ -395,7 +400,6 @@
   /* 100% Vector Native Walkthrough Renderer */
   function renderWalkthroughFrame(t) {
     const W = WALK[lang];
-    const L = COPY[lang];
 
     document.getElementById("wt-lbl-wp").textContent = W.wp;
     document.getElementById("wt-lbl-tm").textContent = W.term;
@@ -416,13 +420,17 @@
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
     ];
-    document.getElementById("wt-sb-tree").innerHTML = groups.map(function (g) {
+    const sbTreeHtml = groups.map(function (g) {
       const rows = g[1].map(function (m) {
         const dot = m[1] ? '<span class="d-on">●</span>' : '<span class="d-off">◌</span>';
         return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(trSidebarTag(m[2])) + "</span></div>";
       }).join("");
       return '<div class="sb-grp">▾ ' + esc(trSidebarGroup(g[0])) + "</div>" + rows;
     }).join("");
+    if (sbTreeHtml !== lastWtSbHtml) {
+      document.getElementById("wt-sb-tree").innerHTML = sbTreeHtml;
+      lastWtSbHtml = sbTreeHtml;
+    }
 
     const termLayer = document.getElementById("wt-layer-term");
     const wpLayer = document.getElementById("wt-layer-wp");
@@ -467,17 +475,27 @@
       const visibleNodeLabel = t < 12.2
         ? (lang === "zh" ? "节点 #0 详情" : "Node #0 details")
         : (t < 15.8 ? (lang === "zh" ? "节点 #4 详情" : "Node #4 details") : W.dTabs[1]);
-      const dTabsSynced = [W.dTabs[0], visibleNodeLabel, W.dTabs[2], W.dTabs[3]];
-      document.getElementById("wt-ltabs").innerHTML = dTabsSynced.map(function (lb, idx) {
-        return '<span class="t-tab' + (idx === activeLowerIdx ? " active" : "") + '">' + esc(lb) + "</span>";
+      const dTabsSynced = [
+        ["overview", W.dTabs[0]],
+        ["node", visibleNodeLabel],
+        ["knowledge", W.dTabs[2]],
+        ["cost", W.dTabs[3]],
+      ];
+      const ltabsHtml = dTabsSynced.map(function (pair, idx) {
+        return '<button type="button" class="t-tab' + (idx === activeLowerIdx ? " active" : "") + '" data-wt-lower="' + pair[0] + '">' + esc(pair[1]) + "</button>";
       }).join("");
+      if (ltabsHtml !== lastWtLtabsHtml) {
+        document.getElementById("wt-ltabs").innerHTML = ltabsHtml;
+        lastWtLtabsHtml = ltabsHtml;
+      }
 
       const svg = document.getElementById("wt-svg");
       let out = svgDefs("wt");
+      let detailHtml = "";
 
       if (isCurve) {
         const cProg = clamp01(0.12 + ((t - 20.2) / 2.4) * 0.88);
-        svg.innerHTML = renderProgressCurveSvg("sglang", cProg, "5", "wt");
+        out = renderProgressCurveSvg("sglang", cProg, "5", "wt");
         let rowsHtml = "";
         W.rows.forEach(function (r) {
           const isBest = r[0].indexOf("#5") === 0;
@@ -492,7 +510,7 @@
             "</tr>";
         });
         const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
-        document.getElementById("wt-detail-box").innerHTML =
+        detailHtml =
           '<p class="detail-goal">' + esc(W.goal) + "</p>" +
           '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
       } else if (!isTeam) {
@@ -542,16 +560,15 @@
           const bBg = isWin ? "#edf9f4" : (n.kind === "mature" ? "#f4f6f9" : (n.kind === "active" ? "#eff6ff" : "#f5f6f9"));
           const bFg = isWin ? "#0b7550" : (n.kind === "mature" ? "#0b7550" : (n.kind === "active" ? "#1d4ed8" : "#475569"));
           const dotColor = isWin ? "#0b7550" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#64748b"));
-          const pulse = n.kind === "active" ? (0.32 + 0.38 * Math.sin(t * 5.2)).toFixed(2) : "0";
           const yOff = ((1 - p) * 8).toFixed(1);
 
-          out += '<g opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
+          out += '<g class="g-node" data-nid="' + n.idx + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
           out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
           if (isWin) {
             out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
           }
           if (n.kind === "active") {
-            out += '<rect x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25" opacity="' + pulse + '"/>';
+            out += '<rect class="wt-active-ring" x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25"/>';
           }
           out +=
             '<rect width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.6" : "1.15") + '"/>' +
@@ -563,7 +580,6 @@
             '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
           "</g>";
         });
-        svg.innerHTML = out;
 
         let rowsHtml = "";
         W.rows.forEach(function (r) {
@@ -581,7 +597,7 @@
             "</tr>";
         });
         const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
-        document.getElementById("wt-detail-box").innerHTML =
+        detailHtml =
           '<p class="detail-goal">' + esc(W.goal) + "</p>" +
           '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
       } else {
@@ -619,7 +635,6 @@
         out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 24.1) / 0.4, false);
         out += drawAnimatedEdge(674, 75, 712, 95, "#1668dc", (t - 24.2) / 0.4, false);
         out += drawAnimatedEdge(674, 159, 712, 195, "#0d9468", (t - 24.3) / 0.4, false);
-        svg.innerHTML = out;
 
         let kHtml = '<div class="kb-list">';
         W.kb.forEach(function (entry, idx) {
@@ -633,7 +648,16 @@
           }
         });
         kHtml += "</div>";
-        document.getElementById("wt-detail-box").innerHTML = kHtml;
+        detailHtml = kHtml;
+      }
+
+      if (out !== lastWtSvgHtml) {
+        svg.innerHTML = out;
+        lastWtSvgHtml = out;
+      }
+      if (detailHtml !== lastWtDetailHtml) {
+        document.getElementById("wt-detail-box").innerHTML = detailHtml;
+        lastWtDetailHtml = detailHtml;
       }
     }
 
@@ -648,8 +672,30 @@
     document.querySelectorAll("#video-chapters .v-chap").forEach(function (b, idx) {
       b.classList.toggle("active", idx === activeChap);
     });
-    const toggleBtn = document.getElementById("video-toggle");
-    if (toggleBtn) toggleBtn.textContent = wtPlaying ? L.vPause : L.vPlay;
+    updateLiveToggleUi();
+  }
+
+  function shouldTickWalkthrough() {
+    return stageMode === "video" && wtPlaying && wbInView && !document.hidden;
+  }
+
+  function stopWalkthroughLoop() {
+    if (wtRafId) {
+      window.cancelAnimationFrame(wtRafId);
+      wtRafId = 0;
+    }
+    wtLastTs = 0;
+  }
+
+  function ensureWalkthroughLoop() {
+    if (shouldTickWalkthrough()) {
+      if (!wtRafId) {
+        wtLastTs = 0;
+        wtRafId = window.requestAnimationFrame(tickWalkthrough);
+      }
+    } else {
+      stopWalkthroughLoop();
+    }
   }
 
   // Expose deterministic seek hook for testing and chapter jumps
@@ -659,20 +705,24 @@
     else if (pause === false) wtPlaying = true;
     wtLastTs = 0;
     renderWalkthroughFrame(wtTime);
+    ensureWalkthroughLoop();
   };
 
   function tickWalkthrough(ts) {
-    if (stageMode === "video" && wtPlaying && wbInView && !document.hidden) {
-      if (wtLastTs > 0) {
-        const dt = Math.min(0.1, (ts - wtLastTs) / 1000);
-        wtTime = (wtTime + dt) % WT_DURATION;
-      }
-      wtLastTs = ts;
-      renderWalkthroughFrame(wtTime);
-    } else {
+    wtRafId = 0;
+    if (!shouldTickWalkthrough()) {
       wtLastTs = 0;
+      return;
     }
-    window.requestAnimationFrame(tickWalkthrough);
+    if (wtLastTs > 0) {
+      const dt = Math.min(0.1, (ts - wtLastTs) / 1000);
+      wtTime = (wtTime + dt) % WT_DURATION;
+    }
+    wtLastTs = ts;
+    renderWalkthroughFrame(wtTime);
+    if (shouldTickWalkthrough()) {
+      wtRafId = window.requestAnimationFrame(tickWalkthrough);
+    }
   }
 
   function syncStaticCopy() {
@@ -694,7 +744,6 @@
     const linkPairs = [
       ["link-tr-inf", L.urls.infTask],
       ["link-tr-cpu", L.urls.cpuTask],
-      ["cta-cpu-link", L.urls.tasks],
       ["nav-docs", L.urls.docsIndex],
       ["nav-docs-mobile", L.urls.docsIndex],
       ["foot-docs", L.urls.docsIndex],
@@ -721,47 +770,62 @@
     renderQuickstart();
   }
 
-  function syncStageMode() {
+  function updateLiveToggleUi() {
     const L = COPY[lang];
-    const vidStage = document.getElementById("video-stage");
-    const tuiStage = document.getElementById("tui-interactive");
-    const hintEl = document.getElementById("wb-hint-text");
-    const toggleBtn = document.getElementById("video-toggle");
-
+    const btn = document.getElementById("live-toggle");
+    const txt = document.getElementById("live-toggle-text");
+    if (!btn || !txt) return;
+    if (scenarioIdx !== 0) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    const isActivelyPlaying = stageMode === "video" && wtPlaying;
+    btn.classList.toggle("is-live", isActivelyPlaying);
+    btn.setAttribute("aria-pressed", String(isActivelyPlaying));
     if (stageMode === "video") {
-      vidStage.hidden = false;
-      tuiStage.hidden = true;
-      hintEl.textContent = L.vidHint;
-      if (toggleBtn) toggleBtn.textContent = wtPlaying ? L.vPause : L.vPlay;
+      txt.textContent = wtPlaying ? L.liveOn : L.livePaused;
     } else {
-      vidStage.hidden = true;
-      tuiStage.hidden = false;
-      hintEl.textContent = L.wbHint;
+      txt.textContent = L.liveResume;
     }
   }
 
+  function syncStageMode() {
+    const vidStage = document.getElementById("video-stage");
+    const tuiStage = document.getElementById("tui-interactive");
+    if (stageMode === "video") {
+      window.cancelAnimationFrame(curveAnimId);
+      vidStage.hidden = false;
+      tuiStage.hidden = true;
+    } else {
+      vidStage.hidden = true;
+      tuiStage.hidden = false;
+    }
+    updateLiveToggleUi();
+    ensureWalkthroughLoop();
+  }
+
   function renderScenarioTabs() {
-    const L = COPY[lang];
     const wrap = document.getElementById("scenario-tabs");
-    const vidBtn =
-      '<button type="button" class="sc-tab' + (stageMode === "video" ? " active" : "") + '" data-mode="video">' +
-        esc(L.vidTab) +
-      "</button>";
-    const scBtns = SCENARIOS.map(function (sc, idx) {
-      const isAct = stageMode === "interactive" && idx === scenarioIdx;
+    wrap.innerHTML = SCENARIOS.map(function (sc, idx) {
+      const isAct = idx === scenarioIdx;
       return (
-        '<button type="button" class="sc-tab' + (isAct ? " active" : "") + '" data-sidx="' + idx + '">' +
+        '<button type="button" class="sc-tab' + (isAct ? " active" : "") + '" role="tab" aria-selected="' + String(isAct) + '" data-sidx="' + idx + '">' +
           esc(sc.tab[lang]) +
         "</button>"
       );
     }).join("");
-    wrap.innerHTML = vidBtn + scBtns;
 
     wrap.querySelectorAll(".sc-tab").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        if (btn.getAttribute("data-mode") === "video") {
+        const idx = Number(btn.getAttribute("data-sidx"));
+        window.cancelAnimationFrame(curveAnimId);
+        scenarioIdx = idx;
+        if (idx === 0) {
           stageMode = "video";
-          wtPlaying = true;
+          upperTab = "dag";
+          interactiveCurveProg = 1.0;
+          wtPlaying = !prefersReducedMotion;
           wtLastTs = 0;
           renderScenarioTabs();
           syncStageMode();
@@ -769,10 +833,11 @@
           return;
         }
         stageMode = "interactive";
-        scenarioIdx = Number(btn.getAttribute("data-sidx"));
-        selectedNodeId = SCENARIOS[scenarioIdx].defaultNode;
+        wtPlaying = false;
+        selectedNodeId = SCENARIOS[idx].defaultNode;
         upperTab = "dag";
         lowerTab = "overview";
+        interactiveCurveProg = 1.0;
         renderScenarioTabs();
         syncStageMode();
         renderWorkbench();
@@ -1070,19 +1135,25 @@
 
   function animateInteractiveCurve() {
     window.cancelAnimationFrame(curveAnimId);
+    if (prefersReducedMotion) {
+      interactiveCurveProg = 1.0;
+      renderWorkbench();
+      return;
+    }
     let t0 = 0;
     interactiveCurveProg = 0.08;
     function step(ts) {
       if (!t0) t0 = ts;
       const p = clamp01((ts - t0) / 720);
       interactiveCurveProg = 0.08 + 0.92 * easeOut(p);
-      if (upperTab === "curve") {
+      if (upperTab === "curve" && stageMode === "interactive") {
         const sc = SCENARIOS[scenarioIdx];
         const svg = document.getElementById("tui-svg");
         if (svg) {
           svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
           svg.querySelectorAll(".g-node").forEach(function (el) {
             el.addEventListener("click", function () {
+              window.cancelAnimationFrame(curveAnimId);
               selectedNodeId = el.getAttribute("data-nid");
               lowerTab = "node";
               interactiveCurveProg = 1.0;
@@ -1091,7 +1162,7 @@
           });
         }
       }
-      if (p < 1 && upperTab === "curve") {
+      if (p < 1 && upperTab === "curve" && stageMode === "interactive") {
         curveAnimId = window.requestAnimationFrame(step);
       }
     }
@@ -1101,12 +1172,14 @@
   function renderQuickstart(animate) {
     const snip = COPY[lang].snippets[quickKey];
     document.querySelectorAll("#qs-tabs .q-tab").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-q") === quickKey);
+      const isAct = b.getAttribute("data-q") === quickKey;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-selected", String(isAct));
     });
     document.getElementById("qs-summary").textContent = snip.summary;
     const codeEl = document.getElementById("qs-code");
     codeEl.innerHTML = highlightShell(snip.code);
-    if (animate && codeEl.parentElement) {
+    if (animate && !prefersReducedMotion && codeEl.parentElement) {
       const pre = codeEl.parentElement;
       pre.classList.remove("qs-anim");
       void pre.offsetWidth;
@@ -1132,7 +1205,9 @@
     btn.addEventListener("click", function () {
       installKey = btn.getAttribute("data-im");
       document.querySelectorAll(".im-btn").forEach(function (b) {
-        b.classList.toggle("active", b === btn);
+        const isAct = b === btn;
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-selected", String(isAct));
       });
       document.getElementById("hero-cmd").textContent = INSTALL_MAP[installKey];
     });
@@ -1144,8 +1219,10 @@
 
   document.querySelectorAll("#upper-tabbar .t-tab").forEach(function (btn) {
     btn.addEventListener("click", function () {
+      window.cancelAnimationFrame(curveAnimId);
       upperTab = btn.getAttribute("data-upper");
       if (upperTab === "curve") {
+        interactiveCurveProg = prefersReducedMotion ? 1.0 : 0.08;
         renderWorkbench();
         animateInteractiveCurve();
       } else {
@@ -1181,11 +1258,10 @@
     });
   }
 
-  // Clickable upper tabs inside live walkthrough
-  [["wt-utab-exp", 16.4], ["wt-utab-curve", 22.8], ["wt-utab-team", 24.0]].forEach(function (pair) {
+  // Clickable controls inside live walkthrough: upper tabs, sidebar nav, DAG nodes, and lower tabs
+  [["wt-utab-exp", 16.4], ["wt-utab-curve", 20.4], ["wt-utab-team", 24.0]].forEach(function (pair) {
     const el = document.getElementById(pair[0]);
     if (el) {
-      el.style.cursor = "pointer";
       el.addEventListener("click", function () {
         wtTime = pair[1];
         wtLastTs = 0;
@@ -1194,163 +1270,119 @@
     }
   });
 
-  function jumpToScenarioById(scId) {
-    const idx = SCENARIOS.findIndex(function (s) { return s.id === scId; });
-    if (idx < 0) return;
+  [["wt-nav-wp", 8.4], ["wt-nav-tm", 0.6]].forEach(function (pair) {
+    const el = document.getElementById(pair[0]);
+    if (el) {
+      el.addEventListener("click", function () {
+        wtTime = pair[1];
+        wtLastTs = 0;
+        renderWalkthroughFrame(wtTime);
+      });
+    }
+  });
+
+  function currentWalkthroughUpperTab() {
+    if (wtTime >= 23.8) return "team";
+    if (wtTime >= 20.2) return "curve";
+    return "dag";
+  }
+
+  function enterInteractiveFromWalkthrough(targetNodeId, targetLower) {
+    window.cancelAnimationFrame(curveAnimId);
+    wtPlaying = false;
+    stopWalkthroughLoop();
     stageMode = "interactive";
-    scenarioIdx = idx;
-    selectedNodeId = SCENARIOS[idx].defaultNode;
-    upperTab = "dag";
-    lowerTab = "overview";
+    scenarioIdx = 0;
+    selectedNodeId = targetNodeId;
+    upperTab = currentWalkthroughUpperTab();
+    lowerTab = targetLower;
+    interactiveCurveProg = 1.0;
     renderScenarioTabs();
     syncStageMode();
     renderWorkbench();
-    const wb = document.getElementById("workbench");
-    if (wb) wb.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
-  const jumpQuantumBtn = document.getElementById("jump-quantum-wb");
-  if (jumpQuantumBtn) {
-    jumpQuantumBtn.addEventListener("click", function (ev) {
-      ev.preventDefault();
-      jumpToScenarioById("quantum");
+  const wtSvgEl = document.getElementById("wt-svg");
+  if (wtSvgEl) {
+    wtSvgEl.addEventListener("pointerdown", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      wtDownNid = nodeEl ? nodeEl.getAttribute("data-nid") : null;
+    });
+    wtSvgEl.addEventListener("click", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      const nid = nodeEl ? nodeEl.getAttribute("data-nid") : wtDownNid;
+      wtDownNid = null;
+      if (nid === null || nid === undefined) return;
+      enterInteractiveFromWalkthrough(nid, "node");
     });
   }
 
-  // Animated Before/After Engineering Mechanism Dialog
-  function mechBarColor(kind) {
-    return kind === "useful" ? "#047857" : (kind === "gated" ? "#b91c1c" : "#b45309");
+  const wtLowerTabsEl = document.getElementById("wt-ltabs");
+  if (wtLowerTabsEl) {
+    wtLowerTabsEl.addEventListener("click", function (ev) {
+      const tabEl = ev.target && ev.target.closest ? ev.target.closest("[data-wt-lower]") : null;
+      if (!tabEl) return;
+      const targetLower = tabEl.getAttribute("data-wt-lower");
+      const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "4" : SCENARIOS[0].defaultNode);
+      enterInteractiveFromWalkthrough(activeNid, targetLower);
+    });
   }
 
-  function renderModalTimeline(m, wipe) {
-    const box = document.getElementById("mm-svg-box");
-    if (!box || !m) return;
-    const zh = lang === "zh";
-    const ox = 98;
-    const scale = 2.02;
-    const clipW = Math.max(4, Math.round(520 * wipe));
-
-    function drawBars(list, y) {
-      return list.map(function (b) {
-        const bx = ox + b.x * scale;
-        const bw = b.w * scale;
-        const label = String(loc(b.label) || "");
-        const estW = Array.from(label).reduce(function (acc, ch) {
-          return acc + (ch.charCodeAt(0) > 127 ? 10.6 : 5.8);
-        }, 12);
-        const fits = bw >= estW;
-        return (
-          '<rect x="' + bx + '" y="' + y + '" width="' + bw + '" height="28" rx="4.5" fill="' + mechBarColor(b.kind) + '"/>' +
-          '<text x="' + (fits ? bx + bw / 2 : bx + bw + 8) + '" y="' + (y + 18) + '" text-anchor="' + (fits ? "middle" : "start") + '" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + (fits ? "#ffffff" : "#0f172a") + '">' +
-            esc(label) +
-          "</text>"
-        );
-      }).join("");
-    }
-
-    const lastAfter = m.barsAfter[m.barsAfter.length - 1];
-    const afterEndX = ox + (lastAfter ? (lastAfter.x + lastAfter.w) * scale : 0);
-    const afterTagText = loc(m.afterTag);
-    const callout = afterTagText && wipe > 0.72
-      ? '<g opacity="' + clamp01((wipe - 0.72) / 0.28).toFixed(2) + '">' +
-          '<line x1="' + (afterEndX + 6) + '" y1="57" x2="' + (afterEndX + 6) + '" y2="89" stroke="#0d9468" stroke-width="1.5"/>' +
-          '<text x="' + (afterEndX + 14) + '" y="77.5" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="700" fill="#0b7a56">' + esc(afterTagText) + "</text>" +
-        "</g>"
-      : "";
-
-    box.innerHTML =
-      '<svg viewBox="0 0 620 104" role="img">' +
-        '<defs><clipPath id="mm-wipe"><rect x="' + ox + '" y="0" width="' + clipW + '" height="104"/></clipPath></defs>' +
-        '<text x="8" y="31" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="600" fill="#475569">' + (zh ? "优化前" : "BEFORE") + "</text>" +
-        '<text x="8" y="77" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="700" fill="#0b7550">' + (zh ? "优化后" : "AFTER") + "</text>" +
-        '<rect x="' + ox + '" y="13" width="504" height="28" rx="4.5" fill="#f4f5f8" stroke="#e4e7ee"/>' +
-        '<rect x="' + ox + '" y="59" width="504" height="28" rx="4.5" fill="#f4f5f8" stroke="#e4e7ee"/>' +
-        '<g clip-path="url(#mm-wipe)">' + drawBars(m.barsBefore, 13) + drawBars(m.barsAfter, 59) + "</g>" +
-        callout +
-      "</svg>";
+  function jumpToScenarioById(scId, targetUpper) {
+    const idx = SCENARIOS.findIndex(function (s) { return s.id === scId; });
+    if (idx < 0) return;
+    window.cancelAnimationFrame(curveAnimId);
+    wtPlaying = false;
+    stopWalkthroughLoop();
+    stageMode = "interactive";
+    scenarioIdx = idx;
+    selectedNodeId = SCENARIOS[idx].defaultNode;
+    upperTab = targetUpper || "dag";
+    lowerTab = "overview";
+    interactiveCurveProg = upperTab === "curve" && !prefersReducedMotion ? 0.08 : 1.0;
+    renderScenarioTabs();
+    syncStageMode();
+    renderWorkbench();
+    if (upperTab === "curve") animateInteractiveCurve();
+    const wb = document.getElementById("workbench");
+    if (wb) wb.scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth", block: "center" });
   }
 
-  function animateModal(m) {
-    window.cancelAnimationFrame(modalAnimId);
-    let t0 = 0;
-    function step(ts) {
-      if (!t0) t0 = ts;
-      const p = clamp01((ts - t0) / 700);
-      renderModalTimeline(m, easeOut(p));
-      if (p < 1) modalAnimId = window.requestAnimationFrame(step);
-    }
-    modalAnimId = window.requestAnimationFrame(step);
-  }
-
-  function openMechanismModal(idx) {
-    const dlg = document.getElementById("mech-modal");
-    const m = MECHS[idx] || MECHS[0];
-    if (!dlg || !m) return;
-    document.getElementById("mm-kicker").textContent = m.kicker[lang];
-    document.getElementById("mm-title").textContent = m.title[lang];
-    document.getElementById("mm-before").textContent = m.before[lang];
-    document.getElementById("mm-after").textContent = m.after[lang];
-    const docLink = document.getElementById("mm-doc-link");
-    if (docLink && COPY[lang].urls[m.docKey]) {
-      docLink.href = COPY[lang].urls[m.docKey];
-      docLink.textContent = COPY[lang].mmOpenDoc;
-    }
-    const allBars = (m.barsBefore || []).concat(m.barsAfter || []);
-    const legOverhead = document.getElementById("mm-leg-overhead");
-    if (legOverhead) {
-      legOverhead.hidden = !allBars.some(function (b) { return b.kind !== "useful" && b.kind !== "gated"; });
-    }
-    const overheadText = document.getElementById("mm-overhead-text");
-    if (overheadText) {
-      overheadText.textContent = m.overheadLabel ? loc(m.overheadLabel) : COPY[lang].mmOverhead;
-    }
-    const legGated = document.getElementById("mm-leg-gated");
-    if (legGated) {
-      legGated.hidden = !allBars.some(function (b) { return b.kind === "gated"; });
-    }
-    renderModalTimeline(m, prefersReducedMotion ? 1 : 0);
-    if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
-    else dlg.setAttribute("open", "open");
-    if (!prefersReducedMotion) animateModal(m);
-  }
-
-  document.querySelectorAll("[data-mech]").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      openMechanismModal(Number(btn.getAttribute("data-mech")) || 0);
+  document.querySelectorAll("[data-jump-sc]").forEach(function (link) {
+    link.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      jumpToScenarioById(link.getAttribute("data-jump-sc"), link.getAttribute("data-jump-tab"));
     });
   });
 
-  const mmDialog = document.getElementById("mech-modal");
-  const mmClose = document.getElementById("mm-close");
-  if (mmClose && mmDialog) {
-    mmClose.addEventListener("click", function () { mmDialog.close(); });
-  }
-  if (mmDialog) {
-    mmDialog.addEventListener("click", function (ev) {
-      if (ev.target === mmDialog) mmDialog.close();
-    });
-  }
-
-  // Native Vector Walkthrough Chapter & Scrub Controls
+  // Live Toggle, Chapter & Scrub Controls
   (function () {
-    const toggleBtn = document.getElementById("video-toggle");
+    const liveToggle = document.getElementById("live-toggle");
     const trackEl = document.getElementById("wt-progress-track");
     const chaps = Array.prototype.slice.call(document.querySelectorAll("#video-chapters .v-chap"));
 
     chaps.forEach(function (btn) {
       btn.addEventListener("click", function () {
         wtTime = Number(btn.getAttribute("data-vtime")) || 0;
-        wtPlaying = true;
         wtLastTs = 0;
         renderWalkthroughFrame(wtTime);
       });
     });
 
-    if (toggleBtn) {
-      toggleBtn.addEventListener("click", function () {
+    if (liveToggle) {
+      liveToggle.addEventListener("click", function () {
+        if (stageMode === "interactive") {
+          stageMode = "video";
+          wtPlaying = true;
+          wtLastTs = 0;
+          syncStageMode();
+          renderWalkthroughFrame(wtTime);
+          return;
+        }
         wtPlaying = !wtPlaying;
         wtLastTs = 0;
         renderWalkthroughFrame(wtTime);
+        ensureWalkthroughLoop();
       });
     }
 
@@ -1374,7 +1406,7 @@
         function (entries) {
           entries.forEach(function (entry) {
             wbInView = entry.isIntersecting;
-            if (wbInView) wtLastTs = 0;
+            ensureWalkthroughLoop();
           });
         },
         { threshold: 0.01 }
@@ -1382,7 +1414,8 @@
       wbObs.observe(wbEl);
     }
   }
-  window.requestAnimationFrame(tickWalkthrough);
+  document.addEventListener("visibilitychange", ensureWalkthroughLoop);
+  ensureWalkthroughLoop();
 
   /* Zero-Click Metric Count-Up on Scroll (Everything stays visible at all times) */
   (function initMetricCountUp() {
