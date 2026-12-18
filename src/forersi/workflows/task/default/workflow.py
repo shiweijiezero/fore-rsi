@@ -2006,7 +2006,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 base_ctx = {
                     **base_ctx,
                     **extra,
-                    "pace_telemetry": base_ctx.get("pace_telemetry", self.pace_telemetry()),
+                    "pace_telemetry": (
+                        base_ctx["pace_telemetry"]
+                        if "pace_telemetry" in base_ctx
+                        else self.pace_telemetry()
+                    ),
                 }
         return base_ctx
 
@@ -2150,8 +2154,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             copied = dict(cached_value)
             if isinstance(cached_harnesses := copied.get("harness_budgets"), dict):
                 copied["harness_budgets"] = {
-                    hk: dict(hv) if isinstance(hv, dict) else hv
-                    for hk, hv in cached_harnesses.items()
+                    harness_key: dict(harness_value)
+                    if isinstance(harness_value, dict)
+                    else harness_value
+                    for harness_key, harness_value in cached_harnesses.items()
                 }
             return copied
 
@@ -2275,7 +2281,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         cached_copy = dict(telemetry)
         if isinstance(raw_harnesses := cached_copy.get("harness_budgets"), dict):
             cached_copy["harness_budgets"] = {
-                hk: dict(hv) if isinstance(hv, dict) else hv for hk, hv in raw_harnesses.items()
+                harness_key: dict(harness_value)
+                if isinstance(harness_value, dict)
+                else harness_value
+                for harness_key, harness_value in raw_harnesses.items()
             }
         self.cached_pace_telemetry = (cache_key, cached_copy)
         return telemetry

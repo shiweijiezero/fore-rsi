@@ -1396,6 +1396,8 @@ class ExplorationSubflow(ExplorerPoolBase):
         is_baseline: bool,
     ) -> ExplorerAgent | None:
         """Refresh or spawn `slot.explorer` inside `llm_step_gate(slot)` for conclusion turns."""
+        if self.is_stopping():
+            return None
         scheduler = self.workflow.agent_scheduler
         existing = slot.explorer
         is_scheduler_managed = existing is not None and (

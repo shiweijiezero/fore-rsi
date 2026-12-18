@@ -595,7 +595,9 @@ class ExplorerPoolBase:
             )
             is not None
         )
-        needs_profile_slot = self.needs_unclaimed_target_profile_study() and not working_slots
+        needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
+            s.stage == "select_direction" and s.item_id is None for s in working_slots
+        )
         search_open = (
             has_dormant_claimable
             or has_new_slot_claimable
@@ -672,7 +674,10 @@ class ExplorerPoolBase:
         target_count = (
             max(
                 1,
-                len(working_slots) + unclaimed_conclude_total + priority2_demand,
+                len(working_slots)
+                + unclaimed_conclude_total
+                + priority2_demand
+                + (1 if needs_profile_slot else 0),
             )
             if quota == "unlimited"
             else max(quota, len(working_slots) + unclaimed_conclude_total)
@@ -1418,7 +1423,8 @@ class ExplorerPoolBase:
         )
 
         needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
-            s.is_working_slot() for s in self.slots.values()
+            s.is_working_slot() and s.stage == "select_direction" and s.item_id is None
+            for s in self.slots.values()
         )
         for slot in ordered_slots:
             if slot.awaiting_experiment_id is not None:

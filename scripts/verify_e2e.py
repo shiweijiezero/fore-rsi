@@ -12579,6 +12579,151 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         finally:
             await cleanup_wave0_wf(stop_pub_wf)
 
+        # 6d. Resumable pause (`stop_requested`) while `conclude_item` waits in `llm_step_gate` at
+        # `Explorer` `quota == 0` must preserve warm scheduler-managed `slot.explorer` and skip LLM turns.
+        stop_q0_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "stop-conclude-quota0-preserve-warm",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+        )
+        conclude_turn_calls = 0
+
+        async def fail_if_conclude_called(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal conclude_turn_calls
+            conclude_turn_calls += 1
+            return None
+
+        wire_wave0_agents(stop_q0_wf)
+        try:
+            stop_q0_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Base 0",
+                    description="Baseline",
+                    parent_exploration_ids=[],
+                    status="mature",
+                ),
+                task_revision_number=1,
+            )
+            q0_item_id = stop_q0_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand 1",
+                    description="Warm conclude under quota=0",
+                    parent_exploration_ids=["0"],
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            q0_slot = stop_q0_wf.exploration.slot("explorer-1")
+            warm_explorer = await stop_q0_wf.exploration.ensure_slot_explorer(q0_slot)
+            assert warm_explorer is not None
+            warm_explorer.conclude_exploration = fail_if_conclude_called  # type: ignore[method-assign]
+            async with stop_q0_wf.agent_scheduler.role_quota_update(
+                {
+                    "Explorer": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                    ]
+                }
+            ):
+                pass
+
+            conclude_task = asyncio.create_task(
+                stop_q0_wf.exploration.conclude_item(q0_slot, q0_item_id)
+            )
+            await asyncio.sleep(0.05)
+            stop_q0_wf.stop_requested.set()
+            q0_outcome = await asyncio.wait_for(conclude_task, timeout=10.0)
+            is_warm_tracked = (
+                warm_explorer in stop_q0_wf.agent_scheduler.active_agents
+                or warm_explorer in stop_q0_wf.agent_scheduler.dormant_agents
+            )
+            if (
+                q0_outcome != "task_stopped"
+                or conclude_turn_calls != 0
+                or q0_slot.explorer is not warm_explorer
+                or not is_warm_tracked
+                or warm_explorer.agent_runtime.closed
+            ):
+                raise AssertionError(
+                    "Expected `stop_requested` during `conclude_item` at `quota == 0` to return "
+                    f"`task_stopped` without discarding warm `slot.explorer`: outcome={q0_outcome!r}, "
+                    f"calls={conclude_turn_calls}, same_explorer={q0_slot.explorer is warm_explorer}, "
+                    f"tracked={is_warm_tracked}, closed={warm_explorer.agent_runtime.closed}"
+                )
+        finally:
+            await cleanup_wave0_wf(stop_q0_wf)
+
+        # 6e. Resumable pause (`stop_requested` while `task.should_stop` is False) must skip
+        # Socratic retirement challenge in `ExperimentSubflow.maybe_challenge_unilateral_retirement`.
+        stop_retire_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "stop-retire-challenge-skip",
+            explorer_quota=1,
+            include_experimenter=True,
+            units={"cpu0": "cpu0"},
+        )
+        challenge_calls = 0
+
+        async def fail_if_challenge_called(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal challenge_calls
+            challenge_calls += 1
+            return None
+
+        assert stop_retire_wf.checker_sidecar is not None
+        stop_retire_wf.checker_sidecar.challenge_member = fail_if_challenge_called  # type: ignore[method-assign]
+        wire_wave0_agents(stop_retire_wf)
+        try:
+            stop_retire_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Base 0",
+                    description="Baseline",
+                    parent_exploration_ids=[],
+                    status="mature",
+                    code_workspace_path=str(git_base),
+                ),
+                task_revision_number=1,
+            )
+            retire_item_id = stop_retire_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand Retire",
+                    description="Queued experiment to retire",
+                    parent_exploration_ids=["0"],
+                    status="exploring",
+                    code_workspace_path=str(git_base),
+                    experiment_spec="echo ok",
+                ),
+                task_revision_number=1,
+            )
+            stop_retire_wf.experiments.queue_exploration_item_for_experiment(retire_item_id)
+            exp_member = ExperimenterAgent(
+                "experimenter-1",
+                stop_retire_wf.experiments.ensure_experimenter_workgroup(),
+                stop_retire_wf.default_agent_config,
+                workflow=stop_retire_wf,
+            )
+            stop_retire_wf.experiments.members = [exp_member]
+            stop_retire_wf.experiments.busy_members.add(exp_member)
+            stop_retire_wf.stop_requested.set()
+            assert not stop_retire_wf.task.should_stop
+            retire_challenge = (
+                await stop_retire_wf.experiments.maybe_challenge_unilateral_retirement(
+                    exp_member,
+                    retire_item_id,
+                    "Retiring during resumable pause",
+                    disposition="retire",
+                )
+            )
+            if retire_challenge is not None or challenge_calls != 0:
+                raise AssertionError(
+                    "Expected `stop_requested` to skip `maybe_challenge_unilateral_retirement`: "
+                    f"result={retire_challenge!r}, challenge_calls={challenge_calls}"
+                )
+        finally:
+            await cleanup_wave0_wf(stop_retire_wf)
+
     with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
         root = Path(tmp_str)
         cache = root / "cache"

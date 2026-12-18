@@ -615,7 +615,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         if (
             clean_id in self.challenged_retirement_ids
             or self.workflow.checker_sidecar is None
-            or self.workflow.task.should_stop
+            or self.is_stopping()
         ):
             return None
         self.challenged_retirement_ids.add(clean_id)
