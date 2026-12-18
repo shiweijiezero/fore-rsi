@@ -203,14 +203,24 @@ def path_referenced_in_write_payloads(
     path_text: str,
     resolved_target: Path,
     write_payloads: Sequence[str],
+    *,
+    source_target_directory: str = "",
+    external_workspace_roots: Sequence[Path] = (),
 ) -> bool:
     """Return `True` when `path_text` or a non-bucket ancestor dir is targeted by an `Auditor` write payload."""
     if not write_payloads:
         return False
     normalized_full = path_text.replace("\\", "/")
     normalized_target = str(resolved_target).replace("\\", "/").rstrip("/")
-    case_insensitive = os.name == "nt" or (
-        len(normalized_full) >= 2 and normalized_full[0].isalpha() and normalized_full[1] == ":"
+    normalized_source = source_target_directory.replace("\\", "/").rstrip("/")
+    case_insensitive = (
+        os.name == "nt"
+        or (len(normalized_full) >= 2 and normalized_full[0].isalpha() and normalized_full[1] == ":")
+        or (
+            len(normalized_source) >= 2
+            and normalized_source[0].isalpha()
+            and normalized_source[1] == ":"
+        )
     )
     tokens: list[str] = [normalized_full]
     relative_posix = ""
@@ -225,33 +235,62 @@ def path_referenced_in_write_payloads(
             relative_posix = normalized_full[len(target_prefix) :]
     if relative_posix and relative_posix not in tokens:
         tokens.append(relative_posix)
+    if relative_posix and normalized_source:
+        source_full = f"{normalized_source}/{relative_posix}"
+        if source_full not in tokens:
+            tokens.append(source_full)
+
+    resolved_cwd: Path | None = None
+    with suppress(OSError):
+        resolved_cwd = Path.cwd().resolve()
+    cwd_relative_posix = ""
+    if resolved_cwd is not None:
+        with suppress(ValueError):
+            cwd_relative_posix = Path(path_text).relative_to(resolved_cwd).as_posix()
+        if cwd_relative_posix and "/" in cwd_relative_posix and cwd_relative_posix not in tokens:
+            tokens.append(cwd_relative_posix)
 
     ancestor_tokens = collect_boundary_ancestor_tokens(
         relative_posix,
         resolved_target=resolved_target,
+        source_target_directory=normalized_source,
+        resolved_cwd=resolved_cwd,
+        path_text=path_text,
+        external_workspace_roots=external_workspace_roots,
     )
 
     token_patterns = tuple(
-        re.compile(
-            rf"(?:^|(?<=[\s\"'`,;(=>]))(?:\./)?{re.escape(token.lower() if case_insensitive else token)}"
-            rf"(?=$|[\s\"'`,;)|&>\]}}])"
-        )
-        for token in tokens
+        compile_boundary_path_pattern(token, case_insensitive=case_insensitive) for token in tokens
     )
     ancestor_patterns = tuple(
-        re.compile(
-            rf"(?:^|(?<=[\s\"'`,;(=>]))(?:\./)?{re.escape(ancestor.lower() if case_insensitive else ancestor)}"
-            rf"/*(?=$|[\s\"'`,;)|&>\]}}])"
+        compile_boundary_path_pattern(
+            ancestor, case_insensitive=case_insensitive, allow_trailing_slash=True
         )
         for ancestor in ancestor_tokens
     )
+    external_pairs = collect_external_workspace_match_patterns(
+        path_text,
+        external_workspace_roots=external_workspace_roots,
+        resolved_cwd=resolved_cwd,
+        case_insensitive=case_insensitive,
+    )
     for payload in write_payloads:
-        for decoded_text in extract_decoded_payload_strings(payload):
-            haystack = decoded_text.lower() if case_insensitive else decoded_text
+        decoded_strings = extract_decoded_payload_strings(payload)
+        haystacks = [
+            decoded.lower() if case_insensitive else decoded for decoded in decoded_strings
+        ]
+        for haystack in haystacks:
             if any(pattern.search(haystack) for pattern in token_patterns):
                 return True
             if any(pattern.search(haystack) for pattern in ancestor_patterns):
                 return True
+        if external_pairs and haystacks:
+            combined_haystack = "\n".join(haystacks)
+            for root_patterns, member_patterns in external_pairs:
+                if any(pattern.search(combined_haystack) for pattern in root_patterns) and any(
+                    pattern.search(combined_haystack) for pattern in member_patterns
+                ):
+                    return True
     return False
 
 
@@ -291,29 +330,128 @@ def collect_boundary_ancestor_tokens(
     relative_posix: str,
     *,
     resolved_target: Path,
+    source_target_directory: str = "",
+    resolved_cwd: Path | None = None,
+    path_text: str = "",
+    external_workspace_roots: Sequence[Path] = (),
 ) -> tuple[str, ...]:
     """Return non-bucket ancestor directory tokens for recursive shell ops like `rm -rf shared/sub`."""
-    if not relative_posix or "/" not in relative_posix:
-        return ()
-    parts = [part for part in relative_posix.split("/") if part]
-    if len(parts) < 3:
-        return ()
-    normalized_target = str(resolved_target).replace("\\", "/").rstrip("/")
     ancestors: list[str] = []
-    for depth in range(2, len(parts)):
-        rel_ancestor = "/".join(parts[:depth])
-        if rel_ancestor in TOP_LEVEL_MUTABLE_BUCKETS:
-            continue
-        # Skip exact `workspaces/<workspace_name>` roots so `cd workspaces/<id> && ...`
-        # does not attribute concurrent sibling edits inside that workspace.
-        if parts[0] == "workspaces" and depth == 2:
-            continue
-        if rel_ancestor not in ancestors:
-            ancestors.append(rel_ancestor)
-        full_ancestor = f"{normalized_target}/{rel_ancestor}"
-        if full_ancestor not in ancestors:
-            ancestors.append(full_ancestor)
+
+    def add_token(token: str) -> None:
+        if token and token not in ancestors:
+            ancestors.append(token)
+
+    if relative_posix and "/" in relative_posix:
+        parts = [part for part in relative_posix.split("/") if part]
+        if len(parts) >= 3:
+            normalized_target = str(resolved_target).replace("\\", "/").rstrip("/")
+            normalized_source = source_target_directory.replace("\\", "/").rstrip("/")
+            cwd_target_prefix = ""
+            if resolved_cwd is not None:
+                with suppress(ValueError):
+                    cwd_target_prefix = resolved_target.relative_to(resolved_cwd).as_posix()
+                    if cwd_target_prefix == ".":
+                        cwd_target_prefix = ""
+            for depth in range(2, len(parts)):
+                rel_ancestor = "/".join(parts[:depth])
+                if rel_ancestor in TOP_LEVEL_MUTABLE_BUCKETS:
+                    continue
+                # Skip exact `workspaces/<workspace_name>` roots so `cd workspaces/<id> && ...`
+                # does not attribute concurrent sibling edits inside that workspace.
+                if parts[0] == "workspaces" and depth == 2:
+                    continue
+                add_token(rel_ancestor)
+                add_token(f"{normalized_target}/{rel_ancestor}")
+                if normalized_source:
+                    add_token(f"{normalized_source}/{rel_ancestor}")
+                if cwd_target_prefix:
+                    add_token(f"{cwd_target_prefix}/{rel_ancestor}")
+    elif path_text and external_workspace_roots:
+        candidate = Path(path_text)
+        for raw_root in external_workspace_roots:
+            resolved_root = raw_root.expanduser().resolve()
+            with suppress(ValueError):
+                ext_rel = candidate.relative_to(resolved_root).as_posix()
+                ext_parts = [part for part in ext_rel.split("/") if part]
+                if len(ext_parts) < 2:
+                    continue
+                normalized_root = str(resolved_root).replace("\\", "/").rstrip("/")
+                cwd_root_prefix = ""
+                if resolved_cwd is not None:
+                    with suppress(ValueError):
+                        cwd_root_prefix = resolved_root.relative_to(resolved_cwd).as_posix()
+                        if cwd_root_prefix == ".":
+                            cwd_root_prefix = ""
+                for depth in range(1, len(ext_parts)):
+                    sub_ancestor = "/".join(ext_parts[:depth])
+                    add_token(f"{normalized_root}/{sub_ancestor}")
+                    if cwd_root_prefix:
+                        add_token(f"{cwd_root_prefix}/{sub_ancestor}")
     return tuple(ancestors)
+
+
+def compile_boundary_path_pattern(
+    token: str,
+    *,
+    case_insensitive: bool,
+    allow_trailing_slash: bool = False,
+) -> re.Pattern[str]:
+    """Compile a strict boundary-delimited path regex supporting `./`, `a/`, and `b/` prefixes."""
+    normalized = token.lower() if case_insensitive else token
+    trailing = "/*" if allow_trailing_slash else ""
+    return re.compile(
+        rf"(?:^|(?<=[\s\"'`,;(=>]))(?:\./|(?:[ab]/))?{re.escape(normalized)}"
+        rf"{trailing}(?=$|[\s\"'`,;)|&>\]}}])"
+    )
+
+
+def collect_external_workspace_match_patterns(
+    path_text: str,
+    *,
+    external_workspace_roots: Sequence[Path],
+    resolved_cwd: Path | None,
+    case_insensitive: bool,
+) -> tuple[tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]], ...]:
+    """Build `(root_patterns, relative_member_patterns)` pairs for `cd <ext_repo> && ... <rel>` commands."""
+    if not external_workspace_roots:
+        return ()
+    candidate = Path(path_text)
+    pairs: list[tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]] = []
+    for raw_root in external_workspace_roots:
+        resolved_root = raw_root.expanduser().resolve()
+        try:
+            ext_rel = candidate.relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        if not ext_rel:
+            continue
+        root_tokens = [str(resolved_root).replace("\\", "/").rstrip("/")]
+        if resolved_cwd is not None:
+            with suppress(ValueError):
+                cwd_root = resolved_root.relative_to(resolved_cwd).as_posix()
+                if cwd_root and cwd_root != "." and cwd_root not in root_tokens:
+                    root_tokens.append(cwd_root)
+        member_patterns: list[re.Pattern[str]] = [
+            compile_boundary_path_pattern(ext_rel, case_insensitive=case_insensitive)
+        ]
+        ext_parts = [part for part in ext_rel.split("/") if part]
+        for depth in range(1, len(ext_parts)):
+            member_patterns.append(
+                compile_boundary_path_pattern(
+                    "/".join(ext_parts[:depth]),
+                    case_insensitive=case_insensitive,
+                    allow_trailing_slash=True,
+                )
+            )
+        root_patterns = tuple(
+            compile_boundary_path_pattern(
+                root_token, case_insensitive=case_insensitive, allow_trailing_slash=True
+            )
+            for root_token in root_tokens
+        )
+        pairs.append((root_patterns, tuple(member_patterns)))
+    return tuple(pairs)
 
 
 def extract_write_payloads_from_json(node: object, payloads: list[str]) -> None:

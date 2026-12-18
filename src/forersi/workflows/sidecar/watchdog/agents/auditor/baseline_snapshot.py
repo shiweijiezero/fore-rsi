@@ -339,11 +339,26 @@ def detect_changed_target_mutable_files(
         if (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
         and workspace_root.name.split("-", 1)[0] not in live_active_item_ids
     )
+    external_workspace_roots = tuple(
+        workspace_root
+        for raw_root in (
+            *baseline_snapshot.git_workspaces,
+            *baseline_snapshot.non_git_workspaces,
+        )
+        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+    )
+    source_target_directory = baseline_snapshot.source_target_directory
 
     attributed: list[str] = []
     for path in sorted(raw_candidates):
         if path == intent_path and steering_changed:
-            if path_referenced_in_write_payloads(path, resolved_target, write_payloads):
+            if path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            ):
                 attributed.append(path)
             continue
         if (
@@ -351,7 +366,13 @@ def detect_changed_target_mutable_files(
             and baseline_snapshot.has_workflow_context
             and has_readable_transcript
         ):
-            if path_referenced_in_write_payloads(path, resolved_target, write_payloads):
+            if path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            ):
                 attributed.append(path)
             continue
         in_settled_workspace = any(
@@ -363,7 +384,13 @@ def detect_changed_target_mutable_files(
             or in_settled_workspace
             or not concurrent_workers_active
             or fail_closed_orphan
-            or path_referenced_in_write_payloads(path, resolved_target, write_payloads)
+            or path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            )
         ):
             attributed.append(path)
     return attributed
@@ -477,6 +504,15 @@ def merge_non_auditor_digests(
         if (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
         and workspace_root.name.split("-", 1)[0] not in live_active_item_ids
     )
+    external_workspace_roots = tuple(
+        workspace_root
+        for raw_root in (
+            *baseline_snapshot.git_workspaces,
+            *baseline_snapshot.non_git_workspaces,
+        )
+        if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+    )
+    source_target_directory = baseline_snapshot.source_target_directory
     merged_digests = dict(baseline_snapshot.digests)
     for path in sorted(set(baseline_snapshot.digests) | set(fresh.digests)):
         if baseline_snapshot.digests.get(path) == fresh.digests.get(path):
@@ -488,7 +524,13 @@ def merge_non_auditor_digests(
             path == switch_path
             or (path == intent_path and steering_unchanged)
             or in_settled_workspace
-            or path_referenced_in_write_payloads(path, resolved_target, write_payloads)
+            or path_referenced_in_write_payloads(
+                path,
+                resolved_target,
+                write_payloads,
+                source_target_directory=source_target_directory,
+                external_workspace_roots=external_workspace_roots,
+            )
         )
         if auditor_owned:
             continue

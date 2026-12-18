@@ -10,7 +10,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +65,7 @@ __all__ = [
     "pending_baseline_directory",
     "read_git_head_commit",
     "record_orphan_rollback_feedback",
+    "resolve_watchdog_target_path",
     "save_persisted_baseline",
     "snapshot_target_mutable_files",
 ]
@@ -80,6 +81,7 @@ class TargetMutableSnapshot:
     """Crash-safe pre-edit baseline across `<target_session>/{knowledge_base,shared,workspaces}` and `.workflow-switch`."""
 
     target_directory: str = ""
+    source_target_directory: str = ""
     review_number: int = 0
     backup_directory: str = ""
     digests: dict[str, str] = field(default_factory=dict)
@@ -100,6 +102,44 @@ def normalize_rollback_path(path: Path) -> Path:
     if expanded.is_symlink():
         return expanded.parent.resolve() / expanded.name
     return expanded.resolve()
+
+
+def resolve_watchdog_target_path(
+    raw_path: str,
+    *,
+    target_dir: Path | None = None,
+    preferred_roots: Sequence[Path] = (),
+    tracked_paths: Collection[str] = (),
+) -> Path:
+    """Resolve an absolute, `target_dir`-relative, or `cwd`-relative Watchdog path without dereferencing leaf symlinks."""
+    candidate = Path(raw_path.strip()).expanduser()
+    if candidate.is_absolute():
+        return normalize_rollback_path(candidate)
+
+    ordered_roots: list[Path] = []
+    for root in preferred_roots:
+        resolved_root = root.expanduser().resolve()
+        if resolved_root not in ordered_roots:
+            ordered_roots.append(resolved_root)
+    if target_dir is not None:
+        resolved_target = target_dir.expanduser().resolve()
+        if resolved_target not in ordered_roots:
+            ordered_roots.append(resolved_target)
+
+    root_candidates = [normalize_rollback_path(root / candidate) for root in ordered_roots]
+    cwd_candidate = normalize_rollback_path(candidate)
+
+    for resolved in (*root_candidates, cwd_candidate):
+        if resolved.is_symlink() or resolved.exists():
+            return resolved
+    if tracked_paths:
+        for resolved in (*root_candidates, cwd_candidate):
+            if str(resolved) in tracked_paths:
+                return resolved
+    for resolved in (*root_candidates, cwd_candidate):
+        if resolved.parent.exists():
+            return resolved
+    return root_candidates[0] if root_candidates else cwd_candidate
 
 
 def pending_baseline_directory(sidecar_session_dir: Path) -> Path:
@@ -200,6 +240,7 @@ def snapshot_target_mutable_files(
 
     return TargetMutableSnapshot(
         target_directory=str(resolved_target),
+        source_target_directory=str(resolved_target),
         review_number=review_number,
         backup_directory=str(effective_backups.resolve()),
         digests=digests,
@@ -300,6 +341,9 @@ def load_persisted_baseline(
         )
         return TargetMutableSnapshot(
             target_directory=str(resolved_target) if resolved_target is not None else raw_target,
+            source_target_directory=raw_target or (
+                str(resolved_target) if resolved_target is not None else ""
+            ),
             review_number=int(raw.get("review_number") or 0),
             backup_directory=str((baseline_root / BASELINE_BACKUPS_DIR_NAME).resolve()),
             digests=decoded_digests,
@@ -341,7 +385,7 @@ def save_persisted_baseline(
     )
     payload = {
         "host_name": current_host_name(),
-        "target_directory": snapshot.target_directory,
+        "target_directory": snapshot.source_target_directory or snapshot.target_directory,
         "review_number": snapshot.review_number,
         "digests": {
             encode_portable_baseline_path(key, resolved_target): value

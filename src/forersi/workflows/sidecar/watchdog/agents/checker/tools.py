@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 
+from ..auditor.baseline_store import resolve_watchdog_target_path
 from ..auditor.tools import validate_clean_session_knowledge_tree
 
 __all__ = [
@@ -61,19 +62,16 @@ def validate_intervention_check(
 ) -> InterventionCheckDecision:
     """Enforce primary-file inspection and buzzword/bold-free valid `knowledge_base/` edits."""
     verified_paths: list[str] = []
+    preferred_roots = (target_knowledge_base_dir,) if target_knowledge_base_dir is not None else ()
     for raw_path in decision.inspected_primary_paths:
         cleaned = raw_path.strip()
         if not cleaned:
             continue
-        candidate_path = Path(cleaned).expanduser()
-        if not candidate_path.is_absolute():
-            if (
-                target_knowledge_base_dir is not None
-                and (target_knowledge_base_dir / candidate_path).exists()
-            ):
-                candidate_path = target_knowledge_base_dir / candidate_path
-            elif target_dir is not None and (target_dir / candidate_path).exists():
-                candidate_path = target_dir / candidate_path
+        candidate_path = resolve_watchdog_target_path(
+            cleaned,
+            target_dir=target_dir,
+            preferred_roots=preferred_roots,
+        )
         if candidate_path.exists():
             verified_paths.append(str(candidate_path.resolve()))
 

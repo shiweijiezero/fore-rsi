@@ -29,6 +29,7 @@ from .baseline_store import (
     detect_git_workspace_changes,
     normalize_rollback_path,
     read_git_head_commit,
+    resolve_watchdog_target_path,
 )
 
 __all__ = [
@@ -200,14 +201,18 @@ def expand_rollback_targets(
             git_changed_cache[0] = detect_git_workspace_changes(baseline_snapshot)
         return git_changed_cache[0]
 
+    tracked_paths = set(baseline_snapshot.digests) | deleted_git_set
+    if allowed_file_set is not None:
+        tracked_paths |= allowed_file_set
     for raw_path in modified_paths:
         cleaned = raw_path.strip()
         if not cleaned:
             continue
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = resolved_target / candidate
-        resolved = normalize_rollback_path(candidate)
+        resolved = resolve_watchdog_target_path(
+            cleaned,
+            target_dir=resolved_target,
+            tracked_paths=tracked_paths,
+        )
         resolved_key = str(resolved)
         is_tracked_leaf = (
             resolved_key in baseline_snapshot.digests or resolved_key in deleted_git_set

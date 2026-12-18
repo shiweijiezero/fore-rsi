@@ -28,7 +28,7 @@ from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflows.maintain.craft_audit import BANNED_DOC_BUZZWORD_RE, INLINE_CODE_SPAN_RE
 
 from .baseline_snapshot import detect_changed_target_mutable_files
-from .baseline_store import normalize_rollback_path
+from .baseline_store import normalize_rollback_path, resolve_watchdog_target_path
 
 if TYPE_CHECKING:
     from .agent import AuditorAgent
@@ -891,10 +891,11 @@ def normalize_watchdog_modified_paths(
         cleaned = raw_path.strip()
         if not cleaned:
             continue
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = target_dir / candidate
-        resolved = normalize_rollback_path(candidate)
+        resolved = resolve_watchdog_target_path(
+            cleaned,
+            target_dir=target_dir,
+            tracked_paths=detected_set,
+        )
         if resolved_draft is not None and resolved == resolved_draft:
             continue
         resolved_text = str(resolved)
@@ -923,9 +924,7 @@ def resolve_existing_watchdog_paths(
         cleaned = raw_path.strip()
         if not cleaned:
             continue
-        candidate_path = Path(cleaned).expanduser()
-        if not candidate_path.is_absolute() and target_dir is not None:
-            candidate_path = target_dir / candidate_path
+        candidate_path = resolve_watchdog_target_path(cleaned, target_dir=target_dir)
         if candidate_path.exists():
             verified_paths.append(str(candidate_path.resolve()))
     return verified_paths

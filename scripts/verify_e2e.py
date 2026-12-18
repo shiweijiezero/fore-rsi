@@ -26698,6 +26698,265 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     "Expected `path_referenced_in_write_payloads` to reject external bare-filename, cross-subtree, and prefix-filename collisions."
                                 )
 
+                            # Regression: `cwd`-relative writes, external `#0` workspace writes
+                            # (`cwd`-relative and `cd <ext_repo> && ...`), unified-diff `a/`/`b/`
+                            # patches, cross-machine relocated orphan rollback under
+                            # `workers_active_at_snapshot=True`, and `cwd`-relative Watchdog path
+                            # resolution across `auditor/tools.py`, `checker/tools.py`, and
+                            # `rollback_engine.py`.
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+                                normalize_watchdog_modified_paths,
+                                resolve_existing_watchdog_paths,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+                                InterventionCheckDecision as WdRelocCheckDecision,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+                                validate_intervention_check,
+                            )
+
+                            cwd_rel_root = port_root / "cwd-rel-project"
+                            cwd_rel_sess = cwd_rel_root / "outputs" / "rel-sess"
+                            cwd_rel_helper = cwd_rel_sess / "shared" / "helper.py"
+                            cwd_rel_sub_child = cwd_rel_sess / "shared" / "sub" / "leaf.py"
+                            cwd_rel_ext_repo = cwd_rel_root / "target_repo"
+                            cwd_rel_ext_model = cwd_rel_ext_repo / "src" / "model.py"
+                            write_private_text(cwd_rel_helper, "HELPER = 1\n")
+                            write_private_text(cwd_rel_sub_child, "LEAF = 1\n")
+                            write_private_text(cwd_rel_ext_model, "MODEL = 1\n")
+                            saved_cwd_for_attr = Path.cwd()
+                            try:
+                                os.chdir(cwd_rel_root)
+                                cwd_write_payload = json.dumps(
+                                    {
+                                        "name": "write_file",
+                                        "path": "outputs/rel-sess/shared/helper.py",
+                                    }
+                                )
+                                cwd_rm_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "rm -rf outputs/rel-sess/shared/sub",
+                                    }
+                                )
+                                ext_cwd_payload = json.dumps(
+                                    {
+                                        "name": "edit_file",
+                                        "path": "target_repo/src/model.py",
+                                    }
+                                )
+                                ext_cd_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "cd target_repo && sed -i s/1/2/ src/model.py",
+                                    }
+                                )
+                                unified_diff_payload = json.dumps(
+                                    {
+                                        "name": "apply_patch",
+                                        "input": "--- a/shared/helper.py\n+++ b/shared/helper.py\n@@ -1 +1 @@\n-HELPER = 1\n+HELPER = 2\n",
+                                    }
+                                )
+                                if (
+                                    not path_referenced_in_write_payloads(
+                                        str(cwd_rel_helper.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (cwd_write_payload,),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_sub_child.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (cwd_rm_payload,),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_ext_model.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (ext_cwd_payload,),
+                                        external_workspace_roots=(cwd_rel_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_ext_model.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (ext_cd_payload,),
+                                        external_workspace_roots=(cwd_rel_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_helper.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (unified_diff_payload,),
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `path_referenced_in_write_payloads` to match cwd-relative, external-workspace, and unified-diff a/b payloads."
+                                    )
+                                norm_cwd_mods = normalize_watchdog_modified_paths(
+                                    [
+                                        "outputs/rel-sess/shared/helper.py",
+                                        "target_repo/src/model.py",
+                                    ],
+                                    detected_paths=(),
+                                    target_dir=cwd_rel_sess,
+                                )
+                                exist_cwd_paths = resolve_existing_watchdog_paths(
+                                    [
+                                        "outputs/rel-sess/shared/helper.py",
+                                        "target_repo/src/model.py",
+                                    ],
+                                    target_dir=cwd_rel_sess,
+                                )
+                                validate_intervention_check(
+                                    decision=WdRelocCheckDecision(
+                                        approved=True,
+                                        inspected_primary_paths=[
+                                            "outputs/rel-sess/shared/helper.py",
+                                            "target_repo/src/model.py",
+                                        ],
+                                        summary="Verified cwd-relative primary files.",
+                                    ),
+                                    target_dir=cwd_rel_sess,
+                                    require_primary_inspection=True,
+                                )
+                                if (
+                                    str(cwd_rel_helper.resolve()) not in norm_cwd_mods
+                                    or str(cwd_rel_ext_model.resolve()) not in norm_cwd_mods
+                                    or str(cwd_rel_helper.resolve()) not in exist_cwd_paths
+                                    or str(cwd_rel_ext_model.resolve()) not in exist_cwd_paths
+                                ):
+                                    raise AssertionError(
+                                        f"Expected Watchdog path helpers to accept cwd-relative paths: norm={norm_cwd_mods!r}, exist={exist_cwd_paths!r}"
+                                    )
+                                # Verify `rollback_unapproved_watchdog_edits` also resolves cwd-relative paths.
+                                from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                    snapshot_target_mutable_files as snapshot_cwd_mutable,
+                                )
+                                from forersi.workflows.sidecar.watchdog.agents.auditor.rollback_engine import (
+                                    rollback_unapproved_watchdog_edits as rollback_cwd_edits,
+                                )
+
+                                cwd_snap_backup = cwd_rel_root / "cwd-rollback-backups"
+                                cwd_snap = snapshot_cwd_mutable(
+                                    cwd_rel_sess,
+                                    backup_directory=cwd_snap_backup,
+                                )
+                                write_private_text(cwd_rel_helper, "HELPER = 999\n")
+                                cwd_rolled = rollback_cwd_edits(
+                                    cwd_snap,
+                                    ["outputs/rel-sess/shared/helper.py"],
+                                    cwd_rel_sess,
+                                )
+                                if (
+                                    str(cwd_rel_helper.resolve()) not in cwd_rolled
+                                    or cwd_rel_helper.read_text(encoding="utf-8") != "HELPER = 1\n"
+                                ):
+                                    raise AssertionError(
+                                        f"Expected `rollback_unapproved_watchdog_edits` to resolve cwd-relative paths: rolled={cwd_rolled!r}, text={cwd_rel_helper.read_text(encoding='utf-8')!r}"
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_attr)
+
+                            # Cross-machine relocated orphan rollback with `workers_active_at_snapshot=True`:
+                            # Machine A's transcript edited `/Users/alice/work/outputs/reloc-a/shared/broken.py`
+                            # while a concurrent teammate edited `shared/teammate.py`. After relocation to
+                            # Machine B, `rollback_orphaned_watchdog_baseline` must revert `broken.py` via
+                            # `source_target_directory` without clobbering `teammate.py`.
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                TargetMutableSnapshot as RelocMutableSnapshot,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                save_persisted_baseline,
+                            )
+
+                            reloc_orphan_b = port_root / "machine-b-reloc-orphan"
+                            reloc_orphan_sidecar = reloc_orphan_b / "subworkflows" / "sidecar-watchdog"
+                            reloc_broken_file = reloc_orphan_b / "shared" / "broken.py"
+                            reloc_teammate_file = reloc_orphan_b / "shared" / "teammate.py"
+                            write_private_text(reloc_broken_file, "GOOD_V1 = 1\n")
+                            write_private_text(reloc_teammate_file, "TEAM_V1 = 1\n")
+                            reloc_baseline_root = (
+                                reloc_orphan_sidecar
+                                / "runtime"
+                                / "workflow"
+                                / "pending_audit_baseline"
+                            )
+                            reloc_auditor_transcript = (
+                                reloc_orphan_sidecar
+                                / "runtime"
+                                / "harnesses"
+                                / "pi"
+                                / "auditors"
+                                / "auditor-1"
+                                / "session-1.jsonl"
+                            )
+                            write_private_text(reloc_auditor_transcript, "")
+                            reloc_orig_snap = snapshot_cwd_mutable(
+                                reloc_orphan_b,
+                                review_number=4,
+                                backup_directory=reloc_baseline_root / "backups",
+                            )
+                            reloc_manifest_snap = RelocMutableSnapshot(
+                                target_directory=reloc_orig_snap.target_directory,
+                                source_target_directory="/Users/alice/work/outputs/reloc-a",
+                                review_number=4,
+                                backup_directory=reloc_orig_snap.backup_directory,
+                                digests=reloc_orig_snap.digests,
+                                has_workflow_context=True,
+                                workers_active_at_snapshot=True,
+                                auditor_transcript_offsets={
+                                    str(reloc_auditor_transcript.resolve()): 0
+                                },
+                            )
+                            save_persisted_baseline(
+                                reloc_baseline_root,
+                                reloc_manifest_snap,
+                                sidecar_session_dir=reloc_orphan_sidecar,
+                            )
+                            reloc_manifest_file = reloc_baseline_root / "manifest.json"
+                            reloc_manifest_raw = json.loads(
+                                reloc_manifest_file.read_text(encoding="utf-8")
+                            )
+                            reloc_manifest_raw["host_name"] = "machine-a-alice"
+                            write_private_text(
+                                reloc_manifest_file,
+                                json.dumps(reloc_manifest_raw, indent=2) + "\n",
+                            )
+                            write_private_text(
+                                reloc_auditor_transcript,
+                                json.dumps(
+                                    {
+                                        "type": "message",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [
+                                                {
+                                                    "type": "toolCall",
+                                                    "id": "call-1",
+                                                    "name": "write",
+                                                    "arguments": {
+                                                        "path": "/Users/alice/work/outputs/reloc-a/shared/broken.py"
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    }
+                                )
+                                + "\n",
+                            )
+                            write_private_text(reloc_broken_file, "AUDITOR_BROKEN = 99\n")
+                            write_private_text(reloc_teammate_file, "TEAM_V2 = 2\n")
+                            reloc_rolled = port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
+                                reloc_orphan_sidecar,
+                                reloc_orphan_b,
+                            )
+                            if (
+                                str(reloc_broken_file.resolve()) not in reloc_rolled
+                                or reloc_broken_file.read_text(encoding="utf-8") != "GOOD_V1 = 1\n"
+                                or reloc_teammate_file.read_text(encoding="utf-8") != "TEAM_V2 = 2\n"
+                            ):
+                                raise AssertionError(
+                                    f"Expected cross-machine relocated orphan rollback with `workers_active_at_snapshot=True` to revert Machine-A Auditor edit while keeping teammate edit: "
+                                    f"rolled={reloc_rolled!r}, broken={reloc_broken_file.read_text(encoding='utf-8')!r}, team={reloc_teammate_file.read_text(encoding='utf-8')!r}"
+                                )
+
                             # Regression: Same-path cross-host copy (different `host_name`, identical
                             # directory path) must filter external repos from `manifest.json`, reject
                             # foreign `.watchdog-audit-active` without deleting `.workflow-switch`,

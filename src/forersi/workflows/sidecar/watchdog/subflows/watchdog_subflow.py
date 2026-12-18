@@ -45,7 +45,7 @@ from ..agents.auditor.baseline_snapshot import (
 )
 from ..agents.auditor.baseline_store import (
     clear_pending_watchdog_baseline,
-    normalize_rollback_path,
+    resolve_watchdog_target_path,
 )
 from ..agents.auditor.rollback_engine import rollback_unapproved_watchdog_edits
 from ..agents.auditor.tools import target_knowledge_was_modified
@@ -456,6 +456,7 @@ async def apply_verified_intervention(
         if decision.modified_paths:
             reconciled_ids = reconcile_verified_workspace_fingerprints(
                 target_pool,
+                target_dir=target_dir,
                 modified_paths=decision.modified_paths,
                 excluded_ids=demoted_broadcast_ids
                 | {spec.exploration_item_id for spec in decision.invalidate_measurements},
@@ -981,10 +982,14 @@ def reconcile_verified_workspace_fingerprints(
     *,
     modified_paths: list[str],
     excluded_ids: set[str],
+    target_dir: Path | None = None,
 ) -> list[str]:
     """Refresh stored deliverable fingerprints on un-invalidated nodes repaired by `Checker`-approved edits."""
+    effective_target = target_dir if target_dir is not None else target_pool.workspace
     resolved_modified = [
-        normalize_rollback_path(Path(raw_path)) for raw_path in modified_paths if raw_path.strip()
+        resolve_watchdog_target_path(raw_path, target_dir=effective_target)
+        for raw_path in modified_paths
+        if raw_path.strip()
     ]
     if not resolved_modified:
         return []
@@ -1056,10 +1061,7 @@ def refresh_external_baseline_snapshot_if_modified(
         cleaned = raw_path.strip()
         if not cleaned:
             continue
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = resolved_target / candidate
-        resolved_candidate = normalize_rollback_path(candidate)
+        resolved_candidate = resolve_watchdog_target_path(cleaned, target_dir=resolved_target)
         if resolved_candidate == baseline_workspace or resolved_candidate.is_relative_to(
             baseline_workspace
         ):
