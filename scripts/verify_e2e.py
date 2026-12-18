@@ -27767,6 +27767,342 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             finally:
                                 os.chdir(saved_cwd_for_spaced)
 
+                            # Regression: External `#0` Git `HEAD` mutations that touch files without
+                            # naming them (`git -C /ext/repo reset --hard HEAD~1`) must be attributed
+                            # and rolled back (resetting `HEAD` and restoring `model.py`) while
+                            # preserving concurrent uncommitted user edits (`unrelated.py`).
+                            ext_head_file_repo = port_root / "ext-head-file-repo"
+                            ext_head_model = ext_head_file_repo / "model.py"
+                            ext_head_unrelated = ext_head_file_repo / "unrelated.py"
+                            ext_head_sess = port_root / "ext-head-file-sess"
+                            ext_head_sidecar = ext_head_sess / "subworkflows" / "sidecar-watchdog"
+                            write_private_text(ext_head_model, "VERSION = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_head_file_repo),
+                                    "config",
+                                    "user.email",
+                                    "t@local",
+                                ],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_head_file_repo),
+                                    "config",
+                                    "user.name",
+                                    "Test",
+                                ],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "commit", "-m", "v1"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            write_private_text(ext_head_model, "VERSION = 2\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "commit", "-m", "v2"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_v2 = subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            ext_head_transcript = (
+                                ext_head_sidecar
+                                / "runtime"
+                                / "harnesses"
+                                / "pi"
+                                / "auditors"
+                                / "auditor-1"
+                                / "session-head-reset.jsonl"
+                            )
+                            write_private_text(
+                                ext_head_transcript,
+                                json.dumps(
+                                    {
+                                        "type": "message",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [
+                                                {
+                                                    "type": "toolCall",
+                                                    "id": "call-reset",
+                                                    "name": "bash",
+                                                    "arguments": {
+                                                        "command": f'git -C "{ext_head_file_repo.resolve()}" reset --hard HEAD~1'
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    }
+                                )
+                                + "\n",
+                            )
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_head_file_repo),
+                                    "reset",
+                                    "--hard",
+                                    "HEAD~1",
+                                ],
+                                check=True,
+                                capture_output=True,
+                            )
+                            write_private_text(ext_head_unrelated, "USER_WORK = True\n")
+                            ext_head_snap = RelocMutableSnapshot(
+                                target_directory=str(ext_head_sess.resolve()),
+                                source_target_directory=str(ext_head_sess.resolve()),
+                                review_number=1,
+                                git_workspaces={str(ext_head_file_repo.resolve()): ext_head_v2},
+                                has_workflow_context=True,
+                                auditor_transcript_offsets={
+                                    str(ext_head_transcript.resolve()): 0
+                                },
+                            )
+                            ext_head_detected = (
+                                port_watchdog_baseline.detect_changed_target_mutable_files(
+                                    ext_head_snap,
+                                    ext_head_sess,
+                                    sidecar_session_dir=ext_head_sidecar,
+                                )
+                            )
+                            if (
+                                str(ext_head_model.resolve()) not in ext_head_detected
+                                or str(ext_head_unrelated.resolve()) in ext_head_detected
+                            ):
+                                raise AssertionError(
+                                    f"Expected external `git reset --hard HEAD~1` to attribute `model.py` while excluding concurrent `unrelated.py`: {ext_head_detected!r}"
+                                )
+                            ext_head_reset_roots = (
+                                port_watchdog_baseline.collect_auditor_head_reset_roots(
+                                    ext_head_snap,
+                                    ext_head_sess,
+                                    sidecar_session_dir=ext_head_sidecar,
+                                )
+                            )
+                            rollback_cwd_edits(
+                                ext_head_snap,
+                                [str(ext_head_file_repo.resolve())],
+                                ext_head_sess,
+                                allowed_concurrent_paths=ext_head_detected,
+                                allowed_head_reset_roots=ext_head_reset_roots,
+                            )
+                            ext_head_after = subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            if (
+                                ext_head_after != ext_head_v2
+                                or ext_head_model.read_text(encoding="utf-8") != "VERSION = 2\n"
+                                or ext_head_unrelated.read_text(encoding="utf-8")
+                                != "USER_WORK = True\n"
+                            ):
+                                raise AssertionError(
+                                    f"Expected rollback of external `git reset --hard HEAD~1` to restore HEAD+model.py while keeping unrelated.py: "
+                                    f"head={ext_head_after!r} vs {ext_head_v2!r}, model={ext_head_model.read_text(encoding='utf-8')!r}, unrelated={ext_head_unrelated.read_text(encoding='utf-8')!r}"
+                                )
+
+                            # Regression: `git branch -f/-M/--force` must NOT be dropped as read-only
+                            # (including trailing `-f`), pathspec `git checkout --` / `git reset --`
+                            # must NOT trigger `HEAD`-mutation attribution, and Codex `workdir` /
+                            # `action.working_directory` plus Antigravity `Cwd` must work symmetrically.
+                            harness_wd_repo = port_root / "harness-wd-repo"
+                            harness_wd_app = harness_wd_repo / "app.py"
+                            harness_wd_unrelated = port_root / "harness-wd-unrelated"
+                            harness_wd_sess = port_root / "harness-wd-sess"
+                            write_private_text(harness_wd_app, "APP = 1\n")
+                            harness_wd_unrelated.mkdir(parents=True, exist_ok=True)
+                            subprocess.run(
+                                ["git", "-C", str(harness_wd_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            branch_force_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {"command": "git branch -f main HEAD~1"},
+                                },
+                                branch_force_payloads,
+                            )
+                            branch_trailing_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {
+                                        "command": f'git -C "{harness_wd_repo.resolve()}" branch main HEAD~1 -f'
+                                    },
+                                },
+                                branch_trailing_payloads,
+                            )
+                            pathspec_checkout_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {
+                                        "command": f'git -C "{harness_wd_repo.resolve()}" checkout -- app.py'
+                                    },
+                                },
+                                pathspec_checkout_payloads,
+                            )
+                            pathspec_reset_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {
+                                        "command": f'git -C "{harness_wd_repo.resolve()}" reset HEAD -- app.py'
+                                    },
+                                },
+                                pathspec_reset_payloads,
+                            )
+                            codex_workdir_git_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "function_call",
+                                    "name": "exec_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "cmd": "git commit --allow-empty -m bad",
+                                            "workdir": str(harness_wd_repo.resolve()),
+                                        }
+                                    ),
+                                },
+                                codex_workdir_git_payloads,
+                            )
+                            codex_local_shell_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "local_shell_call",
+                                    "action": {
+                                        "type": "exec",
+                                        "command": ["bash", "-lc", "echo bad > app.py"],
+                                        "working_directory": str(harness_wd_repo.resolve()),
+                                    },
+                                },
+                                codex_local_shell_payloads,
+                            )
+                            agy_cwd_git_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "tool_calls": [
+                                        {
+                                            "name": "run_command",
+                                            "args": {
+                                                "CommandLine": json.dumps(
+                                                    "git reset --hard HEAD~1"
+                                                ),
+                                                "Cwd": json.dumps(
+                                                    str(harness_wd_repo.resolve())
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                agy_cwd_git_payloads,
+                            )
+                            codex_unrelated_workdir_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "function_call",
+                                    "name": "exec_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "cmd": "echo hi > app.py && git commit --allow-empty -m other",
+                                            "workdir": str(harness_wd_unrelated.resolve()),
+                                        }
+                                    ),
+                                },
+                                codex_unrelated_workdir_payloads,
+                            )
+                            saved_cwd_for_harness_wd = Path.cwd()
+                            try:
+                                os.chdir(harness_wd_unrelated)
+                                if (
+                                    not branch_force_payloads
+                                    or not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), branch_trailing_payloads
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), pathspec_checkout_payloads
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), pathspec_reset_payloads
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(harness_wd_app.resolve()),
+                                        harness_wd_sess.resolve(),
+                                        pathspec_checkout_payloads,
+                                        external_workspace_roots=(harness_wd_repo.resolve(),),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), codex_workdir_git_payloads
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(harness_wd_app.resolve()),
+                                        harness_wd_sess.resolve(),
+                                        codex_local_shell_payloads,
+                                        external_workspace_roots=(harness_wd_repo.resolve(),),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), agy_cwd_git_payloads
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `git branch -f`, pathspec non-HEAD exclusion, and Codex/Antigravity explicit workdir/Cwd attribution to pass."
+                                    )
+                                os.chdir(harness_wd_repo)
+                                if (
+                                    not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), branch_force_payloads
+                                    )
+                                    or path_referenced_in_write_payloads(
+                                        str(harness_wd_app.resolve()),
+                                        harness_wd_sess.resolve(),
+                                        codex_unrelated_workdir_payloads,
+                                        external_workspace_roots=(harness_wd_repo.resolve(),),
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(),
+                                        codex_unrelated_workdir_payloads,
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `git branch -f` from repo cwd to attribute while explicit unrelated `workdir` does NOT false-match repo."
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_harness_wd)
+
                             # Regression: Same-path cross-host copy (different `host_name`, identical
                             # directory path) must filter external repos from `manifest.json`, reject
                             # foreign `.watchdog-audit-active` without deleting `.workflow-switch`,

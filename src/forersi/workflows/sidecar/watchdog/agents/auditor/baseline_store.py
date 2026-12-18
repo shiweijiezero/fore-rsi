@@ -55,6 +55,7 @@ __all__ = [
     "clear_pending_watchdog_baseline",
     "collect_active_item_ids",
     "collect_current_session_digests",
+    "collect_git_workspace_change_sets",
     "collect_reclaimed_retired_workspace_roots",
     "compute_entry_digest",
     "current_target_pool_signature",
@@ -585,7 +586,16 @@ def collect_current_session_digests(
 
 def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> set[str]:
     """Return paths inside `baseline_snapshot.git_workspaces` whose working tree or `HEAD` changed."""
+    changed_paths, _ = collect_git_workspace_change_sets(baseline_snapshot)
+    return changed_paths
+
+
+def collect_git_workspace_change_sets(
+    baseline_snapshot: TargetMutableSnapshot,
+) -> tuple[set[str], dict[Path, set[str]]]:
+    """Return `(all_changed_paths, head_diff_paths_by_root)` across `baseline_snapshot.git_workspaces`."""
     changed: set[str] = set()
+    head_diff_paths_by_root: dict[Path, set[str]] = {}
     pre_deleted = set(baseline_snapshot.deleted_git_paths)
     for raw_workspace, baseline_head in baseline_snapshot.git_workspaces.items():
         workspace_dir = Path(raw_workspace).resolve()
@@ -593,7 +603,7 @@ def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> se
             continue
         current_head = read_git_head_commit(workspace_dir)
         if current_head is not None and current_head != baseline_head:
-            head_diff_added = False
+            head_diff_paths: set[str] = set()
             with suppress(OSError, subprocess.SubprocessError):
                 diff_process = subprocess.run(
                     [
@@ -621,10 +631,16 @@ def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> se
                         ).as_posix()
                         if is_ignored_fingerprint_rel_path(relative_posix, untracked=False):
                             continue
-                        changed.add(str(normalize_rollback_path(workspace_dir / relative_posix)))
-                        head_diff_added = True
-            if not head_diff_added:
-                changed.add(str(workspace_dir))
+                        normalized_path = str(
+                            normalize_rollback_path(workspace_dir / relative_posix)
+                        )
+                        changed.add(normalized_path)
+                        head_diff_paths.add(normalized_path)
+            if not head_diff_paths:
+                root_key = str(workspace_dir)
+                changed.add(root_key)
+                head_diff_paths.add(root_key)
+            head_diff_paths_by_root[workspace_dir] = head_diff_paths
         try:
             current_dirty = list_git_status_entries(workspace_dir)
         except (OSError, subprocess.SubprocessError):
@@ -652,7 +668,7 @@ def detect_git_workspace_changes(baseline_snapshot: TargetMutableSnapshot) -> se
                 deleted_path.exists() or deleted_path.is_symlink()
             ):
                 changed.add(deleted_key)
-    return changed
+    return changed, head_diff_paths_by_root
 
 
 def has_running_target_workers(

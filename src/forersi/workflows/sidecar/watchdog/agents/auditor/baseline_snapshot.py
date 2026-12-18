@@ -34,9 +34,9 @@ from .baseline_store import (
     clear_pending_watchdog_baseline,
     collect_active_item_ids,
     collect_current_session_digests,
+    collect_git_workspace_change_sets,
     collect_reclaimed_retired_workspace_roots,
     current_target_pool_signature,
-    detect_git_workspace_changes,
     has_running_target_workers,
     load_persisted_baseline,
     normalize_rollback_path,
@@ -296,7 +296,10 @@ def detect_changed_target_mutable_files(
         for path in (baseline_session_keys | set(current_digests))
         if baseline_snapshot.digests.get(path) != current_digests.get(path)
     }
-    raw_candidates.update(detect_git_workspace_changes(baseline_snapshot))
+    git_changed_paths, head_diff_paths_by_root = collect_git_workspace_change_sets(
+        baseline_snapshot
+    )
+    raw_candidates.update(git_changed_paths)
     if not raw_candidates:
         return []
 
@@ -340,6 +343,34 @@ def detect_changed_target_mutable_files(
     fail_closed_orphan = (
         auditor is None and concurrent_workers_active and not has_readable_transcript
     )
+    return attribute_target_mutable_candidates(
+        raw_candidates,
+        baseline_snapshot=baseline_snapshot,
+        resolved_target=resolved_target,
+        head_diff_paths_by_root=head_diff_paths_by_root,
+        live_active_item_ids=live_active_item_ids,
+        concurrent_workers_active=concurrent_workers_active,
+        steering_changed=steering_changed,
+        fail_closed_orphan=fail_closed_orphan,
+        write_payloads=write_payloads,
+        has_readable_transcript=has_readable_transcript,
+    )
+
+
+def attribute_target_mutable_candidates(
+    raw_candidates: set[str],
+    *,
+    baseline_snapshot: TargetMutableSnapshot,
+    resolved_target: Path,
+    head_diff_paths_by_root: dict[Path, set[str]],
+    live_active_item_ids: set[str],
+    concurrent_workers_active: bool,
+    steering_changed: bool,
+    fail_closed_orphan: bool,
+    write_payloads: tuple[str, ...],
+    has_readable_transcript: bool,
+) -> list[str]:
+    """Filter `raw_candidates` down to paths attributable to `Auditor` without clobbering concurrent writes."""
     switch_path = str(
         normalize_rollback_path(
             resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
@@ -368,6 +399,14 @@ def detect_changed_target_mutable_files(
         for raw_root in baseline_snapshot.git_workspaces
         if not (workspace_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
     }
+    auditor_external_head_diff_paths: set[str] = set()
+    if baseline_snapshot.has_workflow_context and has_readable_transcript:
+        for external_root in external_git_roots:
+            head_diff_paths = head_diff_paths_by_root.get(external_root)
+            if head_diff_paths and git_head_mutated_in_write_payloads(
+                external_root, write_payloads
+            ):
+                auditor_external_head_diff_paths.update(head_diff_paths)
     source_target_directory = baseline_snapshot.source_target_directory
 
     attributed: list[str] = []
@@ -387,11 +426,7 @@ def detect_changed_target_mutable_files(
             and baseline_snapshot.has_workflow_context
             and has_readable_transcript
         ):
-            resolved_candidate = Path(path).resolve()
-            if (
-                resolved_candidate in external_git_roots
-                and git_head_mutated_in_write_payloads(resolved_candidate, write_payloads)
-            ) or path_referenced_in_write_payloads(
+            if path in auditor_external_head_diff_paths or path_referenced_in_write_payloads(
                 path,
                 resolved_target,
                 write_payloads,

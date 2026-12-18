@@ -92,7 +92,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
 )
 READ_ONLY_SHELL_PREFIX_RE = re.compile(
     r"^\s*(?:cat|head|tail|less|more|ls|ll|find|rg|grep|egrep|fgrep|stat|wc|file|du|df|pwd|"
-    r"git\s+(?:status|diff|log|show|rev-parse|branch|ls-files|cat-file))\b"
+    r"git\s+(?:status|diff|log|show|rev-parse|ls-files|cat-file))\b"
 )
 SHELL_CONTROL_OR_REDIRECT_RE = re.compile(r"(?:&&|\|\||[;|><`\r\n]|\$\()")
 FIND_MUTATION_FLAG_RE = re.compile(
@@ -100,7 +100,7 @@ FIND_MUTATION_FLAG_RE = re.compile(
 )
 GIT_OUTPUT_FLAG_RE = re.compile(r"(?:^|\s)(?:-o|--output)(?:=|\s|$)")
 GIT_HEAD_MUTATION_RE = re.compile(
-    r"\bgit\b.*\b(?:commit|reset|checkout|switch|merge|rebase|cherry-pick|revert|pull|am|update-ref|branch\s+(?:-[fM]|--force))\b",
+    r"\bgit\b.*\b(?:commit|reset|checkout|switch|merge|rebase|cherry-pick|revert|pull|am|update-ref|branch)\b",
     re.IGNORECASE | re.DOTALL,
 )
 GIT_HEAD_MUTATION_SUBCOMMANDS: frozenset[str] = frozenset(
@@ -323,17 +323,16 @@ def path_referenced_in_write_payloads(
                 return True
             if any(pattern.search(haystack) for pattern in ancestor_patterns):
                 return True
-        if (paired_root_patterns or cwd_direct_patterns) and haystacks:
+        if (paired_root_patterns or cwd_direct_patterns or external_workspace_roots) and haystacks:
             combined_haystack = "\n".join(haystacks)
-            if (
-                cwd_direct_patterns
-                and resolved_cwd is not None
-                and payload_matches_cwd_external_patterns(
+            if (cwd_direct_patterns or external_workspace_roots) and (
+                payload_matches_external_shell_patterns(
                     payload,
                     combined_haystack,
                     path_text=path_text,
                     resolved_target=resolved_target,
                     resolved_cwd=resolved_cwd,
+                    external_workspace_roots=external_workspace_roots,
                     cwd_direct_patterns=cwd_direct_patterns,
                     case_insensitive=case_insensitive,
                 )
@@ -382,13 +381,15 @@ def git_head_mutated_in_write_payloads(
         combined = "\n".join(decoded_strings)
         if not GIT_HEAD_MUTATION_RE.search(combined):
             continue
-        shell_text = extract_payload_shell_text(payload, combined)
+        shell_text, initial_dir = extract_payload_shell_context(
+            payload, combined, resolved_cwd=resolved_cwd
+        )
         if shell_text is None:
             continue
         if shell_mutates_git_head_for_root(
             shell_text,
             resolved_root=resolved_root,
-            resolved_cwd=resolved_cwd,
+            initial_dir=initial_dir,
             root_patterns=root_patterns,
             case_insensitive=case_insensitive,
         ):
@@ -456,27 +457,27 @@ def collect_boundary_ancestor_tokens(
                     if cwd_target_prefix == ".":
                         cwd_target_prefix = ""
             for depth in range(2, len(parts)):
-                rel_ancestor = "/".join(parts[:depth])
-                if rel_ancestor in TOP_LEVEL_MUTABLE_BUCKETS:
+                relative_ancestor = "/".join(parts[:depth])
+                if relative_ancestor in TOP_LEVEL_MUTABLE_BUCKETS:
                     continue
                 # Skip exact `workspaces/<workspace_name>` roots so `cd workspaces/<id> && ...`
                 # does not attribute concurrent sibling edits inside that workspace.
                 if parts[0] == "workspaces" and depth == 2:
                     continue
-                add_token(rel_ancestor)
-                add_token(f"{normalized_target}/{rel_ancestor}")
+                add_token(relative_ancestor)
+                add_token(f"{normalized_target}/{relative_ancestor}")
                 if normalized_source:
-                    add_token(f"{normalized_source}/{rel_ancestor}")
+                    add_token(f"{normalized_source}/{relative_ancestor}")
                 if cwd_target_prefix:
-                    add_token(f"{cwd_target_prefix}/{rel_ancestor}")
+                    add_token(f"{cwd_target_prefix}/{relative_ancestor}")
     elif path_text and external_workspace_roots:
         candidate = Path(path_text)
         for raw_root in external_workspace_roots:
             resolved_root = raw_root.expanduser().resolve()
             with suppress(ValueError):
-                ext_rel = candidate.relative_to(resolved_root).as_posix()
-                ext_parts = [part for part in ext_rel.split("/") if part]
-                if len(ext_parts) < 2:
+                external_relative = candidate.relative_to(resolved_root).as_posix()
+                external_parts = [part for part in external_relative.split("/") if part]
+                if len(external_parts) < 2:
                     continue
                 normalized_root = str(resolved_root).replace("\\", "/").rstrip("/")
                 cwd_root_prefix = ""
@@ -485,11 +486,11 @@ def collect_boundary_ancestor_tokens(
                         cwd_root_prefix = resolved_root.relative_to(resolved_cwd).as_posix()
                         if cwd_root_prefix == ".":
                             cwd_root_prefix = ""
-                for depth in range(1, len(ext_parts)):
-                    sub_ancestor = "/".join(ext_parts[:depth])
-                    add_token(f"{normalized_root}/{sub_ancestor}")
+                for depth in range(1, len(external_parts)):
+                    nested_ancestor = "/".join(external_parts[:depth])
+                    add_token(f"{normalized_root}/{nested_ancestor}")
                     if cwd_root_prefix:
-                        add_token(f"{cwd_root_prefix}/{sub_ancestor}")
+                        add_token(f"{cwd_root_prefix}/{nested_ancestor}")
     return tuple(ancestors)
 
 
@@ -521,13 +522,13 @@ def collect_paired_root_match_patterns(
     """Build `(root_patterns, member_patterns)` pairs for `cd <bucket_or_repo> && ... <rel>` commands."""
     pairs: list[tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]] = []
 
-    def append_pair(root_tokens: Sequence[str], member_rel: str) -> None:
-        if not root_tokens or not member_rel:
+    def append_pair(root_tokens: Sequence[str], member_relative: str) -> None:
+        if not root_tokens or not member_relative:
             return
         member_patterns: list[re.Pattern[str]] = [
-            compile_boundary_path_pattern(member_rel, case_insensitive=case_insensitive)
+            compile_boundary_path_pattern(member_relative, case_insensitive=case_insensitive)
         ]
-        member_parts = [part for part in member_rel.split("/") if part]
+        member_parts = [part for part in member_relative.split("/") if part]
         for depth in range(1, len(member_parts)):
             member_patterns.append(
                 compile_boundary_path_pattern(
@@ -569,23 +570,23 @@ def collect_paired_root_match_patterns(
             bucket_prefix = f"{bucket}/"
             if not relative_posix.startswith(bucket_prefix):
                 continue
-            member_rel = relative_posix[len(bucket_prefix) :]
+            member_relative = relative_posix[len(bucket_prefix) :]
             bucket_roots = [bucket, f"{normalized_target}/{bucket}"]
             if normalized_source:
                 bucket_roots.append(f"{normalized_source}/{bucket}")
             if cwd_target_prefix:
                 bucket_roots.append(f"{cwd_target_prefix}/{bucket}")
-            append_pair(bucket_roots, member_rel)
+            append_pair(bucket_roots, member_relative)
 
     if external_workspace_roots:
         candidate = Path(path_text)
         for raw_root in external_workspace_roots:
             resolved_root = raw_root.expanduser().resolve()
             try:
-                ext_rel = candidate.relative_to(resolved_root).as_posix()
+                external_relative = candidate.relative_to(resolved_root).as_posix()
             except ValueError:
                 continue
-            if not ext_rel:
+            if not external_relative:
                 continue
             root_tokens = [str(resolved_root).replace("\\", "/").rstrip("/")]
             if resolved_cwd is not None:
@@ -593,7 +594,7 @@ def collect_paired_root_match_patterns(
                     cwd_root = resolved_root.relative_to(resolved_cwd).as_posix()
                     if cwd_root and cwd_root != "." and cwd_root not in root_tokens:
                         root_tokens.append(cwd_root)
-            append_pair(root_tokens, ext_rel)
+            append_pair(root_tokens, external_relative)
     return tuple(pairs)
 
 
@@ -615,24 +616,26 @@ def collect_cwd_external_direct_patterns(
         if resolved_root != resolved_cwd:
             continue
         try:
-            ext_rel = candidate.relative_to(resolved_root).as_posix()
+            external_relative = candidate.relative_to(resolved_root).as_posix()
         except ValueError:
             continue
-        if not ext_rel or ext_rel == ".":
+        if not external_relative or external_relative == ".":
             continue
-        if ext_rel not in seen_tokens:
-            seen_tokens.add(ext_rel)
+        if external_relative not in seen_tokens:
+            seen_tokens.add(external_relative)
             patterns.append(
-                compile_boundary_path_pattern(ext_rel, case_insensitive=case_insensitive)
+                compile_boundary_path_pattern(
+                    external_relative, case_insensitive=case_insensitive
+                )
             )
-        ext_parts = [part for part in ext_rel.split("/") if part]
-        for depth in range(1, len(ext_parts)):
-            sub_ancestor = "/".join(ext_parts[:depth])
-            if sub_ancestor not in seen_tokens:
-                seen_tokens.add(sub_ancestor)
+        external_parts = [part for part in external_relative.split("/") if part]
+        for depth in range(1, len(external_parts)):
+            nested_ancestor = "/".join(external_parts[:depth])
+            if nested_ancestor not in seen_tokens:
+                seen_tokens.add(nested_ancestor)
                 patterns.append(
                     compile_boundary_path_pattern(
-                        sub_ancestor,
+                        nested_ancestor,
                         case_insensitive=case_insensitive,
                         allow_trailing_slash=True,
                     )
@@ -640,16 +643,29 @@ def collect_cwd_external_direct_patterns(
     return tuple(patterns)
 
 
-def extract_payload_shell_text(payload: str, fallback_text: str) -> str | None:
-    """Return shell command text for shell/raw payloads, or `None` for structured non-shell write calls."""
+def extract_payload_shell_context(
+    payload: str,
+    fallback_text: str,
+    *,
+    resolved_cwd: Path | None,
+) -> tuple[str | None, Path | None]:
+    """Return `(shell_text, initial_dir)` for shell/raw payloads, or `(None, None)` for write calls."""
     try:
         parsed_payload = json.loads(payload)
     except ValueError:
-        return fallback_text
+        return fallback_text, resolved_cwd
     if isinstance(parsed_payload, dict):
-        extracted = extract_shell_command_text(parsed_payload)
-        return extracted or None
-    return fallback_text
+        extracted_command = extract_shell_command_text(parsed_payload)
+        if not extracted_command:
+            return None, None
+        explicit_workdir = extract_shell_working_directory(parsed_payload)
+        initial_dir = (
+            resolve_shell_directory_token(explicit_workdir, resolved_cwd)
+            if explicit_workdir
+            else resolved_cwd
+        )
+        return extracted_command, initial_dir
+    return fallback_text, resolved_cwd
 
 
 def normalize_directory_key(directory: Path, *, case_insensitive: bool) -> str:
@@ -859,7 +875,10 @@ def apply_shell_directory_change(
             return True, None
         return True, resolve_shell_directory_token(target, current_dir)
     if command == "pushd":
-        target = next((arg for arg in arguments if arg != "--" and not arg.startswith("-")), "")
+        target = next(
+            (argument for argument in arguments if argument != "--" and not argument.startswith("-")),
+            "",
+        )
         if not target:
             return True, None
         directory_stack.append(current_dir)
@@ -871,24 +890,36 @@ def apply_shell_directory_change(
     return False, current_dir
 
 
-def payload_matches_cwd_external_patterns(
+def payload_matches_external_shell_patterns(
     payload: str,
     combined_haystack: str,
     *,
     path_text: str,
     resolved_target: Path,
-    resolved_cwd: Path,
+    resolved_cwd: Path | None,
+    external_workspace_roots: Sequence[Path],
     cwd_direct_patterns: Sequence[re.Pattern[str]],
     case_insensitive: bool,
 ) -> bool:
-    """Return `True` when a write or shell segment executes against `resolved_cwd` and references `path_text`."""
-    shell_text = extract_payload_shell_text(payload, combined_haystack)
+    """Return `True` when a write call or shell segment executes inside an external workspace and references `path_text`."""
+    shell_text, initial_dir = extract_payload_shell_context(
+        payload, combined_haystack, resolved_cwd=resolved_cwd
+    )
     if shell_text is None:
-        return any(pattern.search(combined_haystack) for pattern in cwd_direct_patterns)
+        return bool(cwd_direct_patterns) and any(
+            pattern.search(combined_haystack) for pattern in cwd_direct_patterns
+        )
 
-    cwd_key = normalize_directory_key(resolved_cwd, case_insensitive=case_insensitive)
     candidate_path = Path(path_text)
-    current_dir: Path | None = resolved_cwd
+    matching_external_roots = tuple(
+        resolved_root
+        for raw_root in external_workspace_roots
+        if candidate_path.is_relative_to(resolved_root := raw_root.expanduser().resolve())
+    )
+    if not matching_external_roots:
+        return False
+
+    current_dir: Path | None = initial_dir
     directory_stack: list[Path | None] = []
     subshell_stack: list[tuple[Path | None, list[Path | None]]] = []
 
@@ -903,33 +934,33 @@ def payload_matches_cwd_external_patterns(
         handled, current_dir = apply_shell_directory_change(tokens, current_dir, directory_stack)
         if handled or current_dir is None:
             continue
+        if current_dir.is_relative_to(resolved_target):
+            continue
+        if not any(
+            current_dir == external_root or current_dir.is_relative_to(external_root)
+            for external_root in matching_external_roots
+        ):
+            continue
         segment_haystack = "\n".join((*tokens, raw_segment))
         if case_insensitive:
             segment_haystack = segment_haystack.lower()
-        if normalize_directory_key(current_dir, case_insensitive=case_insensitive) == cwd_key:
-            if any(pattern.search(segment_haystack) for pattern in cwd_direct_patterns):
-                return True
-            continue
-        if current_dir.is_relative_to(resolved_cwd) and not current_dir.is_relative_to(
-            resolved_target
-        ):
-            with suppress(ValueError):
-                sub_rel = candidate_path.relative_to(current_dir).as_posix()
-                if sub_rel and sub_rel != ".":
-                    sub_pattern = compile_boundary_path_pattern(
-                        sub_rel, case_insensitive=case_insensitive
+        with suppress(ValueError):
+            relative_to_current = candidate_path.relative_to(current_dir).as_posix()
+            if relative_to_current and relative_to_current != ".":
+                relative_pattern = compile_boundary_path_pattern(
+                    relative_to_current, case_insensitive=case_insensitive
+                )
+                if relative_pattern.search(segment_haystack):
+                    return True
+                relative_parts = [part for part in relative_to_current.split("/") if part]
+                for depth in range(1, len(relative_parts)):
+                    ancestor_pattern = compile_boundary_path_pattern(
+                        "/".join(relative_parts[:depth]),
+                        case_insensitive=case_insensitive,
+                        allow_trailing_slash=True,
                     )
-                    if sub_pattern.search(segment_haystack):
+                    if ancestor_pattern.search(segment_haystack):
                         return True
-                    sub_parts = [part for part in sub_rel.split("/") if part]
-                    for depth in range(1, len(sub_parts)):
-                        ancestor_pattern = compile_boundary_path_pattern(
-                            "/".join(sub_parts[:depth]),
-                            case_insensitive=case_insensitive,
-                            allow_trailing_slash=True,
-                        )
-                        if ancestor_pattern.search(segment_haystack):
-                            return True
     return False
 
 
@@ -937,13 +968,13 @@ def shell_mutates_git_head_for_root(
     shell_text: str,
     *,
     resolved_root: Path,
-    resolved_cwd: Path | None,
+    initial_dir: Path | None,
     root_patterns: Sequence[re.Pattern[str]],
     case_insensitive: bool,
 ) -> bool:
     """Walk shell segments with per-command `cd` and `git -C` scoping to detect `HEAD` mutations on `resolved_root`."""
     root_key = normalize_directory_key(resolved_root, case_insensitive=case_insensitive)
-    current_dir: Path | None = resolved_cwd
+    current_dir: Path | None = initial_dir
     directory_stack: list[Path | None] = []
     subshell_stack: list[tuple[Path | None, list[Path | None]]] = []
 
@@ -1047,9 +1078,16 @@ def inspect_git_head_mutation_segment(
 
     if not subcommand:
         return None
+    subcommand_arguments = tokens[index:]
+    if subcommand in {"checkout", "reset"} and any(
+        argument in {"--", "-p", "--patch"} for argument in subcommand_arguments
+    ):
+        return None
     if subcommand in GIT_HEAD_MUTATION_SUBCOMMANDS:
         return effective_dir, has_explicit_target
-    if subcommand == "branch" and any(arg in {"-f", "--force", "-M"} for arg in tokens[index:]):
+    if subcommand == "branch" and any(
+        argument in {"-f", "--force", "-M"} for argument in subcommand_arguments
+    ):
         return effective_dir, has_explicit_target
     return None
 
@@ -1163,6 +1201,32 @@ def extract_shell_command_text(node: dict[str, object]) -> str:
                     return normalized
         elif isinstance(container, dict):
             nested = extract_shell_command_text(container)
+            if nested:
+                return nested
+    return ""
+
+
+def extract_shell_working_directory(node: dict[str, object]) -> str:
+    """Extract an explicit shell working directory (`workdir`/`cwd`/`Cwd`/`working_directory`) across all 4 harnesses."""
+    for direct_key in ("workdir", "cwd", "Cwd", "working_directory", "workingDirectory"):
+        raw_value = node.get(direct_key)
+        if isinstance(raw_value, str):
+            unwrapped = unwrap_json_quoted_command(raw_value)
+            if unwrapped:
+                return unwrapped
+    for container_key in ("action", "input", "arguments", "args", "parameters"):
+        container = node.get(container_key)
+        if isinstance(container, str) and container.strip():
+            try:
+                decoded = json.loads(container)
+            except ValueError:
+                continue
+            if isinstance(decoded, dict):
+                nested = extract_shell_working_directory(decoded)
+                if nested:
+                    return nested
+        elif isinstance(container, dict):
+            nested = extract_shell_working_directory(container)
             if nested:
                 return nested
     return ""
