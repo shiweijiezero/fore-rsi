@@ -110,6 +110,7 @@ window.FORERSI_SITE_COPY = {
     navWechat: "WeChat",
     wxKicker: "COMMUNITY",
     wxTitle: "ForeRSI WeChat Group",
+    wxInlineNote: "Scan in WeChat to join the community group. Valid through Dec 25, 2026.",
     wxNote: "Scan in WeChat to join the community group. Current QR expires Dec 25, 2026; ask in GitHub Discussions for the latest invite if expired.",
     wxDiscussions: "GitHub Discussions →",
     urls: {
@@ -272,6 +273,7 @@ forersi stop --session sglang-throughput`,
     navWechat: "微信群",
     wxKicker: "社区交流",
     wxTitle: "ForeRSI 微信交流群",
+    wxInlineNote: "微信扫码入群交流。当前群码有效期至 2026 年 12 月 25 日。",
     wxNote: "微信扫码加入社区交流群。当前群码有效期至 2026 年 12 月 25 日，若已过期可在 GitHub Discussions 获取最新入口。",
     wxDiscussions: "前往 GitHub Discussions →",
     urls: {
