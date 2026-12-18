@@ -1227,6 +1227,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if not resolved_target.is_relative_to(resolved_workflow):
                     foreign_ids.add(conversation_id)
 
+        owned_conversations: list[tuple[str, Path]] = []
         conversations_root = agy_directory / "conversations"
         if conversations_root.is_dir():
             for owned_conversation in sorted(conversations_root.glob("member-*/*")):
@@ -1234,18 +1235,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     continue
                 with suppress(ValueError):
                     valid_uuid = str(UUID(owned_conversation.name))
-                    for store_name in AGY_BRAIN_STORES:
-                        native_brain = native_root / store_name / "brain" / valid_uuid
-                        if is_link_or_junction(native_brain) and not native_brain.exists():
-                            remove_agy_brain_entry(native_brain)
-                            with suppress(OSError):
-                                link_directory(native_brain, owned_conversation)
-                            continue
-                        if native_brain.exists() or is_link_or_junction(native_brain):
-                            mark_if_foreign_live_brain(valid_uuid)
-                            continue
-                        with suppress(OSError):
-                            link_directory(native_brain, owned_conversation)
+                    mark_if_foreign_live_brain(valid_uuid)
+                    owned_conversations.append((valid_uuid, owned_conversation))
 
         conversation_stores = [
             native_root / store_name / "conversations" for store_name in AGY_BRAIN_STORES
@@ -1343,6 +1334,23 @@ class AntigravityAgentRuntime(AgentRuntime):
                     agy_directory / ".foreign-host-ids",
                     "\n".join(sorted(foreign_ids)) + "\n",
                 )
+
+        # Link relocated non-foreign `conversations/<member>/<uuid>` trees only after all foreign
+        # IDs are discovered so a same-host copy never creates cross-store symlinks for Session A.
+        for valid_uuid, owned_conversation in owned_conversations:
+            if valid_uuid in foreign_ids:
+                continue
+            for store_name in AGY_BRAIN_STORES:
+                if store_name != "antigravity-cli" and not (native_root / store_name).is_dir():
+                    continue
+                native_brain = native_root / store_name / "brain" / valid_uuid
+                if is_link_or_junction(native_brain) and not native_brain.exists():
+                    remove_agy_brain_entry(native_brain)
+                if native_brain.exists() or is_link_or_junction(native_brain):
+                    continue
+                with suppress(OSError):
+                    native_brain.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    link_directory(native_brain, owned_conversation)
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers

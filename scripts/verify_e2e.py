@@ -26109,6 +26109,325 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 f"Expected pre-Revision-1 standby exit to preserve toggled `auto_resume_on_quota_reset`: record={pre_rev1_after!r}"
                             )
+
+                        # Regression 1: Same-host copied Antigravity session running `reconcile_relocated_storage`
+                        # and `bind_agy_member_conversations` must NEVER move/delete Session A's live unlinked
+                        # native `brain/<uuid>` directory or create cross-store symlinks for foreign UUIDs.
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            bind_agy_member_conversations as bind_agy_reloc_conversations,
+                        )
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            is_link_or_junction as agy_reloc_is_link,
+                        )
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            link_directory as agy_reloc_link_dir,
+                        )
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            remove_agy_brain_entry as remove_agy_reloc_brain,
+                        )
+                        from forersi.agent_runtimes.antigravity.runtime import (
+                            AntigravityAgentRuntime as AgyRelocRuntime,
+                        )
+
+                        agy_orig_sess = machine_a_outputs / "agy-samehost-orig"
+                        agy_copy_sess = machine_c_outputs / "agy-samehost-copy"
+                        agy_unlinked_uuid = str(uuid4())
+                        agy_linked_uuid = str(uuid4())
+                        agy_new_copy_uuid = str(uuid4())
+                        agy_native_root = Path.home() / ".gemini"
+                        agy_cli_unlinked_native = (
+                            agy_native_root / "antigravity-cli" / "brain" / agy_unlinked_uuid
+                        )
+                        agy_cli_linked_native = (
+                            agy_native_root / "antigravity-cli" / "brain" / agy_linked_uuid
+                        )
+                        agy_cli_new_copy_native = (
+                            agy_native_root / "antigravity-cli" / "brain" / agy_new_copy_uuid
+                        )
+                        agy_sec_store_root = agy_native_root / "antigravity"
+                        agy_sec_store_created = not agy_sec_store_root.exists()
+                        agy_sec_unlinked_native = agy_sec_store_root / "brain" / agy_unlinked_uuid
+                        agy_sec_linked_native = agy_sec_store_root / "brain" / agy_linked_uuid
+                        agy_sec_new_copy_native = agy_sec_store_root / "brain" / agy_new_copy_uuid
+                        try:
+                            agy_sec_store_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            write_private_text(
+                                agy_orig_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "agy-samehost-orig",
+                                        "workflow_name": "task-default",
+                                        "workflow_spec": "task-default",
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            agy_orig_member_id = AgyRelocRuntime.member_file_path(
+                                agy_orig_sess, "explorers", "explorer-1", ".id"
+                            )
+                            agy_orig_stem = agy_orig_member_id.stem
+                            write_private_text(agy_orig_member_id, f"{agy_unlinked_uuid}\n")
+                            write_private_text(
+                                agy_orig_member_id.parent / f"{agy_orig_stem}.history-ids",
+                                f"{agy_linked_uuid}\n",
+                            )
+                            # Session A has a live unlinked native brain dir for `agy_unlinked_uuid`
+                            # and a symlinked brain dir in `antigravity-cli` (but NOT `antigravity`)
+                            # for `agy_linked_uuid`.
+                            write_private_text(
+                                agy_cli_unlinked_native
+                                / ".system_generated"
+                                / "logs"
+                                / "transcript.jsonl",
+                                json.dumps({"type": "USER_INPUT", "content": "Session A live"})
+                                + "\n",
+                            )
+                            agy_orig_linked_owned = (
+                                agy_orig_member_id.parent
+                                / "conversations"
+                                / agy_orig_stem
+                                / agy_linked_uuid
+                            )
+                            write_private_text(
+                                agy_orig_linked_owned
+                                / ".system_generated"
+                                / "logs"
+                                / "transcript.jsonl",
+                                json.dumps({"type": "USER_INPUT", "content": "Session A linked"})
+                                + "\n",
+                            )
+                            agy_cli_linked_native.parent.mkdir(
+                                mode=0o700, parents=True, exist_ok=True
+                            )
+                            agy_reloc_link_dir(agy_cli_linked_native, agy_orig_linked_owned)
+                            shutil.copytree(agy_orig_sess, agy_copy_sess)
+                            rebase_relocated_session_directory(
+                                agy_copy_sess,
+                                output_dir=machine_c_outputs,
+                                cache_dir=port_root / "machine-c-cache",
+                            )
+                            agy_copy_member_id = AgyRelocRuntime.member_file_path(
+                                agy_copy_sess, "explorers", "explorer-1", ".id"
+                            )
+                            write_private_text(agy_copy_member_id, f"{agy_new_copy_uuid}\n")
+                            bind_agy_reloc_conversations(
+                                agy_copy_member_id,
+                                agy_new_copy_uuid,
+                                in_flight=True,
+                            )
+                            bind_agy_reloc_conversations(
+                                agy_copy_member_id,
+                                agy_new_copy_uuid,
+                                in_flight=False,
+                            )
+                            agy_copy_new_owned = (
+                                agy_copy_member_id.parent
+                                / "conversations"
+                                / agy_copy_member_id.stem
+                                / agy_new_copy_uuid
+                            )
+                            if (
+                                not agy_cli_unlinked_native.is_dir()
+                                or agy_reloc_is_link(agy_cli_unlinked_native)
+                                or not (
+                                    agy_cli_unlinked_native
+                                    / ".system_generated"
+                                    / "logs"
+                                    / "transcript.jsonl"
+                                ).is_file()
+                                or agy_sec_unlinked_native.exists()
+                                or agy_reloc_is_link(agy_sec_unlinked_native)
+                                or agy_sec_linked_native.exists()
+                                or agy_reloc_is_link(agy_sec_linked_native)
+                                or not agy_copy_new_owned.is_dir()
+                                or not agy_reloc_is_link(agy_cli_new_copy_native)
+                            ):
+                                raise AssertionError(
+                                    "Expected same-host Antigravity copy bind/reconcile to leave Session A's "
+                                    "live unlinked brain dir untouched, never create cross-store symlinks for "
+                                    "foreign UUIDs, and still bind Session B's own new conversation."
+                                )
+                        finally:
+                            for cleanup_brain in (
+                                agy_cli_unlinked_native,
+                                agy_cli_linked_native,
+                                agy_cli_new_copy_native,
+                                agy_sec_unlinked_native,
+                                agy_sec_linked_native,
+                                agy_sec_new_copy_native,
+                            ):
+                                remove_agy_reloc_brain(cleanup_brain)
+                            if agy_sec_store_created:
+                                shutil.rmtree(agy_sec_store_root, ignore_errors=True)
+
+                        # Regression 2 & 3: Multi-turn Codex `snapshot_portable_storage` must keep
+                        # updating on Turn 2+ even when SQLite misses or stores a symlinked workflow
+                        # path, AND `remote_responder.collect_session_delta` must keep streaming live
+                        # Turn-2+ writes from `CODEX_HOME` even when a Turn-1 snapshot with identical
+                        # `mtime` already exists under `runtime/harnesses/codex/sessions/`.
+                        import base64 as py_base64
+                        import zlib as py_zlib
+
+                        from forersi.sessions.remote_responder import (
+                            collect_session_delta as collect_remote_delta,
+                        )
+
+                        codex_mt_sess = machine_c_outputs / "codex-multiturn-live"
+                        codex_mt_tid_unindexed = f"mt-unindexed-{uuid4().hex[:8]}"
+                        codex_mt_tid_symlink = f"mt-symlink-{uuid4().hex[:8]}"
+                        codex_mt_rollout_unindexed = (
+                            codex_iso_home
+                            / "sessions"
+                            / f"rollout-2026-01-01-{codex_mt_tid_unindexed}.jsonl"
+                        )
+                        codex_mt_rollout_symlink = (
+                            codex_iso_home
+                            / "sessions"
+                            / f"rollout-2026-01-01-{codex_mt_tid_symlink}.jsonl"
+                        )
+                        write_private_text(
+                            codex_mt_sess / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "codex-multiturn-live",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "state": "running",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            CodexAgentRuntime.member_file_path(
+                                codex_mt_sess, "explorers", "explorer-1", ".id"
+                            ),
+                            f"{codex_mt_tid_unindexed}\n",
+                        )
+                        turn1_payload = (
+                            json.dumps({"type": "event_msg", "payload": {"turn": 1}}) + "\n"
+                        )
+                        turn2_payload = (
+                            turn1_payload
+                            + json.dumps({"type": "event_msg", "payload": {"turn": 2}})
+                            + "\n"
+                        )
+                        write_private_text(codex_mt_rollout_unindexed, turn1_payload)
+                        write_private_text(codex_mt_rollout_symlink, turn1_payload)
+                        codex_mt_symlink = port_root / "codex-mt-symlink-alias"
+                        created_mt_symlink = False
+                        if os.name != "nt":
+                            codex_mt_symlink.symlink_to(codex_mt_sess, target_is_directory=True)
+                            created_mt_symlink = True
+                        symlink_db_workflow = str(
+                            codex_mt_symlink if created_mt_symlink else codex_mt_sess
+                        )
+                        try:
+                            with open_thread_index() as mt_idx:
+                                mt_idx.execute(
+                                    "INSERT OR REPLACE INTO codex_threads "
+                                    "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                                    "VALUES (?, ?, ?, ?, ?, ?)",
+                                    (
+                                        symlink_db_workflow,
+                                        CodexAgentRuntime.member_file_path(
+                                            codex_mt_sess, "explorers", "explorer-2", ".id"
+                                        ).name,
+                                        codex_mt_tid_symlink,
+                                        str(codex_iso_home),
+                                        str(codex_iso_home),
+                                        None,
+                                    ),
+                                )
+                            # Turn 1 snapshot writes identical `mtime` copy into session directory
+                            # and appends thread IDs into `*.history-ids`.
+                            CodexAgentRuntime.snapshot_portable_storage(codex_mt_sess)
+                            mt_snap_unindexed = (
+                                codex_mt_sess
+                                / "runtime"
+                                / "harnesses"
+                                / "codex"
+                                / "sessions"
+                                / codex_mt_rollout_unindexed.name
+                            )
+                            mt_snap_symlink = (
+                                codex_mt_sess
+                                / "runtime"
+                                / "harnesses"
+                                / "codex"
+                                / "sessions"
+                                / codex_mt_rollout_symlink.name
+                            )
+                            if (
+                                not mt_snap_unindexed.is_file()
+                                or not mt_snap_symlink.is_file()
+                                or mt_snap_unindexed.read_text(encoding="utf-8") != turn1_payload
+                                or mt_snap_symlink.read_text(encoding="utf-8") != turn1_payload
+                            ):
+                                raise AssertionError(
+                                    "Expected Turn-1 Codex snapshot to copy both unindexed and symlink-indexed rollouts."
+                                )
+                            # Poll 1 over SSH while Turn-1 snapshot on disk has identical `mtime` to `CODEX_HOME`.
+                            mt_known_sigs: dict[str, tuple[int, ...]] = {}
+                            mt_rollout_cache: dict[str, tuple[Path | None, float]] = {}
+                            delta_turn1, _ = collect_remote_delta(
+                                codex_mt_sess,
+                                mt_known_sigs,
+                                mt_rollout_cache,
+                            )
+                            virtual_key_unindexed = (
+                                f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
+                            )
+                            cached_live_pair = mt_rollout_cache.get(
+                                f"runtime/harnesses/codex:{codex_mt_tid_unindexed}"
+                            )
+                            if (
+                                virtual_key_unindexed not in delta_turn1
+                                or cached_live_pair is None
+                                or cached_live_pair[0] != codex_mt_rollout_unindexed
+                            ):
+                                raise AssertionError(
+                                    f"Expected SSH responder to prefer live `CODEX_HOME` rollout over equal-mtime snapshot: cache={cached_live_pair!r}, keys={sorted(delta_turn1)!r}"
+                                )
+                            # Live mid-Turn-2 append ONLY into `CODEX_HOME` (before Turn-2 snapshot runs):
+                            # SSH delta stream MUST deliver Turn-2 bytes immediately!
+                            write_private_text(codex_mt_rollout_unindexed, turn2_payload)
+                            write_private_text(codex_mt_rollout_symlink, turn2_payload)
+                            delta_turn2, _ = collect_remote_delta(
+                                codex_mt_sess,
+                                mt_known_sigs,
+                                mt_rollout_cache,
+                            )
+                            if virtual_key_unindexed not in delta_turn2:
+                                raise AssertionError(
+                                    f"Expected live Turn-2 write in `CODEX_HOME` to stream via SSH delta despite Turn-1 snapshot on disk: delta_keys={sorted(delta_turn2)!r}"
+                                )
+                            streamed_turn2_text = py_zlib.decompress(
+                                py_base64.b64decode(delta_turn2[virtual_key_unindexed])
+                            ).decode("utf-8")
+                            if '"turn": 2' not in streamed_turn2_text:
+                                raise AssertionError(
+                                    f"Expected SSH delta payload to contain live Turn-2 line: got={streamed_turn2_text!r}"
+                                )
+                            # Turn 2 snapshot MUST overwrite both local snapshots with Turn-2 bytes
+                            # (must NOT freeze at Turn 1 once `*.history-ids` exists).
+                            CodexAgentRuntime.snapshot_portable_storage(codex_mt_sess)
+                            if (
+                                mt_snap_unindexed.read_text(encoding="utf-8") != turn2_payload
+                                or mt_snap_symlink.read_text(encoding="utf-8") != turn2_payload
+                            ):
+                                raise AssertionError(
+                                    f"Expected Turn-2 `snapshot_portable_storage` to update both unindexed and symlink-indexed snapshots: "
+                                    f"unindexed={mt_snap_unindexed.read_text(encoding='utf-8')!r}, symlink={mt_snap_symlink.read_text(encoding='utf-8')!r}"
+                                )
+                        finally:
+                            with open_thread_index() as mt_idx:
+                                mt_idx.execute(
+                                    "DELETE FROM codex_threads WHERE workflow = ?",
+                                    (symlink_db_workflow,),
+                                )
+                            if created_mt_symlink:
+                                codex_mt_symlink.unlink(missing_ok=True)
                     finally:
                         with open_thread_index() as iso_idx:
                             iso_idx.execute(

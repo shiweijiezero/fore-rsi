@@ -55,7 +55,15 @@ def bind_agy_member_conversations(
     # Break import cycle with `.usage`.
     from .usage import discover_agy_descendant_ids, read_agy_member_ids
 
-    agy_dir = member_id_file.parent
+    agy_dir = member_id_file.parent.resolve()
+    session_root = agy_dir.parent.parent.parent
+    if not owns_native_harness_storage(session_root):
+        return
+    foreign_ids: set[str] = set()
+    for raw_foreign in read_agy_foreign_host_ids(agy_dir):
+        with suppress(ValueError):
+            foreign_ids.add(str(UUID(raw_foreign)))
+
     explicit_raw: list[str] = [
         conversation_id
         for conversation_id in conversation_ids
@@ -69,13 +77,15 @@ def bind_agy_member_conversations(
     active_set: set[str] = set()
     for raw in explicit_raw:
         with suppress(ValueError):
-            active_set.add(str(UUID(raw.strip())))
+            normalized_active = str(UUID(raw.strip()))
+            if normalized_active not in foreign_ids:
+                active_set.add(normalized_active)
 
     normalized_roots: list[str] = []
     for raw in seeds:
         with suppress(ValueError):
             conversation_id = str(UUID(raw.strip()))
-            if conversation_id not in normalized_roots:
+            if conversation_id not in foreign_ids and conversation_id not in normalized_roots:
                 normalized_roots.append(conversation_id)
     if not normalized_roots:
         return
@@ -84,12 +94,25 @@ def bind_agy_member_conversations(
     for subagent_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
         with suppress(ValueError):
             normalized_subagent = str(UUID(subagent_id))
-            if normalized_subagent not in all_ids:
+            if normalized_subagent not in foreign_ids and normalized_subagent not in all_ids:
                 all_ids.append(normalized_subagent)
 
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = Path.home() / ".gemini"
     for conversation_id in all_ids:
+        if any(
+            (
+                (native_root / store / "brain" / conversation_id).exists()
+                or is_link_or_junction(native_root / store / "brain" / conversation_id)
+            )
+            and not can_use_native_agy_brain(
+                conversation_id,
+                native_root / store / "brain" / conversation_id,
+                agy_dir=agy_dir,
+            )
+            for store in AGY_BRAIN_STORES
+        ):
+            continue
         owned = member_conv_root / conversation_id
         for store in AGY_BRAIN_STORES:
             native = native_root / store / "brain" / conversation_id
@@ -152,7 +175,11 @@ def snapshot_agy_member_conversations(
     # Break import cycle with `.usage`.
     from .usage import discover_agy_descendant_ids, read_agy_member_ids
 
-    agy_dir = member_id_file.parent
+    agy_dir = member_id_file.parent.resolve()
+    foreign_ids: set[str] = set()
+    for raw_foreign in read_agy_foreign_host_ids(agy_dir):
+        with suppress(ValueError):
+            foreign_ids.add(str(UUID(raw_foreign)))
     member_stem = member_id_file.stem
     active_id, history_ids = read_agy_member_ids(member_id_file)
     scope_ids: list[str] = []
@@ -176,7 +203,7 @@ def snapshot_agy_member_conversations(
     for raw in seeds:
         with suppress(ValueError):
             conversation_id = str(UUID(raw.strip()))
-            if conversation_id not in normalized_roots:
+            if conversation_id not in foreign_ids and conversation_id not in normalized_roots:
                 normalized_roots.append(conversation_id)
     if not normalized_roots:
         return
@@ -184,7 +211,7 @@ def snapshot_agy_member_conversations(
     for subagent_id in discover_agy_descendant_ids(normalized_roots, agy_dir=agy_dir):
         with suppress(ValueError):
             normalized_subagent = str(UUID(subagent_id))
-            if normalized_subagent not in all_ids:
+            if normalized_subagent not in foreign_ids and normalized_subagent not in all_ids:
                 all_ids.append(normalized_subagent)
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = Path.home() / ".gemini"

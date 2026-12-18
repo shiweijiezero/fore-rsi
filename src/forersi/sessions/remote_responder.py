@@ -300,6 +300,9 @@ def collect_session_delta(
     """Scan `session_directory` and external Codex rollouts, returning compressed delta updates."""
     updates: dict[str, str] = {}
     current_paths: set[str] = set()
+    rollout_files, history_payloads = collect_codex_virtual_entries(
+        session_directory, codex_rollout_cache
+    )
 
     for walk_root, directory_names, file_names in os.walk(session_directory):
         if Path(walk_root).name == "workflow_archive":
@@ -313,13 +316,15 @@ def collect_session_delta(
             relative_path = (relative_root / file_name) if relative_root.parts else Path(file_name)
             if not should_sync_relative_path(relative_path.parts):
                 continue
+            relative_posix = relative_path.as_posix()
+            if relative_posix in rollout_files:
+                continue
             full_path = Path(walk_root) / file_name
             try:
                 file_stat = full_path.stat()
             except OSError:
                 continue
             signature = build_file_signature(full_path, relative_path.parts, file_stat)
-            relative_posix = relative_path.as_posix()
             current_paths.add(relative_posix)
             if known_signatures.get(relative_posix) == signature:
                 continue
@@ -344,9 +349,6 @@ def collect_session_delta(
                 zlib.compress(payload_bytes, level=3)
             ).decode("ascii")
 
-    rollout_files, history_payloads = collect_codex_virtual_entries(
-        session_directory, codex_rollout_cache
-    )
     for virtual_history_posix, history_bytes in history_payloads.items():
         history_signature = (len(history_bytes), zlib.crc32(history_bytes))
         current_paths.add(virtual_history_posix)
@@ -358,8 +360,6 @@ def collect_session_delta(
         ).decode("ascii")
 
     for virtual_posix, rollout_path in rollout_files.items():
-        if virtual_posix in current_paths:
-            continue
         try:
             rollout_stat = rollout_path.stat()
         except OSError:
@@ -518,32 +518,50 @@ def collect_codex_virtual_entries(
         for thread_id in discovered_thread_ids:
             if "/" in thread_id or "\\" in thread_id:
                 continue
+            is_foreign_thread = any(
+                owner not in workflow_keys for owner in thread_owners.get(thread_id, ())
+            )
+            owned_home = next(
+                (
+                    owned_homes[(workflow_key, thread_id)]
+                    for workflow_key in workflow_keys
+                    if (workflow_key, thread_id) in owned_homes
+                ),
+                None,
+            )
+            can_probe_native = (
+                owns_native_storage
+                and not is_foreign_thread
+                and (
+                    owned_home is not None
+                    or thread_id in owned_indexed_threads
+                    or thread_id in active_id_file_threads
+                )
+            )
             cache_key = f"{relative_codex_posix}:{thread_id}"
             cached_entry = codex_rollout_cache.get(cache_key)
             rollout_file: Path | None = None
             if cached_entry is not None:
                 cached_path, checked_at = cached_entry
                 if cached_path is not None and cached_path.is_file():
-                    rollout_file = cached_path
+                    cached_is_local_snapshot = codex_directory.is_dir() and remote_path_is_inside(
+                        cached_path, codex_directory
+                    )
+                    if not (
+                        cached_is_local_snapshot
+                        and can_probe_native
+                        and (
+                            thread_id in active_id_file_threads
+                            or now_monotonic - checked_at >= CODEX_MISSING_ROLLOUT_RECHECK_SECONDS
+                        )
+                    ):
+                        rollout_file = cached_path
                 elif now_monotonic - checked_at < CODEX_MISSING_ROLLOUT_RECHECK_SECONDS:
                     continue
             if rollout_file is None:
-                is_foreign_thread = any(
-                    owner not in workflow_keys for owner in thread_owners.get(thread_id, ())
-                )
-                owned_home = next(
-                    (
-                        owned_homes[(workflow_key, thread_id)]
-                        for workflow_key in workflow_keys
-                        if (workflow_key, thread_id) in owned_homes
-                    ),
-                    None,
-                )
                 search_homes: list[Path] = []
                 if owned_home is not None and owns_native_storage and not is_foreign_thread:
                     search_homes.append(owned_home)
-                if codex_directory.is_dir() and codex_directory not in search_homes:
-                    search_homes.append(codex_directory)
                 if (
                     owns_native_storage
                     and not is_foreign_thread
@@ -551,6 +569,8 @@ def collect_codex_virtual_entries(
                     and default_codex_home not in search_homes
                 ):
                     search_homes.append(default_codex_home)
+                if codex_directory.is_dir() and codex_directory not in search_homes:
+                    search_homes.append(codex_directory)
                 rollout_file = locate_remote_codex_rollout(thread_id, search_homes)
                 codex_rollout_cache[cache_key] = (rollout_file, now_monotonic)
             if rollout_file is not None:
@@ -583,6 +603,7 @@ def read_remote_codex_index() -> tuple[
                     ):
                         clean_workflow = str(workflow_path or "")
                         clean_id = str(thread_id or "")
+                        resolved_owner: str | None = None
                         if clean_workflow and clean_id:
                             thread_owners.setdefault(clean_id, set()).add(clean_workflow)
                             with suppress(OSError):
@@ -593,11 +614,16 @@ def read_remote_codex_index() -> tuple[
                             if codex_home:
                                 owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
                         if clean_workflow and member_name and clean_id:
-                            bucket = workflow_members.setdefault(
-                                (clean_workflow, str(member_name)), []
-                            )
-                            if clean_id not in bucket:
-                                bucket.append(clean_id)
+                            for workflow_key in (
+                                (clean_workflow, resolved_owner)
+                                if resolved_owner and resolved_owner != clean_workflow
+                                else (clean_workflow,)
+                            ):
+                                bucket = workflow_members.setdefault(
+                                    (workflow_key, str(member_name)), []
+                                )
+                                if clean_id not in bucket:
+                                    bucket.append(clean_id)
             with suppress(sqlite3.Error):
                 for workflow_path, member_name, thread_id, codex_home in connection.execute(
                     "SELECT workflow, member, thread_id, codex_home "
@@ -605,6 +631,7 @@ def read_remote_codex_index() -> tuple[
                 ):
                     clean_workflow = str(workflow_path or "")
                     clean_id = str(thread_id or "")
+                    resolved_owner = None
                     if clean_workflow and clean_id:
                         thread_owners.setdefault(clean_id, set()).add(clean_workflow)
                         with suppress(OSError):
@@ -615,35 +642,59 @@ def read_remote_codex_index() -> tuple[
                         if codex_home:
                             owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
                     if clean_workflow and member_name and clean_id:
-                        bucket = workflow_subagents.setdefault(
-                            (clean_workflow, str(member_name)), []
-                        )
-                        if clean_id not in bucket:
-                            bucket.append(clean_id)
+                        for workflow_key in (
+                            (clean_workflow, resolved_owner)
+                            if resolved_owner and resolved_owner != clean_workflow
+                            else (clean_workflow,)
+                        ):
+                            bucket = workflow_subagents.setdefault(
+                                (workflow_key, str(member_name)), []
+                            )
+                            if clean_id not in bucket:
+                                bucket.append(clean_id)
         finally:
             connection.close()
     return owned_homes, thread_owners, workflow_members, workflow_subagents
 
 
 def locate_remote_codex_rollout(thread_id: str, search_homes: Sequence[Path]) -> Path | None:
-    """Locate the newest uncompressed `rollout-*-<thread_id>*.jsonl` file across `search_homes`."""
+    """Locate the newest uncompressed `rollout-*-<thread_id>*.jsonl` file across `search_homes`.
+
+    On equal `(mtime_ns, file_size)` (for example right after per-turn `shutil.copy2` mirrors a
+    live `CODEX_HOME` rollout into `runtime/harnesses/codex/sessions/`), earlier `search_homes`
+    (live external `owned_home` / `default_codex_home`) take precedence over the local snapshot.
+    """
     pattern = f"rollout-*-{thread_id}*.jsonl"
-    candidates: list[Path] = []
-    for home_directory in search_homes:
+    candidates: list[tuple[int, Path]] = []
+    for home_index, home_directory in enumerate(search_homes):
         sessions_root = home_directory / "sessions"
         if sessions_root.is_dir():
             with suppress(OSError):
                 candidates.extend(
-                    match for match in sessions_root.rglob(pattern) if match.is_file()
+                    (home_index, match)
+                    for match in sessions_root.rglob(pattern)
+                    if match.is_file()
                 )
         archived_root = home_directory / "archived_sessions"
         if archived_root.is_dir():
             with suppress(OSError):
-                candidates.extend(match for match in archived_root.glob(pattern) if match.is_file())
+                candidates.extend(
+                    (home_index, match)
+                    for match in archived_root.glob(pattern)
+                    if match.is_file()
+                )
     if not candidates:
         return None
-    candidates.sort(key=lambda item: item.stat().st_mtime if item.is_file() else 0.0)
-    return candidates[-1]
+
+    def candidate_sort_key(entry: tuple[int, Path]) -> tuple[int, int, int]:
+        home_index, candidate_path = entry
+        with suppress(OSError):
+            candidate_stat = candidate_path.stat()
+            return (candidate_stat.st_mtime_ns, candidate_stat.st_size, -home_index)
+        return (0, 0, -home_index)
+
+    candidates.sort(key=candidate_sort_key)
+    return candidates[-1][1]
 
 
 def is_syncable_directory_name(directory_name: str) -> bool:

@@ -726,44 +726,42 @@ class CodexAgentRuntime(AgentRuntime):
         foreign_thread_ids: set[str] = set()
         owned_indexed_ids: set[str] = set()
         active_id_file_ids: set[str] = set()
+        workflow_key_set = {str(workflow_directory), str(resolved_workflow)}
         with suppress(OSError, sqlite3.Error), open_thread_index() as index:
             for table_name in ("codex_thread_history", "codex_threads", "codex_subagent_threads"):
-                for owner_workflow, thread_id in index.execute(
-                    f"SELECT workflow, thread_id FROM {table_name}"
+                for owner_workflow, member_name, thread_id, home_raw in index.execute(
+                    f"SELECT workflow, member, thread_id, codex_home FROM {table_name} "
+                    "ORDER BY rowid ASC"
                 ):
                     if not thread_id:
                         continue
+                    clean_thread_id = str(thread_id)
                     try:
                         owner_matches = Path(str(owner_workflow)).resolve() == resolved_workflow
                     except OSError:
-                        owner_matches = str(owner_workflow) == str(resolved_workflow)
+                        owner_matches = str(owner_workflow) in workflow_key_set
                     if not owner_matches:
-                        foreign_thread_ids.add(str(thread_id))
-            for table_name in ("codex_thread_history", "codex_threads"):
-                for member_name, thread_id, home_raw in index.execute(
-                    f"SELECT member, thread_id, codex_home FROM {table_name} "
-                    "WHERE workflow = ? ORDER BY rowid ASC",
-                    (str(resolved_workflow),),
-                ):
-                    if member_name and thread_id:
-                        stem = str(member_name).split(".", 1)[0]
-                        home_path = Path(str(home_raw)) if home_raw else codex_home
-                        clean_thread_id = str(thread_id)
-                        owned_indexed_ids.add(clean_thread_id)
-                        member_threads.setdefault(stem, []).append((clean_thread_id, home_path))
-            for member_name, thread_id, home_raw in index.execute(
-                "SELECT member, thread_id, codex_home FROM codex_subagent_threads "
-                "WHERE workflow = ? ORDER BY rowid ASC",
-                (str(resolved_workflow),),
-            ):
-                if member_name and thread_id:
+                        foreign_thread_ids.add(clean_thread_id)
+                        continue
+                    if not member_name:
+                        continue
                     stem = str(member_name).split(".", 1)[0]
                     home_path = Path(str(home_raw)) if home_raw else codex_home
-                    clean_thread_id = str(thread_id)
                     owned_indexed_ids.add(clean_thread_id)
-                    subagent_threads.setdefault(stem, []).append((clean_thread_id, home_path))
+                    if table_name == "codex_subagent_threads":
+                        subagent_threads.setdefault(stem, []).append((clean_thread_id, home_path))
+                    else:
+                        member_threads.setdefault(stem, []).append((clean_thread_id, home_path))
 
         if codex_directory.is_dir():
+            for id_file in sorted(codex_directory.glob("*.id")):
+                with suppress(OSError):
+                    saved_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
+                if not saved_id:
+                    continue
+                stem = id_file.name.split(".", 1)[0]
+                active_id_file_ids.add(saved_id)
+                member_threads.setdefault(stem, []).append((saved_id, codex_home))
             for history_file in sorted(codex_directory.glob("*.history-ids")):
                 stem = history_file.name.split(".", 1)[0]
                 with suppress(OSError):
@@ -784,32 +782,32 @@ class CodexAgentRuntime(AgentRuntime):
                             subagent_threads.setdefault(stem, []).append(
                                 (clean_id, codex_directory)
                             )
-            for id_file in sorted(codex_directory.glob("*.id")):
-                with suppress(OSError):
-                    saved_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
-                if not saved_id:
-                    continue
-                stem = id_file.name.split(".", 1)[0]
-                active_id_file_ids.add(saved_id)
-                member_threads.setdefault(stem, []).append((saved_id, codex_home))
 
         if not member_threads and not subagent_threads:
             return
 
+        thread_source_homes: dict[str, list[Path]] = {}
+        for thread_groups in (member_threads, subagent_threads):
+            for pairs in thread_groups.values():
+                for thread_id, source_home in pairs:
+                    if not thread_id or thread_id in foreign_thread_ids:
+                        continue
+                    homes = thread_source_homes.setdefault(thread_id, [])
+                    if source_home != codex_directory and source_home not in homes:
+                        homes.append(source_home)
+                    if (
+                        thread_id in owned_indexed_ids or thread_id in active_id_file_ids
+                    ) and codex_home not in homes:
+                        homes.append(codex_home)
+
         sessions_destination = codex_directory / "sessions"
         copied_threads: set[str] = set()
 
-        def copy_thread_rollouts(thread_id: str, source_home: Path) -> None:
+        def copy_thread_rollouts(thread_id: str) -> None:
             if not thread_id or thread_id in copied_threads or thread_id in foreign_thread_ids:
                 return
             copied_threads.add(thread_id)
-            search_homes = [source_home]
-            if (
-                source_home != codex_directory
-                and (thread_id in owned_indexed_ids or thread_id in active_id_file_ids)
-                and codex_home not in search_homes
-            ):
-                search_homes.append(codex_home)
+            search_homes = thread_source_homes.get(thread_id, ())
             for candidate_home in search_homes:
                 rollouts = CodexThread(
                     id=thread_id,
@@ -839,20 +837,16 @@ class CodexAgentRuntime(AgentRuntime):
                         shutil.copy2(rollout, target_rollout)
 
         for stem, pairs in sorted(member_threads.items()):
-            append_unique_history_ids(
-                codex_directory / f"{stem}.history-ids",
-                [thread_id for thread_id, _ in pairs],
-            )
-            for thread_id, source_home in pairs:
-                copy_thread_rollouts(thread_id, source_home)
+            ordered_ids = list(dict.fromkeys(thread_id for thread_id, _ in pairs))
+            append_unique_history_ids(codex_directory / f"{stem}.history-ids", ordered_ids)
+            for thread_id in ordered_ids:
+                copy_thread_rollouts(thread_id)
 
         for stem, pairs in sorted(subagent_threads.items()):
-            append_unique_history_ids(
-                codex_directory / f"{stem}.subagent-ids",
-                [thread_id for thread_id, _ in pairs],
-            )
-            for thread_id, source_home in pairs:
-                copy_thread_rollouts(thread_id, source_home)
+            ordered_ids = list(dict.fromkeys(thread_id for thread_id, _ in pairs))
+            append_unique_history_ids(codex_directory / f"{stem}.subagent-ids", ordered_ids)
+            for thread_id in ordered_ids:
+                copy_thread_rollouts(thread_id)
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
