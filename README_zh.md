@@ -244,7 +244,7 @@ forersi delete --session sglang-throughput
 ## 社区与参与贡献
 
 - 社区讨论：使用答疑、工作流设计交流与实验成果分享欢迎前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)。
-- 微信交流群：扫描下方二维码加入 ForeRSI 开源社区交流群（当前群码有效期至 2026 年 12 月 25 日；如已过期，请在 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions) 留言获取最新入群方式）。
+- 微信交流群：扫描下方二维码加入 ForeRSI 社区交流群。
 - 问题反馈与案例提交：提交 Bug、功能或工作流提案，或分享可复现实验案例，请使用 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
 - 更新记录：各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 - 参与贡献与规范：本地构建前置条件、验证步骤与提交规范见 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)，并请遵守[行为准则](CODE_OF_CONDUCT.md)与[安全策略](SECURITY.md)。感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。

@@ -244,7 +244,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 ## Community and Contributing
 
 - Discussions: Ask questions, propose workflow ideas, or share runs in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions).
-- WeChat Group: Scan the QR code below to join the ForeRSI WeChat community group (valid through December 25, 2026; if expired, leave a note in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions) for the latest invite).
+- WeChat Group: Scan the QR code below to join the ForeRSI WeChat community group.
 - Issues and Showcase: File structured bug reports, feature or workflow proposals, or reproducible benchmark reports via [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose).
 - Release history: Track changes across versions in [CHANGELOG.md](CHANGELOG.md).
 - Contributing and policies: Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, review the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md), and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
