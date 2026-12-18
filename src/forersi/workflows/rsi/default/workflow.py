@@ -389,6 +389,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 total_tokens=summary.total.total_tokens + inner_tokens,
                 cost_usd=summary.total.cost_usd + inner_cost,
                 by_harness=merged_by_harness,
+                unpriced_tokens=summary.total.unpriced_tokens,
             )
             for harness_key, reason in self.task.exhausted_harness_budgets().items():
                 if harness_key not in self.agent_scheduler.exhausted_harnesses:

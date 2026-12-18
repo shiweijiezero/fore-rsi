@@ -96,6 +96,7 @@ async def verify_end_to_end(
     await verify_scalable_pool_usage_and_reporting()
     await verify_budget_account_quota()
     await verify_checker_pool_and_subagents()
+    await verify_wave0_parallel_and_budget_pacing()
     await verify_directory_workflow_and_live_switching()
 
     session_name = "e2e-session"
@@ -3854,9 +3855,7 @@ async def verify_submit_and_failure_reporting() -> None:
             async def stub_reset() -> None:
                 return None
 
-            async def stub_ask(
-                *_args: object, **_kwargs: object
-            ) -> ExtInterventionCheckDecision:
+            async def stub_ask(*_args: object, **_kwargs: object) -> ExtInterventionCheckDecision:
                 rt_probe = probe_checker.agent_runtime
                 if checker_harness == "codex":
                     perm_args = rt_probe.permission_settings()  # type: ignore[attr-defined]
@@ -3876,7 +3875,9 @@ async def verify_submit_and_failure_reporting() -> None:
                     )
                 else:
                     agy_probe_cmd, _ = build_agy_headless_command(
-                        rt_probe, Path("/usr/bin/agy"), "audit"  # type: ignore[arg-type]
+                        rt_probe,
+                        Path("/usr/bin/agy"),
+                        "audit",  # type: ignore[arg-type]
                     )
                     observed_during_review.append(
                         (
@@ -4862,11 +4863,444 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(f"Unexpected `active_items_summary`: {active_sibs!r}")
         cur_sub = wf.task.current_task.task_submission
+        # Verify Turn-0 (`elapsed == 0.0`, zero tokens/experiments) `pace_telemetry()` surfaces
+        # bounded budgets (time, token, cost) or `budget="unbounded"` immediately across Wave-0
+        # prompt templates in both `task-default` and `task-inference`.
+        from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+        from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
+
+        for label, wf_cls in (
+            ("default", TaskDefaultWorkflow),
+            ("inference", TaskInferenceWorkflow),
+        ):
+            t0_wf = wf_cls(
+                WorkflowConfig(),
+                wf.session_directory.parent / f"t0-pace-{label}",
+                cache_directory=wf.shared_cache.root,
+            )
+            t0_wf.task.publish_task(
+                cur_sub.model_copy(
+                    update={
+                        "constraints": cur_sub.constraints.model_copy(
+                            update={
+                                "time_budget": 1800.0,
+                                "token_budget": 500_000,
+                                "cost_budget": 5.0,
+                            }
+                        )
+                    }
+                )
+            )
+            t0_pace = t0_wf.pace_telemetry()
+            if (
+                t0_pace is None
+                or t0_pace.get("time_budget") != "30m"
+                or t0_pace.get("time_remaining") != "30m"
+                or t0_pace.get("time_remaining_seconds") != 1800
+                or t0_pace.get("token_budget") != "500K"
+                or t0_pace.get("tokens_remaining") != "500K"
+                or t0_pace.get("cost_budget") != "$5.00"
+                or t0_pace.get("cost_remaining_usd") != "$5.00"
+                or "budget" in t0_pace
+            ):
+                raise AssertionError(
+                    f"Unexpected Turn-0 bounded `pace_telemetry()` for {label}: {t0_pace!r}"
+                )
+            wave0_prompts = (
+                t0_wf.render_role_prompt(
+                    "explorer/prepare_baseline.j2",
+                    {
+                        "task_file": t0_wf.task.current_revision_file,
+                        "record_draft_path": t0_wf.session_directory / "rec.md",
+                        "spec_draft_path": t0_wf.session_directory / "spec.md",
+                        "tool": "submit_exploration_item",
+                        "adoption_tool": "submit_reference_adoption",
+                        "can_adopt_references": False,
+                    },
+                ),
+                t0_wf.render_role_prompt(
+                    "explorer/study_framework.j2",
+                    {
+                        "task_file": t0_wf.task.current_revision_file,
+                        "refresh_existing": False,
+                        "baseline_workspace_path": None,
+                    },
+                ),
+                t0_wf.render_role_prompt(
+                    "experimenter/study_framework.j2",
+                    {
+                        "task_file": t0_wf.task.current_revision_file,
+                        "refresh_existing": False,
+                        "baseline_workspace_path": None,
+                        "baseline_experiment_spec": None,
+                        "baseline_experiment_commands": [],
+                        "resource_units": {"gpu0": "A100"},
+                    },
+                ),
+            )
+            for idx, rendered_w0 in enumerate(wave0_prompts):
+                if (
+                    "Session resource telemetry:" not in rendered_w0
+                    or '"time_budget": "30m"' not in rendered_w0
+                    or '"token_budget": "500K"' not in rendered_w0
+                    or '"cost_budget": "$5.00"' not in rendered_w0
+                ):
+                    raise AssertionError(
+                        f"Expected Turn-0 budget telemetry in {label} Wave-0 prompt #{idx}: {rendered_w0!r}"
+                    )
+
+        unbounded_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-pace-unbounded",
+            cache_directory=wf.shared_cache.root,
+        )
+        unbounded_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={"time_budget": None, "token_budget": None, "cost_budget": None}
+                    )
+                }
+            )
+        )
+        unbounded_pace = unbounded_wf.pace_telemetry()
+        if unbounded_pace is None or unbounded_pace.get("budget") != "unbounded":
+            raise AssertionError(
+                f"Expected Turn-0 unbounded `pace_telemetry()` with `budget='unbounded'`, got {unbounded_pace!r}"
+            )
+        # Per-harness budgets without global budgets must NOT report `budget='unbounded'`.
+        from forersi.workflow_runtimes.task import HarnessBudget
+
+        hb_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-pace-harness-budgets",
+            cache_directory=wf.shared_cache.root,
+        )
+        hb_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": None,
+                            "harness_budgets": {
+                                "claude": HarnessBudget(token_budget=400_000, cost_budget=6.0)
+                            },
+                        }
+                    )
+                }
+            )
+        )
+        hb_pace = hb_wf.pace_telemetry()
+        hb_claude = (
+            hb_pace.get("harness_budgets", {}).get("claude")
+            if isinstance(hb_pace, dict) and isinstance(hb_pace.get("harness_budgets"), dict)
+            else None
+        )
+        hb_watchdog_budget = hb_wf.task.budget_status()
+        hb_wd_claude = (
+            hb_watchdog_budget.get("harness_budgets", {}).get("claude")
+            if isinstance(hb_watchdog_budget, dict)
+            and isinstance(hb_watchdog_budget.get("harness_budgets"), dict)
+            else None
+        )
+        if (
+            hb_pace is None
+            or "budget" in hb_pace
+            or not isinstance(hb_claude, dict)
+            or hb_claude.get("token_budget") != "400K"
+            or hb_claude.get("tokens_remaining") != "400K"
+            or hb_claude.get("cost_budget") != "$6.00"
+            or hb_claude.get("cost_remaining_usd") != "$6.00"
+            or not isinstance(hb_wd_claude, dict)
+            or hb_wd_claude.get("token_budget") != 400_000
+            or hb_wd_claude.get("cost_budget_usd") != 6.0
+        ):
+            raise AssertionError(
+                f"Expected per-harness budget telemetry without `budget='unbounded'`, got pace={hb_pace!r}, watchdog={hb_watchdog_budget!r}"
+            )
+        # Verify real `build_monitored_session_context()` surfaces `budget_status` (including
+        # `harness_budgets`) and renders into Watchdog's `auditor/diagnose_dynamics.j2`.
+        from forersi.workflow_runtimes.session_monitor import build_monitored_session_context
+        from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+
+        monitored_hb_ctx = build_monitored_session_context(
+            hb_wf.session_directory.parent, str(hb_wf.session_directory)
+        )
+        monitored_hb_budget = (
+            monitored_hb_ctx.get("budget_status") if isinstance(monitored_hb_ctx, dict) else None
+        )
+        wd_render_wf = SidecarWatchdogWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "wd-budget-render-check",
+            cache_directory=wf.shared_cache.root,
+        )
+        rendered_wd_step3 = wd_render_wf.render_role_prompt(
+            "auditor/diagnose_dynamics.j2",
+            {
+                "review_number": 1,
+                "revision": 1,
+                "task_file": hb_wf.task.current_revision_file,
+                "target_session_dir": hb_wf.session_directory,
+                "is_attached": True,
+                "target_context": monitored_hb_ctx,
+                "step_tool": "submit_watchdog_dynamics_diagnosis",
+            },
+        )
+        if (
+            not isinstance(monitored_hb_budget, dict)
+            or not isinstance(monitored_hb_budget.get("harness_budgets"), dict)
+            or "claude" not in monitored_hb_budget["harness_budgets"]
+            or '"budget_status"' not in rendered_wd_step3
+            or '"cost_budget_usd": 6.0' not in rendered_wd_step3
+        ):
+            raise AssertionError(
+                f"Expected real `build_monitored_session_context()` + `diagnose_dynamics.j2` to surface `budget_status`: "
+                f"budget={monitored_hb_budget!r}, prompt={rendered_wd_step3!r}"
+            )
+        # Verify whole-task unpriced/partial cost consistency across `Task.budget_status()`,
+        # `pace_telemetry()`, `format_budget_brief_line()`, `build_monitored_session_context(live_task=...)`,
+        # and `same_task_requirements()` for `harness_budgets`-only revisions.
+        from forersi.agent_runtimes.usage import SessionUsageSummary, TokenUsage, save_session_usage
+        from forersi.reporting.frontier_brief import format_budget_brief_line
+
+        hb_rev1 = hb_wf.task.current_task
+        assert hb_rev1 is not None
+        hb_rev2 = hb_rev1.__class__(
+            revision_number=2,
+            revision_file_path=hb_rev1.revision_file_path,
+            task_submission=cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": None,
+                            "harness_budgets": {
+                                "claude": HarnessBudget(token_budget=600_000, cost_budget=9.0)
+                            },
+                        }
+                    )
+                }
+            ),
+        )
+        if not TaskDefaultWorkflow.same_task_requirements(hb_rev1, hb_rev2):
+            raise AssertionError(
+                "Expected `harness_budgets`-only task update to be treated as scheduling-only."
+            )
+        hb_brief_t0 = format_budget_brief_line(
+            hb_wf.session_directory,
+            pool=hb_wf.exploration_pool,
+            usage=None,
+            is_zh=False,
+        )
+        unpriced_claude = TokenUsage(input_tokens=500, unpriced_tokens=500)
+        hb_brief_unpriced = format_budget_brief_line(
+            hb_wf.session_directory,
+            pool=hb_wf.exploration_pool,
+            usage=SessionUsageSummary(
+                total=unpriced_claude,
+                by_harness={"claude": unpriced_claude},
+                unpriced_models=("unknown-model",),
+            ),
+            is_zh=False,
+        )
+        if (
+            hb_brief_t0 is None
+            or "claude:" not in hb_brief_t0
+            or "$6.00" not in hb_brief_t0
+            or hb_brief_unpriced is None
+            or "cost budget $6.00" not in hb_brief_unpriced
+            or "cost remaining $6.00" in hb_brief_unpriced
+        ):
+            raise AssertionError(
+                f"Expected `format_budget_brief_line()` to honor `harness_budgets` and unpriced usage: "
+                f"t0={hb_brief_t0!r}, unpriced={hb_brief_unpriced!r}"
+            )
+        cost_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-unpriced-partial-cost",
+            cache_directory=wf.shared_cache.root,
+        )
+        cost_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": 1800.0,
+                            "token_budget": 2000,
+                            "cost_budget": 10.0,
+                            "harness_budgets": {},
+                        }
+                    )
+                }
+            )
+        )
+        cost_wf.task.sync_usage(
+            total_tokens=500,
+            cost_usd=0.0,
+            by_harness={"codex": unpriced_claude},
+        )
+        unpriced_wd = cost_wf.task.budget_status()
+        unpriced_pace = cost_wf.pace_telemetry()
+        if (
+            not isinstance(unpriced_wd, dict)
+            or "used_cost_usd" in unpriced_wd
+            or "remaining_cost_usd" in unpriced_wd
+            or unpriced_wd.get("cost_budget_usd") != 10.0
+            or not isinstance(unpriced_pace, dict)
+            or "cost_remaining_usd" in unpriced_pace
+        ):
+            raise AssertionError(
+                f"Expected unpriced whole-task cost budget to omit remaining/used USD: "
+                f"wd={unpriced_wd!r}, pace={unpriced_pace!r}"
+            )
+        zero_priced_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-zero-priced-cost",
+            cache_directory=wf.shared_cache.root,
+        )
+        zero_priced_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": 10.0,
+                            "harness_budgets": {},
+                        }
+                    )
+                }
+            )
+        )
+        zero_priced_usage = TokenUsage(input_tokens=400, priced_tokens=400, cost_usd=0.0)
+        zero_priced_wf.task.sync_usage(
+            total_tokens=400,
+            cost_usd=0.0,
+            by_harness={"codex": zero_priced_usage},
+        )
+        zero_priced_pace = zero_priced_wf.pace_telemetry()
+        zero_priced_wd = zero_priced_wf.task.budget_status()
+        if (
+            not isinstance(zero_priced_pace, dict)
+            or zero_priced_pace.get("cost_remaining_usd") != "$10.00"
+            or not isinstance(zero_priced_wd, dict)
+            or zero_priced_wd.get("remaining_cost_usd") != 10.0
+        ):
+            raise AssertionError(
+                f"Expected $0-priced model to emit full remaining cost in both `pace_telemetry()` and `budget_status()`: "
+                f"pace={zero_priced_pace!r}, wd={zero_priced_wd!r}"
+            )
+        # Ephemeral unpriced tokens (excluded from `by_harness`) must still mark `partial_cost=True`
+        # in `Task.budget_status()` and emit `<=...` in `pace_telemetry()`.
+        zero_priced_wf.task.sync_usage(
+            total_tokens=600,
+            cost_usd=0.0,
+            by_harness={"codex": zero_priced_usage},
+            unpriced_tokens=200,
+        )
+        eph_wd = zero_priced_wf.task.budget_status()
+        eph_pace = zero_priced_wf.pace_telemetry()
+        if (
+            not isinstance(eph_wd, dict)
+            or eph_wd.get("partial_cost") is not True
+            or not isinstance(eph_pace, dict)
+            or eph_pace.get("cost_remaining_usd") != "<=$10.00"
+        ):
+            raise AssertionError(
+                f"Expected ephemeral unpriced tokens to mark partial cost in both `budget_status()` and `pace_telemetry()`: "
+                f"wd={eph_wd!r}, pace={eph_pace!r}"
+            )
+        priced_claude = TokenUsage(input_tokens=300, priced_tokens=300, cost_usd=1.25)
+        cost_wf.task.sync_usage(
+            total_tokens=800,
+            cost_usd=1.25,
+            by_harness={"codex": unpriced_claude, "claude": priced_claude},
+        )
+        partial_wd = cost_wf.task.budget_status()
+        partial_pace = cost_wf.pace_telemetry()
+        if (
+            not isinstance(partial_wd, dict)
+            or partial_wd.get("partial_cost") is not True
+            or partial_wd.get("remaining_cost_usd") != 8.75
+            or not isinstance(partial_pace, dict)
+            or partial_pace.get("cost_remaining_usd") != "<=$8.75"
+        ):
+            raise AssertionError(
+                f"Expected partial-cost whole-task upper bound in both `budget_status()` and `pace_telemetry()`: "
+                f"wd={partial_wd!r}, pace={partial_pace!r}"
+            )
+        # Disk usage newer than `live_task` spend + `live_task` elapsed clock ahead of disk must merge monotonically.
+        disk_newer = TokenUsage(input_tokens=1200, priced_tokens=1200, cost_usd=2.5)
+        save_session_usage(
+            cost_wf.session_directory,
+            SessionUsageSummary(
+                total=disk_newer,
+                by_harness={"claude": disk_newer},
+                active_seconds=15.0,
+            ),
+        )
+        cost_wf.task.base_elapsed_seconds = 120.0
+        merged_ctx = build_monitored_session_context(
+            cost_wf.session_directory.parent,
+            str(cost_wf.session_directory),
+            live_task=cost_wf.task,
+        )
+        merged_budget = merged_ctx.get("budget_status") if isinstance(merged_ctx, dict) else None
+        if (
+            not isinstance(merged_budget, dict)
+            or merged_budget.get("elapsed_seconds", 0) < 120
+            or merged_budget.get("used_tokens") != 1200
+            or merged_budget.get("used_cost_usd") != 2.5
+        ):
+            raise AssertionError(
+                f"Expected `build_monitored_session_context(live_task=...)` to merge live clock + fresher disk spend: "
+                f"{merged_budget!r}"
+            )
+        # Verify `explorer/study_framework.j2` and `experimenter/study_framework.j2` do NOT emit
+        # parallel Wave-0 banners once `#0` is registered even when `code_workspace_path` is None.
+        rendered_post_base_study = hb_wf.render_role_prompt(
+            "explorer/study_framework.j2",
+            {
+                "task_file": hb_wf.task.current_revision_file,
+                "refresh_existing": False,
+                "baseline_registered": True,
+                "baseline_workspace_path": None,
+                "has_experimenter": False,
+            },
+        )
+        rendered_post_base_exp_study = hb_wf.render_role_prompt(
+            "experimenter/study_framework.j2",
+            {
+                "task_file": hb_wf.task.current_revision_file,
+                "refresh_existing": False,
+                "baseline_registered": True,
+                "baseline_workspace_path": None,
+                "baseline_experiment_spec": None,
+                "baseline_experiment_commands": [],
+                "resource_units": {"gpu0": "A100"},
+            },
+        )
+        if (
+            "Cold-start Wave-0 coordination" in rendered_post_base_study
+            or "prepared in parallel by `explorer-1`" in rendered_post_base_exp_study
+        ):
+            raise AssertionError(
+                f"Unexpected parallel Wave-0 banner when `baseline_registered=True`: "
+                f"explorer={rendered_post_base_study!r}, experimenter={rendered_post_base_exp_study!r}"
+            )
+
         wf.task.publish_task(
             cur_sub.model_copy(
                 update={
                     "constraints": cur_sub.constraints.model_copy(
-                        update={"time_budget": 300.0, "cost_budget": 10.0}
+                        update={
+                            "time_budget": 300.0,
+                            "token_budget": 1_000_000,
+                            "cost_budget": 10.0,
+                        }
                     )
                 }
             )
@@ -4898,6 +5332,11 @@ async def verify_submit_and_failure_reporting() -> None:
         watchdog_budget = wf.task.budget_status()
         if (
             pace is None
+            or pace.get("time_budget") != "5m"
+            or pace.get("token_budget") != "1.00M"
+            or pace.get("tokens_remaining") != "375K"
+            or pace.get("cost_budget") != "$10.00"
+            or pace.get("cost_remaining_usd") != "$6.60"
             or pace.get("session_calls") != 18
             or pace.get("session_cost_usd") != "$3.40"
             or pace.get("cache_hit_rate") != "80%"
@@ -4916,6 +5355,120 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(
                 f"Unexpected pace/node/budget telemetry: pace={pace!r}, node={cand_spend!r}, budget={watchdog_budget!r}"
+            )
+        # Unpriced tokens mid-run must still show `cost_budget` without fabricating full `$10.00` remaining,
+        # and mixed priced + unpriced usage must mark `cost_remaining_usd` as an upper bound (`<=$...`).
+        prev_usage_summary = wf.cached_usage_summary
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(
+                turns=2,
+                input_tokens=50_000,
+                output_tokens=5_000,
+                cost_usd=0.0,
+                priced_tokens=0,
+            ),
+            by_node={},
+        )
+        unpriced_pace = wf.pace_telemetry()
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(
+                turns=18,
+                input_tokens=120_000,
+                cache_read_tokens=480_000,
+                output_tokens=25_000,
+                cost_usd=3.40,
+                priced_tokens=625_000,
+            ),
+            by_node={},
+            unpriced_models=("custom-local-model",),
+        )
+        partial_pace = wf.pace_telemetry()
+        # Provider-cost-only usage (`total_tokens == 0`, `cost_usd > 0`) and stale cached summary
+        # behind `task.used_cost_usd` / `task.by_harness_usage` must compute monotonic remaining cost.
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(turns=1, cost_usd=1.25),
+            by_node={},
+        )
+        provider_only_pace = wf.pace_telemetry()
+        hb_wf.task.sync_usage(
+            total_tokens=150_000,
+            cost_usd=2.50,
+            by_harness={
+                "claude": TokenUsage(
+                    turns=3, input_tokens=150_000, cost_usd=2.50, priced_tokens=150_000
+                )
+            },
+        )
+        hb_wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(turns=1, input_tokens=50_000, cost_usd=0.50, priced_tokens=50_000),
+            by_node={},
+            by_harness={
+                "claude": TokenUsage(
+                    turns=1, input_tokens=50_000, cost_usd=0.50, priced_tokens=50_000
+                )
+            },
+        )
+        hb_mono_pace = hb_wf.pace_telemetry()
+        hb_mono_claude = (
+            hb_mono_pace.get("harness_budgets", {}).get("claude")
+            if isinstance(hb_mono_pace, dict)
+            and isinstance(hb_mono_pace.get("harness_budgets"), dict)
+            else None
+        )
+        # Unpriced per-harness usage in `Task.budget_status()` must omit fake `$0.00` spend/full remaining.
+        unpriced_hb_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-budget-status-unpriced-hb",
+            cache_directory=wf.shared_cache.root,
+        )
+        unpriced_hb_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": None,
+                            "harness_budgets": {"claude": HarnessBudget(cost_budget=6.0)},
+                        }
+                    )
+                }
+            )
+        )
+        unpriced_hb_wf.task.sync_usage(
+            total_tokens=20_000,
+            cost_usd=0.0,
+            by_harness={"claude": TokenUsage(turns=1, input_tokens=20_000, unpriced_tokens=20_000)},
+        )
+        unpriced_hb_status = unpriced_hb_wf.task.budget_status()
+        unpriced_hb_claude = (
+            unpriced_hb_status.get("harness_budgets", {}).get("claude")
+            if isinstance(unpriced_hb_status, dict)
+            and isinstance(unpriced_hb_status.get("harness_budgets"), dict)
+            else None
+        )
+        wf.cached_usage_summary = prev_usage_summary
+        if (
+            unpriced_pace is None
+            or unpriced_pace.get("cost_budget") != "$10.00"
+            or "cost_remaining_usd" in unpriced_pace
+            or partial_pace is None
+            or partial_pace.get("session_cost_usd") != "$3.40+"
+            or partial_pace.get("cost_remaining_usd") != "<=$6.60"
+            or provider_only_pace is None
+            or provider_only_pace.get("cost_remaining_usd") != "$8.75"
+            or not isinstance(hb_mono_claude, dict)
+            or hb_mono_claude.get("tokens_remaining") != "250K"
+            or hb_mono_claude.get("cost_remaining_usd") != "$3.50"
+            or not isinstance(unpriced_hb_claude, dict)
+            or unpriced_hb_claude.get("cost_budget_usd") != 6.0
+            or "used_cost_usd" in unpriced_hb_claude
+            or "remaining_cost_usd" in unpriced_hb_claude
+        ):
+            raise AssertionError(
+                f"Unexpected unpriced/partial/monotonic telemetry: unpriced={unpriced_pace!r}, "
+                f"partial={partial_pace!r}, provider_only={provider_only_pace!r}, "
+                f"hb_mono={hb_mono_pace!r}, unpriced_hb={unpriced_hb_status!r}"
             )
         from pydantic import ValidationError
 
@@ -7130,9 +7683,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             async def immediate_operator_turn() -> None:
                 return None
 
-            async def record_runtime_send(
-                prompt: str, *, mode: str = "queue"
-            ) -> None:
+            async def record_runtime_send(prompt: str, *, mode: str = "queue") -> None:
                 nonlocal queued_dispatches
                 del prompt, mode
                 queued_dispatches += 1
@@ -9342,6 +9893,1251 @@ def verify_builtin_workflows_and_prompts() -> None:
             raise AssertionError(
                 "`rsi-default` prompts missing core Supervisor/Checker references."
             )
+
+
+async def verify_wave0_parallel_and_budget_pacing() -> None:
+    """Verify cold-start Wave-0 concurrency, barrier invariants, quota transitions, and pause hygiene."""
+    from contextlib import suppress
+
+    from forersi.config import WorkflowConfig
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_agent import (
+        AgentQuotaExhaustedError,
+        AgentState,
+        AgentTransientTurnError,
+        ExpectedToolCalls,
+        StepToolCalls,
+    )
+    from forersi.workflow_runtimes.exploration_pool import MetricTarget
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
+    from forersi.workflows.task.default.agents.explorer import ExplorerAgent
+    from forersi.workflows.task.default.agents.explorer.tools import (
+        submit_exploration_item,
+    )
+    from forersi.workflows.task.default.subflows.baseline_lifecycle import initialize_explorers
+    from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+    from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+
+    def bind_noop(agent_obj: Any) -> None:
+        async def noop_async(*_a: Any, **_k: Any) -> None:
+            return None
+
+        agent_obj.agent_runtime.start = noop_async
+        agent_obj.agent_runtime.close = noop_async
+        agent_obj.agent_runtime.reset_conversation = noop_async
+
+    async def build_wave0_wf(
+        root: Path,
+        cache: Path,
+        name: str,
+        *,
+        explorer_quota: int = 2,
+        include_experimenter: bool = True,
+        units: dict[str, str] | None = None,
+        explorer_roles: list[AgentAllocation] | None = None,
+    ) -> tuple[TaskDefaultWorkflow, dict[str, list[AgentAllocation]]]:
+        wf = TaskDefaultWorkflow(WorkflowConfig(), root / name, cache_directory=cache)
+        wf.checker_sidecar = wf.build_checker_sidecar("w1")
+        wf.exploration = ExplorationSubflow(wf, "w1")
+        wf.exploration.PAUSED_SLOT_COOLDOWN_SECONDS = 0.05  # type: ignore[misc]
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        roles: dict[str, list[AgentAllocation]] = {
+            "Explorer": explorer_roles
+            or [
+                AgentAllocation(
+                    harness="codex", model="gpt-5.4", effort="high", quota=explorer_quota
+                )
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
+            ],
+        }
+        if include_experimenter:
+            roles["Experimenter"] = [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+            ]
+        rev = wf.task.publish_task(
+            TaskSubmission(
+                goal=f"Verify Wave-0 scenario ({name})",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(
+                            units={"gpu0": "A100"} if units is None else units
+                        ),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                ),
+                agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        async with wf.agent_scheduler.role_quota_update(roles):
+            pass
+        if include_experimenter:
+            wf.experiments.request_team_update(None, rev)
+        return wf, roles
+
+    def bind_explorer_factory(
+        wf: TaskDefaultWorkflow,
+        explorer_cls: type[ExplorerAgent],
+        *,
+        on_create: Any = None,
+    ) -> None:
+        orig_create = wf.agent_scheduler.create_agent
+
+        async def create_custom(**kwargs: Any) -> Any:
+            target_cls = kwargs.get("agent_class")
+            if target_cls is ExplorerAgent:
+                if on_create is not None:
+                    res = on_create(kwargs)
+                    if asyncio.iscoroutine(res):
+                        await res
+                wf.agent_scheduler.quotas[explorer_cls] = wf.agent_scheduler.quotas[ExplorerAgent]
+                created = await orig_create(**{**kwargs, "agent_class": explorer_cls})
+                slot_entry = wf.agent_scheduler.active_agents.pop(created)
+                wf.agent_scheduler.active_agents[created] = (ExplorerAgent, slot_entry[1])
+                wf.agent_scheduler.quotas.pop(explorer_cls, None)
+                return created
+            return await orig_create(**kwargs)
+
+        wf.agent_scheduler.create_agent = create_custom  # type: ignore[method-assign]
+
+    async def cleanup_wave0_wf(wf: TaskDefaultWorkflow) -> None:
+        for sl in wf.exploration.slots.values():
+            if sl.driver_task is not None and not sl.driver_task.done():
+                sl.driver_task.cancel()
+                with suppress(BaseException):
+                    await sl.driver_task
+        for watcher in tuple(wf.exploration.in_flight_experiments.values()):
+            if not watcher.done():
+                watcher.cancel()
+        if wf.exploration.in_flight_experiments:
+            await asyncio.gather(
+                *wf.exploration.in_flight_experiments.values(), return_exceptions=True
+            )
+        wf.exploration.in_flight_experiments.clear()
+        if wf.checker_sidecar is not None:
+            await wf.checker_sidecar.close()
+
+    async def register_baseline_item(
+        explorer: ExplorerAgent,
+        git_base: Path,
+        *,
+        with_spec: bool = True,
+        slug: str = "0-baseline",
+    ) -> None:
+        b_ws = explorer.workspaces_directory / slug
+        provision_workspace_checkout(git_base, b_ws)
+        rec = explorer.drafts_directory / f"{slug}-rec.md"
+        write_private_text(rec, "## Baseline #0\nClean checkout.\n")
+        explorer.record_draft_path = rec
+        if with_spec:
+            spc = explorer.drafts_directory / f"{slug}-spc.md"
+            write_private_text(spc, "Measure c16 tok_s.")
+            explorer.spec_draft_path = spc
+            targets = [
+                MetricTarget(condition="c16", metric="tok_s", unit="tok/s", direction="higher")
+            ]
+        else:
+            explorer.spec_draft_path = None
+            targets = []
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="prepare_baseline", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        try:
+            await submit_exploration_item(
+                name="Baseline",
+                description="Clean reference",
+                parent_exploration_ids=[],
+                code_workspace_path=str(b_ws),
+                target_metrics=targets,
+                explorer=explorer,
+            )
+        finally:
+            explorer.step_tool_calls = None
+
+    with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
+        root = Path(tmp_str)
+        cache = root / "cache"
+        git_base = root / "seed-repo"
+        git_base.mkdir(parents=True, exist_ok=True)
+        write_private_text(git_base / "engine.py", "VERSION = 1\n")
+
+        # 1. Quota == 1 queues `#0` before studying `target_profile.md` + preserves refresh flag on mid-study failure.
+        q1_wf, _ = await build_wave0_wf(root, cache, "q1", explorer_quota=1)
+        q1_events: list[str] = []
+
+        class QuotaOneExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def prepare_baseline(
+                self, *, allow_reference_adoption: bool = True, feedback: str | None = None
+            ) -> None:
+                del allow_reference_adoption, feedback
+                q1_events.append(f"prepare:{self.agent_name}")
+                await register_baseline_item(self, git_base)
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                if "0" not in self.workflow.exploration.in_flight_experiments:
+                    raise AssertionError("Expected quota=1 `#0` queued before `study_framework`.")
+                q1_events.append(f"study:{self.agent_name}")
+                write_private_text(self.workflow.target_profile_path, "# Quota-1 Profile\n")
+
+        bind_explorer_factory(q1_wf, QuotaOneExplorer)
+        try:
+            await initialize_explorers(q1_wf.exploration)
+            if (
+                set(q1_wf.exploration.slots) != {"explorer-1"}
+                or "0" not in q1_wf.exploration.in_flight_experiments
+                or q1_events != ["prepare:explorer-1"]
+            ):
+                raise AssertionError(f"Unexpected quota=1 init state: {q1_events}")
+            q1_slot = q1_wf.exploration.slots["explorer-1"]
+            q1_state = await q1_wf.exploration.prepare_target_profile_before_step(
+                q1_slot, allow_over_quota=False
+            )
+            if (
+                q1_state != "yielded"
+                or q1_slot.explorer is None
+                or q1_events != ["prepare:explorer-1", "study:explorer-1"]
+            ):
+                raise AssertionError(f"Expected quota=1 study after `#0` queued, got {q1_events}")
+            q1_wf.reference_profile_needs_refresh = True
+            q1_wf.exploration.target_profile_attempted = False
+            mid_refresh_flag: bool | None = None
+
+            async def failing_refresh(task_file: Path) -> None:
+                del task_file
+                nonlocal mid_refresh_flag
+                q1_wf.save_checkpoint()
+                mid_refresh_flag = q1_wf.reference_profile_needs_refresh
+                raise RuntimeError("interrupted mid-refresh")
+
+            q1_slot.explorer.study_framework = failing_refresh  # type: ignore[method-assign]
+            try:
+                await q1_wf.exploration.prepare_target_profile_before_step(
+                    q1_slot, allow_over_quota=False
+                )
+                raise AssertionError("Expected mid-refresh RuntimeError to propagate.")
+            except RuntimeError as refresh_err:
+                if "interrupted mid-refresh" not in str(refresh_err):
+                    raise
+            if (
+                mid_refresh_flag is not True
+                or not q1_wf.reference_profile_needs_refresh
+                or q1_wf.exploration.target_profile_attempted
+            ):
+                raise AssertionError("Expected `reference_profile_needs_refresh` to survive crash.")
+        finally:
+            await cleanup_wave0_wf(q1_wf)
+
+        # 2. Normal `study_framework` return WITHOUT writing `target_profile.md` must NOT cause a retry storm.
+        nowrite_wf, _ = await build_wave0_wf(root, cache, "no-write-no-storm", explorer_quota=2)
+        nowrite_calls: list[str] = []
+
+        class NoWriteStudyExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def prepare_baseline(
+                self, *, allow_reference_adoption: bool = True, feedback: str | None = None
+            ) -> None:
+                del allow_reference_adoption, feedback
+                await register_baseline_item(self, git_base)
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                nowrite_calls.append(self.agent_name)
+                # Intentionally returns normally without creating `shared/target_profile.md`.
+
+        bind_explorer_factory(nowrite_wf, NoWriteStudyExplorer)
+        try:
+            await asyncio.wait_for(initialize_explorers(nowrite_wf.exploration), timeout=20.0)
+            peer_sl = nowrite_wf.exploration.slots["explorer-2"]
+            if peer_sl.driver_task is not None:
+                await asyncio.wait_for(peer_sl.driver_task, timeout=20.0)
+            lead_sl = nowrite_wf.exploration.slots["explorer-1"]
+            st_sel = await nowrite_wf.exploration.prepare_target_profile_before_step(
+                lead_sl, allow_over_quota=False
+            )
+            st_impl = await nowrite_wf.exploration.prepare_target_profile_before_step(
+                lead_sl, allow_over_quota=True
+            )
+            if (
+                nowrite_calls != ["explorer-2"]
+                or st_sel != "ready"
+                or st_impl != "ready"
+                or not nowrite_wf.exploration.target_profile_attempted
+            ):
+                raise AssertionError(
+                    f"Expected normal non-writing `study_framework` not to retry across later steps: "
+                    f"calls={nowrite_calls}, states={(st_sel, st_impl)}"
+                )
+        finally:
+            await cleanup_wave0_wf(nowrite_wf)
+
+        # 3. Wave-0 peer transient failures (`study`, `start`) and mid-startup quota shrink `2 -> 1`.
+        async def run_resilience_mode(fault_mode: str) -> None:
+            res_wf, res_roles = await build_wave0_wf(root, cache, f"res-{fault_mode}")
+            peer_started = asyncio.Event()
+            study_calls: list[str] = []
+
+            class ResilientExplorer(ExplorerAgent):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    super().__init__(*args, **kwargs)
+                    bind_noop(self)
+
+                async def prepare_baseline(
+                    self, *, allow_reference_adoption: bool = True, feedback: str | None = None
+                ) -> None:
+                    del allow_reference_adoption, feedback
+                    if fault_mode == "quota_shrink_to_1":
+                        shrunk = {
+                            **res_roles,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=1
+                                )
+                            ],
+                        }
+                        async with self.workflow.agent_scheduler.role_quota_update(shrunk):
+                            pass
+                    else:
+                        await asyncio.wait_for(peer_started.wait(), timeout=20.0)
+                    await register_baseline_item(self, git_base)
+
+                async def study_framework(self, task_file: Path) -> None:
+                    del task_file
+                    study_calls.append(self.agent_name)
+                    if fault_mode == "peer_transient_study" and self.agent_name == "explorer-2":
+                        peer_started.set()
+                        raise AgentTransientTurnError("transient peer study outage")
+                    write_private_text(self.workflow.target_profile_path, "# Fallback Profile\n")
+
+            def on_create(kwargs: dict[str, Any]) -> None:
+                if (
+                    fault_mode == "peer_transient_start"
+                    and kwargs.get("saved_agent_name") == "explorer-2"
+                ):
+                    peer_started.set()
+                    raise AgentTransientTurnError("transient peer start outage")
+
+            bind_explorer_factory(res_wf, ResilientExplorer, on_create=on_create)
+            try:
+                await asyncio.wait_for(initialize_explorers(res_wf.exploration), timeout=20.0)
+                peer_slot = res_wf.exploration.slots.get("explorer-2")
+                if peer_slot is not None and peer_slot.driver_task is not None:
+                    await asyncio.wait_for(peer_slot.driver_task, timeout=20.0)
+                await asyncio.wait_for(
+                    res_wf.exploration.wait_for_pending_target_profile(), timeout=20.0
+                )
+                lead_slot = res_wf.exploration.slots["explorer-1"]
+                lead_state = await asyncio.wait_for(
+                    res_wf.exploration.prepare_target_profile_before_step(
+                        lead_slot, allow_over_quota=False
+                    ),
+                    timeout=20.0,
+                )
+                if (
+                    lead_state == "stopped"
+                    or not res_wf.has_target_profile()
+                    or "0" not in res_wf.exploration.in_flight_experiments
+                    or "explorer-1" not in study_calls
+                    or (fault_mode == "quota_shrink_to_1" and "explorer-2" in study_calls)
+                ):
+                    raise AssertionError(
+                        f"Wave-0 resilience failed ({fault_mode}): calls={study_calls}, state={lead_state}"
+                    )
+            finally:
+                await cleanup_wave0_wf(res_wf)
+
+        for mode in ("peer_transient_study", "peer_transient_start", "quota_shrink_to_1"):
+            await run_resilience_mode(mode)
+
+        # 4. Blocked `await_slot_explorer_start` wakes on mid-create quota shrink, overlay cap=1, and resumable pause.
+        async def run_edge_wake_mode(wake_mode: str) -> None:
+            edge_wf, edge_roles = await build_wave0_wf(
+                root, cache, f"edge-{wake_mode}", include_experimenter=False, units={}
+            )
+            entered_create = asyncio.Event()
+            never_release = asyncio.Event()
+
+            async def blocked_create(**kwargs: Any) -> Any:
+                del kwargs
+                entered_create.set()
+                await never_release.wait()
+                raise AssertionError("Expected blocked create_agent to be cancelled.")
+
+            edge_wf.agent_scheduler.create_agent = blocked_create  # type: ignore[method-assign]
+            slot2 = edge_wf.exploration.slot("explorer-2")
+            edge_wf.exploration.target_profile_done.clear()
+            ensure_coro = asyncio.create_task(
+                edge_wf.exploration.await_slot_explorer_start(
+                    slot2, allow_over_quota=False, min_quota=2
+                )
+            )
+            wait_peer_coro = (
+                asyncio.create_task(
+                    edge_wf.exploration.prepare_target_profile_before_step(
+                        edge_wf.exploration.slot("explorer-1")
+                    )
+                )
+                if wake_mode == "resumable_pause"
+                else None
+            )
+            try:
+                await asyncio.wait_for(entered_create.wait(), timeout=20.0)
+                if wake_mode == "mid_create_quota_shrink":
+                    shrunk = {
+                        **edge_roles,
+                        "Explorer": [
+                            AgentAllocation(
+                                harness="codex", model="gpt-5.4", effort="high", quota=1
+                            )
+                        ],
+                    }
+                    async with edge_wf.agent_scheduler.role_quota_update(shrunk):
+                        pass
+                elif wake_mode == "overlay_cap_1":
+                    edge_wf.explorer_quota_cap = 1
+                    edge_wf.exploration.wake_dispatcher()
+                else:
+                    edge_wf.shutting_down = True
+                    edge_wf.stop_requested.set()
+                if await asyncio.wait_for(ensure_coro, timeout=20.0) is not None:
+                    raise AssertionError(f"Expected clean abort for {wake_mode}.")
+                if wake_mode != "resumable_pause" and not slot2.dormant:
+                    raise AssertionError(f"Expected `explorer-2` parked dormant on {wake_mode}.")
+                if wait_peer_coro is not None:
+                    peer_state = await asyncio.wait_for(wait_peer_coro, timeout=20.0)
+                    if peer_state != "stopped" or edge_wf.task.should_stop:
+                        raise AssertionError(f"Expected resumable pause stop, got {peer_state!r}")
+            finally:
+                for pending in (ensure_coro, wait_peer_coro):
+                    if pending is not None and not pending.done():
+                        pending.cancel()
+                        with suppress(BaseException):
+                            await pending
+                await cleanup_wave0_wf(edge_wf)
+
+        for wake_mode in ("mid_create_quota_shrink", "overlay_cap_1", "resumable_pause"):
+            await run_edge_wake_mode(wake_mode)
+
+        # 5. Sole-model Explorer quota exhaustion on `explorer-2` propagates across happy, transient-lead, and unmeasured `#0`.
+        async def run_sole_quota_exhaust_mode(lead_mode: str) -> None:
+            qex_wf, _ = await build_wave0_wf(
+                root,
+                cache,
+                f"sole-qex-{lead_mode}",
+                include_experimenter=(lead_mode != "unmeasured"),
+                units={} if lead_mode == "unmeasured" else None,
+            )
+            peer_ready = asyncio.Event()
+            lead_done = asyncio.Event()
+
+            class SoleQuotaExplorer(ExplorerAgent):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    super().__init__(*args, **kwargs)
+                    bind_noop(self)
+
+                async def prepare_baseline(
+                    self, *, allow_reference_adoption: bool = True, feedback: str | None = None
+                ) -> None:
+                    del allow_reference_adoption, feedback
+                    await asyncio.wait_for(peer_ready.wait(), timeout=20.0)
+                    if lead_mode == "transient_lead":
+                        peer_sl = self.workflow.exploration.slots["explorer-2"]
+                        if peer_sl.driver_task is not None:
+                            with suppress(BaseException):
+                                await asyncio.wait_for(peer_sl.driver_task, timeout=20.0)
+                        raise AgentTransientTurnError("lead transient after peer quota exhausted")
+                    await register_baseline_item(
+                        self, git_base, with_spec=(lead_mode != "unmeasured")
+                    )
+                    lead_done.set()
+
+                async def study_framework(self, task_file: Path) -> None:
+                    del task_file
+                    peer_ready.set()
+                    if lead_mode == "unmeasured":
+                        await asyncio.wait_for(lead_done.wait(), timeout=20.0)
+                        await asyncio.sleep(0.05)
+                    raise AgentQuotaExhaustedError(
+                        "sole explorer model quota exhausted", agent=self
+                    )
+
+            bind_explorer_factory(qex_wf, SoleQuotaExplorer)
+            try:
+                caught = False
+                try:
+                    await asyncio.wait_for(initialize_explorers(qex_wf.exploration), timeout=20.0)
+                except AgentQuotaExhaustedError:
+                    caught = True
+                if not caught:
+                    raise AssertionError(f"Expected `AgentQuotaExhaustedError` for {lead_mode}.")
+            finally:
+                await cleanup_wave0_wf(qex_wf)
+
+        for lead_mode in ("happy", "transient_lead", "unmeasured"):
+            await run_sole_quota_exhaust_mode(lead_mode)
+
+        # 6. Early peer completion AND READY-state transient exit release scheduler slot before `explorer-1` quota=1 respawn.
+        async def run_early_release_mode(peer_outcome: str) -> None:
+            rel_wf, rel_roles = await build_wave0_wf(root, cache, f"release-{peer_outcome}")
+            peer_done_ev = asyncio.Event()
+            prepare_attempts = 0
+
+            class ReleasePeerExplorer(ExplorerAgent):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    super().__init__(*args, **kwargs)
+                    bind_noop(self)
+
+                async def study_framework(self, task_file: Path) -> None:
+                    del task_file
+                    if peer_outcome == "ready_transient" and self.agent_name == "explorer-2":
+                        await self.set_state(AgentState.READY)
+                        peer_done_ev.set()
+                        raise AgentTransientTurnError("transient peer error while READY")
+                    write_private_text(self.workflow.target_profile_path, "# Early Profile\n")
+                    peer_done_ev.set()
+
+                async def prepare_baseline(
+                    self, *, allow_reference_adoption: bool = True, feedback: str | None = None
+                ) -> None:
+                    del allow_reference_adoption, feedback
+                    nonlocal prepare_attempts
+                    prepare_attempts += 1
+                    if prepare_attempts == 1:
+                        await asyncio.wait_for(peer_done_ev.wait(), timeout=20.0)
+                        peer_sl = self.workflow.exploration.slots["explorer-2"]
+                        if peer_sl.driver_task is not None:
+                            await asyncio.wait_for(peer_sl.driver_task, timeout=20.0)
+                        shrunk = {
+                            **rel_roles,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=1
+                                )
+                            ],
+                        }
+                        async with self.workflow.agent_scheduler.role_quota_update(shrunk):
+                            pass
+                        await self.set_state(AgentState.FAILED)
+                        raise AgentTransientTurnError("lead disconnect after peer exit")
+                    await register_baseline_item(self, git_base)
+
+            bind_explorer_factory(rel_wf, ReleasePeerExplorer)
+            try:
+                await asyncio.wait_for(initialize_explorers(rel_wf.exploration), timeout=20.0)
+                if prepare_attempts != 2 or "0" not in rel_wf.exploration.in_flight_experiments:
+                    raise AssertionError(
+                        f"Expected `explorer-1` respawn on quota=1 ({peer_outcome}), attempts={prepare_attempts}"
+                    )
+            finally:
+                await cleanup_wave0_wf(rel_wf)
+
+        for peer_outcome in ("normal_early", "ready_transient"):
+            await run_early_release_mode(peer_outcome)
+
+        # 7. Wave-1 takeover outside `llm_step_gate`, model rebalance `A -> B` & `quota == 0` gate,
+        # post-wait `execute_slot_round` surplus parking + Priority-1 `#0` conclusion, and `run()` resumable pause.
+        takeover_wf, _ = await build_wave0_wf(
+            root, cache, "wave1-takeover", include_experimenter=False, units={}
+        )
+        takeover_wf.exploration.baseline_initialized = True
+        writer_entered = asyncio.Event()
+        release_writer = asyncio.Event()
+        takeover_authors: list[str] = []
+
+        class TakeoverExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                takeover_authors.append(self.agent_name)
+                if self.agent_name == "explorer-1":
+                    writer_entered.set()
+                    await asyncio.wait_for(release_writer.wait(), timeout=20.0)
+                    raise AgentTransientTurnError("writer transient failure")
+                write_private_text(self.workflow.target_profile_path, "# Takeover Profile\n")
+
+        bind_explorer_factory(takeover_wf, TakeoverExplorer)
+        try:
+            slot_a = takeover_wf.exploration.slot("explorer-1")
+            slot_b = takeover_wf.exploration.slot("explorer-2")
+            task_a = asyncio.create_task(
+                takeover_wf.exploration.prepare_target_profile_before_step(slot_a)
+            )
+            await asyncio.wait_for(writer_entered.wait(), timeout=20.0)
+            task_b = asyncio.create_task(
+                takeover_wf.exploration.prepare_target_profile_before_step(slot_b)
+            )
+            await asyncio.sleep(0.05)
+            if not slot_a.active_llm_step or slot_b.active_llm_step:
+                raise AssertionError(
+                    f"Expected waiting peer outside `llm_step_gate`: a={slot_a.active_llm_step}, b={slot_b.active_llm_step}"
+                )
+            release_writer.set()
+            writer_failed = False
+            try:
+                await asyncio.wait_for(task_a, timeout=20.0)
+            except AgentTransientTurnError:
+                writer_failed = True
+            peer_state = await asyncio.wait_for(task_b, timeout=20.0)
+            if (
+                not writer_failed
+                or peer_state != "yielded"
+                or not takeover_wf.has_target_profile()
+                or takeover_authors != ["explorer-1", "explorer-2"]
+            ):
+                raise AssertionError(
+                    f"Expected peer takeover after writer transient error: authors={takeover_authors}"
+                )
+        finally:
+            await cleanup_wave0_wf(takeover_wf)
+
+        rebal_wf, model_a_roles = await build_wave0_wf(
+            root, cache, "rebal-gate", explorer_quota=1, include_experimenter=False, units={}
+        )
+        rebal_wf.exploration.baseline_initialized = True
+        studied_models: list[str | None] = []
+
+        class RebalExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                studied_models.append(self.agent_runtime.agent_config.model)
+                write_private_text(self.workflow.target_profile_path, "# Rebalanced Profile\n")
+
+        bind_explorer_factory(rebal_wf, RebalExplorer)
+        try:
+            rslot = rebal_wf.exploration.slot("explorer-1")
+            initial_ex = await rebal_wf.exploration.ensure_slot_explorer(rslot)
+            assert (
+                initial_ex is not None and initial_ex.agent_runtime.agent_config.model == "gpt-5.4"
+            )
+            zero_roles = {
+                **model_a_roles,
+                "Explorer": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                ],
+            }
+            async with rebal_wf.agent_scheduler.role_quota_update(zero_roles):
+                pass
+            gated_task = asyncio.create_task(
+                rebal_wf.exploration.prepare_target_profile_before_step(
+                    rslot, allow_over_quota=False, require_baseline_initialized=False
+                )
+            )
+            await asyncio.sleep(0.05)
+            if gated_task.done() or studied_models:
+                raise AssertionError(
+                    "Expected `prepare_target_profile_before_step` blocked at quota==0."
+                )
+            model_b_roles = {
+                **model_a_roles,
+                "Explorer": [
+                    AgentAllocation(
+                        harness="claude", model="claude-opus-4-6", effort="high", quota=1
+                    )
+                ],
+            }
+            async with rebal_wf.agent_scheduler.role_quota_update(model_b_roles):
+                pass
+            if await asyncio.wait_for(gated_task, timeout=20.0) != "yielded" or studied_models != [
+                "claude-opus-4-6"
+            ]:
+                raise AssertionError(
+                    f"Expected Model A replaced by Model B before study, got {studied_models}"
+                )
+        finally:
+            await cleanup_wave0_wf(rebal_wf)
+
+        # Dropping `quota -> 0` mid-start across `replace_reconfigured_slot_member` must abort cleanly
+        # (releasing `target_profile_done` & `active_llm_step` instead of wedging or returning `"stopped"`),
+        # then finish once quota restores `0 -> 1`.
+        mid0_wf, mid0_roles = await build_wave0_wf(
+            root,
+            cache,
+            "mid-start-quota-zero",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+        )
+        mid0_create_entered = asyncio.Event()
+        mid0_never = asyncio.Event()
+        mid0_studied: list[str] = []
+        mid0_create_calls = 0
+
+        class MidZeroExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                mid0_studied.append(self.agent_name)
+                write_private_text(self.workflow.target_profile_path, "# Mid-Zero Profile\n")
+
+        async def block_first_create(kwargs: dict[str, Any]) -> None:
+            del kwargs
+            nonlocal mid0_create_calls
+            mid0_create_calls += 1
+            if mid0_create_calls == 1:
+                mid0_create_entered.set()
+                await mid0_never.wait()
+
+        bind_explorer_factory(mid0_wf, MidZeroExplorer, on_create=block_first_create)
+        try:
+            m0_slot = mid0_wf.exploration.slot("explorer-1")
+            m0_task = asyncio.create_task(
+                mid0_wf.exploration.prepare_target_profile_before_step(
+                    m0_slot, allow_over_quota=False, require_baseline_initialized=False
+                )
+            )
+            await asyncio.wait_for(mid0_create_entered.wait(), timeout=20.0)
+            mid0_zero = {
+                **mid0_roles,
+                "Explorer": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                ],
+            }
+            async with mid0_wf.agent_scheduler.role_quota_update(mid0_zero):
+                pass
+            await asyncio.sleep(0.05)
+            if (
+                m0_task.done()
+                or m0_slot.active_llm_step
+                or not mid0_wf.exploration.target_profile_done.is_set()
+            ):
+                raise AssertionError(
+                    f"Expected quota=0 mid-start abort to release barrier and re-wait without returning stopped: "
+                    f"done={m0_task.done()}, active_llm={m0_slot.active_llm_step}, barrier_set={mid0_wf.exploration.target_profile_done.is_set()}"
+                )
+            async with mid0_wf.agent_scheduler.role_quota_update(mid0_roles):
+                pass
+            m0_state = await asyncio.wait_for(m0_task, timeout=20.0)
+            if (
+                m0_state != "yielded"
+                or not mid0_wf.has_target_profile()
+                or mid0_studied != ["explorer-1"]
+            ):
+                raise AssertionError(
+                    f"Expected quota restore 0 -> 1 to complete study cleanly: state={m0_state!r}, studied={mid0_studied}"
+                )
+        finally:
+            await cleanup_wave0_wf(mid0_wf)
+
+        # Post-wait `execute_slot_round` re-checks `should_park_surplus` AND Priority-1 `ready_to_conclude`.
+        p1_wf, p1_roles = await build_wave0_wf(
+            root, cache, "post-wait-p1-and-surplus", explorer_quota=3
+        )
+        p1_wf.exploration.baseline_initialized = True
+        p1_wf.exploration.claim_target_profile_barrier()
+        p1_actions: list[str] = []
+
+        class PostWaitExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def propose_direction(
+                self, feedback: str | None, required_parent_exploration_id: str | None
+            ) -> str | None:
+                del feedback, required_parent_exploration_id
+                p1_actions.append(f"propose:{self.agent_name}")
+                return None
+
+        bind_explorer_factory(p1_wf, PostWaitExplorer)
+        try:
+            s1 = p1_wf.exploration.slot("explorer-1")
+            s3 = p1_wf.exploration.slot("explorer-3")
+            s1.explorer = await p1_wf.exploration.ensure_slot_explorer(s1)
+            s3.explorer = await p1_wf.exploration.ensure_slot_explorer(s3)
+            assert s1.explorer is not None
+            await register_baseline_item(s1.explorer, git_base)
+
+            async def fake_drive_item(slot_arg: Any, item_id_arg: str) -> Any:
+                p1_actions.append(f"drive:{slot_arg.explorer_name}:{item_id_arg}")
+                return "task_stopped"
+
+            p1_wf.exploration.drive_item = fake_drive_item  # type: ignore[method-assign]
+            t1 = asyncio.create_task(p1_wf.exploration.execute_slot_round(s1))
+            t3 = asyncio.create_task(p1_wf.exploration.execute_slot_round(s3))
+            await asyncio.sleep(0.05)
+            # Shrink quota 3 -> 1 and land `#0` in `ready_to_conclude` while both wait on `target_profile_done`.
+            shrunk_p1 = {
+                **p1_roles,
+                "Explorer": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                ],
+            }
+            async with p1_wf.agent_scheduler.role_quota_update(shrunk_p1):
+                pass
+            p1_wf.exploration.enqueue_ready_conclusion("0")
+            write_private_text(p1_wf.target_profile_path, "# Profile Ready\n")
+            p1_wf.exploration.release_target_profile_barrier(study_completed=True)
+            await asyncio.wait_for(asyncio.gather(t1, t3), timeout=20.0)
+            working_after = [
+                s.explorer_name for s in p1_wf.exploration.slots.values() if s.is_working_slot()
+            ]
+            if (
+                any(act.startswith("propose:") for act in p1_actions)
+                or p1_actions != ["drive:explorer-1:0"]
+                or len(working_after) != 1
+            ):
+                raise AssertionError(
+                    f"Expected post-wait Priority-1 conclusion + surplus parking: actions={p1_actions}, working={working_after}"
+                )
+        finally:
+            await cleanup_wave0_wf(p1_wf)
+
+        # `ExplorationSubflow.run()` exits cleanly on resumable pause (`stop_requested` with `task.should_stop=False`) without spin.
+        pause_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "run-resumable-pause",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        pause_wf.exploration.baseline_initialized = True
+        pause_wf.exploration.claim_target_profile_barrier()
+        run_slot_entries = 0
+        orig_run_slot = pause_wf.exploration.run_slot
+
+        async def counted_run_slot(slot_arg: Any) -> None:
+            nonlocal run_slot_entries
+            run_slot_entries += 1
+            await orig_run_slot(slot_arg)
+
+        pause_wf.exploration.run_slot = counted_run_slot  # type: ignore[method-assign]
+        bind_explorer_factory(pause_wf, PostWaitExplorer)
+        try:
+            pause_wf.exploration.slot("explorer-1")
+            run_task = asyncio.create_task(pause_wf.exploration.run())
+            await asyncio.sleep(0.05)
+            pause_wf.shutting_down = True
+            pause_wf.stop_requested.set()
+            await asyncio.wait_for(run_task, timeout=20.0)
+            if pause_wf.task.should_stop or run_slot_entries > 4:
+                raise AssertionError(
+                    f"Expected `ExplorationSubflow.run()` to exit cleanly on resumable pause without respawn spin: entries={run_slot_entries}"
+                )
+        finally:
+            await cleanup_wave0_wf(pause_wf)
+
+        # 8. Surplus `explorer-2` (`allow_over_quota=False`) after `2 -> 1` shrink yields WITHOUT spawning
+        # an over-quota 2nd agent (letting lead `explorer-1` complete study), while a non-surplus slot
+        # still does not deadlock when a non-working sibling temporarily holds the scheduler slot.
+        ovq_wf, ovq_roles = await build_wave0_wf(
+            root,
+            cache,
+            "prepare-surplus-yield-and-non-deadlock",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        ovq_wf.exploration.baseline_initialized = True
+        ovq_authors: list[str] = []
+
+        class SiblingActiveExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                ovq_authors.append(self.agent_name)
+                write_private_text(self.workflow.target_profile_path, "# Non-Deadlocking Profile\n")
+
+        bind_explorer_factory(ovq_wf, SiblingActiveExplorer)
+        try:
+            s_lead = ovq_wf.exploration.slot("explorer-1")
+            s_peer = ovq_wf.exploration.slot("explorer-2")
+            assert await ovq_wf.exploration.ensure_slot_explorer(s_lead) is not None
+            shrunk_ovq = {
+                **ovq_roles,
+                "Explorer": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                ],
+            }
+            async with ovq_wf.agent_scheduler.role_quota_update(shrunk_ovq):
+                pass
+            # Both slots are working (`len==2 > quota==1`), so surplus `s_peer` must yield without spawning.
+            peer_prep = asyncio.create_task(
+                ovq_wf.exploration.prepare_target_profile_before_step(
+                    s_peer, allow_over_quota=False
+                )
+            )
+            res_peer = await asyncio.wait_for(peer_prep, timeout=20.0)
+            if res_peer != "yielded" or s_peer.explorer is not None or ovq_authors:
+                raise AssertionError(
+                    f"Expected surplus `explorer-2` to yield without spawning over-quota agent: "
+                    f"res={res_peer!r}, explorer={s_peer.explorer!r}, authors={ovq_authors}"
+                )
+            # When `elastic_slots` allows a 2nd non-dormant slot (`max_total=2`) and `s_lead` is
+            # passively awaiting an experiment (`is_working_slot()==False`) while temporarily still
+            # holding `active_agents`, `s_peer` is NOT surplus (`1 <= 1`) and completes study without deadlocking.
+            shrunk_elastic = {
+                **ovq_roles,
+                "Explorer": [
+                    AgentAllocation(
+                        harness="codex",
+                        model="gpt-5.4",
+                        effort="high",
+                        quota=1,
+                        elastic_slots=True,
+                    )
+                ],
+            }
+            async with ovq_wf.agent_scheduler.role_quota_update(shrunk_elastic):
+                pass
+            s_lead.awaiting_experiment_id = "1"
+            res_peer_non_surplus = await asyncio.wait_for(
+                ovq_wf.exploration.prepare_target_profile_before_step(
+                    s_peer, allow_over_quota=False
+                ),
+                timeout=20.0,
+            )
+            if (
+                res_peer_non_surplus != "yielded"
+                or not ovq_wf.has_target_profile()
+                or ovq_authors != ["explorer-2"]
+            ):
+                raise AssertionError(
+                    f"Expected non-surplus `explorer-2` to complete study without deadlocking: "
+                    f"res={res_peer_non_surplus!r}, authors={ovq_authors}"
+                )
+        finally:
+            await cleanup_wave0_wf(ovq_wf)
+
+        # 9. Resumable pause (`stop_requested` with `task.should_stop=False`) skips `study_framework`
+        # follow-up nudge AND preserves a just-proposed direction in `select_direction` without retiring it.
+        pause_turn_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "pause-study-and-select",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+        )
+        study_turn_count = 0
+
+        class PauseTurnExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def run_unstructured_turn(
+                self, prompt: str, *, step: str, allow_empty: bool = False
+            ) -> str:
+                del prompt, step, allow_empty
+                nonlocal study_turn_count
+                study_turn_count += 1
+                self.workflow.stop_requested.set()
+                return "paused before writing file"
+
+            async def propose_direction(
+                self, feedback: str | None, required_parent_exploration_id: str | None
+            ) -> str | None:
+                del feedback, required_parent_exploration_id
+                await register_baseline_item(self, git_base, with_spec=False)
+                self.workflow.stop_requested.set()
+                return "0"
+
+        bind_explorer_factory(pause_turn_wf, PauseTurnExplorer)
+        try:
+            pause_turn_wf.exploration.baseline_initialized = True
+            pause_turn_wf.reference_profile_needs_refresh = True
+            pslot = pause_turn_wf.exploration.slot("explorer-1")
+            pex = await pause_turn_wf.exploration.ensure_slot_explorer(pslot)
+            assert pex is not None
+            pause_prep_state = await pause_turn_wf.exploration.prepare_target_profile_before_step(
+                pslot, allow_over_quota=False
+            )
+            if (
+                pause_prep_state != "stopped"
+                or study_turn_count != 1
+                or pause_turn_wf.task.should_stop
+                or not pause_turn_wf.reference_profile_needs_refresh
+                or pause_turn_wf.exploration.target_profile_attempted
+            ):
+                raise AssertionError(
+                    f"Expected resumable pause during `study_framework` to skip follow-up AND preserve `reference_profile_needs_refresh`: "
+                    f"state={pause_prep_state!r}, turns={study_turn_count}, refresh={pause_turn_wf.reference_profile_needs_refresh}, "
+                    f"attempted={pause_turn_wf.exploration.target_profile_attempted}"
+                )
+            pause_turn_wf.stop_requested.clear()
+            from forersi.workflows.task.default.subflows.explorer_pool import NewExplorationRound
+
+            sel_res = await pause_turn_wf.exploration.select_direction(pslot, NewExplorationRound())
+            preserved_item = pause_turn_wf.exploration_pool.get("0")
+            if (
+                sel_res is not None
+                or pslot.stage != "implement"
+                or pslot.item_id != "0"
+                or preserved_item.status == "retired"
+            ):
+                raise AssertionError(
+                    f"Expected `select_direction` on resumable pause to preserve proposed item without retiring it: "
+                    f"res={sel_res!r}, stage={pslot.stage!r}, item_id={pslot.item_id!r}, status={preserved_item.status!r}"
+                )
+        finally:
+            await cleanup_wave0_wf(pause_turn_wf)
+
+        # 10. Temporary `Explorer` `quota == 0` during `ensure_initial_slot()` must keep
+        # `ExplorationSubflow.run()` alive (never exiting cleanly with `baseline_initialized=False`
+        # or leaking active scheduler slots), and finish `#0` once `quota` restores `0 -> 1`.
+        init0_wf, init0_roles = await build_wave0_wf(
+            root, cache, "init-quota-zero-keepalive", explorer_quota=1
+        )
+        init0_create_entered = asyncio.Event()
+        init0_never = asyncio.Event()
+        init0_baseline_queued = asyncio.Event()
+        init0_create_calls = 0
+
+        class InitZeroExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                bind_noop(self)
+
+            async def prepare_baseline(
+                self, *, allow_reference_adoption: bool = True, feedback: str | None = None
+            ) -> None:
+                del allow_reference_adoption, feedback
+                await register_baseline_item(self, git_base)
+                init0_baseline_queued.set()
+
+            async def study_framework(self, task_file: Path) -> None:
+                del task_file
+                write_private_text(self.workflow.target_profile_path, "# Init-Zero Profile\n")
+
+            async def propose_direction(
+                self, feedback: str | None, required_parent_exploration_id: str | None
+            ) -> str | None:
+                del feedback, required_parent_exploration_id
+                self.workflow.stop_requested.set()
+                return None
+
+        async def block_init_create(kwargs: dict[str, Any]) -> None:
+            del kwargs
+            nonlocal init0_create_calls
+            init0_create_calls += 1
+            if init0_create_calls == 1:
+                init0_create_entered.set()
+                await init0_never.wait()
+
+        bind_explorer_factory(init0_wf, InitZeroExplorer, on_create=block_init_create)
+        init0_run_task = asyncio.create_task(init0_wf.exploration.run())
+        try:
+            await asyncio.wait_for(init0_create_entered.wait(), timeout=20.0)
+            init0_zero = {
+                **init0_roles,
+                "Explorer": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                ],
+            }
+            async with init0_wf.agent_scheduler.role_quota_update(init0_zero):
+                pass
+            await asyncio.sleep(0.05)
+            if (
+                init0_run_task.done()
+                or init0_wf.exploration.baseline_initialized
+                or len(init0_wf.agent_scheduler.active_agents) != 0
+            ):
+                raise AssertionError(
+                    f"Expected `ExplorationSubflow.run()` to stay alive at quota=0 without active slot leak: "
+                    f"done={init0_run_task.done()}, init={init0_wf.exploration.baseline_initialized}, "
+                    f"active={len(init0_wf.agent_scheduler.active_agents)}"
+                )
+            async with init0_wf.agent_scheduler.role_quota_update(init0_roles):
+                pass
+            await asyncio.wait_for(init0_run_task, timeout=20.0)
+            if (
+                not init0_baseline_queued.is_set()
+                or not init0_wf.exploration.baseline_initialized
+                or not init0_wf.has_target_profile()
+                or init0_wf.exploration_pool.get("0").exploration_id != "0"
+            ):
+                raise AssertionError(
+                    f"Expected `#0` to initialize cleanly after quota restored `0 -> 1`: "
+                    f"init={init0_wf.exploration.baseline_initialized}, profile={init0_wf.has_target_profile()}"
+                )
+        finally:
+            if not init0_run_task.done():
+                init0_run_task.cancel()
+                with suppress(BaseException):
+                    await init0_run_task
+            await cleanup_wave0_wf(init0_wf)
+
+        # 11. `reconcile_explorer_pool` propagates a fatal standalone Wave-0 `driver_task` exception
+        # that arrives during Stage-1 awaits instead of overwriting `slot.driver_task`.
+        fatal_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "reconcile-fatal-wave0-driver",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        fatal_wf.exploration.baseline_initialized = True
+        fail_trigger = asyncio.Event()
+
+        async def failing_wave0_driver() -> None:
+            await fail_trigger.wait()
+            raise RuntimeError("fatal standalone wave0 failure")
+
+        try:
+            fslot = fatal_wf.exploration.slot("explorer-2")
+            fslot.driver_task = asyncio.create_task(failing_wave0_driver())
+            assert fatal_wf.checker_sidecar is not None
+
+            async def trigger_during_stage1() -> None:
+                fail_trigger.set()
+                await asyncio.sleep(0)
+
+            fatal_wf.checker_sidecar.reconcile_idle_members = trigger_during_stage1  # type: ignore[method-assign]
+            fatal_caught = False
+            try:
+                async with asyncio.TaskGroup() as rec_tg:
+                    await fatal_wf.exploration.reconcile_explorer_pool(2, rec_tg)
+            except* RuntimeError as rec_eg:
+                fatal_caught = any(
+                    "fatal standalone wave0 failure" in str(err) for err in rec_eg.exceptions
+                )
+            if not fatal_caught or fslot.driver_task is not None:
+                raise AssertionError(
+                    f"Expected `reconcile_explorer_pool` to propagate and consume fatal Wave-0 driver: "
+                    f"caught={fatal_caught}, driver={fslot.driver_task!r}"
+                )
+        finally:
+            await cleanup_wave0_wf(fatal_wf)
+
+        # 12. Live model rescue after peer `AgentQuotaExhaustedError` consumes `driver_task` ONCE
+        # without infinite spin, discards the exhausted peer member, and completes `#0` on Model M2.
+        rescue_wf, rescue_roles = await build_wave0_wf(
+            root,
+            cache,
+            "live-model-rescue-no-spin",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        peer_exhausted_done = asyncio.Event()
+        rescue_models_used: list[str | None] = []
+        wired_rescue_agents: set[int] = set()
+        orig_publish_states = rescue_wf.publish_agent_states
+
+        def wire_rescue_explorers() -> None:
+            for agent_obj in tuple(rescue_wf.agent_scheduler.active_agents):
+                if (
+                    isinstance(agent_obj, ExplorerAgent)
+                    and id(agent_obj) not in wired_rescue_agents
+                ):
+                    wired_rescue_agents.add(id(agent_obj))
+                    bind_noop(agent_obj)
+
+                    async def rescue_study(
+                        task_file: Path, *, member_explorer: ExplorerAgent = agent_obj
+                    ) -> None:
+                        del task_file
+                        if member_explorer.agent_runtime.agent_config.model == "gpt-5.4":
+                            raise AgentQuotaExhaustedError(
+                                "M1 quota exhausted", agent=member_explorer
+                            )
+                        write_private_text(
+                            member_explorer.workflow.target_profile_path, "# Rescued Profile\n"
+                        )
+
+                    async def rescue_prepare(
+                        *,
+                        allow_reference_adoption: bool = True,
+                        feedback: str | None = None,
+                        member_explorer: ExplorerAgent = agent_obj,
+                    ) -> None:
+                        del allow_reference_adoption, feedback
+                        rescue_models_used.append(member_explorer.agent_runtime.agent_config.model)
+                        if member_explorer.agent_runtime.agent_config.model == "gpt-5.4":
+                            peer_sl = member_explorer.workflow.exploration.slots["explorer-2"]
+                            assert peer_sl.driver_task is not None
+                            while not peer_sl.driver_task.done():
+                                await asyncio.sleep(0.01)
+                            peer_exhausted_done.set()
+                            # Operator adds healthy fallback Model M2 before lead hits `raise_failed_slot_drivers()`.
+                            rescued_roles = {
+                                **rescue_roles,
+                                "Explorer": [
+                                    AgentAllocation(
+                                        harness="codex", model="gpt-5.4", effort="high", quota=2
+                                    ),
+                                    AgentAllocation(
+                                        harness="claude",
+                                        model="claude-opus-4-6",
+                                        effort="high",
+                                        quota=1,
+                                    ),
+                                ],
+                            }
+                            async with member_explorer.workflow.agent_scheduler.role_quota_update(
+                                rescued_roles
+                            ):
+                                pass
+                            return
+                        await register_baseline_item(member_explorer, git_base, with_spec=False)
+
+                    agent_obj.study_framework = rescue_study  # type: ignore[method-assign]
+                    agent_obj.prepare_baseline = rescue_prepare  # type: ignore[method-assign]
+            orig_publish_states()
+
+        rescue_wf.publish_agent_states = wire_rescue_explorers  # type: ignore[method-assign]
+        try:
+            await asyncio.wait_for(initialize_explorers(rescue_wf.exploration), timeout=20.0)
+            peer_sl = rescue_wf.exploration.slots["explorer-2"]
+            peer_model = (
+                peer_sl.explorer.agent_runtime.agent_config.model
+                if peer_sl.explorer is not None
+                else None
+            )
+            if (
+                not peer_exhausted_done.is_set()
+                or peer_sl.driver_task is not None
+                or peer_model not in (None, "claude-opus-4-6")
+                or "claude-opus-4-6" not in rescue_models_used
+                or not rescue_wf.exploration.baseline_initialized
+                or not rescue_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected live M2 rescue to consume peer quota error once and finish `#0`: "
+                    f"models={rescue_models_used}, peer_driver={peer_sl.driver_task!r}, peer_model={peer_model!r}"
+                )
+        finally:
+            await cleanup_wave0_wf(rescue_wf)
 
 
 async def verify_directory_workflow_and_live_switching() -> None:
@@ -12806,7 +14602,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
         shutil.rmtree(ws_live_mature, ignore_errors=True)
         for cleanup_id in ("91", "92", "93"):
-            with sqlite3.connect(cq_wf.session_directory / "explorations" / "lineage.sqlite3") as cleanup_conn:
+            with sqlite3.connect(
+                cq_wf.session_directory / "explorations" / "lineage.sqlite3"
+            ) as cleanup_conn:
                 cleanup_conn.execute(
                     "DELETE FROM explorations WHERE exploration_id = ?",
                     (cleanup_id,),
@@ -12959,7 +14757,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
         reloc_b0_git = reloc_b0_portable / ".git"
         if reloc_b0_git.is_file():
             reloc_b0_git.unlink()
-        subprocess.run(["git", "-C", str(reloc_b0_portable), "init"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "init"], check=True, capture_output=True
+        )
         subprocess.run(
             ["git", "-C", str(reloc_b0_portable), "config", "user.email", "test@forersi.local"],
             check=True,
@@ -12970,7 +14770,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             check=True,
             capture_output=True,
         )
-        subprocess.run(["git", "-C", str(reloc_b0_portable), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "add", "-A"], check=True, capture_output=True
+        )
         subprocess.run(
             ["git", "-C", str(reloc_b0_portable), "commit", "-m", "init portable"],
             check=True,
@@ -20866,6 +22668,10 @@ async def verify_checker_pool_and_subagents() -> None:
         proposed_candidate = False
         candidate_proposed = asyncio.Event()
         explorer_parked_once = asyncio.Event()
+        wave0_prepare_entered = asyncio.Event()
+        wave0_profile_entered = asyncio.Event()
+        wave0_runbook_entered = asyncio.Event()
+        profile_author_name: str | None = None
         reviewed_pub_ids: list[str] = []
         propose_calls_by_agent: dict[str, int] = {}
         explorer_reset_calls = 0
@@ -20892,16 +22698,24 @@ async def verify_checker_pool_and_subagents() -> None:
 
             async def study_framework(self, task_file: Path) -> None:
                 del task_file
-                if "0" not in self.workflow.exploration.in_flight_experiments:
-                    raise AssertionError(
-                        "Expected cold-start `#0` baseline to be queued onto `ExperimentSubflow` before `study_framework` runs."
-                    )
+                nonlocal profile_author_name
+                profile_author_name = self.agent_name
+                wave0_profile_entered.set()
+                await asyncio.wait_for(
+                    asyncio.gather(wave0_prepare_entered.wait(), wave0_runbook_entered.wait()),
+                    timeout=5.0,
+                )
                 write_private_text(self.workflow.target_profile_path, "# Target Profile\n")
 
             async def prepare_baseline(
                 self, *, allow_reference_adoption: bool = True, feedback: str | None = None
             ) -> None:
                 del allow_reference_adoption, feedback
+                wave0_prepare_entered.set()
+                await asyncio.wait_for(
+                    asyncio.gather(wave0_profile_entered.wait(), wave0_runbook_entered.wait()),
+                    timeout=5.0,
+                )
                 b_ws = self.workspaces_directory / "0-baseline"
                 provision_workspace_checkout(git_base, b_ws)
                 rec = self.drafts_directory / "b-rec.md"
@@ -21147,6 +22961,11 @@ async def verify_checker_pool_and_subagents() -> None:
 
             async def study_framework(self, task_file: Path) -> None:
                 del task_file
+                wave0_runbook_entered.set()
+                await asyncio.wait_for(
+                    asyncio.gather(wave0_prepare_entered.wait(), wave0_profile_entered.wait()),
+                    timeout=5.0,
+                )
                 write_private_text(self.workflow.runbook_path, "# Experiment Runbook\n")
 
             async def run_experiments(
@@ -21300,6 +23119,8 @@ async def verify_checker_pool_and_subagents() -> None:
             or not sub_wf.exploration.baseline_settled
             or bool(sub_wf.experiments.entries)
             or sorted(reviewed_pub_ids) != ["0", "1"]
+            or profile_author_name != "explorer-2"
+            or "explorer-2" not in propose_calls_by_agent
             or max_pre_baseline_explorers < 1
             or max_pre_baseline_explorers > 4
             or not (4 <= len(propose_calls_by_agent) <= 5)
@@ -21312,6 +23133,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"Unexpected `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end state: "
                 f"#0={settled_0.status}, #1={settled_1.status} (stages={settled_1.prior_stage_durations}, "
                 f"adopted={settled_1.adopted_conditions}), reviewed_pub={reviewed_pub_ids}, "
+                f"profile_author={profile_author_name}, "
                 f"max_pre_baseline={max_pre_baseline_explorers}, proposes={propose_calls_by_agent}, "
                 f"resets={explorer_reset_calls}, warm_notes={warm_notes}, "
                 f"entries={list(sub_wf.experiments.entries)}"
@@ -25749,14 +27571,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
                             or not detect_unmarked_session_relocation(
                                 spec_check_sess,
-                                {"workflow_spec": "/old-sess/runtime/portable_workflow:BetaWorkflow"},
+                                {
+                                    "workflow_spec": "/old-sess/runtime/portable_workflow:BetaWorkflow"
+                                },
                             )
-                            or rebased_class_spec
-                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_class_spec != f"{portable_custom_wf.resolve()}:BetaWorkflow"
                             or rebased_prefer_portable_spec
                             != f"{portable_custom_wf.resolve()}:BetaWorkflow"
-                            or rebased_sibling_spec
-                            != f"{sibling_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_sibling_spec != f"{sibling_custom_wf.resolve()}:BetaWorkflow"
                             or rebased_dir_class_spec
                             != f"{portable_custom_wf.resolve()}:BetaWorkflow"
                             or loaded_portable_cls.workflow_name != "beta-e2e"
@@ -26719,11 +28541,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             for entry in atomic_dst.parent.iterdir()
                             if entry.name.startswith((".stage-", ".previous-"))
                         ]
-                        if (
-                            (atomic_dst / "workflow.py").read_text(encoding="utf-8")
-                            != "VERSION = 2\n"
-                            or leftover_staging
-                        ):
+                        if (atomic_dst / "workflow.py").read_text(
+                            encoding="utf-8"
+                        ) != "VERSION = 2\n" or leftover_staging:
                             raise AssertionError(
                                 f"Expected atomic directory swap to update content cleanly without staging leftovers: leftovers={leftover_staging!r}"
                             )
@@ -26765,10 +28585,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                         pre_rev1_runner.write_session_record(WorkflowState.STOPPED, None)
                         pre_rev1_after = json.loads(pre_rev1_record.read_text(encoding="utf-8"))
-                        if (
-                            pre_rev1_after.get("auto_resume_on_quota_reset") is not True
-                            or not is_quota_auto_resume_enabled(pre_rev1_sess)
-                        ):
+                        if pre_rev1_after.get(
+                            "auto_resume_on_quota_reset"
+                        ) is not True or not is_quota_auto_resume_enabled(pre_rev1_sess):
                             raise AssertionError(
                                 f"Expected pre-Revision-1 standby exit to preserve toggled `auto_resume_on_quota_reset`: record={pre_rev1_after!r}"
                             )
@@ -27038,9 +28857,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 mt_known_sigs,
                                 mt_rollout_cache,
                             )
-                            virtual_key_unindexed = (
-                                f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
-                            )
+                            virtual_key_unindexed = f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
                             virtual_key_symlink = (
                                 f"runtime/harnesses/codex/sessions/{codex_mt_rollout_symlink.name}"
                             )
@@ -27197,7 +29014,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             # Regression: `path_referenced_in_write_payloads` must NOT collide on
                             # bare filenames in external `#0` repos, cross-subtree `<parent>/<name>`
                             # matches, or prefix-matching filenames (`probe.py` vs `probe.py.bak`).
-                            ext_readme_path = str((port_root / "external_user_repo" / "README.md").resolve())
+                            ext_readme_path = str(
+                                (port_root / "external_user_repo" / "README.md").resolve()
+                            )
                             shared_readme_payload = json.dumps(
                                 {
                                     "name": "write_file",
@@ -27235,7 +29054,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             probe_bak_payload = json.dumps(
                                 {
                                     "name": "write_file",
-                                    "path": str((codex_mt_sess / "shared" / "probe.py.bak").resolve()),
+                                    "path": str(
+                                        (codex_mt_sess / "shared" / "probe.py.bak").resolve()
+                                    ),
                                 }
                             )
                             if (
@@ -27431,7 +29252,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
 
                             reloc_orphan_b = port_root / "machine-b-reloc-orphan"
-                            reloc_orphan_sidecar = reloc_orphan_b / "subworkflows" / "sidecar-watchdog"
+                            reloc_orphan_sidecar = (
+                                reloc_orphan_b / "subworkflows" / "sidecar-watchdog"
+                            )
                             reloc_broken_file = reloc_orphan_b / "shared" / "broken.py"
                             reloc_teammate_file = reloc_orphan_b / "shared" / "teammate.py"
                             write_private_text(reloc_broken_file, "GOOD_V1 = 1\n")
@@ -27507,14 +29330,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             )
                             write_private_text(reloc_broken_file, "AUDITOR_BROKEN = 99\n")
                             write_private_text(reloc_teammate_file, "TEAM_V2 = 2\n")
-                            reloc_rolled = port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
-                                reloc_orphan_sidecar,
-                                reloc_orphan_b,
+                            reloc_rolled = (
+                                port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
+                                    reloc_orphan_sidecar,
+                                    reloc_orphan_b,
+                                )
                             )
                             if (
                                 str(reloc_broken_file.resolve()) not in reloc_rolled
                                 or reloc_broken_file.read_text(encoding="utf-8") != "GOOD_V1 = 1\n"
-                                or reloc_teammate_file.read_text(encoding="utf-8") != "TEAM_V2 = 2\n"
+                                or reloc_teammate_file.read_text(encoding="utf-8")
+                                != "TEAM_V2 = 2\n"
                             ):
                                 raise AssertionError(
                                     f"Expected cross-machine relocated orphan rollback with `workers_active_at_snapshot=True` to revert Machine-A Auditor edit while keeping teammate edit: "
@@ -27558,22 +29384,44 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     (cd_shared_payload,),
                                 )
                                 or not path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "knowledge_base" / "knowledge" / "lesson.md").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess
+                                            / "knowledge_base"
+                                            / "knowledge"
+                                            / "lesson.md"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_kb_payload,),
                                 )
                                 or not path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "knowledge_base" / "meta-knowledge" / "rule.md").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess
+                                            / "knowledge_base"
+                                            / "meta-knowledge"
+                                            / "rule.md"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_meta_payload,),
                                 )
                                 or not path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "main.py").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess / "workspaces" / "1-exp" / "main.py"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_ws_member_payload,),
                                 )
                                 or path_referenced_in_write_payloads(
-                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "teammate.py").resolve()),
+                                    str(
+                                        (
+                                            cwd_rel_sess / "workspaces" / "1-exp" / "teammate.py"
+                                        ).resolve()
+                                    ),
                                     cwd_rel_sess.resolve(),
                                     (cd_ws_member_payload,),
                                 )
@@ -27593,12 +29441,26 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 capture_output=True,
                             )
                             subprocess.run(
-                                ["git", "-C", str(ext_git_conc_repo), "config", "user.email", "t@local"],
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_git_conc_repo),
+                                    "config",
+                                    "user.email",
+                                    "t@local",
+                                ],
                                 check=True,
                                 capture_output=True,
                             )
                             subprocess.run(
-                                ["git", "-C", str(ext_git_conc_repo), "config", "user.name", "Test"],
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_git_conc_repo),
+                                    "config",
+                                    "user.name",
+                                    "Test",
+                                ],
                                 check=True,
                                 capture_output=True,
                             )
@@ -27676,11 +29538,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 AgentConfig(),
                                 workflow=ext_conc_wd,
                             )
-                            ext_conc_advanced = port_watchdog_baseline.advance_baseline_before_settlement(
-                                ext_conc_snap_1,
-                                ext_conc_sess,
-                                workflow=ext_conc_wd,
-                                auditor=ext_conc_auditor,
+                            ext_conc_advanced = (
+                                port_watchdog_baseline.advance_baseline_before_settlement(
+                                    ext_conc_snap_1,
+                                    ext_conc_sess,
+                                    workflow=ext_conc_wd,
+                                    auditor=ext_conc_auditor,
+                                )
                             )
                             ext_adv_manifest = json.loads(
                                 (
@@ -27743,7 +29607,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 ext_head_after_partial != ext_head_3
                                 or ext_git_conc_target.read_text(encoding="utf-8")
                                 != "TARGET_V3 = 3\n"
-                                or ext_git_conc_other.read_text(encoding="utf-8") != "OTHER_V3 = 3\n"
+                                or ext_git_conc_other.read_text(encoding="utf-8")
+                                != "OTHER_V3 = 3\n"
                             ):
                                 raise AssertionError(
                                     f"Expected partial external Git rollback to preserve concurrent commit HEAD_3 and revert only `target.py`: "
@@ -27899,7 +29764,15 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                         "Expected `cwd == external_workspace_root` attribution to catch top-level edits (including prose with `cd`) and relative subtree removals without false-matching `cd <other_dir>` commands."
                                     )
                                 subprocess.run(
-                                    ["git", "-C", str(cwd_ext_repo), "commit", "--allow-empty", "-m", "test"],
+                                    [
+                                        "git",
+                                        "-C",
+                                        str(cwd_ext_repo),
+                                        "commit",
+                                        "--allow-empty",
+                                        "-m",
+                                        "test",
+                                    ],
                                     check=True,
                                     capture_output=True,
                                 )
@@ -27984,7 +29857,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     explicit_output_dir=True,
                                 )
                                 existing_consumer_dir = other_explicit_out / "ref-consumer-sess"
-                                consumer_record = existing_consumer_dir / "runtime" / "workflow.json"
+                                consumer_record = (
+                                    existing_consumer_dir / "runtime" / "workflow.json"
+                                )
                                 write_private_text(
                                     consumer_record,
                                     json.dumps(
@@ -28003,15 +29878,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     )
                                     + "\n",
                                 )
-                                bound_ref_conflicts = WorkflowRunner.conflicting_new_session_options(
-                                    consumer_record,
-                                    WorkflowConfig(
-                                        workflow_name="task-default",
-                                        references=(bound_ref_name,),
-                                    ),
-                                    {"--reference"},
-                                    reference_output_dir=other_explicit_out,
-                                    explicit_output_dir=True,
+                                bound_ref_conflicts = (
+                                    WorkflowRunner.conflicting_new_session_options(
+                                        consumer_record,
+                                        WorkflowConfig(
+                                            workflow_name="task-default",
+                                            references=(bound_ref_name,),
+                                        ),
+                                        {"--reference"},
+                                        reference_output_dir=other_explicit_out,
+                                        explicit_output_dir=True,
+                                    )
                                 )
                                 self_ref_blocked = False
                                 try:
@@ -28037,7 +29914,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     self_ref_blocked = True
                                 if (
                                     not inspected_bound_ref.saved_record_exists
-                                    or inspected_bound_ref.session_directory != bound_ref_dir.resolve()
+                                    or inspected_bound_ref.session_directory
+                                    != bound_ref_dir.resolve()
                                     or len(resolved_refs) != 1
                                     or resolved_refs[0].directory != bound_ref_dir.resolve()
                                     or bound_ref_conflicts
@@ -28432,9 +30310,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 review_number=1,
                                 git_workspaces={str(ext_head_file_repo.resolve()): ext_head_v2},
                                 has_workflow_context=True,
-                                auditor_transcript_offsets={
-                                    str(ext_head_transcript.resolve()): 0
-                                },
+                                auditor_transcript_offsets={str(ext_head_transcript.resolve()): 0},
                             )
                             ext_head_detected = (
                                 port_watchdog_baseline.detect_changed_target_mutable_files(
@@ -28571,9 +30447,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                                 "CommandLine": json.dumps(
                                                     "git reset --hard HEAD~1"
                                                 ),
-                                                "Cwd": json.dumps(
-                                                    str(harness_wd_repo.resolve())
-                                                ),
+                                                "Cwd": json.dumps(str(harness_wd_repo.resolve())),
                                             },
                                         }
                                     ],
@@ -28672,7 +30546,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 / "manifest.json"
                             )
                             cross_host_ext_repo = str((port_root / "other-host-ext-repo").resolve())
-                            cross_host_in_sess = str((codex_mt_sess / "shared" / "keep.py").resolve())
+                            cross_host_in_sess = str(
+                                (codex_mt_sess / "shared" / "keep.py").resolve()
+                            )
                             write_private_text(
                                 cross_host_manifest,
                                 json.dumps(
@@ -28696,9 +30572,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 target_dir=codex_mt_sess,
                                 sidecar_session_dir=cross_host_sidecar,
                             )
-                            cross_host_marker = (
-                                codex_mt_sess / "runtime" / ".watchdog-audit-active"
-                            )
+                            cross_host_marker = codex_mt_sess / "runtime" / ".watchdog-audit-active"
                             cross_host_switch = codex_mt_sess / "runtime" / ".workflow-switch"
                             write_private_text(cross_host_switch, "task-default\n")
                             write_private_text(
@@ -28767,7 +30641,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             helper_child_pid: int | None = None
                             try:
                                 wait_deadline = time.monotonic() + 5.0
-                                while time.monotonic() < wait_deadline and not child_pid_file.is_file():
+                                while (
+                                    time.monotonic() < wait_deadline
+                                    and not child_pid_file.is_file()
+                                ):
                                     time.sleep(0.05)
                                 helper_child_pid = int(
                                     child_pid_file.read_text(encoding="utf-8").strip()
@@ -28946,12 +30823,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     expected_preserved_inspected = [
                         str(reloc_tgt_a / "explorations" / "lineage.sqlite3"),
                         str(
-                            reloc_tgt_a
-                            / "runtime"
-                            / "harnesses"
-                            / "pi"
-                            / "explorer-1"
-                            / "s.jsonl"
+                            reloc_tgt_a / "runtime" / "harnesses" / "pi" / "explorer-1" / "s.jsonl"
                         ),
                     ]
                     builtin_watchdog_spec = str(

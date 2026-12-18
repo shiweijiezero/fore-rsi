@@ -783,6 +783,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             total_tokens=summary.total.total_tokens,
             cost_usd=summary.total.cost_usd,
             by_harness=summary.by_harness,
+            unpriced_tokens=summary.total.unpriced_tokens,
         )
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
@@ -1135,6 +1136,7 @@ async def commit_coordinator_task_submission(
         total_tokens=usage_summary.total.total_tokens,
         cost_usd=usage_summary.total.cost_usd,
         by_harness=usage_summary.by_harness,
+        unpriced_tokens=usage_summary.total.unpriced_tokens,
     )
     if task_submission.constraints.cost_budget is not None and (
         unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)

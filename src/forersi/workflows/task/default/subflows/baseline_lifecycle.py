@@ -43,22 +43,30 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             +-- `pool.is_empty()` & `reference_sessions` --> `initialize_empty_pool`
             |                                                (adopt `#0..#K` & `shared/` docs,
             |                                                 or fresh `#0`)
-            +-- `pool.is_empty()` (cold start)           --> `initialize_empty_pool` (`prepare_baseline` `#0`)
+            +-- `pool.is_empty()` (cold start)           --> release `initial_reference_resolved`
+            |                                                (`ExperimentSubflow` starts `experiment_runbook.md`),
+            |                                                launch `target_profile.md` concurrently on a peer
+            |                                                Explorer when `Explorer` quota >= 2, and run
+            |                                                `initialize_empty_pool` (`prepare_baseline` `#0`)
             --> `#0` registered:
                 +-- `#0.experiment_spec` non-null --> head-queue `#0` (`register_in_flight_experiment`)
-                |                                     & return immediately so peer Explorers and
-                |                                     `target_profile.md` run in full parallel
-                +-- `#0.experiment_spec` null     --> `ensure_target_profile` --> conclude `#0`
+                |                                     & return immediately so peer Explorers (and any
+                |                                     single-slot `target_profile.md`) run in parallel
+                +-- `#0.experiment_spec` null     --> `prepare_target_profile_before_step` --> conclude `#0`
     """
     workflow = subflow.workflow
     await subflow.wait_for_team_quota()
     transient_failures = 0
-    while not workflow.task.should_stop:
+    while not subflow.is_stopping():
+        subflow.raise_failed_slot_drivers()
         slot: ExplorerSlot | None = None
         try:
             slot = await subflow.ensure_initial_slot()
             if slot is None:
-                return
+                if subflow.is_stopping():
+                    return
+                await subflow.wait_for_team_quota()
+                continue
             slot.dormant = False
             if slot.round_started_at is None:
                 slot.round_started_at = workflow.task.elapsed_seconds
@@ -66,16 +74,20 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 slot.stage = "select_direction"
                 workflow.save_checkpoint()
 
-            explorer = slot.explorer
-            assert explorer is not None
             pool = workflow.exploration_pool
             if pool.is_empty():
-                if not workflow.reference_sessions:
-                    workflow.initial_reference_resolved.set()
-                await initialize_empty_pool(subflow, slot)
+                async with subflow.llm_step_gate(slot):
+                    if subflow.is_stopping():
+                        return
+                    subflow.raise_failed_slot_drivers()
+                    if not workflow.reference_sessions:
+                        workflow.initial_reference_resolved.set()
+                        subflow.start_cold_start_target_profile(exclude_slot=slot)
+                    await initialize_empty_pool(subflow, slot)
                 workflow.initial_reference_resolved.set()
-                if workflow.task.should_stop:
+                if subflow.is_stopping():
                     return
+                subflow.raise_failed_slot_drivers()
             else:
                 workflow.initial_reference_resolved.set()
 
@@ -91,9 +103,18 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                     subflow.baseline_initialized = True
                     await activate_initial_slot(subflow, slot)
                 else:
-                    await subflow.ensure_target_profile(explorer)
-                    if workflow.task.should_stop:
+                    if (
+                        await subflow.prepare_target_profile_before_step(
+                            slot,
+                            allow_over_quota=False,
+                            require_baseline_initialized=False,
+                        )
+                        == "stopped"
+                    ):
                         return
+                    if subflow.is_stopping():
+                        return
+                    subflow.raise_failed_slot_drivers()
                     slot.enter_conclude(BASELINE_ID)
                     subflow.baseline_initialized = True
                 workflow.save_checkpoint()
@@ -109,6 +130,9 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             transient_failures += 1
             await subflow.discard_failed_slot_member(slot) if slot is not None else None
             workflow.save_checkpoint()
+            if subflow.is_stopping():
+                return
+            subflow.raise_failed_slot_drivers()
             if transient_failures >= workflow.config.max_attempts:
                 raise
             delay = min(30.0, subflow.PAUSED_SLOT_COOLDOWN_SECONDS)
@@ -119,7 +143,18 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 delay,
                 error,
             )
-            await asyncio.sleep(delay)
+            deadline = asyncio.get_running_loop().time() + delay
+            while not subflow.is_stopping():
+                subflow.raise_failed_slot_drivers()
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                await subflow.wait_for_signal(
+                    subflow.state_changed,
+                    workflow.agent_scheduler.quota_changed,
+                    workflow.stop_requested,
+                    timeout=remaining,
+                )
             continue
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError):
@@ -140,8 +175,9 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                     )
                     continue
             raise
-    if workflow.task.should_stop:
+    if subflow.is_stopping():
         return
+    subflow.raise_failed_slot_drivers()
     await subflow.wait_for_team_quota()
 
 
@@ -158,10 +194,10 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
     feedback: str | None = None
     limit = workflow.config.max_attempts
     for _ in range(limit):
-        if workflow.task.should_stop:
+        if subflow.is_stopping():
             return
         await explorer.prepare_baseline(allow_reference_adoption=True, feedback=feedback)
-        if not pool.is_empty() or workflow.task.should_stop:
+        if not pool.is_empty() or subflow.is_stopping():
             return
         plan = explorer.staged_reference_adoption
         assert plan is not None
@@ -188,6 +224,8 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
             if created_ids:
                 await workflow.ensure_fresh_report()
                 return
+            workflow.initial_reference_resolved.set()
+            subflow.start_cold_start_target_profile(exclude_slot=slot)
             await explorer.prepare_baseline(allow_reference_adoption=False)
             return
         feedback = reason
@@ -197,14 +235,16 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
         limit,
         feedback,
     )
-    if not workflow.task.should_stop and pool.is_empty():
+    if not subflow.is_stopping() and pool.is_empty():
+        workflow.initial_reference_resolved.set()
+        subflow.start_cold_start_target_profile(exclude_slot=slot)
         await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
 
 
 async def activate_initial_slot(subflow: ExplorationSubflow, slot: ExplorerSlot) -> None:
     """Transition `slot` into candidate direction selection or park dormant if quota shrank."""
     workflow = subflow.workflow
-    if workflow.task.should_stop:
+    if subflow.is_stopping():
         return
     if subflow.explorer_pool_quota() != 0 and subflow.can_reuse_slot(slot):
         slot.begin_round(subflow.claim_next_round_assignment())

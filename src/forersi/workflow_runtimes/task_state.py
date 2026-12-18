@@ -19,9 +19,11 @@ __all__ = [
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
+    "CostBudgetRemaining",
     "HarnessBudgetSpec",
     "TaskBudgets",
     "TaskStop",
+    "compute_cost_budget_remaining",
     "normalize_budget_harness_key",
     "parse_reference_landmarks",
     "parse_task_budgets",
@@ -40,6 +42,42 @@ def normalize_budget_harness_key(raw_name: str) -> str:
     if cleaned in ("claude_code", "claude-code"):
         return "claude"
     return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class CostBudgetRemaining:
+    """Computed USD cost-budget status with honest unpriced/partial upper-bound semantics."""
+
+    budget_usd: float
+    used_usd: float | None = None
+    remaining_usd: float | None = None
+    partial: bool = False
+
+
+def compute_cost_budget_remaining(
+    budget_usd: float,
+    *,
+    used_tokens: int,
+    used_cost_usd: float,
+    has_cost: bool,
+    partial_cost: bool,
+) -> CostBudgetRemaining:
+    """Compute honest remaining USD budget (`None` when spent tokens have no priced cost yet)."""
+    if has_cost:
+        return CostBudgetRemaining(
+            budget_usd=budget_usd,
+            used_usd=used_cost_usd,
+            remaining_usd=max(0.0, budget_usd - used_cost_usd),
+            partial=partial_cost,
+        )
+    if used_tokens == 0:
+        return CostBudgetRemaining(
+            budget_usd=budget_usd,
+            used_usd=0.0,
+            remaining_usd=budget_usd,
+            partial=False,
+        )
+    return CostBudgetRemaining(budget_usd=budget_usd)
 
 
 @dataclass(frozen=True)

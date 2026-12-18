@@ -1074,11 +1074,17 @@ class ExperimenterPoolBase:
                 self.runbook_study_attempted = True
                 self.runbook_study_in_progress = True
                 try:
-                    if self.workflow.task.should_stop:
+                    if self.workflow.task.should_stop or self.workflow.stop_requested.is_set():
                         self.runbook_study_attempted = False
                         await group.discard_member(member)
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
+                    if self.workflow.task.should_stop or self.workflow.stop_requested.is_set():
+                        if member.agent_runtime.has_saved_conversation():
+                            persisted_member_name = member.agent_name
+                        self.runbook_study_attempted = False
+                        await group.discard_member(member)
+                        return None
                     self.workflow.reference_runbook_needs_refresh = False
                     if not self.unit_warm_states and self.resource_units:
                         first_unit = next(iter(self.resource_units))

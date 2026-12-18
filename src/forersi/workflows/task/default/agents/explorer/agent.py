@@ -3,11 +3,13 @@
 
 """Explorer role driving baseline preparation, direction proposals, implementation, and conclusions.
 
-When `shared/target_profile.md` is not yet on disk, `explorer-1` in `explorers` distills a reusable
-target profile once before registering baseline `#0` (or adopting `--reference` nodes); each
-`Explorer` maintains one continuous auto-compacted conversation across nodes so codebase knowledge,
-external research, and probe findings compound over the session, reading `frontier_brief.md`,
-`shared/`, and `knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
+When `shared/target_profile.md` is not yet on disk on cold start, `explorer-1` registers baseline
+`#0` while a peer Explorer (`explorer-2` when `Explorer` quota >= 2) distills `target_profile.md`
+in parallel (falling back to `explorer-1` right after `#0` queues when quota == 1, or refreshing
+adopted `--reference` profiles after adoption); each `Explorer` maintains one continuous
+auto-compacted conversation across nodes so codebase knowledge, external research, and probe
+findings compound over the session, reading `frontier_brief.md`, `shared/`, and `knowledge_base/`
+via native file tools and submitting typed metadata via MCP tools.
 """
 
 from contextlib import suppress
@@ -52,8 +54,9 @@ class ExplorerAgent(BaseAgent):
     """Own one Explorer conversation in `explorers`; `ExplorationPool` and `ExplorationSubflow` own items.
 
     Step progression across per-node Explorer sessions:
-        [explorer-1] `study_framework` (when `target_profile.md` absent) --> `prepare_baseline` (`#0`)
-                         --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
+        [Wave-0 cold start] `explorer-1` `prepare_baseline` (`#0`) || `explorer-2` `study_framework`
+                            (`target_profile.md`, when quota >= 2; else `explorer-1` after `#0` queues)
+                            --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
         [explorer-k] `propose_direction` --> `explore_item` --> [async experiment queue] --> `conclude_exploration`
     """
 
@@ -132,13 +135,26 @@ class ExplorerAgent(BaseAgent):
     async def study_framework(self, task_file: Path) -> None:
         """Distill or refresh task invariants, codebase architecture, and hot paths into `shared/target_profile.md`.
 
-        Called once by `ExplorationSubflow.ensure_target_profile` when `target_profile.md` is
-        absent or freshly inherited from an earlier `--reference` session.
+        Called once by `ExplorationSubflow.run_cold_start_target_profile` or
+        `ExplorationSubflow.prepare_target_profile_before_step` when `target_profile.md` is absent
+        or freshly inherited from an earlier `--reference` session.
         """
+        from ..experimenter import ExperimenterAgent
+
         refresh_existing = self.workflow.has_target_profile()
+        baseline_registered = False
         baseline_workspace: str | None = None
         with suppress(FileNotFoundError, KeyError):
-            baseline_workspace = self.workflow.exploration_pool.get(BASELINE_ID).code_workspace_path
+            baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            baseline_registered = True
+            baseline_workspace = baseline_item.code_workspace_path
+        current_task = self.workflow.task.current_task
+        has_experimenter = current_task is not None and any(
+            allocation.quota != 0
+            for allocation in self.workflow.effective_team_roles(
+                current_task.task_submission.agent_team.roles
+            ).get(ExperimenterAgent.role_name, ())
+        )
         prompt = merge_prompts(
             [
                 self.workflow.render_role_prompt(
@@ -154,13 +170,19 @@ class ExplorerAgent(BaseAgent):
                         "task_file": task_file,
                         "shared_cache": self.workflow.shared_cache,
                         "refresh_existing": refresh_existing,
+                        "baseline_registered": baseline_registered,
                         "baseline_workspace_path": baseline_workspace,
+                        "has_experimenter": has_experimenter,
                     },
                 ),
             ]
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
-        if not self.workflow.has_target_profile() and not self.workflow.task.should_stop:
+        if (
+            not self.workflow.has_target_profile()
+            and not self.workflow.task.should_stop
+            and not self.workflow.stop_requested.is_set()
+        ):
             await self.run_unstructured_turn(
                 f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
                 "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",

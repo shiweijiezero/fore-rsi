@@ -277,7 +277,6 @@ class ExplorerPoolBase:
     baseline_settled: bool
     baseline_attempts: int
     target_profile_attempted: bool
-    target_profile_in_progress: bool
     target_profile_done: asyncio.Event
     settled_candidates_total: int
     startup_audit_requested: bool
@@ -445,7 +444,9 @@ class ExplorerPoolBase:
                 occupied_slots -= 1
                 changed = True
 
-        # Stage 2: Launch `run_slot` for ready working slots.
+        # Stage 2: Launch `run_slot` for ready working slots (re-checking completed drivers first
+        # so fatal exceptions from standalone Wave-0 tasks are never overwritten).
+        self.raise_failed_slot_drivers()
         ready_existing = sorted(
             (s for s in working_slots if s.driver_task is None or s.driver_task.done()),
             key=lambda s: (
@@ -456,7 +457,7 @@ class ExplorerPoolBase:
             ),
         )
         for slot in ready_existing:
-            if self.workflow.task.should_stop or quota == 0:
+            if self.is_stopping() or quota == 0:
                 break
             slot.driver_task = tasks.create_task(self.run_slot(slot))
             slot.driver_task.add_done_callback(lambda done_task: self.wake_dispatcher())
@@ -504,7 +505,7 @@ class ExplorerPoolBase:
             or has_new_slot_claimable
             or (can_open and self.needs_search_slot())
         )
-        if not search_open or self.workflow.task.should_stop or quota == 0:
+        if not search_open or self.is_stopping() or quota == 0:
             if changed:
                 self.workflow.save_checkpoint()
             return
@@ -559,7 +560,7 @@ class ExplorerPoolBase:
             if quota == "unlimited"
             else max(quota, len(working_slots) + unclaimed_conclude_total)
         )
-        while len(working_slots) < target_count and not self.workflow.task.should_stop:
+        while len(working_slots) < target_count and not self.is_stopping():
             over_quota = quota != "unlimited" and len(working_slots) >= quota
             if over_quota:
                 dormant_match_idx = next(
@@ -633,6 +634,7 @@ class ExplorerPoolBase:
                 assignment = self.claim_next_round_assignment(
                     ignore_pending_implementations=True,
                 )
+            self.raise_failed_slot_drivers()
             slot.begin_round(assignment)
             slot.driver_task = tasks.create_task(self.run_slot(slot))
             slot.driver_task.add_done_callback(lambda done_task: self.wake_dispatcher())
@@ -646,24 +648,33 @@ class ExplorerPoolBase:
     async def ensure_initial_slot(self) -> ExplorerSlot | None:
         """Return or spawn the initial `explorer-1` slot in `explorers` for baseline setup."""
         ordered = sorted(self.slots.values(), key=lambda s: explorer_sort_key(s.explorer_name))
-        if ordered:
-            slot = ordered[0]
-            if await self.ensure_slot_explorer(slot) is None:
-                return None
-            return slot
-        return await self.allocate_new_slot()
-
-    async def allocate_new_slot(
-        self,
-        *,
-        allow_over_quota: bool = False,
-    ) -> ExplorerSlot | None:
-        """Spawn a new `ExplorerAgent` inside `explorers` and bind its `ExplorerSlot`."""
-        if self.workflow.task.should_stop:
+        slot = ordered[0] if ordered else self.reserve_new_slot()
+        if self.explorer_pool_quota() == 0:
             return None
+        await self.replace_reconfigured_slot_member(slot)
+        if await self.await_slot_explorer_start(slot, allow_over_quota=False, min_quota=1) is None:
+            return None
+        return slot
+
+    def is_stopping(self) -> bool:
+        """Return True when the task stopped or a resumable stop/pause signal was raised."""
+        return self.workflow.task.should_stop or self.workflow.stop_requested.is_set()
+
+    def raise_failed_slot_drivers(self) -> None:
+        """Consume completed slot `driver_task`s and propagate any unrecoverable exception."""
+        for slot in self.slots.values():
+            if slot.driver_task is not None and slot.driver_task.done():
+                done_task = slot.driver_task
+                slot.driver_task = None
+                done_task.result()
+
+    def sync_explorer_slot_counters(self) -> Workgroup:
+        """Prune already-active saved member names and advance the `explorer-k` counter past known slots."""
         group = self.ensure_workgroup()
         group.saved_member_names = [
-            name for name in group.saved_member_names if name not in self.slots
+            name
+            for name in group.saved_member_names
+            if name not in self.slots and name not in group.agents
         ]
         for existing_name in self.slots:
             suffix = existing_name.removeprefix("explorer-")
@@ -672,6 +683,17 @@ class ExplorerPoolBase:
                     self.workflow.agent_scheduler.agent_name_counters["explorer"],
                     int(suffix),
                 )
+        return group
+
+    async def allocate_new_slot(
+        self,
+        *,
+        allow_over_quota: bool = False,
+    ) -> ExplorerSlot | None:
+        """Spawn a new `ExplorerAgent` inside `explorers` and bind its `ExplorerSlot`."""
+        if self.is_stopping():
+            return None
+        group = self.sync_explorer_slot_counters()
         explorer = await self.workflow.agent_scheduler.create_agent(
             agent_class=ExplorerAgent,
             workgroup=group,
@@ -692,10 +714,11 @@ class ExplorerPoolBase:
         allow_over_quota: bool = False,
     ) -> ExplorerAgent | None:
         """Reactivate or spawn `slot.explorer_name` inside `explorers`."""
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             return None
         group = self.ensure_workgroup()
         existing = slot.explorer or group.agents.get(slot.explorer_name)
+        resolved: ExplorerAgent | None = None
         if isinstance(existing, ExplorerAgent):
             slot.explorer = existing
             if existing.state == AgentState.FAILED:
@@ -709,70 +732,373 @@ class ExplorerPoolBase:
                 ):
                     await self.discard_slot_member(slot)
                 else:
-                    if self.baseline_initialized and self.workflow.needs_target_profile_study():
-                        await self.ensure_target_profile(existing)
-                    return existing
+                    resolved = existing
             else:
-                if self.baseline_initialized and self.workflow.needs_target_profile_study():
-                    await self.ensure_target_profile(existing)
-                return existing
+                resolved = existing
 
-        spawned = await self.workflow.agent_scheduler.create_agent(
-            agent_class=ExplorerAgent,
-            workgroup=group,
-            workflow=self.workflow,
-            workspace_id=self.workspace_id,
-            is_entry_agent=False,
-            saved_agent_name=slot.explorer_name,
-            allow_over_quota=allow_over_quota,
-        )
-        slot.explorer = spawned
-        slot.explorer_name = spawned.agent_name
-        self.slots[spawned.agent_name] = slot
-        self.workflow.save_checkpoint()
-        if self.baseline_initialized and self.workflow.needs_target_profile_study():
-            await self.ensure_target_profile(spawned)
-        return None if self.workflow.task.should_stop else spawned
-
-    async def ensure_target_profile(
-        self,
-        explorer: ExplorerAgent,
-    ) -> None:
-        """Generate or refresh `shared/target_profile.md` once, holding cold-start peers until written."""
-        if self.workflow.task.should_stop or not self.workflow.needs_target_profile_study():
-            if self.target_profile_in_progress and not self.workflow.has_target_profile():
-                await self.workflow.wait_for_first_signal(
-                    self.target_profile_done.wait(),
-                    self.workflow.stop_requested.wait(),
-                )
-            return
-        if self.target_profile_attempted:
-            if self.target_profile_in_progress and not self.workflow.has_target_profile():
-                await self.workflow.wait_for_first_signal(
-                    self.target_profile_done.wait(),
-                    self.workflow.stop_requested.wait(),
-                )
-            return
-        refresh_existing = self.workflow.reference_profile_needs_refresh
-        cold_missing = not self.workflow.has_target_profile()
-        self.target_profile_attempted = True
-        self.target_profile_in_progress = True
-        if cold_missing:
-            self.target_profile_done.clear()
-        self.workflow.reference_profile_needs_refresh = False
-        try:
-            await explorer.study_framework(self.workflow.task.current_revision_file)
+        if resolved is None:
+            spawned = await self.workflow.agent_scheduler.create_agent(
+                agent_class=ExplorerAgent,
+                workgroup=group,
+                workflow=self.workflow,
+                workspace_id=self.workspace_id,
+                is_entry_agent=False,
+                saved_agent_name=slot.explorer_name,
+                allow_over_quota=allow_over_quota,
+            )
+            slot.explorer = spawned
+            slot.explorer_name = spawned.agent_name
+            self.slots[spawned.agent_name] = slot
             self.workflow.save_checkpoint()
+            resolved = spawned
+
+        return None if self.is_stopping() else resolved
+
+    async def wait_for_pending_target_profile(self) -> None:
+        """Wait outside `llm_step_gate` while another Explorer writes an absent `target_profile.md`."""
+        while not self.is_stopping() and not self.target_profile_done.is_set():
+            await self.workflow.wait_for_first_signal(
+                self.target_profile_done.wait(),
+                self.workflow.stop_requested.wait(),
+            )
+
+    def reserve_new_slot(self) -> ExplorerSlot:
+        """Reserve the next free `explorer-k` slot synchronously without blocking on agent startup."""
+        group = self.sync_explorer_slot_counters()
+        reserved_name = group.pop_saved_member_name("explorer")
+        if reserved_name is None:
+            counters = self.workflow.agent_scheduler.agent_name_counters
+            counters["explorer"] += 1
+            reserved_name = f"explorer-{counters['explorer']}"
+            while reserved_name in self.slots or reserved_name in group.agents:
+                counters["explorer"] += 1
+                reserved_name = f"explorer-{counters['explorer']}"
+        else:
+            suffix = reserved_name.removeprefix("explorer-")
+            if suffix.isdecimal():
+                self.workflow.agent_scheduler.agent_name_counters["explorer"] = max(
+                    self.workflow.agent_scheduler.agent_name_counters["explorer"],
+                    int(suffix),
+                )
+        return self.slot(reserved_name)
+
+    def claim_target_profile_barrier(self) -> None:
+        """Claim single-writer ownership for `target_profile.md` and clear `target_profile_done` if absent."""
+        self.target_profile_attempted = True
+        if not self.workflow.has_target_profile():
+            self.target_profile_done.clear()
+
+    def release_target_profile_barrier(self, *, study_completed: bool) -> None:
+        """Release the `target_profile.md` barrier, allowing takeover only if study did not finish cleanly."""
+        if not study_completed and (
+            not self.workflow.has_target_profile() or self.workflow.reference_profile_needs_refresh
+        ):
+            self.target_profile_attempted = False
+        self.target_profile_done.set()
+        self.wake_dispatcher()
+
+    def start_cold_start_target_profile(
+        self,
+        *,
+        exclude_slot: ExplorerSlot,
+    ) -> ExplorerSlot | None:
+        """Schedule a peer Explorer slot to write `target_profile.md` concurrently with `#0` setup.
+
+        Runs synchronously inside `explorer-1`'s `llm_step_gate` so `#0` never blocks on peer
+        runtime startup or aborts if a second model fails transiently:
+
+            `start_cold_start_target_profile(exclude_slot=explorer-1)`
+                +-- quota < 2 / already attempted --> return None (`explorer-1` writes after `#0` queues)
+                +-- quota >= 2                    --> reserve `explorer-2`, clear `target_profile_done`,
+                                                      launch `run_cold_start_target_profile(explorer-2)`
+                    +-- quota shrinks < 2 / overlay cap 1 --> abort startup, park dormant, release barrier
+                    +-- transient error                   --> discard failed member, release barrier for healthy peers
+                    +-- completes before `#0` ready       --> `park_slot_waiting` (frees scheduler slot, keeps warm session)
+                    +-- completes after `#0` ready        --> hand warm `explorer-2` directly into Wave 1 `run_slot`
+        """
+        self.raise_failed_slot_drivers()
+        quota = self.explorer_pool_quota()
+        if (
+            self.is_stopping()
+            or not self.workflow.needs_target_profile_study()
+            or self.target_profile_attempted
+            or (quota != "unlimited" and quota < 2)
+        ):
+            return None
+        profile_slot = next(
+            (
+                slot
+                for slot in sorted(
+                    self.slots.values(),
+                    key=lambda s: explorer_sort_key(s.explorer_name),
+                )
+                if slot is not exclude_slot
+                and (slot.driver_task is None or slot.driver_task.done())
+            ),
+            None,
+        )
+        if profile_slot is None:
+            profile_slot = self.reserve_new_slot()
+        profile_slot.dormant = False
+        profile_slot.stage = "select_direction"
+        profile_slot.item_id = None
+        profile_slot.idle_search_state = None
+        profile_slot.waiting_on_backpressure = False
+        if profile_slot.round_started_at is None:
+            profile_slot.round_started_at = self.workflow.task.elapsed_seconds
+        self.claim_target_profile_barrier()
+        profile_slot.driver_task = asyncio.create_task(
+            self.run_cold_start_target_profile(profile_slot)
+        )
+        profile_slot.driver_task.add_done_callback(lambda done_task: self.wake_dispatcher())
+        self.publish_explorer_slots()
+        self.workflow.save_checkpoint()
+        return profile_slot
+
+    async def await_slot_explorer_start(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool = False,
+        min_quota: int = 1,
+    ) -> ExplorerAgent | None:
+        """Start or reactivate `slot`'s Explorer while waking on stop, quota shrink, overlay cap, or peer faults."""
+        ensure_task = asyncio.create_task(
+            self.ensure_slot_explorer(
+                slot,
+                allow_over_quota=allow_over_quota,
+            )
+        )
+        try:
+            while not ensure_task.done():
+                # Subscribe to pulse events BEFORE inspecting state so no quota/overlay/fault transition is lost.
+                quota_changed = self.workflow.agent_scheduler.quota_changed
+                state_changed = self.state_changed
+                self.raise_failed_slot_drivers()
+                current_quota = self.explorer_pool_quota()
+                below_min_quota = (
+                    min_quota >= 2 and current_quota != "unlimited" and current_quota < min_quota
+                )
+                if self.is_stopping() or current_quota == 0 or below_min_quota:
+                    ensure_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await ensure_task
+                    if not self.is_stopping():
+                        if below_min_quota:
+                            await self.park_slot_dormant(slot)
+                        elif current_quota == 0:
+                            await self.park_slot_waiting(slot)
+                    return None
+                stop_waiter = asyncio.create_task(self.workflow.stop_requested.wait())
+                quota_waiter = asyncio.create_task(quota_changed.wait())
+                state_waiter = asyncio.create_task(state_changed.wait())
+                try:
+                    await asyncio.wait(
+                        (ensure_task, stop_waiter, quota_waiter, state_waiter),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (stop_waiter, quota_waiter, state_waiter):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(
+                        stop_waiter, quota_waiter, state_waiter, return_exceptions=True
+                    )
+            explorer = ensure_task.result()
         except BaseException:
-            if not self.workflow.has_target_profile():
-                self.target_profile_attempted = False
-            elif refresh_existing:
-                self.workflow.reference_profile_needs_refresh = True
-                self.target_profile_attempted = False
+            if not ensure_task.done():
+                ensure_task.cancel()
+                with suppress(BaseException):
+                    await ensure_task
             raise
+        self.raise_failed_slot_drivers()
+        current_quota = self.explorer_pool_quota()
+        if self.is_stopping():
+            return None
+        if min_quota >= 2 and current_quota != "unlimited" and current_quota < min_quota:
+            await self.park_slot_dormant(slot)
+            return None
+        if current_quota == 0:
+            await self.park_slot_waiting(slot)
+            return None
+        return explorer
+
+    async def release_cold_start_profile_slot(self, slot: ExplorerSlot) -> None:
+        """Park `slot` dormant if surplus before `#0` init or non-reusable, else free active quota while `#0` runs."""
+        current_quota = self.explorer_pool_quota()
+        if not self.can_reuse_slot(slot) or (
+            not self.baseline_initialized and current_quota != "unlimited" and current_quota < 2
+        ):
+            await self.park_slot_dormant(slot)
+        elif not self.baseline_initialized:
+            await self.park_slot_waiting(slot)
+
+    async def run_target_profile_study_once(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool,
+        start_allow_over_quota: bool,
+        min_quota: int,
+        abort_if_surplus: bool = False,
+    ) -> Literal["completed", "aborted", "stopped"]:
+        """Execute one `llm_step_gate`-bounded `study_framework` pass on `slot`."""
+        async with self.llm_step_gate(slot):
+            if self.is_stopping():
+                return "stopped"
+            current_quota = self.explorer_pool_quota()
+            if min_quota >= 2 and current_quota != "unlimited" and current_quota < min_quota:
+                await self.park_slot_dormant(slot)
+                return "aborted"
+            if abort_if_surplus and self.should_park_surplus(slot):
+                return "aborted"
+            await self.replace_reconfigured_slot_member(slot, allow_over_quota=allow_over_quota)
+            explorer = await self.await_slot_explorer_start(
+                slot,
+                allow_over_quota=start_allow_over_quota,
+                min_quota=min_quota,
+            )
+            if explorer is None or self.is_stopping():
+                return "stopped" if self.is_stopping() else "aborted"
+            await explorer.study_framework(self.workflow.task.current_revision_file)
+            if self.is_stopping():
+                return "stopped"
+            self.workflow.reference_profile_needs_refresh = False
+            self.workflow.save_checkpoint()
+        return "completed"
+
+    async def run_cold_start_target_profile(self, slot: ExplorerSlot) -> None:
+        """Drive parallel cold-start `study_framework` on `slot`, freeing quota if `#0` is still running."""
+        study_completed = False
+        try:
+            while not self.is_stopping() and self.workflow.needs_target_profile_study():
+                quota = self.explorer_pool_quota()
+                if quota != "unlimited" and quota < 2:
+                    await self.park_slot_dormant(slot)
+                    return
+                try:
+                    outcome = await self.run_target_profile_study_once(
+                        slot,
+                        allow_over_quota=False,
+                        start_allow_over_quota=False,
+                        min_quota=2,
+                    )
+                    if outcome != "completed":
+                        return
+                    study_completed = True
+                    slot.clear_pause()
+                    slot.transient_recoveries = 0
+                    await self.release_cold_start_profile_slot(slot)
+                    return
+                except AgentTransientTurnError as error:
+                    # Release the cold-start barrier and active scheduler slot immediately instead
+                    # of cooling down or holding quota while `#0` runs; a healthy Explorer takes over next.
+                    await self.discard_failed_slot_member(slot)
+                    await self.release_cold_start_profile_slot(slot)
+                    self.workflow.save_checkpoint()
+                    logger.warning(
+                        "Cold-start {} hit transient error during target_profile study; releasing barrier for healthy peers: {}",
+                        slot.explorer_name,
+                        error,
+                    )
+                    return
+                except BaseException as error:
+                    if (
+                        not isinstance(error, asyncio.CancelledError)
+                        and (quota_err := await self.try_recover_quota_fault(error)) is not None
+                    ):
+                        await self.discard_failed_slot_member(slot)
+                        self.workflow.save_checkpoint()
+                        current_quota = self.explorer_pool_quota()
+                        if current_quota != "unlimited" and current_quota < 2:
+                            await self.park_slot_dormant(slot)
+                            logger.warning(
+                                "Model quota exhausted on {} during target_profile study (remaining Explorer quota={}); yielding to healthy lead Explorer: {}",
+                                slot.explorer_name,
+                                current_quota,
+                                quota_err,
+                            )
+                            return
+                        logger.warning(
+                            "Model quota exhausted on {} during target_profile study; failing over to remaining healthy model slots: {}",
+                            slot.explorer_name,
+                            quota_err,
+                        )
+                        self.wake_dispatcher()
+                        continue
+                    if not isinstance(error, asyncio.CancelledError) and extract_quota_errors(
+                        error
+                    ):
+                        await self.discard_slot_member(slot)
+                        self.workflow.save_checkpoint()
+                    raise
         finally:
-            self.target_profile_in_progress = False
-            self.target_profile_done.set()
+            self.release_target_profile_barrier(study_completed=study_completed)
+
+    async def prepare_target_profile_before_step(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool = False,
+        require_baseline_initialized: bool = True,
+    ) -> Literal["ready", "yielded", "stopped"]:
+        """Ensure `target_profile.md` is ready before a slot step without holding `llm_step_gate` while waiting.
+
+        Single-owner barrier flow:
+            `prepare_target_profile_before_step(slot)`
+                +-- `target_profile_done` unset  --> wait outside `llm_step_gate` --> re-check (yield if surplus)
+                +-- study unneeded / refresh live --> return `"ready"` (or `"yielded"` if waited)
+                +-- surplus slot (`not allow_over_quota`) --> return `"yielded"` so caller parks dormant
+                +-- study needed & unclaimed      --> claim barrier --> `run_target_profile_study_once`
+                                                      --> release barrier --> `"yielded"` (or retry on `quota==0`)
+        """
+        yield_on_surplus_or_abort = not allow_over_quota and require_baseline_initialized
+        did_yield = False
+        while not self.is_stopping():
+            self.raise_failed_slot_drivers()
+            if not self.target_profile_done.is_set():
+                did_yield = True
+                await self.wait_for_pending_target_profile()
+                continue
+            if (require_baseline_initialized and not self.baseline_initialized) or (
+                not self.workflow.needs_target_profile_study()
+            ):
+                return "yielded" if did_yield else "ready"
+            if self.target_profile_attempted:
+                # Either study already ran once or an in-flight `--reference` refresh owns the file.
+                return "yielded" if did_yield else "ready"
+            if yield_on_surplus_or_abort and self.should_park_surplus(slot):
+                return "yielded"
+            if self.explorer_pool_quota() == 0:
+                state_changed = self.state_changed
+                quota_changed = self.workflow.agent_scheduler.quota_changed
+                if self.explorer_pool_quota() == 0 and not self.is_stopping():
+                    await self.wait_for_signal(
+                        state_changed, quota_changed, self.workflow.stop_requested
+                    )
+                continue
+            did_yield = True
+            study_completed = False
+            self.claim_target_profile_barrier()
+            try:
+                outcome = await self.run_target_profile_study_once(
+                    slot,
+                    allow_over_quota=allow_over_quota,
+                    start_allow_over_quota=True,
+                    min_quota=1,
+                    abort_if_surplus=yield_on_surplus_or_abort,
+                )
+                study_completed = outcome == "completed"
+            finally:
+                self.release_target_profile_barrier(study_completed=study_completed)
+            if outcome == "stopped" or self.is_stopping():
+                return "stopped"
+            if outcome == "aborted":
+                if yield_on_surplus_or_abort:
+                    return "yielded"
+                continue
+            return "yielded"
+        return "stopped"
 
     def can_reuse_slot(
         self,
@@ -820,7 +1146,8 @@ class ExplorerPoolBase:
     async def llm_step_gate(self, slot: ExplorerSlot) -> AsyncGenerator[None]:
         """Bound concurrent Explorer LLM turns to `explorer_pool_quota()`, exempting `conclude` and `#0`."""
         scheduler = self.workflow.agent_scheduler
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
+            self.raise_failed_slot_drivers()
             state_changed = self.state_changed
             quota_changed = scheduler.quota_changed
             quota = self.explorer_pool_quota()
@@ -830,7 +1157,7 @@ class ExplorerPoolBase:
                 and (active_llm < quota or slot.item_id == BASELINE_ID or slot.stage == "conclude")
             ):
                 break
-            await self.wait_for_signal(state_changed, quota_changed)
+            await self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
         slot.active_llm_step = True
         try:
             yield
@@ -895,12 +1222,14 @@ class ExplorerPoolBase:
                 slot.explorer_name,
                 error,
             )
-            while not self.workflow.task.should_stop:
+            while not self.is_stopping():
                 state_changed = self.state_changed
                 quota_changed = self.workflow.agent_scheduler.quota_changed
                 if not self.has_unpaused_live_progress(exclude=slot):
                     break
-                await self.wait_for_signal(state_changed, quota_changed)
+                await self.wait_for_signal(
+                    state_changed, quota_changed, self.workflow.stop_requested
+                )
             return False
 
         slot.transient_recoveries += 1
@@ -913,14 +1242,16 @@ class ExplorerPoolBase:
             self.PAUSED_SLOT_COOLDOWN_SECONDS,
             error,
         )
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
             state_changed = self.state_changed
             quota_changed = self.workflow.agent_scheduler.quota_changed
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 slot.clear_pause()
                 return True
-            await self.wait_for_signal(state_changed, quota_changed, timeout=remaining)
+            await self.wait_for_signal(
+                state_changed, quota_changed, self.workflow.stop_requested, timeout=remaining
+            )
         return False
 
     async def try_recover_quota_fault(
@@ -946,16 +1277,13 @@ class ExplorerPoolBase:
 
     async def wait_for_signal(
         self,
-        state_changed: asyncio.Event,
-        extra_event: asyncio.Event,
-        *,
+        *events: asyncio.Event,
         timeout: float | None = None,
     ) -> None:
-        """Wait until `state_changed`, `extra_event`, or optional `timeout` fires."""
-        waiters = (
-            asyncio.create_task(state_changed.wait()),
-            asyncio.create_task(extra_event.wait()),
-        )
+        """Wait until any event in `events` fires or optional `timeout` elapses."""
+        if not events:
+            return
+        waiters = tuple(asyncio.create_task(event.wait()) for event in events)
         try:
             await asyncio.wait(
                 waiters,
@@ -1234,12 +1562,12 @@ class ExplorerPoolBase:
     async def wait_until_can_conclude(self, exploration_item_id: str) -> None:
         """Hold candidate conclusions with `adoptable_conditions` until `#0` settles."""
         scheduler = self.workflow.agent_scheduler
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
             state_changed = self.state_changed
             quota_changed = scheduler.quota_changed
             if self.can_conclude_item(exploration_item_id):
                 break
-            await self.wait_for_signal(state_changed, quota_changed)
+            await self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
 
     def can_conclude_item(self, exploration_item_id: str) -> bool:
         """Return False only when a candidate with valid metrics reaches conclusion before `#0` settles."""
@@ -1593,10 +1921,13 @@ class ExplorerPoolBase:
     async def wait_for_team_quota(self) -> None:
         """Block until `AgentScheduler` permits at least one Explorer and one Checker."""
         scheduler = self.workflow.agent_scheduler
-        while (
-            self.explorer_pool_quota() == 0 or scheduler.companion_role_quota("Checker") == 0
-        ) and not self.workflow.task.should_stop:
-            await scheduler.quota_changed.wait()
+        while not self.is_stopping():
+            self.raise_failed_slot_drivers()
+            quota_changed = scheduler.quota_changed
+            state_changed = self.state_changed
+            if self.explorer_pool_quota() != 0 and scheduler.companion_role_quota("Checker") != 0:
+                return
+            await self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
 
     def publish_explorer_slots(self) -> None:
         """Write active `Explorer` pool occupancy and quota into `ExplorationPool.session_progress`."""

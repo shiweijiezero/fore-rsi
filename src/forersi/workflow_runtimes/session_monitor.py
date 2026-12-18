@@ -441,6 +441,8 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
 def build_monitored_session_context(
     default_output_dir: Path,
     session_ref: str | None,
+    *,
+    live_task: Task | None = None,
 ) -> dict[str, object] | None:
     """Return objective ground-truth file paths, node velocity, usage, and transcript paths for `session_ref`."""
     if not session_ref or not session_ref.strip():
@@ -461,11 +463,30 @@ def build_monitored_session_context(
             items = target_pool.list()
             metric_progress = target_pool.comparison_catalog()
         usage = collect_session_usage(session_dir, items=items)
-        active_secs = usage.active_seconds or 0.0
+        active_secs = max(
+            usage.active_seconds or 0.0,
+            live_task.elapsed_seconds if live_task is not None else 0.0,
+        )
         configured_units = 0
+        budget_status: dict[str, object] | None = None
         if (session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
             with suppress(Exception):
                 saved_task = Task(session_dir, auto_start_clock=False)
+                saved_task.base_elapsed_seconds = max(saved_task.base_elapsed_seconds, active_secs)
+                if live_task is not None:
+                    saved_task.sync_usage(
+                        total_tokens=live_task.used_tokens,
+                        cost_usd=live_task.used_cost_usd,
+                        by_harness=live_task.by_harness_usage,
+                        unpriced_tokens=live_task.used_unpriced_tokens,
+                    )
+                saved_task.sync_usage(
+                    total_tokens=usage.total.total_tokens,
+                    cost_usd=usage.total.cost_usd,
+                    by_harness=usage.by_harness,
+                    unpriced_tokens=usage.total.unpriced_tokens,
+                )
+                budget_status = saved_task.budget_status()
                 if (current_revision := saved_task.current_task) is not None:
                     configured_units = len(
                         current_revision.task_submission.constraints.resources.experiment_resources.units
@@ -569,6 +590,7 @@ def build_monitored_session_context(
             "disk_free_gib": disk_free_gib,
             "metric_progress": metric_progress,
             "nodes_summary": nodes_summary,
+            "budget_status": budget_status,
             "usage": {
                 "active_seconds": round(active_secs, 1) if active_secs > 0 else 0.0,
                 "experiment_seconds": usage.experiment_seconds,
