@@ -62,6 +62,7 @@ def build_challenge_prompt_context(
     trigger_reason: str,
     task_file: Path | None = None,
     operator_intent_path: Path | None = None,
+    operator_intent_paths: Sequence[Path | str] = (),
     principle_paths: Sequence[Path | str] = (),
     transcript_paths: Sequence[Path | str] = (),
     artifact_paths: Sequence[Path | str] = (),
@@ -71,17 +72,24 @@ def build_challenge_prompt_context(
     Never reads or truncates transcript contents; passes only existing resolved paths so the
     challenging agent inspects primary evidence directly with its own file tools.
     """
+    resolved_intents = normalize_existing_paths(
+        (
+            *(
+                (operator_intent_path,)
+                if operator_intent_path is not None
+                else ()
+            ),
+            *operator_intent_paths,
+        )
+    )
     return {
         "target_member": target_member.strip() or "worker",
         "trigger_reason": trigger_reason.strip(),
         "task_file": str(task_file.resolve())
         if task_file is not None and task_file.is_file()
         else None,
-        "operator_intent_path": (
-            str(operator_intent_path.resolve())
-            if operator_intent_path is not None and operator_intent_path.is_file()
-            else None
-        ),
+        "operator_intent_path": resolved_intents[0] if resolved_intents else None,
+        "operator_intent_paths": resolved_intents,
         "principle_paths": normalize_existing_paths(principle_paths),
         "transcript_paths": normalize_existing_paths(transcript_paths),
         "artifact_paths": normalize_existing_paths(artifact_paths),

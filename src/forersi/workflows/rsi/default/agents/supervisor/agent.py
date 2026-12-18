@@ -401,6 +401,14 @@ class SupervisorAgent(BaseAgent):
                         "pool_items": self.workflow.exploration_pool.list(),
                         "design_plan_path": str(plan_artifact_path),
                         "pre_edit_challenge": challenge_note,
+                        "excavation": (
+                            {
+                                "unified_fix_surfaces": self.current_excavation.unified_fix_surfaces,
+                                "deeper_root_cause": self.current_excavation.deeper_root_cause,
+                            }
+                            if self.current_excavation is not None
+                            else None
+                        ),
                         "design_plan": {
                             "superseded_rules_or_shims_to_delete": design_plan.superseded_rules_or_shims_to_delete,
                             "forward_simulation_and_verification_plan": design_plan.forward_simulation_and_verification_plan,

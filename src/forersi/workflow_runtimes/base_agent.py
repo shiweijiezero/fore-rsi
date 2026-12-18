@@ -257,7 +257,6 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
-    full_filesystem_access: ClassVar[bool] = False
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
@@ -323,7 +322,6 @@ class BaseAgent:
             agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
             tools=self.core_observed_tools,
-            full_filesystem_access=self.full_filesystem_access,
             extra_directories=self.extra_accessible_directories(),
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)

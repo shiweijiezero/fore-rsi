@@ -3872,15 +3872,12 @@ async def verify_submit_and_failure_reporting() -> None:
                 pass
 
         if (
-            wd_auditor.full_filesystem_access
-            or wd_checker.full_filesystem_access
-            or wf.session_directory.resolve()
-            not in wd_auditor.agent_runtime.accessible_directories()
+            wf.session_directory.resolve() not in wd_auditor.agent_runtime.accessible_directories()
             or wf.session_directory.resolve()
             not in wd_checker.agent_runtime.accessible_directories()
         ):
             raise AssertionError(
-                "Expected Watchdog `AuditorAgent` and `CheckerAgent` to stay sandboxed (`full_filesystem_access=False`) while exposing `<target_session>` in `accessible_directories()`."
+                "Expected Watchdog `AuditorAgent` and `CheckerAgent` to expose `<target_session>` in `accessible_directories()`."
             )
         # Verify 4-harness sandbox propagation for Watchdog (`AuditorAgent`) without global filesystem escape:
         from forersi.agent_runtimes.antigravity.headless import build_agy_headless_command
@@ -3893,12 +3890,9 @@ async def verify_submit_and_failure_reporting() -> None:
                 workflow=wd_wf,
             )
             rt = harness_auditor.agent_runtime
-            if (
-                rt.full_filesystem_access
-                or wf.session_directory.resolve() not in rt.accessible_directories()
-            ):
+            if wf.session_directory.resolve() not in rt.accessible_directories():
                 raise AssertionError(
-                    f"Expected `{wd_harness}` Watchdog runtime to keep `full_filesystem_access=False` and expose `<target_session>`."
+                    f"Expected `{wd_harness}` Watchdog runtime to expose `<target_session>` in `accessible_directories()`."
                 )
             if wd_harness == "codex":
                 auditor_perm = rt.permission_settings()  # type: ignore[attr-defined]
@@ -3909,12 +3903,9 @@ async def verify_submit_and_failure_reporting() -> None:
                         f"Expected Codex Watchdog to expose `<target_session>` in `writable_roots`: {auditor_perm!r}"
                     )
             elif wd_harness == "claude":
-                if (
-                    rt.launch_environment().get("FORERSI_FULL_ACCESS") == "1"
-                    or str(wf.session_directory.resolve()) not in rt.claude_add_dir_args()  # type: ignore[attr-defined]
-                ):
+                if str(wf.session_directory.resolve()) not in rt.claude_add_dir_args():  # type: ignore[attr-defined]
                     raise AssertionError(
-                        "Expected Claude Watchdog to keep `FORERSI_FULL_ACCESS` unset and pass `--add-dir`."
+                        "Expected Claude Watchdog to pass `--add-dir <target_session>`."
                     )
             elif wd_harness == "agy":
                 agy_cmd, _ = build_agy_headless_command(rt, Path("/usr/bin/agy"), "audit")  # type: ignore[arg-type]
@@ -21375,6 +21366,45 @@ async def verify_checker_pool_and_subagents() -> None:
         if first_audit_id == second_audit_id:
             raise AssertionError(
                 f"Expected monotonic standalone audit IDs across revisions, got {first_audit_id!r} vs {second_audit_id!r}"
+            )
+        from forersi.workflow_runtimes.checker_challenge import SocraticChallengeDecision
+        from forersi.workflows.sidecar.checker.agents.checker.tools import ReferenceCheckDecision
+
+        captured_ref_and_challenge: list[str] = []
+
+        async def fake_sa_ref_or_challenge(prompt_text: str, schema: Any, **_kw: Any) -> Any:
+            captured_ref_and_challenge.append(prompt_text)
+            if schema is ReferenceCheckDecision:
+                return ReferenceCheckDecision(approved=True, reason="Ref clean.")
+            return SocraticChallengeDecision(
+                inspected_paths=[str(sa_intent_file)],
+                questions=[],
+                focus_summary="Sound.",
+            )
+
+        sa_checker.ask = fake_sa_ref_or_challenge  # type: ignore[method-assign]
+        sa_checker_wf.checkpoint.pending_feedback = "Verify reference parity strictly."
+        await sa_checker.review_reference_adoption(
+            target_session_dir=fast_wf.session_directory,
+            revision=fast_rev,
+            plan_summary="Adopt #0 from ref.",
+            reference_sessions=(),
+        )
+        await sa_checker.challenge_member(
+            target_session_dir=fast_wf.session_directory,
+            revision=fast_rev,
+            target_member="explorers/explorer-1",
+            trigger_reason="Pre-edit sanity check.",
+        )
+        if (
+            sa_checker_wf.checkpoint.pending_feedback is not None
+            or len(captured_ref_and_challenge) != 2
+            or "Verify reference parity strictly." not in captured_ref_and_challenge[0]
+            or str(sa_intent_file.resolve()) not in captured_ref_and_challenge[0]
+            or str(sa_intent_file.resolve()) not in captured_ref_and_challenge[1]
+        ):
+            raise AssertionError(
+                f"Expected `review_reference_adoption` and `challenge_member` to surface sidecar `operator_intent.md` and drain `pending_feedback`: {captured_ref_and_challenge!r}"
             )
         from mcp.server.mcpserver.exceptions import ToolError as CheckerToolError
 

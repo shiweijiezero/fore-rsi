@@ -123,13 +123,18 @@ class CheckerAgent(BaseAgent):
         """Run a fresh-context Socratic challenge passing strictly on-disk file paths."""
         self.sync_accessible_directories()
         await self.reset_conversation()
-        intent_path = (target_session_dir / "shared" / "operator_intent.md").resolve()
+        intent_candidates = (
+            (target_session_dir / "shared" / "operator_intent.md").resolve(),
+            (self.workflow.session_directory / "shared" / "operator_intent.md").resolve(),
+        )
+        operator_intent_paths = list(dict.fromkeys(p for p in intent_candidates if p.is_file()))
         principle_paths = resolve_principle_paths(topics)
         context = build_challenge_prompt_context(
             target_member=target_member,
             trigger_reason=trigger_reason,
             task_file=revision.revision_file_path,
-            operator_intent_path=intent_path,
+            operator_intent_path=operator_intent_paths[0] if operator_intent_paths else None,
+            operator_intent_paths=operator_intent_paths,
             principle_paths=principle_paths,
             transcript_paths=transcript_paths,
             artifact_paths=artifact_paths,
@@ -161,6 +166,10 @@ class CheckerAgent(BaseAgent):
         self.sync_accessible_directories()
         await self.reset_conversation()
         self.active_node_ids = ("0",)
+        pending_feedback = self.workflow.checkpoint.pending_feedback
+        if pending_feedback is not None:
+            self.workflow.checkpoint.pending_feedback = None
+            self.workflow.save_checkpoint()
         try:
             intent_candidates = (
                 (target_session_dir / "shared" / "operator_intent.md").resolve(),
@@ -173,6 +182,11 @@ class CheckerAgent(BaseAgent):
                 "target_session_dir": target_session_dir.resolve(),
                 "operator_intent_path": operator_intent_paths[0] if operator_intent_paths else None,
                 "operator_intent_paths": operator_intent_paths,
+                "operator_feedback": (
+                    pending_feedback.strip()
+                    if pending_feedback and pending_feedback.strip()
+                    else None
+                ),
                 "plan_summary": plan_summary,
                 "reference_sessions": tuple(reference_sessions),
                 "tool": ReferenceCheckDecision.tool_name,
@@ -202,6 +216,14 @@ class CheckerAgent(BaseAgent):
                 ),
             )
             return verdict.approved, verdict.reason
+        except BaseException:
+            if pending_feedback:
+                existing = self.workflow.checkpoint.pending_feedback
+                self.workflow.checkpoint.pending_feedback = (
+                    f"{pending_feedback}\n\n{existing}" if existing else pending_feedback
+                )
+                self.workflow.save_checkpoint()
+            raise
         finally:
             self.active_node_ids = ()
 
