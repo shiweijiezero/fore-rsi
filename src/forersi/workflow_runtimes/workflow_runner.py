@@ -1269,6 +1269,7 @@ class WorkflowRunner:
 
         workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
+        has_revision_auto_resume = False
         if isinstance(task_store, Task):
             task_store.reload_external_revisions()
             if (current_revision := task_store.current_task) is not None:
@@ -1277,6 +1278,7 @@ class WorkflowRunner:
                 )
                 if revision_auto_resume is not None:
                     workflow_config.auto_resume_on_quota_reset = bool(revision_auto_resume)
+                    has_revision_auto_resume = True
                 revision_elastic = current_revision.task_submission.agent_team.elastic_slots
                 if revision_elastic is not None:
                     workflow_config.elastic_slots = bool(revision_elastic)
@@ -1286,19 +1288,24 @@ class WorkflowRunner:
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 prior_stat = self.record_path.stat()
                 prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
-                if isinstance(prior_raw, dict) and str(prior_raw.get("state") or "") != (
-                    WorkflowState.RUNNING.value
-                ):
-                    saved_paused_at = prior_raw.get("paused_at")
-                    if (
-                        isinstance(saved_paused_at, int | float)
-                        and not isinstance(saved_paused_at, bool)
-                        and math.isfinite(float(saved_paused_at))
-                        and float(saved_paused_at) > 0.0
+                if isinstance(prior_raw, dict):
+                    if not has_revision_auto_resume and (
+                        standby or process is None or self.workflow.standby
                     ):
-                        prior_paused_at = float(saved_paused_at)
-                    else:
-                        prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
+                        saved_auto_resume = prior_raw.get("auto_resume_on_quota_reset")
+                        if isinstance(saved_auto_resume, bool):
+                            workflow_config.auto_resume_on_quota_reset = saved_auto_resume
+                    if str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value:
+                        saved_paused_at = prior_raw.get("paused_at")
+                        if (
+                            isinstance(saved_paused_at, int | float)
+                            and not isinstance(saved_paused_at, bool)
+                            and math.isfinite(float(saved_paused_at))
+                            and float(saved_paused_at) > 0.0
+                        ):
+                            prior_paused_at = float(saved_paused_at)
+                        else:
+                            prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
 
         record: dict[str, object] = {
             "session_name": self.session_name,
@@ -1319,8 +1326,8 @@ class WorkflowRunner:
             record["parent_node_id"] = self.parent_node_id
         if self.reference_sessions:
             record["references"] = [
-                {"name": ref.name, "directory": str(ref.directory)}
-                for ref in self.reference_sessions
+                {"name": reference.name, "directory": str(reference.directory)}
+                for reference in self.reference_sessions
             ]
         if state != WorkflowState.RUNNING:
             if self.workflow.stop_reason:

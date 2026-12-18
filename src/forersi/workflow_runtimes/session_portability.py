@@ -36,8 +36,10 @@ from forersi.workflow_runtimes.session_location import (
     HOST_LOCATION_MARKER_NAME,
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
     PORTABLE_BASELINE_WORKSPACE_NAME,
+    current_host_name,
     detect_unmarked_session_relocation,
     is_directory_usable_for_cache,
+    is_foreign_os_path,
     is_inside,
     is_valid_terminal_session_name,
     rebase_nested_session_paths,
@@ -224,10 +226,7 @@ def rebase_relocated_session_directory(
         return False
 
     marker_file = runtime_directory / HOST_LOCATION_MARKER_NAME
-    current_hostname = (
-        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
-    )
-    host_identifier = f"{current_hostname}:{session_root}"
+    host_identifier = f"{current_host_name()}:{session_root}"
     prior_marker_location: str | None = None
     if marker_file.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
@@ -644,19 +643,7 @@ def rebase_workflow_record_references(
         if not reference_name:
             continue
         sibling_reference_dir = (output_root / reference_name).resolve()
-        is_foreign_reference = (
-            os.name != "nt"
-            and (
-                "\\" in reference_dir
-                or (
-                    len(reference_dir) >= 2
-                    and reference_dir[0].isalpha()
-                    and reference_dir[1] == ":"
-                )
-            )
-        ) or (
-            os.name == "nt" and reference_dir.startswith("/") and not reference_dir.startswith("//")
-        )
+        is_foreign_reference = is_foreign_os_path(reference_dir)
         candidate_reference_dir = (
             Path(reference_dir).expanduser()
             if reference_dir and not is_foreign_reference
@@ -943,13 +930,7 @@ def rebase_workflow_checkpoint_file(
             return raw_reference
         normalized = cleaned.replace("\\", "/").rstrip("/")
         leaf_name = normalized.rsplit("/", 1)[-1].strip()
-        is_foreign_reference = (
-            os.name != "nt"
-            and (
-                "\\" in cleaned
-                or (len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":")
-            )
-        ) or (os.name == "nt" and cleaned.startswith("/") and not cleaned.startswith("//"))
+        is_foreign_reference = is_foreign_os_path(cleaned)
         looks_like_path = is_foreign_reference or "/" in normalized
         if leaf_name and leaf_name not in {".", ".."}:
             should_relocate = (

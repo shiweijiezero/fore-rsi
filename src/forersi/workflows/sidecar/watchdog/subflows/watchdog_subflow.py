@@ -33,17 +33,21 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 
 from ..agents.auditor import AuditorAgent, WatchdogAuditDecision
-from ..agents.auditor.baseline_snapshot import (
-    clear_pending_watchdog_baseline,
+from ..agents.auditor.audit_marker import (
     clear_watchdog_audit_active_marker,
-    detect_changed_target_mutable_files,
-    normalize_rollback_path,
     reconcile_watchdog_audit_marker,
-    rollback_orphaned_watchdog_baseline,
-    rollback_unapproved_watchdog_edits,
-    rollback_uncommitted_watchdog_mutations,
     write_watchdog_audit_active_marker,
 )
+from ..agents.auditor.baseline_snapshot import (
+    detect_changed_target_mutable_files,
+    rollback_orphaned_watchdog_baseline,
+    rollback_uncommitted_watchdog_mutations,
+)
+from ..agents.auditor.baseline_store import (
+    clear_pending_watchdog_baseline,
+    normalize_rollback_path,
+)
+from ..agents.auditor.rollback_engine import rollback_unapproved_watchdog_edits
 from ..agents.auditor.tools import target_knowledge_was_modified
 from ..agents.checker import CheckerAgent, InterventionCheckDecision
 from ..checkpoint import load_watchdog_checkpoint
@@ -98,6 +102,9 @@ async def run_watchdog_sidecar_subflow(
         if immediate_reasons:
             wake_reasons = immediate_reasons
             immediate_reasons = ()
+        elif workflow.checkpoint.pending_wake_reasons:
+            wake_reasons = tuple(dict.fromkeys(workflow.checkpoint.pending_wake_reasons))
+            workflow.checkpoint.pending_wake_reasons.clear()
         else:
             wake_reasons = await wait_for_next_watchdog_trigger(
                 workflow,
@@ -143,10 +150,6 @@ async def run_watchdog_sidecar_subflow(
                 feedback=feedback,
             )
             transient_failures = 0
-            if decision.next_review_after_seconds is not None:
-                workflow.checkpoint.next_review_after_seconds = decision.next_review_after_seconds
-            workflow.checkpoint.wake_after_settled_nodes = decision.wake_after_settled_nodes
-
             immediate_reasons = await execute_watchdog_decision(
                 workflow,
                 revision=workflow.task.current_task or revision,
@@ -162,11 +165,27 @@ async def run_watchdog_sidecar_subflow(
                 auditor.review_number,
             )
             workflow.checkpoint.pending_cycle_state.clear()
-            workflow.save_checkpoint()
-            cycle_completed = True
-            last_review_monotonic = monotonic()
-            if parent is not None:
-                last_audited_signature = record_parent_watchdog_audit_completed(parent, decision)
+            if immediate_reasons:
+                # Blind `Checker` bounced the intervention: persist rework trigger durably without
+                # applying the rejected decision's wakeup schedule or marking the audit settled.
+                for reason in immediate_reasons:
+                    if reason not in workflow.checkpoint.pending_wake_reasons:
+                        workflow.checkpoint.pending_wake_reasons.append(reason)
+                workflow.save_checkpoint()
+                cycle_completed = True
+            else:
+                if decision.next_review_after_seconds is not None:
+                    workflow.checkpoint.next_review_after_seconds = (
+                        decision.next_review_after_seconds
+                    )
+                workflow.checkpoint.wake_after_settled_nodes = decision.wake_after_settled_nodes
+                workflow.save_checkpoint()
+                cycle_completed = True
+                last_review_monotonic = monotonic()
+                if parent is not None:
+                    last_audited_signature = record_parent_watchdog_audit_completed(
+                        parent, decision
+                    )
         except AgentTransientTurnError as transient_error:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
@@ -208,6 +227,7 @@ async def run_watchdog_sidecar_subflow(
                 active_auditor=active_auditor,
                 cycle_completed=cycle_completed,
                 feedback=feedback,
+                wake_reasons=wake_reasons,
                 parent=parent,
             )
 
@@ -495,6 +515,12 @@ async def wait_for_next_watchdog_trigger(
 ) -> tuple[str, ...]:
     """Sleep at zero idle LLM tokens until an attached parent event, settled-node target, or active delta fires."""
     parent = workflow.attached_parent
+    if workflow.shutting_down or workflow.task.should_stop:
+        return ()
+    if parent is not None and (parent.shutting_down or parent.task.should_stop):
+        return ()
+    if workflow.checkpoint.pending_wake_reasons:
+        return tuple(dict.fromkeys(workflow.checkpoint.pending_wake_reasons))
     if parent is None:
         if last_review_monotonic is None:
             return ("initial_audit",)
@@ -730,6 +756,7 @@ def finalize_watchdog_cycle_cleanup(
     active_auditor: AuditorAgent | None,
     cycle_completed: bool,
     feedback: str | None,
+    wake_reasons: tuple[str, ...] = (),
     parent: TaskPoolWorkflow | None,
 ) -> None:
     """Roll back uncommitted edits after an interrupted cycle and release owned audit markers."""
@@ -764,13 +791,17 @@ def finalize_watchdog_cycle_cleanup(
                 )
                 or None
             )
-            workflow.save_checkpoint()
+        preserved_reasons = wake_reasons or ("resuming interrupted watchdog review",)
+        for reason in preserved_reasons:
+            if reason not in workflow.checkpoint.pending_wake_reasons:
+                workflow.checkpoint.pending_wake_reasons.append(reason)
+        workflow.save_checkpoint()
     audit_live, marker_sidecar_dir = reconcile_watchdog_audit_marker(target_dir)
     if not audit_live or marker_sidecar_dir == workflow.session_directory.resolve():
         clear_watchdog_audit_active_marker(target_dir)
     if parent is not None:
         if hasattr(parent, "watchdog_resume_interrupted_audit"):
-            parent.__dict__["watchdog_resume_interrupted_audit"] = False
+            parent.__dict__["watchdog_resume_interrupted_audit"] = not cycle_completed
         if hasattr(parent, "watchdog_audit_in_progress"):
             parent.__dict__["watchdog_audit_in_progress"] = False
         save_hook = getattr(parent, "save_checkpoint", None)

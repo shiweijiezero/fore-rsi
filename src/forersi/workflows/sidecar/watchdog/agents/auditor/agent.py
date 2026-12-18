@@ -28,11 +28,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .baseline_snapshot import (
-    TargetMutableSnapshot,
     advance_baseline_before_settlement,
-    clear_pending_watchdog_baseline,
     ensure_pending_watchdog_baseline,
 )
+from .baseline_store import TargetMutableSnapshot, clear_pending_watchdog_baseline
 from .tools import (
     WatchdogAuditDecision,
     WatchdogCeilingAndExternalBenchmark,

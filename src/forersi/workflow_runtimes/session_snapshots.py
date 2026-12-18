@@ -31,6 +31,7 @@ from forersi.workflow_runtimes.session_location import (
     PORTABLE_BASELINE_WORKSPACE_NAME,
     PORTABLE_TASK_FILENAME,
     PORTABLE_WORKFLOW_DIR_NAME,
+    current_host_name,
     is_inside,
     resolve_local_workflow_spec_dir,
 )
@@ -89,15 +90,12 @@ def snapshot_portable_session_assets(
     snapshot_active_workflow_overlay(session_root)
     snapshot_external_baseline_workspace(session_root)
     snapshot_portable_harness_storage(session_root)
-    current_hostname = (
-        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
-    )
     with suppress(OSError):
         runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
             runtime_directory / HOST_LOCATION_MARKER_NAME,
             json.dumps(
-                {"host_location": f"{current_hostname}:{session_root}"},
+                {"host_location": f"{current_host_name()}:{session_root}"},
                 ensure_ascii=False,
             )
             + "\n",
@@ -250,14 +248,11 @@ def snapshot_portable_harness_storage(session_directory: Path) -> None:
     root_runtime = session_root / WorkflowConfig.RUNTIME_DIR_NAME
     root_marker = root_runtime / HOST_LOCATION_MARKER_NAME
     if (root_runtime / WorkflowConfig.SESSION_RECORD_NAME).is_file() and not root_marker.is_file():
-        current_hostname = (
-            os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
-        )
         with suppress(OSError):
             write_private_text(
                 root_marker,
                 json.dumps(
-                    {"host_location": f"{current_hostname}:{session_root}"},
+                    {"host_location": f"{current_host_name()}:{session_root}"},
                     ensure_ascii=False,
                 )
                 + "\n",

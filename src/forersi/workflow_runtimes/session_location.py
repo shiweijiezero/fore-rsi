@@ -27,8 +27,10 @@ __all__ = [
     "PORTABLE_BASELINE_WORKSPACE_NAME",
     "PORTABLE_TASK_FILENAME",
     "PORTABLE_WORKFLOW_DIR_NAME",
+    "current_host_name",
     "detect_unmarked_session_relocation",
     "is_directory_usable_for_cache",
+    "is_foreign_os_path",
     "is_inside",
     "is_relocated_session_directory",
     "is_valid_terminal_session_name",
@@ -83,9 +85,7 @@ def is_relocated_session_directory(
     ):
         return False
 
-    current_hostname = (
-        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
-    )
+    current_hostname = current_host_name()
     probe_roots = (resolved, root_session) if is_subworkflow else (resolved,)
     has_root_marker = False
     for root in probe_roots:
@@ -130,17 +130,24 @@ def is_valid_terminal_session_name(name: str) -> bool:
     return all(char.isascii() and (char.isalnum() or char in "._-") for char in name)
 
 
+def current_host_name() -> str:
+    """Return the current host's stable machine name across POSIX and Windows."""
+    return os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+
+
+def is_foreign_os_path(raw_path: str) -> bool:
+    """Return whether `raw_path` uses another OS family's path syntax (`C:\\...` on POSIX or `/...` on Windows)."""
+    if os.name != "nt":
+        return "\\" in raw_path or (
+            len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"
+        )
+    return raw_path.startswith("/") and not raw_path.startswith("//")
+
+
 def is_directory_usable_for_cache(candidate: Path | str) -> bool:
     """Return whether `candidate` is a native-OS absolute path under an existing writable directory."""
     raw_value = str(candidate).strip()
-    if not raw_value:
-        return False
-    if os.name != "nt":
-        if "\\" in raw_value or (
-            len(raw_value) >= 2 and raw_value[0].isalpha() and raw_value[1] == ":"
-        ):
-            return False
-    elif raw_value.startswith("/") and not raw_value.startswith("//"):
+    if not raw_value or is_foreign_os_path(raw_value):
         return False
     try:
         expanded = Path(raw_value).expanduser()
@@ -708,18 +715,7 @@ def detect_unmarked_harness_relocation(runtime_dir: Path, session_root: Path) ->
                     raw_link = str(parsed_session.get("transcript_link") or "").strip()
                     if not raw_link:
                         continue
-                    is_foreign_os_link = (
-                        os.name != "nt"
-                        and (
-                            "\\" in raw_link
-                            or (len(raw_link) >= 2 and raw_link[0].isalpha() and raw_link[1] == ":")
-                        )
-                    ) or (
-                        os.name == "nt"
-                        and raw_link.startswith("/")
-                        and not raw_link.startswith("//")
-                    )
-                    if is_foreign_os_link:
+                    if is_foreign_os_path(raw_link):
                         return True
                     link_path = Path(raw_link).expanduser()
                     if link_path.is_symlink():

@@ -80,9 +80,11 @@ from forersi.workflows.sidecar.watchdog import (
 from forersi.workflows.sidecar.watchdog import (
     PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR,
 )
-from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+from forersi.workflows.sidecar.watchdog.agents.auditor.audit_marker import (
     clear_watchdog_audit_active_marker,
     reconcile_watchdog_audit_marker,
+)
+from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
     rollback_orphaned_watchdog_baseline,
 )
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar

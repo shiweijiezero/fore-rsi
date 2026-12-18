@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -37,6 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -259,15 +259,12 @@ def resolve_monitored_session_target(
     if not cleaned or cleaned in {".", ".."}:
         raise ValueError(f"Invalid monitored session reference: {session_ref!r}")
     normalized = cleaned.replace("\\", "/").rstrip("/")
-    is_windows_drive = len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"
-    is_foreign_os_path = (os.name != "nt" and ("\\" in cleaned or is_windows_drive)) or (
-        os.name == "nt" and cleaned.startswith("/") and not cleaned.startswith("//")
-    )
-    raw_path = Path(cleaned).expanduser() if not is_foreign_os_path else Path(normalized)
+    foreign_os_path = is_foreign_os_path(cleaned)
+    raw_path = Path(cleaned).expanduser() if not foreign_os_path else Path(normalized)
     looks_like_path = (
-        is_foreign_os_path or "/" in normalized or raw_path.is_absolute() or len(raw_path.parts) > 1
+        foreign_os_path or "/" in normalized or raw_path.is_absolute() or len(raw_path.parts) > 1
     )
-    if looks_like_path and not is_foreign_os_path:
+    if looks_like_path and not foreign_os_path:
         resolved_session = raw_path.resolve()
         name = resolved_session.name
         if not name or name in {".", ".."}:
@@ -291,7 +288,7 @@ def resolve_monitored_session_target(
             bound_candidate = WorkflowRunner.session_directory(bound_root, leaf_name).resolve()
             if bound_candidate.is_dir():
                 return leaf_name, bound_root, bound_candidate
-    if looks_like_path and not is_foreign_os_path:
+    if looks_like_path and not foreign_os_path:
         resolved_session = raw_path.resolve()
         return resolved_session.name, resolved_session.parent.resolve(), resolved_session
     return leaf_name, out_root, local_candidate

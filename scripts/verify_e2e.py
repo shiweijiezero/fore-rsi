@@ -3539,7 +3539,7 @@ async def verify_submit_and_failure_reporting() -> None:
             MatureNodeDemotionSpec,
             WatchdogAuditDecision,
         )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
             snapshot_target_mutable_files,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
@@ -11289,17 +11289,23 @@ async def verify_directory_workflow_and_live_switching() -> None:
             evaluate_rsi_stage_machine,
             resolve_rsi_finish_candidate_id,
         )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
-            TargetMutableSnapshot,
+        from forersi.workflows.sidecar.watchdog.agents.auditor.audit_marker import (
             clear_watchdog_audit_active_marker,
-            ensure_pending_watchdog_baseline,
             reconcile_watchdog_audit_marker,
-            rollback_unapproved_watchdog_edits,
-            rollback_uncommitted_watchdog_mutations,
             write_watchdog_audit_active_marker,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            ensure_pending_watchdog_baseline,
+            rollback_uncommitted_watchdog_mutations,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            TargetMutableSnapshot,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
             snapshot_target_mutable_files as snapshot_watchdog_mutable_files,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.rollback_engine import (
+            rollback_unapproved_watchdog_edits,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
             MatureNodeDemotionSpec,
@@ -13285,6 +13291,174 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError(
                 f"Expected companion `SidecarWatchdogWorkflow` startup to clear resume flag and retain `orphan_notice`: flag={orphan_parent_wf.watchdog_resume_interrupted_audit!r}"
+            )
+        # Graceful mid-audit interruption (`cycle_completed=False`) must roll back uncommitted edits,
+        # persist interrupted `wake_reasons` + rollback notice, keep `.workflow-switch` unlocked
+        # (`watchdog_audit_in_progress=False`), and set `watchdog_resume_interrupted_audit=True` so
+        # the resumed companion wakes immediately without waiting a full periodic interval.
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            finalize_watchdog_cycle_cleanup,
+            run_watchdog_sidecar_subflow,
+            wait_for_next_watchdog_trigger,
+        )
+
+        ensure_pending_watchdog_baseline(
+            orphan_resume_target,
+            review_number=8,
+            workflow=reloaded_comp_wf,
+        )
+        write_private_text(orphan_shared_file, "INTERRUPTED_UNCOMMITTED = 1\n")
+        orphan_parent_wf.watchdog_audit_in_progress = True
+        reloaded_comp_wf.checkpoint.pending_feedback = None
+        reloaded_comp_wf.checkpoint.pending_wake_reasons.clear()
+        finalize_watchdog_cycle_cleanup(
+            reloaded_comp_wf,
+            target_dir=orphan_resume_target,
+            active_auditor=None,
+            cycle_completed=False,
+            feedback="Prior feedback carried over",
+            wake_reasons=("periodic_audit",),
+            parent=orphan_parent_wf,
+        )
+        interrupted_ckpt = load_watchdog_checkpoint(orphan_comp_dir)
+        resumed_after_interrupt_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        resumed_after_interrupt_wf.attached_parent = orphan_parent_wf
+        resumed_after_interrupt_wf.restore_saved_checkpoint()
+        immediate_interrupt_reasons = await asyncio.wait_for(
+            wait_for_next_watchdog_trigger(
+                resumed_after_interrupt_wf,
+                target_dir=orphan_resume_target,
+                last_review_monotonic=None,
+            ),
+            timeout=2.0,
+        )
+        if (
+            orphan_shared_file.read_text(encoding="utf-8") != "BASELINE = 1\n"
+            or orphan_parent_wf.watchdog_audit_in_progress
+            or not orphan_parent_wf.watchdog_resume_interrupted_audit
+            or "periodic_audit" not in interrupted_ckpt.pending_wake_reasons
+            or not interrupted_ckpt.pending_feedback
+            or "Prior feedback carried over" not in interrupted_ckpt.pending_feedback
+            or "interrupted before settlement" not in interrupted_ckpt.pending_feedback
+            or immediate_interrupt_reasons != ("periodic_audit",)
+        ):
+            raise AssertionError(
+                f"Expected interrupted Watchdog cycle cleanup to roll back disk, persist wake reasons/feedback, "
+                f"and wake immediately on resume: ckpt={interrupted_ckpt!r}, reasons={immediate_interrupt_reasons!r}, "
+                f"in_progress={orphan_parent_wf.watchdog_audit_in_progress!r}, resume={orphan_parent_wf.watchdog_resume_interrupted_audit!r}"
+            )
+        # Blind `Checker` rejection inside `run_watchdog_sidecar_subflow` must NOT mark
+        # `watchdog_foundation_audited=True` or overwrite the wakeup schedule, and must persist
+        # `"checker_rework_intervention"` durably so a resumed companion reworks immediately.
+        orphan_parent_wf.watchdog_foundation_audited = False
+        orphan_parent_wf.watchdog_resume_interrupted_audit = False
+        orphan_parent_wf.watchdog_next_interval_seconds = None
+        orphan_parent_wf.watchdog_wake_settled_target = None
+        bounce_parent_sub = TaskSubmission(
+            goal="Watchdog bounce check",
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={},
+                    experiment_resources=ExperimentResources(units={}),
+                ),
+                stop_conditions=[],
+                time_budget=None,
+            ),
+            agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
+            environment_variables={},
+            task_comments=[],
+        )
+        orphan_parent_wf.task.publish_task(bounce_parent_sub)
+        reloaded_comp_wf.task.publish_task(bounce_parent_sub)
+        reloaded_comp_wf.checkpoint.next_review_after_seconds = 1800
+        reloaded_comp_wf.checkpoint.wake_after_settled_nodes = 4
+        reloaded_comp_wf.checkpoint.pending_wake_reasons = ["foundation_audit"]
+        reloaded_comp_wf.checkpoint.pending_feedback = None
+        reloaded_comp_wf.save_checkpoint()
+        bounce_draft = orphan_comp_dir / "artifacts" / "review_009_draft.md"
+        write_private_text(bounce_draft, "# Draft Intervention\n")
+
+        class BounceAuditor:
+            agent_name = "auditor-1"
+            review_number = 9
+            pre_turn_mutable_snapshot = None
+
+            def clear_turn_mutable_snapshot(self) -> None:
+                self.pre_turn_mutable_snapshot = None
+
+            async def run_audit_turn(
+                self,
+                *ignored_args: object,
+                **ignored_kwargs: object,
+            ) -> tuple[object, ...]:
+                del ignored_args, ignored_kwargs
+                return (
+                    WatchdogAuditDecision(
+                        action="intervene",
+                        next_review_after_seconds=7200,
+                        wake_after_settled_nodes=12,
+                        summary="Propose intervention that blind Checker will bounce.",
+                    ),
+                    bounce_draft,
+                    {"target_session": str(orphan_resume_target)},
+                )
+
+        class BounceChecker:
+            agent_name = "checker-1"
+
+        async def ensure_bounce_auditor(workspace_id: str) -> BounceAuditor:
+            del workspace_id
+            return BounceAuditor()
+
+        async def run_bounce_checker_turn(
+            *ignored_args: object,
+            **ignored_kwargs: object,
+        ) -> tuple[object, ...]:
+            del ignored_args, ignored_kwargs
+            reloaded_comp_wf.shutting_down = True
+            return (
+                BounceChecker(),
+                WatchdogInterventionCheckDecision(
+                    approved=False,
+                    summary="Rejected: claim lacks primary transcript proof.",
+                ),
+            )
+
+        reloaded_comp_wf.ensure_auditor_member = ensure_bounce_auditor  # type: ignore[method-assign]
+        reloaded_comp_wf.run_resilient_checker_turn = run_bounce_checker_turn  # type: ignore[method-assign]
+        await run_watchdog_sidecar_subflow(reloaded_comp_wf, "default")
+        reloaded_comp_wf.shutting_down = False
+        bounced_ckpt = load_watchdog_checkpoint(orphan_comp_dir)
+        resumed_after_bounce_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        resumed_after_bounce_wf.attached_parent = orphan_parent_wf
+        resumed_after_bounce_wf.restore_saved_checkpoint()
+        immediate_bounce_reasons = await asyncio.wait_for(
+            wait_for_next_watchdog_trigger(
+                resumed_after_bounce_wf,
+                target_dir=orphan_resume_target,
+                last_review_monotonic=None,
+            ),
+            timeout=2.0,
+        )
+        if (
+            orphan_parent_wf.watchdog_foundation_audited
+            or orphan_parent_wf.watchdog_next_interval_seconds is not None
+            or bounced_ckpt.next_review_after_seconds != 1800
+            or bounced_ckpt.wake_after_settled_nodes != 4
+            or "checker_rework_intervention" not in bounced_ckpt.pending_wake_reasons
+            or immediate_bounce_reasons != ("checker_rework_intervention",)
+        ):
+            raise AssertionError(
+                f"Expected blind Checker rejection to defer schedule/settled flags and persist immediate rework wake: "
+                f"audited={orphan_parent_wf.watchdog_foundation_audited!r}, parent_interval={orphan_parent_wf.watchdog_next_interval_seconds!r}, "
+                f"ckpt={bounced_ckpt!r}, reasons={immediate_bounce_reasons!r}"
             )
         wd_auditor.pre_turn_mutable_snapshot = saved_concurrent_snap
         sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
@@ -25534,13 +25708,16 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         # without unlinking a fresh `.workflow-switch` placed in the relocated copy.
                         from forersi.workflows.sidecar.watchdog import SidecarWatchdogWorkflow
                         from forersi.workflows.sidecar.watchdog.agents.auditor import (
+                            audit_marker as port_watchdog_marker,
+                        )
+                        from forersi.workflows.sidecar.watchdog.agents.auditor import (
                             baseline_snapshot as port_watchdog_baseline,
                         )
 
                         fresh_switch_b = in_sess_b / "runtime" / ".workflow-switch"
                         write_private_text(fresh_switch_b, f"{expected_b_dir}\n")
                         audit_live_b, audit_sidecar_b = (
-                            port_watchdog_baseline.reconcile_watchdog_audit_marker(in_sess_b)
+                            port_watchdog_marker.reconcile_watchdog_audit_marker(in_sess_b)
                         )
                         in_sess_b_record = json.loads(
                             (in_sess_b / "runtime" / "workflow.json").read_text(encoding="utf-8")
@@ -25886,6 +26063,51 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         ):
                             raise AssertionError(
                                 f"Expected atomic directory swap to update content cleanly without staging leftovers: leftovers={leftover_staging!r}"
+                            )
+
+                        # Pre-Revision-1 standby host exit must preserve `auto_resume_on_quota_reset`
+                        # toggled externally while the standby session had no saved TaskRevision yet.
+                        from forersi.workflow_runtimes.quota_recovery import (
+                            is_quota_auto_resume_enabled,
+                        )
+
+                        pre_rev1_sess = machine_c_outputs / "pre-rev1-standby-auto-resume"
+                        pre_rev1_record = pre_rev1_sess / "runtime" / "workflow.json"
+                        write_private_text(
+                            pre_rev1_record,
+                            json.dumps(
+                                {
+                                    "session_name": "pre-rev1-standby-auto-resume",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "auto_resume_on_quota_reset": False,
+                                    "elastic_slots": False,
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        set_quota_auto_resume_enabled(pre_rev1_sess, True)
+                        pre_rev1_runner = WorkflowRunner(
+                            forersi.TaskDefaultWorkflow,
+                            WorkflowConfig(
+                                workflow_name="task-default",
+                                auto_resume_on_quota_reset=False,
+                            ),
+                            output_dir=machine_c_outputs,
+                            session_name="pre-rev1-standby-auto-resume",
+                            resume=True,
+                            standby=True,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        pre_rev1_runner.write_session_record(WorkflowState.STOPPED, None)
+                        pre_rev1_after = json.loads(pre_rev1_record.read_text(encoding="utf-8"))
+                        if (
+                            pre_rev1_after.get("auto_resume_on_quota_reset") is not True
+                            or not is_quota_auto_resume_enabled(pre_rev1_sess)
+                        ):
+                            raise AssertionError(
+                                f"Expected pre-Revision-1 standby exit to preserve toggled `auto_resume_on_quota_reset`: record={pre_rev1_after!r}"
                             )
                     finally:
                         with open_thread_index() as iso_idx:

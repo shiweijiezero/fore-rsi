@@ -27,7 +27,8 @@ from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflows.maintain.craft_audit import BANNED_DOC_BUZZWORD_RE, INLINE_CODE_SPAN_RE
 
-from .baseline_snapshot import detect_changed_target_mutable_files, normalize_rollback_path
+from .baseline_snapshot import detect_changed_target_mutable_files
+from .baseline_store import normalize_rollback_path
 
 if TYPE_CHECKING:
     from .agent import AuditorAgent
