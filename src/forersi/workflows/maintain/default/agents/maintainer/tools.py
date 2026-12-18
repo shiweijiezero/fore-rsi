@@ -26,7 +26,10 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     resolve_git_common_dir,
 )
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    find_stray_build_artifacts,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -131,13 +134,28 @@ class MaintenanceDeepIssueExcavation(BaseModel):
 
 
 class BlankSlateDesignPlan(BaseModel):
-    """Step-3 principle-guided blank-slate design or PR motivation/premise evaluation plan."""
+    """Step-3 principle-guided blank-slate design, 3-route comparison, and deletion plan."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_blank_slate_design_plan"
 
     motivation_and_premise_valid: bool = Field(
         description="True when the problem is real, reachable, and solved at the single owning boundary."
+    )
+    user_intent_and_protected_invariants: RequiredText = Field(
+        description=(
+            "Expansion of the terse user request into the full underlying goal, every implied "
+            "symmetric sibling surface, and every existing safety, review, or runtime protection "
+            "that MUST remain intact rather than being accidentally deleted or weakened."
+        )
+    )
+    routes_compared_and_forward_simulation: RequiredText = Field(
+        description=(
+            "Explicit comparison of Route A (upstream state/data dissolution eliminating extra commands "
+            "or wrappers), Route B (agent autonomy via primary context/tools/authority instead of rigid "
+            "thresholds, scoring formulas, timers, or static keyword scanners), and Route C (additive "
+            "deterministic plumbing), plus a 2-step forward simulation over long runs and unrelated tasks."
+        )
     )
     historical_designs_and_pitfalls_checked: RequiredText = Field(
         description=(
@@ -596,6 +614,14 @@ def commit_maintenance_turn(
                             "Cannot promote candidate to `mature` in `evolve` mode; deterministic "
                             f"`craft_audit` violations remain: {list(craft_report.hard_violations)}"
                         )
+                    stray_artifacts = find_stray_build_artifacts(
+                        Path(candidate_item.code_workspace_path)
+                    )
+                    if stray_artifacts:
+                        raise ToolError(
+                            "Cannot promote candidate to `mature` while temporary packaging/build "
+                            f"artifacts remain in the worktree ({stray_artifacts}); remove them first."
+                        )
     elif decision.action == "finish":
         mature_derived = [
             pool_item
@@ -980,6 +1006,18 @@ def validate_worktree_verification_report(
         raise ToolError(
             "Execute and record actual local verification commands in `commands_executed`."
         )
+    active_mode = (
+        maintainer.current_audit.mode
+        if maintainer.current_audit is not None
+        else workflow.checkpoint.active_mode
+    )
+    if active_mode == "evolve" and report.all_local_gates_passed:
+        stray_artifacts = find_stray_build_artifacts(Path(candidate_item.code_workspace_path))
+        if stray_artifacts:
+            raise ToolError(
+                "Remove temporary packaging/build artifacts before submitting Step-7 green "
+                f"verification ({stray_artifacts})."
+            )
     if not workflow.checkpoint.allow_remote_pr_actions:
         unauthorized_command = next(
             (

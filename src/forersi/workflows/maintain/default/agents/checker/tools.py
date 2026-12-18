@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -12,9 +13,14 @@ from typing import TYPE_CHECKING, ClassVar
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    discover_git_changed_paths,
+    find_stray_build_artifacts,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -188,8 +194,7 @@ def validate_pass1_functional_review(
     *,
     base_directory: Path | None = None,
 ) -> Pass1FunctionalReview:
-    """Require Pass 1 to read complete owning and caller modules on disk rather than diff-only snippets."""
-    _ = workflow
+    """Require Pass 1 to read complete modified/owning modules on disk rather than diff-only snippets."""
     if not review.complete_modules_read:
         raise ToolError(
             "Pass 1 requires reading complete owning and caller files (never diff-only); "
@@ -208,6 +213,26 @@ def validate_pass1_functional_review(
             "`complete_modules_read` lists only derived summary reports (`record.md`, `report.md`, "
             "or `watchdog/` reviews); read the actual worktree source modules, templates, or docs directly."
         )
+    if (
+        workflow.checkpoint.active_mode == "evolve"
+        and base_directory is not None
+        and (base_directory / ".git").exists()
+    ):
+        base_revision = resolve_candidate_base_revision(workflow, base_directory)
+        changed_paths = {
+            str(changed_path.resolve())
+            for changed_path in discover_git_changed_paths(
+                base_directory,
+                git_base=base_revision,
+            )
+            if changed_path.suffix in {".py", ".rs", ".j2", ".md"}
+        }
+        if changed_paths and not (set(verified_paths) & changed_paths):
+            sample_changed = sorted(changed_paths)[:5]
+            raise ToolError(
+                "`complete_modules_read` does not include any modified file from the candidate "
+                f"worktree diff ({sample_changed}); read the actual changed modules end to end."
+            )
     cleaned_defects = [
         defect.strip() for defect in review.pass1_defects if defect and defect.strip()
     ]
@@ -226,7 +251,6 @@ def validate_pass2_architecture_review(
     base_directory: Path | None = None,
 ) -> Pass2ArchitectureAndAgnosticismReview:
     """Require Pass 2 to inspect real files on disk when auditing blank-slate architecture and task-agnosticism."""
-    _ = workflow
     verified_paths = resolve_existing_audit_paths(
         review.inspected_files,
         base_directory=base_directory,
@@ -317,6 +341,7 @@ def validate_maintenance_check(
     pass1: Pass1FunctionalReview | None = None,
     pass2: Pass2ArchitectureAndAgnosticismReview | None = None,
     pass3: Pass3CraftUiAndDocsReview | None = None,
+    base_directory: Path | None = None,
 ) -> MaintenanceCheckDecision:
     """Enforce cross-pass zero-defect invariants and validate `confirmed_stop_condition`."""
     if decision.approved:
@@ -359,6 +384,13 @@ def validate_maintenance_check(
                 f"(failed_gates={failed_gates}, defects={accumulated_defects}). Set `approved=False` and "
                 "return actionable rework instructions to `Maintainer`."
             )
+        if enforce_worktree_cleanliness_booleans and base_directory is not None:
+            stray_artifacts = find_stray_build_artifacts(base_directory)
+            if stray_artifacts:
+                raise ToolError(
+                    "Cannot approve (`approved=True`) while temporary packaging/build artifacts "
+                    f"remain in `{base_directory}` ({stray_artifacts}); bounce back to `Maintainer`."
+                )
 
     clean_stop_condition = (
         decision.confirmed_stop_condition.strip()
@@ -383,6 +415,33 @@ def validate_maintenance_check(
             "confirmed_stop_condition": clean_stop_condition,
         }
     )
+
+
+def resolve_candidate_base_revision(
+    workflow: ForersiMaintainWorkflow,
+    base_directory: Path,
+) -> str | None:
+    """Return the primary repository `HEAD` commit SHA when auditing a separate candidate worktree."""
+    raw_repository = workflow.checkpoint.repository_root
+    if not raw_repository:
+        return None
+    repository_root = Path(raw_repository).expanduser().resolve()
+    if not repository_root.is_dir() or repository_root == base_directory.expanduser().resolve():
+        return None
+    completed = subprocess.run(
+        ["git", "-C", str(repository_root), "rev-parse", "HEAD"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    if completed.returncode != 0:
+        return None
+    base_commit = completed.stdout.strip()
+    return base_commit or None
 
 
 def resolve_existing_audit_paths(
