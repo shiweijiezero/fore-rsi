@@ -97,7 +97,9 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
         executable = await runtime_class.ensure_installed() if needs_runtime else Path()
         if (task := config.workflow.task) is not None:
-            config.workflow.task = task.resolve()
+            from forersi.workflow_runtimes.starter_tasks import resolve_task_path
+
+            config.workflow.task = resolve_task_path(task) or task.resolve()
 
         # Stage 3: launch the terminal workspace and hand off execution to the detached host.
         started = False
@@ -534,7 +536,9 @@ async def run_interactive_host(
             record, config.workflow, supplied_options, default_cache_dir=config.cache_dir
         )
     elif (task := config.workflow.task) is not None:
-        config.workflow.task = task.resolve()
+        from forersi.workflow_runtimes.starter_tasks import resolve_task_path
+
+        config.workflow.task = resolve_task_path(task) or task.resolve()
     current_resume = resume
     current_standby = mode == "standby"
     try:

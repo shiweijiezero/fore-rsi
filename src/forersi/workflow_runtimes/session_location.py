@@ -364,6 +364,15 @@ def rebase_task_file_path(
         working_candidate = (Path.cwd() / "tasks" / relative_tail).resolve()
         if working_candidate.is_file():
             return working_candidate
+    from forersi.workflow_runtimes.starter_tasks import (
+        builtin_task_name_for_path,
+        discover_builtin_tasks,
+    )
+
+    if (builtin_name := builtin_task_name_for_path(raw_task)) is not None and (
+        builtin_path := discover_builtin_tasks().get(builtin_name)
+    ) is not None:
+        return builtin_path
     if portable_task.is_file():
         return portable_task.resolve()
     return None

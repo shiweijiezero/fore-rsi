@@ -527,9 +527,17 @@ class WorkflowRunner:
             if canonical_harness_name(requested.harness_or_default) != saved_harness:
                 conflicts.append("--harness")
         if "--task" in supplied_options:
+            from forersi.workflow_runtimes.session_location import PORTABLE_TASK_FILENAME
+            from forersi.workflow_runtimes.starter_tasks import (
+                builtin_task_name_for_path,
+                resolve_task_path,
+            )
+
             saved_task = record.get("task")
             saved_resolved: Path | None = None
+            saved_builtin: str | None = None
             if isinstance(saved_task, str) and saved_task:
+                saved_builtin = builtin_task_name_for_path(saved_task)
                 rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
                 candidate_task = Path(rebased_internal_task).expanduser()
                 if candidate_task.is_file():
@@ -537,9 +545,36 @@ class WorkflowRunner:
                 else:
                     saved_resolved = rebase_task_file_path(saved_task, session_root=session_root)
             requested_resolved = (
-                requested.task.expanduser().resolve() if requested.task is not None else None
+                resolve_task_path(requested.task) or requested.task.expanduser().resolve()
+                if requested.task is not None
+                else None
             )
-            if requested_resolved != saved_resolved:
+            requested_builtin = (
+                builtin_task_name_for_path(requested_resolved)
+                if requested_resolved is not None
+                else None
+            )
+            same_builtin = saved_builtin is not None and saved_builtin == requested_builtin
+            portable_task = (
+                session_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / PORTABLE_TASK_FILENAME
+            ).resolve()
+            same_portable_content = False
+            if (
+                saved_resolved is not None
+                and requested_resolved is not None
+                and saved_resolved == portable_task
+                and saved_resolved.is_file()
+                and requested_resolved.is_file()
+            ):
+                with suppress(OSError, UnicodeError):
+                    same_portable_content = saved_resolved.read_text(
+                        encoding="utf-8"
+                    ) == requested_resolved.read_text(encoding="utf-8")
+            if (
+                requested_resolved != saved_resolved
+                and not same_builtin
+                and not same_portable_content
+            ):
                 conflicts.append("--task")
         if "--reference" in supplied_options:
             effective_reference_output = (

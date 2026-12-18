@@ -115,20 +115,18 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Clone the repository for the bundled example tasks and public dataset, then run the CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) task on any laptop with no GPU and no website signup required:
+Open any clean working directory (for example `mkdir house-prices && cd house-prices`) and run the built-in CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task on any laptop with no GPU, no repository clone, and no website signup required:
 
 ```bash
-git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
-cd fore-rsi
-
 forersi --session house-prices \
   --workflow task-default \
-  --task tasks/kaggle/house-prices-cpu.md
+  --task house-prices-cpu
 ```
 
 Common startup options can be added or omitted to use their defaults:
 
 - `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
+- `--task`: Built-in starter task name (`house-prices-cpu`, `house-prices-cpu_zh`) or a local Markdown task file.
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 

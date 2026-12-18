@@ -174,7 +174,7 @@ window.FORERSI_SITE_COPY = {
     beTitle: "Mix local coding agent CLIs per role",
     qsTitle: "Launch an automated RSI session in one command",
     qsDesc:
-      "Pass a Markdown task spec via --task or steer live in the Coordinator pane; detach anytime.",
+      "Run a built-in starter task or Markdown spec via --task, or steer live in the Coordinator pane; detach anytime.",
     d1Title: "User Guide",
     d1Desc: "Workflow choice, task specs, live steering & reports.",
     d2Title: "Workflows & SDK",
@@ -211,15 +211,12 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on the bundled public Ames Housing dataset (no GPU or signup needed):",
+        summary: "Run in any clean folder with the bundled MIT Ames Housing dataset (no clone, GPU, or signup):",
         code:
-`# Clone for bundled tasks & public dataset, then launch on CPU
-git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
-cd fore-rsi
-
+`# Built-in CPU dataset (no GPU/signup)
 forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu.md`,
+  --task house-prices-cpu`,
       },
       inference: {
         summary: "Launch an SGLang throughput & P95 interactivity optimization session on GPU:",
@@ -423,7 +420,7 @@ forersi stop --session sglang-throughput`,
     beTitle: "支持按角色混搭本地 Coding Agent CLI",
     qsTitle: "一条命令启动自动化演进会话",
     qsDesc:
-      "通过 --task 传入任务文件或在窗格直接交互，随时退至后台持续运行。",
+      "通过 --task 运行内置示例或本地任务文件，或在窗格直接交互，随时退至后台持续运行。",
     d1Title: "用户指南",
     d1Desc: "工作流选型、任务编写、运行调控与报告解读。",
     d2Title: "工作流与 Python SDK",
@@ -460,15 +457,12 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "直接基于随仓库内置的公开 Ames 房价数据集在本地 CPU 跑通特征探索、防泄漏审查与模型融合（无需 GPU 或注册网页）：",
+        summary: "在任意干净目录用内置 MIT 许可 Ames 数据集启动（免克隆、免 GPU、免注册）：",
         code:
-`# 克隆仓库获取内置任务与公开数据，直接在本机 CPU 启动
-git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
-cd fore-rsi
-
+`# 内置 CPU 数据集，免 GPU 与注册
 forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu_zh.md`,
+  --task house-prices-cpu_zh`,
       },
       inference: {
         summary: "在 GPU 环境启动 SGLang 推理吞吐与流式尾延迟优化工作流：",

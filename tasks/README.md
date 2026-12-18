@@ -2,14 +2,15 @@
 
 English | [简体中文](README_zh.md)
 
-Ready-to-run task definitions for `--task`. Start with the bundled CPU-only House Prices task on any laptop (no GPU or website signup required), or copy and adapt the GPU inference and workflow evolution templates to your cluster.
+Ready-to-run task definitions for `--task`. Start in any clean directory with the built-in CPU-only House Prices starter task (`--task house-prices-cpu`, no repository clone, GPU, or website signup required), or copy and adapt the GPU inference and workflow evolution templates to your cluster.
 
 ## Run a task
 
 ```bash
+mkdir -p house-prices && cd house-prices
 forersi --session house-prices \
   --workflow task-default \
-  --task tasks/kaggle/house-prices-cpu.md
+  --task house-prices-cpu
 ```
 
 Optionally add `--harness` (`pi`, `codex`, `claude`, or `agy`) and `--model`. Edit a copy of the task file before launch or steer the Coordinator in chat to change hardware limits, paths, or budgets. For custom tasks, see [Write a task](../docs/guide.md#write-a-task).
@@ -18,7 +19,7 @@ Optionally add `--harness` (`pi`, `codex`, `claude`, or `agy`) and `--model`. Ed
 
 | Task | Goal and hardware | Team and budget |
 | --- | --- | --- |
-| [House Prices Regression (Local CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on the bundled public Ames Housing dataset (`tasks/kaggle/data/ames_housing.csv.gz`, no signup required) using local CPU (4 threads), with optional Kaggle `submission.csv` support | 2 Explorers, 1 Experimenter, 1 Checker, 1 Watchdog · 10 min |
+| [House Prices Regression (Local CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on the bundled MIT-licensed `tidymodels/modeldata` Ames Housing dataset (`--task house-prices-cpu`, no clone or signup required) using local CPU (4 threads), with optional Kaggle `submission.csv` support | 2 Explorers, 1 Experimenter, 1 Checker, 1 Watchdog · 10 min |
 
 ## Inference optimization (`--workflow task-inference`)
 

@@ -115,20 +115,18 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-先克隆仓库以获取内置示例任务与公开数据集，再在任意笔记本 CPU 上直接启动[房价回归预测（本地 CPU）](tasks/kaggle/house-prices-cpu_zh.md)任务，无需 GPU，也无需注册网页或手动下载数据：
+打开任意干净的工作目录（例如先执行 `mkdir house-prices && cd house-prices`），即可在普通笔记本 CPU 上直接运行内置的[房价回归预测（本地 CPU）](tasks/kaggle/house-prices-cpu_zh.md)示例任务，无需 GPU、无需克隆仓库，也无需注册网页或手动下载数据：
 
 ```bash
-git clone --depth 1 https://github.com/shiweijiezero/fore-rsi.git
-cd fore-rsi
-
 forersi --session house-prices \
   --workflow task-default \
-  --task tasks/kaggle/house-prices-cpu_zh.md
+  --task house-prices-cpu_zh
 ```
 
 常用启动参数可按需指定，省略时使用默认值：
 
 - `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
+- `--task`：内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`）或本地 Markdown 任务文件路径。
 - `--harness`：Agent CLI 后端，默认为 `pi`，可选 `codex`、`claude` 或 `agy`。
 - `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型与推理强度，默认沿用所选后端的配置。
 
