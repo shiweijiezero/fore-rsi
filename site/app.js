@@ -118,7 +118,7 @@
           return '<span class="sh-com">' + esc(line) + "</span>";
         }
         return esc(line)
-          .replace(/^(\s*)(forersi|mkdir|kaggle|unzip)\b/, '$1<span class="sh-cmd">$2</span>')
+          .replace(/^(\s*)(forersi|git|cd)\b/, '$1<span class="sh-cmd">$2</span>')
           .replace(/(\s)(--?[a-zA-Z0-9_-]+)/g, '$1<span class="sh-flg">$2</span>')
           .replace(/(\s)((?:tasks|data|\/path)\/[^\s\\]+)/g, '$1<span class="sh-pth">$2</span>');
       })
