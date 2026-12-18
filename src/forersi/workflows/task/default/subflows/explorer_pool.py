@@ -431,12 +431,20 @@ class ExplorerPoolBase:
             self.slots[explorer_name] = existing
         return existing
 
+    def needs_unclaimed_target_profile_study(self) -> bool:
+        """Return True when baseline `#0` is ready and no Explorer has claimed `target_profile.md` yet."""
+        return (
+            self.baseline_initialized
+            and self.workflow.needs_target_profile_study()
+            and not self.target_profile.attempted
+        )
+
     def can_start_new_direction(self) -> bool:
         """Gate Wave-1 until Wave-0 runbook study settles, then apply async queue backpressure."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
-        if exp_subflow.runbook_study_in_progress:
+        if exp_subflow.is_wave0_runbook_blocking:
             return False
         waiting = len(exp_subflow.unassigned_waiting_ids)
         if waiting == 0:
@@ -587,9 +595,11 @@ class ExplorerPoolBase:
             )
             is not None
         )
+        needs_profile_slot = self.needs_unclaimed_target_profile_study() and not working_slots
         search_open = (
             has_dormant_claimable
             or has_new_slot_claimable
+            or needs_profile_slot
             or (can_open and self.needs_search_slot())
         )
         if not search_open or self.is_stopping() or quota == 0:
@@ -716,12 +726,18 @@ class ExplorerPoolBase:
                     fast_fix_only=not can_open,
                 )
             )
+            for_target_profile = (
+                not for_conclude and claim_impl is None and not over_quota and needs_profile_slot
+            )
             if (
                 not for_conclude
                 and claim_impl is None
+                and not for_target_profile
                 and (not can_open or not self.needs_search_slot())
             ):
                 break
+            if for_target_profile:
+                needs_profile_slot = False
             if dormant_match_idx is not None:
                 slot = dormant_candidates.pop(dormant_match_idx)
                 slot.dormant = False
@@ -1401,6 +1417,9 @@ class ExplorerPoolBase:
             ),
         )
 
+        needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
+            s.is_working_slot() for s in self.slots.values()
+        )
         for slot in ordered_slots:
             if slot.awaiting_experiment_id is not None:
                 aid = slot.awaiting_experiment_id
@@ -1472,6 +1491,9 @@ class ExplorerPoolBase:
                 slot.begin_round(
                     self.claim_next_round_assignment(ignore_pending_implementations=True)
                 )
+            elif needs_profile_slot and slot.waiting_on_backpressure:
+                needs_profile_slot = False
+                slot.begin_round(NewExplorationRound())
             else:
                 continue
             slot.waiting_on_backpressure = False
@@ -1911,6 +1933,7 @@ class ExplorerPoolBase:
 
     def has_unpaused_live_progress(self, *, exclude: ExplorerSlot | None = None) -> bool:
         """Return True while in-flight experiments, conclusions, directions, or sibling slots can advance."""
+        exp_subflow = getattr(self.workflow, "experiments", None)
         if (
             self.in_flight_experiments
             or self.ready_to_conclude
@@ -1918,6 +1941,11 @@ class ExplorerPoolBase:
             or self.has_pending_implementations()
             or self.has_continuation_parents()
             or self.requested_directions
+            or (exp_subflow is not None and exp_subflow.is_wave0_runbook_blocking)
+            or any(
+                s.waiting_on_backpressure or s.awaiting_experiment_id is not None
+                for s in self.slots.values()
+            )
         ):
             return True
         return any(

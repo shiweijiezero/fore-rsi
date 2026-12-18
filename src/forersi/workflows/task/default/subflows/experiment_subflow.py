@@ -145,6 +145,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.prepared_team_revision: TaskRevision | None = None
         self.retiring_in_flight: set[ExperimenterAgent] = set()
         self.starting_groups: set[asyncio.Task[object]] = set()
+        self.running = False
         self.runbook_study_attempted = False
         self.runbook_study_in_progress = False
         self.runbook_challenged = False
@@ -178,6 +179,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 --> publish waiting-queue blocker to `ExplorationPool` --> await `dispatch_requested`
         """
         preparation: asyncio.Task[None] | None = None
+        self.running = True
         try:
             async with asyncio.TaskGroup() as tasks:
                 watcher = tasks.create_task(self.watch_running_experiments())
@@ -270,6 +272,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 finally:
                     watcher.cancel()
         finally:
+            self.running = False
             if self.background_io_tasks:
                 for bg_task in tuple(self.background_io_tasks):
                     if not bg_task.done():
@@ -288,6 +291,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
                         changed = True
                 if changed:
                     self.workflow.save_checkpoint()
+            if hasattr(self.workflow, "exploration"):
+                self.workflow.exploration.wake_dispatcher()
 
     # ------------------------------------------------------------------
     # MCP lease, menu claim/return, and capacity controls

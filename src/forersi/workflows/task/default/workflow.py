@@ -797,7 +797,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ExperimenterAgent in self.active_required_roles()
             and self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
         )
-        if experimenter_enabled and self.needs_runbook_study():
+        exp_subflow = getattr(self, "experiments", None)
+        if experimenter_enabled and (
+            self.needs_runbook_study()
+            or (exp_subflow is not None and exp_subflow.runbook_study_in_progress)
+        ):
             return
         if not any(item.exploration_id != BASELINE_ID for item in self.exploration_pool.list()):
             return

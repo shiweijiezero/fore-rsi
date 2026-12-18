@@ -12238,6 +12238,308 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
                 f"unpriced={rsi_wf.task.used_unpriced_tokens}, by_harness={rsi_wf.task.by_harness_usage}"
             )
 
+    async def run_concurrent_wave0_runbook_and_profile_checks(
+        root: Path, cache: Path, git_base: Path
+    ) -> None:
+        # 6a. Concurrent `exploration.run()` + `experiments.run()` with `Explorer quota == 1`:
+        # `explorer-1` registers `#0` AND overlaps `target_profile.md` concurrently while
+        # `experimenter-1` holds `runbook_study_in_progress == True`, then waits before
+        # `propose_direction` until `experiment_runbook.md` finishes (never serializing profile
+        # behind runbook and never entering Wave-1 before runbook finishes).
+        q1_conc_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "concurrent-q1-profile-and-runbook",
+            explorer_quota=1,
+            include_experimenter=True,
+        )
+        q1_conc_wf.checker_sidecar = None
+        exp_in_runbook = asyncio.Event()
+        ex_in_profile = asyncio.Event()
+        release_runbook = asyncio.Event()
+        q1_conc_events: list[str] = []
+
+        async def q1c_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            q1_conc_events.append("prepare")
+            await register_baseline_item(member, git_base, with_spec=True)
+
+        async def q1c_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            await asyncio.wait_for(exp_in_runbook.wait(), timeout=10.0)
+            q1_conc_events.append("profile_start_during_runbook")
+            ex_in_profile.set()
+            write_private_text(member.workflow.target_profile_path, "# Overlap Profile\n")
+
+        async def q1c_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            if not member.workflow.has_experiment_runbook():
+                raise AssertionError(
+                    "Wave-1 `propose_direction` started before `experiment_runbook.md`!"
+                )
+            q1_conc_events.append("propose_after_both")
+            member.workflow.stop_requested.set()
+            return None
+
+        async def q1c_exp_study(member: ExperimenterAgent, task_file: Path) -> None:
+            del task_file
+            exp_in_runbook.set()
+            # Keep `runbook_study_in_progress == True` until `explorer-1` runs `target_profile.md`!
+            await asyncio.wait_for(ex_in_profile.wait(), timeout=10.0)
+            await asyncio.sleep(0.05)
+            write_private_text(member.workflow.runbook_path, "# Overlap Runbook\n")
+            q1_conc_events.append("runbook_done")
+            release_runbook.set()
+
+        async def q1c_noop_menu(*_args: Any, **_kwargs: Any) -> None:
+            await q1_conc_wf.stop_requested.wait()
+
+        q1_conc_wf.experiments.select_and_measure_menu = q1c_noop_menu  # type: ignore[method-assign]
+        wire_wave0_agents(
+            q1_conc_wf,
+            on_prepare=q1c_prepare,
+            on_study=q1c_study,
+            on_propose=q1c_propose,
+            on_exp_study=q1c_exp_study,
+        )
+        try:
+
+            async def run_both_q1c() -> None:
+                async with asyncio.TaskGroup() as tg:
+                    tg.create_task(q1_conc_wf.exploration.run())
+                    tg.create_task(q1_conc_wf.experiments.run())
+
+            await asyncio.wait_for(run_both_q1c(), timeout=20.0)
+            if q1_conc_events != [
+                "prepare",
+                "profile_start_during_runbook",
+                "runbook_done",
+                "propose_after_both",
+            ]:
+                raise AssertionError(
+                    f"Unexpected concurrent quota=1 Wave-0 ordering: {q1_conc_events}"
+                )
+        finally:
+            release_runbook.set()
+            await cleanup_wave0_wf(q1_conc_wf)
+
+        # 6b. Concurrent `exploration.run()` + `experiments.run()` for BOTH:
+        #   - `unmeasured_with_exp`: unmeasured `#0` settles `mature` (`in_flight_experiments == {}`)
+        #     while `experimenter-1` is mid-`experiment_runbook.md`;
+        #   - `ref_refresh_with_exp`: `--reference` adopted `#0` (`mature`, `in_flight_experiments == {}`)
+        #     with both `reference_profile_needs_refresh` and `reference_runbook_needs_refresh` True.
+        # Neither may exit prematurely (`COMPLETED`) while `experiment_runbook.md` runs; both must
+        # overlap `target_profile.md` and proceed cleanly into Wave-1 `propose_direction`!
+        for mode in ("unmeasured_with_exp", "ref_refresh_with_exp"):
+            c_wf, _ = await build_wave0_wf(
+                root, cache, f"concurrent-{mode}", explorer_quota=1, include_experimenter=True
+            )
+            c_wf.checker_sidecar = None
+            c_exp_started = asyncio.Event()
+            c_profile_started = asyncio.Event()
+            c_events: list[str] = []
+
+            if mode == "ref_refresh_with_exp":
+                c_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Adopted Baseline",
+                        description="Mature #0 from reference",
+                        parent_exploration_ids=[],
+                        status="mature",
+                    ),
+                    task_revision_number=1,
+                )
+                c_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Adopted Frontier Candidate",
+                        description="Mature #1 from reference",
+                        parent_exploration_ids=["0"],
+                        status="mature",
+                    ),
+                    task_revision_number=1,
+                )
+                write_private_text(c_wf.target_profile_path, "# Inherited Profile\n")
+                write_private_text(c_wf.runbook_path, "# Inherited Runbook\n")
+                c_wf.reference_profile_needs_refresh = True
+                c_wf.reference_runbook_needs_refresh = True
+                c_wf.initial_reference_resolved.clear()
+
+            async def cm_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                events: list[str] = c_events,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                events.append("prepare_unmeasured")
+                await register_baseline_item(member, git_base, with_spec=False)
+
+            async def cm_conclude(
+                slot_arg: Any,
+                item_id_arg: str,
+                *,
+                initial_feedback: str | None = None,
+                wf_ref: TaskDefaultWorkflow = c_wf,
+                events: list[str] = c_events,
+            ) -> Any:
+                del slot_arg, initial_feedback
+                wf_ref.exploration_pool.update(item_id_arg, status="mature")
+                wf_ref.exploration.mark_baseline_settled()
+                events.append("conclude_0_mature")
+                return NewExplorationRound()
+
+            async def cm_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                exp_ev: asyncio.Event = c_exp_started,
+                prof_ev: asyncio.Event = c_profile_started,
+                events: list[str] = c_events,
+            ) -> None:
+                del task_file
+                await asyncio.wait_for(exp_ev.wait(), timeout=10.0)
+                events.append("profile_during_runbook")
+                prof_ev.set()
+                write_private_text(member.workflow.target_profile_path, "# Updated Profile\n")
+
+            async def cm_propose(
+                member: ExplorerAgent,
+                feedback: str | None,
+                req_parent: str | None,
+                *,
+                events: list[str] = c_events,
+            ) -> str | None:
+                del feedback, req_parent
+                if (
+                    member.workflow.needs_runbook_study()
+                    or member.workflow.experiments.is_wave0_runbook_blocking
+                ):
+                    raise AssertionError(
+                        "Wave-1 `propose_direction` entered while runbook still active!"
+                    )
+                events.append("propose_wave1")
+                member.workflow.stop_requested.set()
+                return None
+
+            async def cm_exp_study(
+                member: ExperimenterAgent,
+                task_file: Path,
+                *,
+                exp_ev: asyncio.Event = c_exp_started,
+                prof_ev: asyncio.Event = c_profile_started,
+                events: list[str] = c_events,
+            ) -> None:
+                del task_file
+                exp_ev.set()
+                await asyncio.wait_for(prof_ev.wait(), timeout=10.0)
+                # Hold briefly after `explorer-1` finishes `target_profile.md` so `explorer-1` parks on
+                # `waiting_on_backpressure` with `in_flight_experiments == {}` — must NOT exit early!
+                await asyncio.sleep(0.08)
+                write_private_text(member.workflow.runbook_path, "# Updated Runbook\n")
+                events.append("runbook_done")
+
+            c_wf.exploration.conclude_item = cm_conclude  # type: ignore[method-assign]
+            wire_wave0_agents(
+                c_wf,
+                on_prepare=cm_prepare,
+                on_study=cm_study,
+                on_propose=cm_propose,
+                on_exp_study=cm_exp_study,
+            )
+            try:
+
+                async def run_both_cm(wf_ref: TaskDefaultWorkflow = c_wf) -> None:
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(wf_ref.exploration.run())
+                        tg.create_task(wf_ref.experiments.run())
+
+                await asyncio.wait_for(run_both_cm(), timeout=20.0)
+                if "profile_during_runbook" not in c_events or "propose_wave1" not in c_events:
+                    raise AssertionError(
+                        f"Expected `{mode}` to overlap profile with runbook and reach Wave-1 without premature exit: "
+                        f"events={c_events}"
+                    )
+                if c_events.index("runbook_done") > c_events.index("propose_wave1"):
+                    raise AssertionError(
+                        f"Expected `propose_wave1` after `runbook_done`: {c_events}"
+                    )
+                # When Experimenter finishes `experiment_runbook.md` last after `#1` is already in
+                # the pool (`ref_refresh_with_exp`), Foundation Watchdog audit MUST latch `True`!
+                if mode == "ref_refresh_with_exp" and not c_wf.watchdog_foundation_audited:
+                    raise AssertionError(
+                        "Expected Foundation Watchdog audit to latch once `experimenter-1` clears "
+                        "`runbook_study_in_progress` after `#1` and `target_profile.md` are ready."
+                    )
+            finally:
+                await cleanup_wave0_wf(c_wf)
+
+        # 6c. Resumable pause (`stop_requested`) while `drive_item` waits in `wait_until_can_conclude`
+        # on `stage="review_publication"` must return `"task_stopped"` with ZERO Checker calls.
+        stop_pub_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "stop-during-wait-conclude-no-checker",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+        )
+        checker_calls = 0
+
+        async def fail_if_checker_called(*_args: Any, **_kwargs: Any) -> tuple[None, bool]:
+            nonlocal checker_calls
+            checker_calls += 1
+            return None, False
+
+        assert stop_pub_wf.checker_sidecar is not None
+        stop_pub_wf.checker_sidecar.review_publication = fail_if_checker_called  # type: ignore[method-assign]
+        wire_wave0_agents(stop_pub_wf)
+        try:
+            stop_pub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Base 0",
+                    description="Baseline",
+                    parent_exploration_ids=[],
+                    status="mature",
+                ),
+                task_revision_number=1,
+            )
+            pub_item_id = stop_pub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand 1",
+                    description="Pending pub review",
+                    parent_exploration_ids=["0"],
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            pub_slot = stop_pub_wf.exploration.slot("explorer-1")
+            assert await stop_pub_wf.exploration.ensure_slot_explorer(pub_slot) is not None
+            pub_slot.enter_publication_review(
+                pub_item_id,
+                required_parent_id="0",
+                conclusion="Ready to promote",
+                publish=True,
+                is_finish=False,
+            )
+
+            async def trigger_stop_during_wait(_item_id: str) -> None:
+                stop_pub_wf.stop_requested.set()
+
+            stop_pub_wf.exploration.wait_until_can_conclude = trigger_stop_during_wait  # type: ignore[method-assign]
+            pub_outcome = await stop_pub_wf.exploration.drive_item(pub_slot, pub_item_id)
+            if pub_outcome != "task_stopped" or checker_calls != 0:
+                raise AssertionError(
+                    f"Expected `stop_requested` during `wait_until_can_conclude` to skip Checker: "
+                    f"outcome={pub_outcome!r}, checker_calls={checker_calls}"
+                )
+        finally:
+            await cleanup_wave0_wf(stop_pub_wf)
+
     with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
         root = Path(tmp_str)
         cache = root / "cache"
@@ -12250,6 +12552,7 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         await run_taskgroup_and_failover_checks(root, cache, git_base)
         await run_live_concurrency_and_pause_checks(root, cache, git_base)
         await run_budget_accounting_and_alias_checks(root, cache)
+        await run_concurrent_wave0_runbook_and_profile_checks(root, cache, git_base)
 
 
 async def verify_directory_workflow_and_live_switching() -> None:

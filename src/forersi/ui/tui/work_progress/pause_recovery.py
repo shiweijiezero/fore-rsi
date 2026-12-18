@@ -456,9 +456,10 @@ def compute_exhausted_budget_axes(
         cost_exhausted = True
     if budgets.token_budget is not None and total_tokens >= budgets.token_budget:
         token_exhausted = True
+    normalized_usage_by_harness = normalize_harness_usage_map(usage.by_harness)
     for raw_harness_key, harness_cap in budgets.harness_budgets.items():
         normalized_key = normalize_budget_harness_key(raw_harness_key)
-        harness_usage = usage.by_harness.get(normalized_key)
+        harness_usage = normalized_usage_by_harness.get(normalized_key)
         used_cost = harness_usage.cost_usd if harness_usage is not None else 0.0
         used_tokens = harness_usage.total_tokens if harness_usage is not None else 0
         if harness_cap.cost_budget is not None and used_cost >= harness_cap.cost_budget:

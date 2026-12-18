@@ -97,6 +97,7 @@ class ExperimenterPoolBase:
     prepared_team_revision: TaskRevision | None
     retiring_in_flight: set[ExperimenterAgent]
     starting_groups: set[asyncio.Task[object]]
+    running: bool
     runbook_study_attempted: bool
     runbook_study_in_progress: bool
     runbook_challenged: bool
@@ -1092,6 +1093,23 @@ class ExperimenterPoolBase:
         return tuple(due)
 
     @property
+    def is_wave0_runbook_blocking(self) -> bool:
+        """Return True while `ExperimentSubflow` is running or queued to bring up `experiment_runbook.md`."""
+        if self.runbook_study_in_progress:
+            return True
+        if (
+            not self.running
+            or self.is_stopping()
+            or self.runbook_study_attempted
+            or not self.workflow.needs_runbook_study()
+        ):
+            return False
+        revision = self.pending_team_revision or self.workflow.task.current_task
+        if revision is None:
+            return False
+        return self.target_team_size_for(revision) > 0
+
+    @property
     def can_start_measurements(self) -> bool:
         """Return True when resident Experimenters may start new queued measurements."""
         if (
@@ -1204,6 +1222,7 @@ class ExperimenterPoolBase:
             if should_study_runbook:
                 self.runbook_study_attempted = True
                 self.runbook_study_in_progress = True
+                runbook_study_completed = False
                 try:
                     if self.is_stopping():
                         self.runbook_study_attempted = False
@@ -1219,6 +1238,13 @@ class ExperimenterPoolBase:
                     self.consecutive_team_failures = 0
                     self.workflow.reference_runbook_needs_refresh = False
                     await self.maybe_challenge_wave0_runbook(member)
+                    if self.is_stopping():
+                        if member.agent_runtime.has_saved_conversation():
+                            persisted_member_name = member.agent_name
+                        if not self.workflow.has_experiment_runbook():
+                            self.runbook_study_attempted = False
+                        await group.discard_member(member)
+                        return None
                     if not self.unit_warm_states and self.resource_units:
                         first_unit = next(iter(self.resource_units))
                         record_unit_warm_state(
@@ -1230,7 +1256,7 @@ class ExperimenterPoolBase:
                             note=f"Startup bring-up warm unit (see {self.workflow.runbook_path.name})",
                         )
                     self.workflow.save_checkpoint()
-                    self.workflow.maybe_request_foundation_watchdog_review()
+                    runbook_study_completed = True
                 except BaseException as error:
                     if (
                         not self.workflow.has_experiment_runbook()
@@ -1251,6 +1277,8 @@ class ExperimenterPoolBase:
                     self.dispatch_requested.set()
                     if hasattr(self.workflow, "exploration"):
                         self.workflow.exploration.wake_dispatcher()
+                if runbook_study_completed:
+                    self.workflow.maybe_request_foundation_watchdog_review()
             return member
 
         launch = asyncio.create_task(create_and_seed())
@@ -1300,7 +1328,7 @@ class ExperimenterPoolBase:
         """Run one fault-isolated Mode-A Socratic check on Wave-0 `experiment_runbook.md` before Wave-1 releases."""
         if (
             self.runbook_challenged
-            or self.workflow.task.should_stop
+            or self.is_stopping()
             or not self.workflow.has_experiment_runbook()
             or self.workflow.checker_sidecar is None
         ):
@@ -1332,7 +1360,7 @@ class ExperimenterPoolBase:
         except (AgentTurnError, OSError) as err:
             logger.warning("Skipping advisory Wave-0 runbook Socratic challenge: {}", err)
             return
-        if challenge_note and not self.workflow.task.should_stop:
+        if challenge_note and not self.is_stopping():
             try:
                 await member.run_unstructured_turn(
                     f"{challenge_note}\n\n"
