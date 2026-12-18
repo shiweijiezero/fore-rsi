@@ -15,6 +15,7 @@ from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
+    normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
 from forersi.utils.text import contains_cjk
@@ -559,8 +560,9 @@ def format_budget_brief_line(
                 is_zh=is_zh,
             )
         )
+    by_harness = normalize_harness_usage_map(usage.by_harness) if usage is not None else {}
     for harness_key, spec in budgets.harness_budgets.items():
-        harness_usage = usage.by_harness.get(harness_key) if usage is not None else None
+        harness_usage = by_harness.get(harness_key)
         harness_parts: list[str] = []
         if spec.token_budget is not None:
             harness_used_tokens = harness_usage.total_tokens if harness_usage is not None else 0

@@ -478,12 +478,14 @@ def build_monitored_session_context(
                         total_tokens=live_task.used_tokens,
                         cost_usd=live_task.used_cost_usd,
                         by_harness=live_task.by_harness_usage,
+                        priced_tokens=live_task.used_priced_tokens,
                         unpriced_tokens=live_task.used_unpriced_tokens,
                     )
                 saved_task.sync_usage(
                     total_tokens=usage.total.total_tokens,
                     cost_usd=usage.total.cost_usd,
                     by_harness=usage.by_harness,
+                    priced_tokens=usage.total.priced_tokens,
                     unpriced_tokens=usage.total.unpriced_tokens,
                 )
                 budget_status = saved_task.budget_status()

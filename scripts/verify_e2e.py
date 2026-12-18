@@ -9896,11 +9896,19 @@ def verify_builtin_workflows_and_prompts() -> None:
 
 
 async def verify_wave0_parallel_and_budget_pacing() -> None:
-    """Verify cold-start Wave-0 concurrency, barrier invariants, quota transitions, and pause hygiene."""
+    """Verify cold-start Wave-0 lifecycles, TaskGroup supervision, disk resume, quota transitions, and budget accounting."""
     from contextlib import suppress
 
+    from forersi.agent_runtimes.usage import (
+        SessionUsageSummary,
+        TokenUsage,
+        read_saved_session_usage,
+        save_session_usage,
+    )
     from forersi.config import WorkflowConfig
+    from forersi.reporting.frontier_brief import format_budget_brief_line
     from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes import ReferenceSession
     from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
     from forersi.workflow_runtimes.base_agent import (
         AgentQuotaExhaustedError,
@@ -9909,29 +9917,44 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         ExpectedToolCalls,
         StepToolCalls,
     )
-    from forersi.workflow_runtimes.exploration_pool import MetricTarget
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, MetricTarget
     from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
+        HarnessBudget,
         Resource,
+        Task,
         TaskConstraints,
         TaskSubmission,
     )
     from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
+    from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+    from forersi.workflows.task.default.agents.experimenter import ExperimenterAgent
     from forersi.workflows.task.default.agents.explorer import ExplorerAgent
     from forersi.workflows.task.default.agents.explorer.tools import (
         submit_exploration_item,
     )
+    from forersi.workflows.task.default.reference_adoption import ReferenceAdoptionPlan
     from forersi.workflows.task.default.subflows.baseline_lifecycle import initialize_explorers
     from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
     from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+    from forersi.workflows.task.default.subflows.explorer_pool import NewExplorationRound
+    from forersi.workflows.task.default.subflows.target_profile_lifecycle import (
+        prepare_target_profile_before_step,
+    )
     from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
 
-    def bind_noop(agent_obj: Any) -> None:
+    def bind_noop(agent_obj: Any, *, on_start: Any = None) -> None:
+        async def noop_start(*_a: Any, **_k: Any) -> None:
+            if on_start is not None:
+                res = on_start(agent_obj)
+                if asyncio.iscoroutine(res):
+                    await res
+
         async def noop_async(*_a: Any, **_k: Any) -> None:
             return None
 
-        agent_obj.agent_runtime.start = noop_async
+        agent_obj.agent_runtime.start = noop_start
         agent_obj.agent_runtime.close = noop_async
         agent_obj.agent_runtime.reset_conversation = noop_async
 
@@ -9944,8 +9967,17 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         include_experimenter: bool = True,
         units: dict[str, str] | None = None,
         explorer_roles: list[AgentAllocation] | None = None,
+        token_budget: int | None = None,
+        cost_budget: float | None = None,
+        harness_budgets: dict[str, HarnessBudget] | None = None,
+        publish: bool = True,
+        resume: bool = False,
     ) -> tuple[TaskDefaultWorkflow, dict[str, list[AgentAllocation]]]:
         wf = TaskDefaultWorkflow(WorkflowConfig(), root / name, cache_directory=cache)
+        if resume:
+            wf.resume = True
+            wf.subflows_restored = False
+            wf.prepare_resumed_identities()
         wf.checker_sidecar = wf.build_checker_sidecar("w1")
         wf.exploration = ExplorationSubflow(wf, "w1")
         wf.exploration.PAUSED_SLOT_COOLDOWN_SECONDS = 0.05  # type: ignore[misc]
@@ -9965,55 +9997,123 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
             roles["Experimenter"] = [
                 AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
             ]
-        rev = wf.task.publish_task(
-            TaskSubmission(
-                goal=f"Verify Wave-0 scenario ({name})",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(
-                            units={"gpu0": "A100"} if units is None else units
+        if publish:
+            rev = wf.task.publish_task(
+                TaskSubmission(
+                    goal=f"Verify Wave-0 scenario ({name})",
+                    constraints=TaskConstraints(
+                        common_constraints={},
+                        resources=Resource(
+                            deployment_resources={},
+                            experiment_resources=ExperimentResources(
+                                units={"gpu0": "A100"} if units is None else units
+                            ),
                         ),
+                        stop_conditions=[],
+                        time_budget=None,
+                        token_budget=token_budget,
+                        cost_budget=cost_budget,
+                        harness_budgets=harness_budgets or {},
                     ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
+                    agent_team=AgentTeam(
+                        roles=roles, watchdog_interval_seconds=None, team_comments=[]
+                    ),
+                    environment_variables={},
+                    task_comments=[],
+                )
             )
-        )
+            if include_experimenter:
+                wf.experiments.request_team_update(None, rev)
         async with wf.agent_scheduler.role_quota_update(roles):
             pass
-        if include_experimenter:
-            wf.experiments.request_team_update(None, rev)
+        if not resume:
+            wf.ensure_subflows_restored()
         return wf, roles
 
-    def bind_explorer_factory(
+    def wire_wave0_agents(
         wf: TaskDefaultWorkflow,
-        explorer_cls: type[ExplorerAgent],
         *,
-        on_create: Any = None,
+        on_start: Any = None,
+        on_prepare: Any = None,
+        on_study: Any = None,
+        on_unstructured: Any = None,
+        on_propose: Any = None,
+        on_exp_study: Any = None,
     ) -> None:
-        orig_create = wf.agent_scheduler.create_agent
+        wired: set[int] = set()
+        orig_publish = wf.publish_agent_states
 
-        async def create_custom(**kwargs: Any) -> Any:
-            target_cls = kwargs.get("agent_class")
-            if target_cls is ExplorerAgent:
-                if on_create is not None:
-                    res = on_create(kwargs)
-                    if asyncio.iscoroutine(res):
-                        await res
-                wf.agent_scheduler.quotas[explorer_cls] = wf.agent_scheduler.quotas[ExplorerAgent]
-                created = await orig_create(**{**kwargs, "agent_class": explorer_cls})
-                slot_entry = wf.agent_scheduler.active_agents.pop(created)
-                wf.agent_scheduler.active_agents[created] = (ExplorerAgent, slot_entry[1])
-                wf.agent_scheduler.quotas.pop(explorer_cls, None)
-                return created
-            return await orig_create(**kwargs)
+        def hook() -> None:
+            for agent_obj in tuple(wf.agent_scheduler.active_agents):
+                if id(agent_obj) in wired:
+                    continue
+                if isinstance(agent_obj, ExplorerAgent):
+                    wired.add(id(agent_obj))
+                    bind_noop(agent_obj, on_start=on_start)
+                    if on_prepare is not None:
 
-        wf.agent_scheduler.create_agent = create_custom  # type: ignore[method-assign]
+                        async def bound_prepare(
+                            *,
+                            allow_reference_adoption: bool = True,
+                            feedback: str | None = None,
+                            member: ExplorerAgent = agent_obj,
+                        ) -> None:
+                            await on_prepare(
+                                member,
+                                allow_reference_adoption=allow_reference_adoption,
+                                feedback=feedback,
+                            )
+
+                        agent_obj.prepare_baseline = bound_prepare  # type: ignore[method-assign]
+                    if on_study is not None:
+
+                        async def bound_study(
+                            task_file: Path, *, member: ExplorerAgent = agent_obj
+                        ) -> None:
+                            await on_study(member, task_file)
+
+                        agent_obj.study_framework = bound_study  # type: ignore[method-assign]
+                    if on_unstructured is not None:
+
+                        async def bound_unstructured(
+                            prompt: str,
+                            *,
+                            step: str,
+                            allow_empty: bool = False,
+                            member: ExplorerAgent = agent_obj,
+                        ) -> str:
+                            return await on_unstructured(
+                                member, prompt, step=step, allow_empty=allow_empty
+                            )
+
+                        agent_obj.run_unstructured_turn = bound_unstructured  # type: ignore[method-assign]
+                    if on_propose is not None:
+
+                        async def bound_propose(
+                            feedback: str | None,
+                            required_parent_exploration_id: str | None,
+                            *,
+                            member: ExplorerAgent = agent_obj,
+                        ) -> str | None:
+                            return await on_propose(
+                                member, feedback, required_parent_exploration_id
+                            )
+
+                        agent_obj.propose_direction = bound_propose  # type: ignore[method-assign]
+                elif isinstance(agent_obj, ExperimenterAgent):
+                    wired.add(id(agent_obj))
+                    bind_noop(agent_obj, on_start=on_start)
+                    if on_exp_study is not None:
+
+                        async def bound_exp_study(
+                            task_file: Path, *, member: ExperimenterAgent = agent_obj
+                        ) -> None:
+                            await on_exp_study(member, task_file)
+
+                        agent_obj.study_framework = bound_exp_study  # type: ignore[method-assign]
+            orig_publish()
+
+        wf.publish_agent_states = hook  # type: ignore[method-assign]
 
     async def cleanup_wave0_wf(wf: TaskDefaultWorkflow) -> None:
         for sl in wf.exploration.slots.values():
@@ -10072,6 +10172,1376 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         finally:
             explorer.step_tool_calls = None
 
+    async def run_quota1_and_unmeasured_checks(root: Path, cache: Path, git_base: Path) -> None:
+        # 1a. Quota == 1 measured lifecycle via real `ExplorationSubflow.run()` + real `ExplorerAgent.study_framework`:
+        # queues `#0` before studying `target_profile.md`, clears node attribution (`()`) & restores `#0`,
+        # preserves `reference_profile_needs_refresh` on pause, and latches Watchdog audit on post-resume completion.
+        q1_wf, _ = await build_wave0_wf(root, cache, "q1-lifecycle", explorer_quota=1)
+        q1_events: list[str] = []
+        q1_study_nodes: list[tuple[str, ...]] = []
+        q1_refresh_turns = 0
+
+        async def q1_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            q1_events.append(f"prepare:{member.agent_name}")
+            await register_baseline_item(member, git_base)
+
+        async def q1_unstructured(
+            member: ExplorerAgent, prompt: str, *, step: str, allow_empty: bool = False
+        ) -> str:
+            del prompt, step, allow_empty
+            nonlocal q1_refresh_turns
+            q1_study_nodes.append(member.active_usage_node_ids())
+            q1_events.append(f"study:{member.agent_name}")
+            if (
+                not member.workflow.reference_profile_needs_refresh
+                and "0" not in member.workflow.exploration.in_flight_experiments
+            ):
+                raise AssertionError("Expected quota=1 `#0` queued before `study_framework`.")
+            if member.workflow.reference_profile_needs_refresh:
+                q1_refresh_turns += 1
+                if q1_refresh_turns == 1:
+                    member.workflow.stop_requested.set()
+                    return "paused mid-refresh"
+            write_private_text(member.workflow.target_profile_path, "# Quota-1 Profile\n")
+            return "done"
+
+        async def q1_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            q1_events.append(f"propose:{member.agent_name}")
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(
+            q1_wf, on_prepare=q1_prepare, on_unstructured=q1_unstructured, on_propose=q1_propose
+        )
+        try:
+            await asyncio.wait_for(q1_wf.exploration.run(), timeout=20.0)
+            q1_slot = q1_wf.exploration.slots["explorer-1"]
+            if (
+                set(q1_wf.exploration.slots) != {"explorer-1"}
+                or q1_events != ["prepare:explorer-1", "study:explorer-1", "propose:explorer-1"]
+                or q1_study_nodes != [()]
+                or q1_slot.explorer is None
+                or not q1_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Unexpected quota=1 Wave-0 lifecycle: events={q1_events}, nodes={q1_study_nodes}"
+                )
+            write_private_text(q1_wf.runbook_path, "# Runbook\n")
+            q1_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand 1",
+                    description="Adopted Wave-1 candidate",
+                    parent_exploration_ids=["0"],
+                ),
+                task_revision_number=1,
+            )
+            q1_wf.stop_requested.clear()
+            q1_wf.reference_profile_needs_refresh = True
+            q1_wf.exploration.target_profile.attempted = False
+            paused_st = await prepare_target_profile_before_step(
+                q1_wf.exploration, q1_slot, allow_over_quota=False
+            )
+            if (
+                paused_st != "stopped"
+                or q1_refresh_turns != 1
+                or q1_wf.watchdog_foundation_audited
+                or not q1_wf.reference_profile_needs_refresh
+                or q1_wf.exploration.target_profile.attempted
+            ):
+                raise AssertionError(
+                    f"Expected pause mid-refresh to preserve flag and leave Watchdog unlatched: "
+                    f"st={paused_st!r}, turns={q1_refresh_turns}, audited={q1_wf.watchdog_foundation_audited}"
+                )
+            q1_wf.stop_requested.clear()
+            resumed_st = await prepare_target_profile_before_step(
+                q1_wf.exploration, q1_slot, allow_over_quota=False
+            )
+            if (
+                resumed_st != "yielded"
+                or q1_wf.reference_profile_needs_refresh
+                or not q1_wf.watchdog_foundation_audited
+            ):
+                raise AssertionError(
+                    f"Expected post-resume refresh completion to latch Watchdog audit: "
+                    f"st={resumed_st!r}, audited={q1_wf.watchdog_foundation_audited}"
+                )
+        finally:
+            await cleanup_wave0_wf(q1_wf)
+
+        # 1b. Unmeasured `#0` (`with_spec=False`) at BOTH `quota == 1` (`prepare -> conclude -> study -> propose`)
+        # and `quota == 2` (`explorer-1` concludes `#0` immediately while `explorer-2` is still inside `study_framework`).
+        for unm_quota in (1, 2):
+            unm_wf, _ = await build_wave0_wf(
+                root,
+                cache,
+                f"unmeasured-q{unm_quota}",
+                explorer_quota=unm_quota,
+                include_experimenter=False,
+                units={},
+            )
+            unm_events: list[str] = []
+            unm_peer_in_study = asyncio.Event()
+            unm_concluded_0 = asyncio.Event()
+
+            async def unm_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                q_val: int = unm_quota,
+                peer_ev: asyncio.Event = unm_peer_in_study,
+                events: list[str] = unm_events,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                if q_val == 2:
+                    await asyncio.wait_for(peer_ev.wait(), timeout=10.0)
+                events.append(f"prepare:{member.agent_name}")
+                await register_baseline_item(member, git_base, with_spec=False)
+
+            async def unm_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                q_val: int = unm_quota,
+                peer_ev: asyncio.Event = unm_peer_in_study,
+                c0_ev: asyncio.Event = unm_concluded_0,
+                events: list[str] = unm_events,
+            ) -> None:
+                del task_file
+                if q_val == 2:
+                    peer_ev.set()
+                    # Hold `explorer-2` until `explorer-1` finishes concluding unmeasured `#0`!
+                    await asyncio.wait_for(c0_ev.wait(), timeout=10.0)
+                events.append(f"study:{member.agent_name}")
+                write_private_text(member.workflow.target_profile_path, "# Unmeasured Profile\n")
+
+            async def unm_propose(
+                member: ExplorerAgent,
+                feedback: str | None,
+                req_parent: str | None,
+                *,
+                events: list[str] = unm_events,
+            ) -> str | None:
+                del feedback, req_parent
+                events.append(f"propose:{member.agent_name}")
+                member.workflow.stop_requested.set()
+                return None
+
+            async def unm_conclude(
+                slot_arg: Any,
+                item_id_arg: str,
+                *,
+                initial_feedback: str | None = None,
+                wf_ref: TaskDefaultWorkflow = unm_wf,
+                c0_ev: asyncio.Event = unm_concluded_0,
+                events: list[str] = unm_events,
+            ) -> Any:
+                del initial_feedback
+                events.append(f"conclude:{slot_arg.explorer_name}:{item_id_arg}")
+                wf_ref.exploration.mark_baseline_settled()
+                c0_ev.set()
+                return NewExplorationRound()
+
+            unm_wf.exploration.conclude_item = unm_conclude  # type: ignore[method-assign]
+            wire_wave0_agents(
+                unm_wf, on_prepare=unm_prepare, on_study=unm_study, on_propose=unm_propose
+            )
+            try:
+                await asyncio.wait_for(unm_wf.exploration.run(), timeout=20.0)
+                if unm_quota == 1:
+                    expected_q1 = [
+                        "prepare:explorer-1",
+                        "conclude:explorer-1:0",
+                        "study:explorer-1",
+                        "propose:explorer-1",
+                    ]
+                    if unm_events != expected_q1 or not unm_wf.has_target_profile():
+                        raise AssertionError(
+                            f"Unexpected unmeasured quota=1 sequence: {unm_events}"
+                        )
+                else:
+                    if (
+                        "conclude:explorer-1:0" not in unm_events
+                        or "study:explorer-2" not in unm_events
+                        or unm_events.index("conclude:explorer-1:0")
+                        > unm_events.index("study:explorer-2")
+                        or not unm_wf.has_target_profile()
+                    ):
+                        raise AssertionError(
+                            f"Expected unmeasured quota=2 `#0` conclusion without blocking on `explorer-2`: {unm_events}"
+                        )
+                # Omitting `Experimenter` from `agent_team.roles` must NOT block foundation Watchdog review once Wave 1 exists!
+                unm_wf.stop_requested.clear()
+                unm_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Unmeasured Wave-1 Cand",
+                        description="First Wave-1 node on Experimenter-free task",
+                        parent_exploration_ids=["0"],
+                    ),
+                    task_revision_number=1,
+                )
+                unm_wf.maybe_request_foundation_watchdog_review()
+                if not unm_wf.watchdog_foundation_audited:
+                    raise AssertionError(
+                        f"Expected foundation Watchdog review to fire when `Experimenter` is omitted (quota={unm_quota})."
+                    )
+            finally:
+                unm_concluded_0.set()
+                await cleanup_wave0_wf(unm_wf)
+
+    async def run_parallel_resilience_and_resume_checks(
+        root: Path, cache: Path, git_base: Path
+    ) -> None:
+        # 2a. Non-writing `study_framework` never causes retry storm and leaves `explorer-2.round_started_at is None`.
+        nowrite_wf, _ = await build_wave0_wf(root, cache, "no-write-no-storm", explorer_quota=2)
+        nowrite_calls: list[str] = []
+
+        async def nw_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            await register_baseline_item(member, git_base)
+
+        async def nw_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            nowrite_calls.append(member.agent_name)
+
+        wire_wave0_agents(nowrite_wf, on_prepare=nw_prepare, on_study=nw_study)
+        try:
+            async with asyncio.TaskGroup() as nw_tg:
+                await asyncio.wait_for(
+                    initialize_explorers(nowrite_wf.exploration, nw_tg), timeout=20.0
+                )
+            peer_sl = nowrite_wf.exploration.slots["explorer-2"]
+            lead_sl = nowrite_wf.exploration.slots["explorer-1"]
+            st_sel = await prepare_target_profile_before_step(
+                nowrite_wf.exploration, lead_sl, allow_over_quota=False
+            )
+            if (
+                nowrite_calls != ["explorer-2"]
+                or peer_sl.round_started_at is not None
+                or st_sel != "ready"
+                or not nowrite_wf.exploration.target_profile.attempted
+            ):
+                raise AssertionError(
+                    f"Unexpected non-writing Wave-0 behavior: calls={nowrite_calls}, "
+                    f"round_started_at={peer_sl.round_started_at!r}, st={st_sel!r}"
+                )
+        finally:
+            await cleanup_wave0_wf(nowrite_wf)
+
+        # 2b. Peer transient errors and `quota 2 -> 1` / `2 -> 0` drops recover cleanly on `explorer-1`.
+        for fault_mode in (
+            "peer_transient_study",
+            "peer_transient_start",
+            "quota_shrink_to_1",
+            "quota_drop_to_0",
+        ):
+            res_wf, res_roles = await build_wave0_wf(root, cache, f"res-{fault_mode}")
+            peer_hit = asyncio.Event()
+            study_calls: list[str] = []
+
+            async def res_start(
+                agent_obj: Any, *, mode: str = fault_mode, hit: asyncio.Event = peer_hit
+            ) -> None:
+                if (
+                    isinstance(agent_obj, ExplorerAgent)
+                    and mode == "peer_transient_start"
+                    and agent_obj.agent_name == "explorer-2"
+                ):
+                    hit.set()
+                    raise AgentTransientTurnError("transient peer start outage")
+
+            async def res_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                mode: str = fault_mode,
+                wf_ref: TaskDefaultWorkflow = res_wf,
+                roles_ref: dict[str, list[AgentAllocation]] = res_roles,
+                hit: asyncio.Event = peer_hit,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                if mode in ("quota_shrink_to_1", "quota_drop_to_0"):
+                    target_q = 1 if mode == "quota_shrink_to_1" else 0
+                    async with wf_ref.agent_scheduler.role_quota_update(
+                        {
+                            **roles_ref,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=target_q
+                                )
+                            ],
+                        }
+                    ):
+                        pass
+                    if mode == "quota_drop_to_0":
+                        await asyncio.sleep(0.05)
+                        if not wf_ref.exploration.slots["explorer-2"].dormant:
+                            raise AssertionError(
+                                "Expected 2 -> 0 drop to park `explorer-2` dormant."
+                            )
+                        async with wf_ref.agent_scheduler.role_quota_update(
+                            {
+                                **roles_ref,
+                                "Explorer": [
+                                    AgentAllocation(
+                                        harness="codex", model="gpt-5.4", effort="high", quota=1
+                                    )
+                                ],
+                            }
+                        ):
+                            pass
+                else:
+                    await asyncio.wait_for(hit.wait(), timeout=20.0)
+                await register_baseline_item(member, git_base)
+
+            async def res_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                mode: str = fault_mode,
+                calls: list[str] = study_calls,
+                hit: asyncio.Event = peer_hit,
+            ) -> None:
+                del task_file
+                calls.append(member.agent_name)
+                if mode == "peer_transient_study" and member.agent_name == "explorer-2":
+                    hit.set()
+                    raise AgentTransientTurnError("transient peer study outage")
+                write_private_text(member.workflow.target_profile_path, "# Fallback Profile\n")
+
+            async def res_propose(
+                member: ExplorerAgent, feedback: str | None, req_parent: str | None
+            ) -> str | None:
+                del feedback, req_parent
+                member.workflow.stop_requested.set()
+                return None
+
+            wire_wave0_agents(
+                res_wf,
+                on_start=res_start,
+                on_prepare=res_prepare,
+                on_study=res_study,
+                on_propose=res_propose,
+            )
+            try:
+                await asyncio.wait_for(res_wf.exploration.run(), timeout=20.0)
+                if (
+                    not res_wf.has_target_profile()
+                    or "explorer-1" not in study_calls
+                    or (
+                        fault_mode in ("quota_shrink_to_1", "quota_drop_to_0")
+                        and "explorer-2" in study_calls
+                    )
+                ):
+                    raise AssertionError(
+                        f"Wave-0 resilience failed ({fault_mode}): calls={study_calls}"
+                    )
+            finally:
+                await cleanup_wave0_wf(res_wf)
+
+        # 2c. `explorer-1` transient `prepare_baseline` retry AFTER `quota 2 -> 1` while `explorer-2`
+        # holds the sole slot mid-`study_framework` must NOT stall in `llm_step_gate` or `ensure_initial_slot`.
+        retry_wf, retry_roles = await build_wave0_wf(
+            root,
+            cache,
+            "baseline-retry-over-quota-while-peer-studies",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        retry_peer_in_study = asyncio.Event()
+        retry_baseline_done = asyncio.Event()
+        retry_attempts = 0
+
+        async def retry_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            nonlocal retry_attempts
+            retry_attempts += 1
+            if retry_attempts == 1:
+                await asyncio.wait_for(retry_peer_in_study.wait(), timeout=10.0)
+                async with retry_wf.agent_scheduler.role_quota_update(
+                    {
+                        **retry_roles,
+                        "Explorer": [
+                            AgentAllocation(
+                                harness="codex", model="gpt-5.4", effort="high", quota=1
+                            )
+                        ],
+                    }
+                ):
+                    pass
+                # Simulate failed lead runtime so retry exercises BOTH `ensure_initial_slot` & `llm_step_gate`.
+                member.state = AgentState.FAILED
+                raise AgentTransientTurnError("transient baseline error after 2->1 shrink")
+            await register_baseline_item(member, git_base, with_spec=True)
+            retry_baseline_done.set()
+
+        async def retry_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            retry_peer_in_study.set()
+            # Keep `explorer-2` holding `active_llm_step` & the sole scheduler slot until `#0` retries and succeeds!
+            await asyncio.wait_for(retry_baseline_done.wait(), timeout=10.0)
+            write_private_text(member.workflow.target_profile_path, "# Retry Profile\n")
+
+        async def retry_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(
+            retry_wf, on_prepare=retry_prepare, on_study=retry_study, on_propose=retry_propose
+        )
+        try:
+            await asyncio.wait_for(retry_wf.exploration.run(), timeout=20.0)
+            if (
+                retry_attempts != 2
+                or not retry_wf.exploration.baseline_initialized
+                or not retry_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected baseline retry to bypass `explorer-2` quota hold cleanly: attempts={retry_attempts}"
+                )
+        finally:
+            retry_baseline_done.set()
+            await cleanup_wave0_wf(retry_wf)
+
+        # 2d. `--reference` keeps `initial_reference_resolved` gated until rejected adoption falls back to Wave-0.
+        ref_fb_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "ref-fallback-parallel",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        ref_fb_wf.config.max_attempts = 1
+        ref_fb_dir = root / "dummy-ref-session"
+        ref_fb_dir.mkdir(parents=True, exist_ok=True)
+        ref_sess = ReferenceSession(name="dummy-ref", directory=ref_fb_dir)
+        ref_fb_wf.reference_sessions = (ref_sess,)
+        ref_fb_wf.initial_reference_resolved.clear()
+        resolved_during_adopt: list[bool] = []
+        ref_fb_events: list[str] = []
+        ref_fb_peer_started = asyncio.Event()
+
+        async def ref_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del feedback
+            if allow_reference_adoption:
+                resolved_during_adopt.append(member.workflow.initial_reference_resolved.is_set())
+                member.staged_reference_adoption = ReferenceAdoptionPlan(
+                    nodes=(),
+                    knowledge_sessions=(ref_sess,),
+                    rationale="test rejection fallback",
+                )
+                return
+            if not member.workflow.initial_reference_resolved.is_set():
+                raise AssertionError("Expected `initial_reference_resolved` set on fallback.")
+            await asyncio.wait_for(ref_fb_peer_started.wait(), timeout=10.0)
+            ref_fb_events.append(f"fallback_prepare:{member.agent_name}")
+            await register_baseline_item(member, git_base, with_spec=True)
+
+        async def ref_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            ref_fb_events.append(f"fallback_study:{member.agent_name}")
+            ref_fb_peer_started.set()
+            write_private_text(member.workflow.target_profile_path, "# Fallback Wave0 Profile\n")
+
+        assert ref_fb_wf.checker_sidecar is not None
+
+        async def reject_ref_adoption(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str, str]:
+            return False, "incompatible baseline", "checker-1", "claude-opus-4-6"
+
+        ref_fb_wf.checker_sidecar.review_reference_adoption = reject_ref_adoption  # type: ignore[method-assign]
+        wire_wave0_agents(ref_fb_wf, on_prepare=ref_prepare, on_study=ref_study)
+        try:
+            async with asyncio.TaskGroup() as ref_tg:
+                await asyncio.wait_for(
+                    initialize_explorers(ref_fb_wf.exploration, ref_tg), timeout=20.0
+                )
+            if (
+                resolved_during_adopt != [False]
+                or not ref_fb_wf.initial_reference_resolved.is_set()
+                or "fallback_study:explorer-2" not in ref_fb_events
+                or "fallback_prepare:explorer-1" not in ref_fb_events
+                or not ref_fb_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected `--reference` fallback to gate adoption then launch parallel Wave-0: "
+                    f"during_adopt={resolved_during_adopt}, events={ref_fb_events}"
+                )
+        finally:
+            await cleanup_wave0_wf(ref_fb_wf)
+
+        # 2e. Mid-Wave-0 disk `checkpoint.json` persist + fresh-workflow resume with `Explorer` quota `2 -> 1`.
+        disk_wf, disk_roles = await build_wave0_wf(
+            root, cache, "disk-resume-mid-wave0", explorer_quota=2
+        )
+        disk_peer_entered = asyncio.Event()
+        disk_baseline_ready = asyncio.Event()
+
+        async def disk_p1_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            await asyncio.wait_for(disk_peer_entered.wait(), timeout=10.0)
+            await register_baseline_item(member, git_base, with_spec=True)
+            disk_baseline_ready.set()
+
+        async def disk_p1_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            disk_peer_entered.set()
+            await asyncio.wait_for(disk_baseline_ready.wait(), timeout=10.0)
+            member.workflow.save_checkpoint()
+            member.workflow.stop_requested.set()
+
+        wire_wave0_agents(disk_wf, on_prepare=disk_p1_prepare, on_study=disk_p1_study)
+        try:
+            await asyncio.wait_for(disk_wf.exploration.run(), timeout=20.0)
+            if disk_wf.has_target_profile() or not disk_wf.exploration.baseline_initialized:
+                raise AssertionError(
+                    "Expected mid-Wave-0 pause with `#0` initialized and profile absent."
+                )
+        finally:
+            await cleanup_wave0_wf(disk_wf)
+
+        resumed_wf, _ = await build_wave0_wf(
+            root, cache, "disk-resume-mid-wave0", explorer_quota=1, publish=False, resume=True
+        )
+        resumed_events: list[str] = []
+
+        async def disk_p2_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            resumed_events.append(f"study:{member.agent_name}")
+            write_private_text(member.workflow.target_profile_path, "# Resumed Quota-1 Profile\n")
+
+        async def disk_p2_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            resumed_events.append(f"propose:{member.agent_name}")
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(resumed_wf, on_study=disk_p2_study, on_propose=disk_p2_propose)
+        try:
+            resumed_wf.ensure_subflows_restored()
+            async with resumed_wf.agent_scheduler.role_quota_update(
+                {
+                    **disk_roles,
+                    "Explorer": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                }
+            ):
+                pass
+            await asyncio.wait_for(resumed_wf.exploration.run(), timeout=20.0)
+            if (
+                not resumed_wf.has_target_profile()
+                or resumed_events != ["study:explorer-1", "propose:explorer-1"]
+                or not resumed_wf.exploration.slots["explorer-2"].dormant
+            ):
+                raise AssertionError(
+                    f"Expected mid-Wave-0 disk resume (2->1) to park `explorer-2` and finish on `explorer-1`: "
+                    f"events={resumed_events}, s2_dormant={resumed_wf.exploration.slots['explorer-2'].dormant}"
+                )
+        finally:
+            await cleanup_wave0_wf(resumed_wf)
+
+    async def run_taskgroup_and_failover_checks(root: Path, cache: Path, git_base: Path) -> None:
+        # 3a. Unrecoverable peer fault inside `ExplorationSubflow.run()` immediately cancels mid-turn `#0`.
+        tg_fault_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "taskgroup-immediate-cancel",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        lead_entered_prepare = asyncio.Event()
+        lead_was_cancelled = False
+
+        async def tg_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del member, allow_reference_adoption, feedback
+            nonlocal lead_was_cancelled
+            lead_entered_prepare.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                lead_was_cancelled = True
+                raise
+
+        async def tg_study(member: ExplorerAgent, task_file: Path) -> None:
+            del member, task_file
+            await asyncio.wait_for(lead_entered_prepare.wait(), timeout=10.0)
+            raise RuntimeError("fatal wave0 peer failure")
+
+        wire_wave0_agents(tg_fault_wf, on_prepare=tg_prepare, on_study=tg_study)
+        try:
+            tg_caught = False
+            try:
+                await asyncio.wait_for(tg_fault_wf.exploration.run(), timeout=20.0)
+            except* RuntimeError as tg_eg:
+                tg_caught = any("fatal wave0 peer failure" in str(err) for err in tg_eg.exceptions)
+            if not tg_caught or not lead_was_cancelled:
+                raise AssertionError(
+                    f"Expected TaskGroup immediate cancel and fault propagation: "
+                    f"caught={tg_caught}, cancelled={lead_was_cancelled}"
+                )
+        finally:
+            await cleanup_wave0_wf(tg_fault_wf)
+
+        # 3b. Multi-model `{M1: 2, M2: 1}` failover recovers both slots cleanly onto M2.
+        failover_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "wave0-multimodel-failover",
+            include_experimenter=False,
+            units={},
+            explorer_roles=[
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=2),
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+            ],
+        )
+        failover_models: list[str | None] = []
+
+        async def fo_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            failover_models.append(member.agent_runtime.agent_config.model)
+            if member.agent_runtime.agent_config.model == "gpt-5.4":
+                raise AgentQuotaExhaustedError("M1 quota exhausted on lead", agent=member)
+            await register_baseline_item(member, git_base, with_spec=True)
+
+        async def fo_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            if member.agent_runtime.agent_config.model == "gpt-5.4":
+                raise AgentQuotaExhaustedError("M1 quota exhausted on peer", agent=member)
+            write_private_text(member.workflow.target_profile_path, "# Failover Profile\n")
+
+        async def fo_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(
+            failover_wf, on_prepare=fo_prepare, on_study=fo_study, on_propose=fo_propose
+        )
+        try:
+            await asyncio.wait_for(failover_wf.exploration.run(), timeout=20.0)
+            if (
+                "claude-opus-4-6" not in failover_models
+                or not failover_wf.exploration.baseline_initialized
+                or not failover_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected multi-model Wave-0 failover onto M2: models={failover_models}"
+                )
+        finally:
+            await cleanup_wave0_wf(failover_wf)
+
+    async def run_live_concurrency_and_pause_checks(
+        root: Path, cache: Path, git_base: Path
+    ) -> None:
+        # 4a. Live concurrency transitions through real `ExplorationSubflow.run()`:
+        # `quota_shrink` (3->2), `overlay_cap` (3->2), `p1_conclude_and_q0_park`, and
+        # `dormant_p1_wake_while_peer_studies` (`quota 2 -> 1` parks `explorer-1`, then `#0` wakes it
+        # without `preclaim_poised_slot_queues` misattributing `#0` to studying `explorer-2`).
+        for shrink_mode in (
+            "quota_shrink",
+            "overlay_cap",
+            "p1_conclude_and_q0_park",
+            "dormant_p1_wake_while_peer_studies",
+        ):
+            conc_wf, conc_roles = await build_wave0_wf(
+                root,
+                cache,
+                f"live-conc-{shrink_mode}",
+                explorer_quota=3 if shrink_mode in ("quota_shrink", "overlay_cap") else 2,
+                include_experimenter=False,
+                units={},
+            )
+            peer_release = asyncio.Event()
+            peer_in_start = asyncio.Event()
+            peer_in_study = asyncio.Event()
+            conc_studied: list[str] = []
+            conc_concluded: list[str] = []
+
+            async def conc_start(
+                agent_obj: Any,
+                *,
+                mode: str = shrink_mode,
+                in_start: asyncio.Event = peer_in_start,
+                rel: asyncio.Event = peer_release,
+            ) -> None:
+                if (
+                    isinstance(agent_obj, ExplorerAgent)
+                    and mode in ("quota_shrink", "overlay_cap")
+                    and agent_obj.agent_name == "explorer-2"
+                ):
+                    in_start.set()
+                    await rel.wait()
+
+            async def conc_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                mode: str = shrink_mode,
+                in_start: asyncio.Event = peer_in_start,
+                in_study: asyncio.Event = peer_in_study,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                if mode in ("quota_shrink", "overlay_cap"):
+                    await asyncio.wait_for(in_start.wait(), timeout=10.0)
+                else:
+                    await asyncio.wait_for(in_study.wait(), timeout=10.0)
+                await register_baseline_item(member, git_base, with_spec=True)
+
+            async def conc_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                mode: str = shrink_mode,
+                in_study: asyncio.Event = peer_in_study,
+                rel: asyncio.Event = peer_release,
+                out: list[str] = conc_studied,
+            ) -> None:
+                del task_file
+                if mode in ("p1_conclude_and_q0_park", "dormant_p1_wake_while_peer_studies"):
+                    in_study.set()
+                    await rel.wait()
+                out.append(member.agent_name)
+                write_private_text(member.workflow.target_profile_path, "# Concurrent Profile\n")
+
+            async def conc_propose(
+                member: ExplorerAgent, feedback: str | None, req_parent: str | None
+            ) -> str | None:
+                del feedback, req_parent
+                member.workflow.stop_requested.set()
+                return None
+
+            async def conc_conclude(
+                slot_arg: Any,
+                item_id_arg: str,
+                *,
+                initial_feedback: str | None = None,
+                out: list[str] = conc_concluded,
+                wf_ref: TaskDefaultWorkflow = conc_wf,
+            ) -> Any:
+                del slot_arg, initial_feedback
+                out.append(item_id_arg)
+                wf_ref.exploration.mark_baseline_settled()
+                return NewExplorationRound()
+
+            wire_wave0_agents(
+                conc_wf,
+                on_start=conc_start,
+                on_prepare=conc_prepare,
+                on_study=conc_study,
+                on_propose=conc_propose,
+            )
+            conc_wf.exploration.conclude_item = conc_conclude  # type: ignore[method-assign]
+            run_task = asyncio.create_task(conc_wf.exploration.run())
+            try:
+                if shrink_mode in ("quota_shrink", "overlay_cap"):
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while "explorer-3" not in conc_wf.exploration.slots:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `explorer-3` spawned at quota=3.")
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    if shrink_mode == "quota_shrink":
+                        async with conc_wf.agent_scheduler.role_quota_update(
+                            {
+                                **conc_roles,
+                                "Explorer": [
+                                    AgentAllocation(
+                                        harness="codex", model="gpt-5.4", effort="high", quota=2
+                                    )
+                                ],
+                            }
+                        ):
+                            pass
+                    else:
+                        conc_wf.explorer_quota_cap = 2
+                        conc_wf.exploration.wake_dispatcher()
+                    peer_release.set()
+                    await asyncio.wait_for(run_task, timeout=15.0)
+                    s1_d = conc_wf.exploration.slots["explorer-1"].dormant
+                    s3_d = conc_wf.exploration.slots["explorer-3"].dormant
+                    if (
+                        conc_studied != ["explorer-2"]
+                        or not conc_wf.has_target_profile()
+                        or (s1_d == s3_d)
+                    ):
+                        raise AssertionError(
+                            f"Expected 3->2 ({shrink_mode}) to park one waiter and unblock `explorer-2`: "
+                            f"studied={conc_studied}, dormant={(s1_d, s3_d)}"
+                        )
+                elif shrink_mode == "dormant_p1_wake_while_peer_studies":
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.baseline_initialized:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `#0` initialized.")
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    # Shrink `2 -> 1` so `explorer-1` parks dormant while `explorer-2` stays mid-`study_framework`.
+                    async with conc_wf.agent_scheduler.role_quota_update(
+                        {
+                            **conc_roles,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=1
+                                )
+                            ],
+                        }
+                    ):
+                        pass
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.slots["explorer-1"].dormant:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `explorer-1` parked dormant after 2->1.")
+                        await asyncio.sleep(0.02)
+                    ex1_ref = conc_wf.exploration.slots["explorer-1"].explorer
+                    assert ex1_ref is not None
+                    if (
+                        not conc_wf.exploration.slots["explorer-2"].studying_target_profile
+                        or "explorer-2" in conc_wf.exploration.selecting_peer_names(exclude=ex1_ref)
+                    ):
+                        raise AssertionError(
+                            "Expected `studying_target_profile` set and `explorer-2` excluded from `selecting_peer_names`."
+                        )
+                    conc_wf.exploration.enqueue_ready_conclusion("0")
+                    conc_wf.exploration.wake_dispatcher()
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while "0" not in conc_concluded:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError(
+                                "Expected dormant `explorer-1` to wake over-quota for `#0` while `explorer-2` studies."
+                            )
+                        await asyncio.sleep(0.02)
+                    conc_wf.stop_requested.set()
+                    peer_release.set()
+                    await asyncio.wait_for(run_task, timeout=15.0)
+                else:
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.baseline_initialized:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `#0` initialized.")
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    ex1_before = conc_wf.exploration.slots["explorer-1"].explorer
+                    assert ex1_before is not None
+                    conc_wf.exploration.enqueue_ready_conclusion("0")
+                    conc_wf.exploration.wake_dispatcher()
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while "0" not in conc_concluded:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError(
+                                "Expected Priority-1 `#0` conclusion while profile still running."
+                            )
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    async with conc_wf.agent_scheduler.role_quota_update(
+                        {
+                            **conc_roles,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=0
+                                )
+                            ],
+                        }
+                    ):
+                        pass
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.slots["explorer-1"].dormant:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `explorer-1` parked dormant at quota=0.")
+                        await asyncio.sleep(0.02)
+                    s1_after = conc_wf.exploration.slots["explorer-1"]
+                    if (
+                        s1_after.explorer is not ex1_before
+                        or ex1_before.agent_runtime.closed
+                        or ex1_before not in conc_wf.agent_scheduler.dormant_agents
+                        or conc_wf.exploration.target_profile.done.is_set()
+                    ):
+                        raise AssertionError(
+                            f"Expected quota=0 pause to preserve warm `explorer-1` in place: "
+                            f"same={s1_after.explorer is ex1_before}, closed={ex1_before.agent_runtime.closed}"
+                        )
+                    conc_wf.stop_requested.set()
+                    peer_release.set()
+                    await asyncio.wait_for(run_task, timeout=15.0)
+            finally:
+                peer_release.set()
+                if not run_task.done():
+                    run_task.cancel()
+                    with suppress(BaseException):
+                        await run_task
+                await cleanup_wave0_wf(conc_wf)
+
+        # 4b. Wave-1 `2 -> 1` surplus start abort when `explorer-1` waits in `drive_item(allow_over_quota=True)`:
+        w1_wf, w1_roles = await build_wave0_wf(
+            root,
+            cache,
+            "wave1-surplus-start-no-deadlock",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        w1_wf.exploration.baseline_initialized = True
+        w1_peer_in_start = asyncio.Event()
+        w1_peer_gate = asyncio.Event()
+        w1_studied: list[str] = []
+
+        async def w1_start(agent_obj: Any) -> None:
+            if isinstance(agent_obj, ExplorerAgent) and agent_obj.agent_name == "explorer-2":
+                w1_peer_in_start.set()
+                await w1_peer_gate.wait()
+
+        async def w1_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            w1_studied.append(member.agent_name)
+            write_private_text(member.workflow.target_profile_path, "# Wave-1 Takeover Profile\n")
+
+        wire_wave0_agents(w1_wf, on_start=w1_start, on_study=w1_study)
+        try:
+            w1_s1 = w1_wf.exploration.slot("explorer-1")
+            w1_s2 = w1_wf.exploration.slot("explorer-2")
+            assert await w1_wf.exploration.ensure_slot_explorer(w1_s1) is not None
+            peer_w1 = asyncio.create_task(
+                prepare_target_profile_before_step(w1_wf.exploration, w1_s2, allow_over_quota=False)
+            )
+            await asyncio.wait_for(w1_peer_in_start.wait(), timeout=10.0)
+            lead_w1 = asyncio.create_task(
+                prepare_target_profile_before_step(w1_wf.exploration, w1_s1, allow_over_quota=True)
+            )
+            await asyncio.sleep(0.05)
+            async with w1_wf.agent_scheduler.role_quota_update(
+                {
+                    **w1_roles,
+                    "Explorer": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                }
+            ):
+                pass
+            peer_res, lead_res = await asyncio.wait_for(
+                asyncio.gather(peer_w1, lead_w1), timeout=10.0
+            )
+            if (
+                peer_res != "yielded"
+                or lead_res != "yielded"
+                or w1_studied != ["explorer-1"]
+                or not w1_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected surplus `explorer-2` abort mid-start so `explorer-1` finishes study: "
+                    f"res={(peer_res, lead_res)}, studied={w1_studied}"
+                )
+            # Holding `TargetProfileBarrier` while waiting inside `llm_step_gate` must abort & release
+            # immediately if `Explorer` quota drops to `0` (never stranding `target_profile.done` cleared).
+            w1_wf.target_profile_path.unlink(missing_ok=True)
+            w1_wf.exploration.target_profile.attempted = False
+            w1_s2.dormant = True
+            w1_s2.active_llm_step = True
+            try:
+                gate_task = asyncio.create_task(
+                    prepare_target_profile_before_step(
+                        w1_wf.exploration, w1_s1, allow_over_quota=False
+                    )
+                )
+                await asyncio.sleep(0.05)
+                if w1_wf.exploration.target_profile.done.is_set():
+                    raise AssertionError(
+                        "Expected `explorer-1` waiting in `llm_step_gate` while holding `TargetProfileBarrier`."
+                    )
+                async with w1_wf.agent_scheduler.role_quota_update(
+                    {
+                        **w1_roles,
+                        "Explorer": [
+                            AgentAllocation(
+                                harness="codex", model="gpt-5.4", effort="high", quota=0
+                            )
+                        ],
+                    }
+                ):
+                    pass
+                gate_res = await asyncio.wait_for(gate_task, timeout=10.0)
+                if (
+                    gate_res != "yielded"
+                    or not w1_wf.exploration.target_profile.done.is_set()
+                    or w1_wf.exploration.target_profile.attempted
+                    or w1_s1.studying_target_profile
+                ):
+                    raise AssertionError(
+                        f"Expected quota=0 during `llm_step_gate` wait to release `TargetProfileBarrier`: "
+                        f"res={gate_res!r}, done={w1_wf.exploration.target_profile.done.is_set()}, "
+                        f"attempted={w1_wf.exploration.target_profile.attempted}"
+                    )
+            finally:
+                w1_s2.active_llm_step = False
+        finally:
+            w1_peer_gate.set()
+            await cleanup_wave0_wf(w1_wf)
+
+        # 4c. `ExperimentSubflow.run()` exits cleanly after 1 start on resumable pause without spinning:
+        exp_pause_wf, _ = await build_wave0_wf(
+            root, cache, "exp-resumable-pause-no-spin", explorer_quota=1, include_experimenter=True
+        )
+        exp_pause_wf.initial_reference_resolved.set()
+        exp_start_calls = 0
+
+        async def exp_pause_start(agent_obj: Any) -> None:
+            nonlocal exp_start_calls
+            if isinstance(agent_obj, ExperimenterAgent):
+                exp_start_calls += 1
+
+        async def exp_pause_study(member: ExperimenterAgent, task_file: Path) -> None:
+            del task_file
+            member.workflow.stop_requested.set()
+
+        wire_wave0_agents(exp_pause_wf, on_start=exp_pause_start, on_exp_study=exp_pause_study)
+        try:
+            await asyncio.wait_for(exp_pause_wf.experiments.run(), timeout=10.0)
+            if exp_pause_wf.task.should_stop or exp_start_calls != 1:
+                raise AssertionError(
+                    f"Expected `ExperimentSubflow.run()` to exit cleanly on resumable pause: "
+                    f"starts={exp_start_calls}, should_stop={exp_pause_wf.task.should_stop}"
+                )
+        finally:
+            await cleanup_wave0_wf(exp_pause_wf)
+
+    async def run_budget_accounting_and_alias_checks(root: Path, cache: Path) -> None:
+        # 5a. Persisted & in-memory `"claude_code"` / `"agy"` alias normalization across `usage.json`,
+        # `format_budget_brief_line()`, `pace_telemetry()`, `budget_status()`, and unpriced->priced reclassification.
+        acct_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "budget-acct-and-reclassify",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+            token_budget=100_000,
+            cost_budget=10.0,
+            harness_budgets={
+                "claude": HarnessBudget(token_budget=50_000, cost_budget=5.0),
+                "agy": HarnessBudget(token_budget=30_000),
+                "antigravity": HarnessBudget(token_budget=20_000),
+            },
+        )
+        try:
+            alias_summary = SessionUsageSummary(
+                total=TokenUsage(
+                    turns=3, input_tokens=12_000, output_tokens=3_000, unpriced_tokens=15_000
+                ),
+                by_harness={
+                    "claude_code": TokenUsage(
+                        turns=2, input_tokens=8_000, output_tokens=2_000, unpriced_tokens=10_000
+                    ),
+                    "agy": TokenUsage(
+                        turns=1, input_tokens=4_000, output_tokens=1_000, unpriced_tokens=5_000
+                    ),
+                },
+            )
+            save_session_usage(acct_wf.session_directory, alias_summary)
+            saved_reloaded = read_saved_session_usage(acct_wf.session_directory)
+            brief_from_memory = format_budget_brief_line(
+                acct_wf.session_directory,
+                pool=acct_wf.exploration_pool,
+                usage=alias_summary,
+                is_zh=False,
+            )
+            brief_from_disk = format_budget_brief_line(
+                acct_wf.session_directory,
+                pool=acct_wf.exploration_pool,
+                usage=saved_reloaded,
+                is_zh=False,
+            )
+            reloaded_task = Task(acct_wf.session_directory, auto_start_clock=False)
+            acct_wf.task = reloaded_task
+            acct_wf.cached_usage_summary = alias_summary
+            unpriced_bs = reloaded_task.budget_status()
+            unpriced_pace = acct_wf.pace_telemetry()
+            hb_pace = (unpriced_pace or {}).get("harness_budgets")
+            if (
+                saved_reloaded is None
+                or set(saved_reloaded.by_harness) != {"antigravity", "claude"}
+                or brief_from_memory is None
+                or "claude: tokens remaining 40.0K / 50.0K" not in brief_from_memory
+                or "antigravity: tokens remaining 15.0K / 20.0K" not in brief_from_memory
+                or brief_from_disk != brief_from_memory
+                or set(reloaded_task.by_harness_usage) != {"antigravity", "claude"}
+                or unpriced_bs is None
+                or "remaining_cost_usd" in unpriced_bs
+                or unpriced_pace is None
+                or "cost_remaining_usd" in unpriced_pace
+                or not isinstance(hb_pace, dict)
+                or hb_pace["claude"]["tokens_remaining"] != "40.0K"
+                or hb_pace["antigravity"]["tokens_remaining"] != "15.0K"
+                or "cost_remaining_usd" in hb_pace["claude"]
+            ):
+                raise AssertionError(
+                    f"Alias normalization or unpriced cost accounting failed: "
+                    f"brief={brief_from_memory!r}, bs={unpriced_bs}, pace={unpriced_pace}"
+                )
+            # Reclassify all 15K tokens from unpriced -> priced ($0.05) mid-session: `partial_cost` must clear!
+            acct_wf.cached_usage_summary = None
+            reloaded_task.sync_usage(
+                total_tokens=15_000,
+                cost_usd=0.05,
+                by_harness={
+                    "claude": TokenUsage(
+                        turns=2,
+                        input_tokens=8_000,
+                        output_tokens=2_000,
+                        cost_usd=0.05,
+                        priced_tokens=10_000,
+                        unpriced_tokens=0,
+                    ),
+                    "antigravity": TokenUsage(
+                        turns=1,
+                        input_tokens=4_000,
+                        output_tokens=1_000,
+                        priced_tokens=5_000,
+                        unpriced_tokens=0,
+                    ),
+                },
+                priced_tokens=15_000,
+                unpriced_tokens=0,
+            )
+            # Flat-total -> category-split reclassification at equal total tokens must NOT inflate total or keep partial_cost!
+            flat_to_split = TokenUsage(input_tokens=1_000, unpriced_tokens=1_000).merge_max(
+                TokenUsage(input_tokens=800, output_tokens=200, priced_tokens=1_000, cost_usd=0.01)
+            )
+            if (
+                flat_to_split.total_tokens != 1_000
+                or flat_to_split.priced_tokens != 1_000
+                or flat_to_split.unpriced_tokens != 0
+            ):
+                raise AssertionError(
+                    f"Expected flat->split merge_max to preserve exact total and clear unpriced: {flat_to_split}"
+                )
+            # Equal-token stale zero-metadata sync must NOT drop priced/cost fields.
+            reloaded_task.sync_usage(
+                total_tokens=15_000,
+                cost_usd=0.0,
+                by_harness={
+                    "claude": TokenUsage(turns=2, input_tokens=8_000, output_tokens=2_000),
+                },
+            )
+            reclass_bs = reloaded_task.budget_status()
+            reclass_pace = acct_wf.pace_telemetry()
+            if (
+                reloaded_task.used_unpriced_tokens != 0
+                or reloaded_task.by_harness_usage["claude"].unpriced_tokens != 0
+                or reloaded_task.by_harness_usage["claude"].priced_tokens != 10_000
+                or reclass_bs is None
+                or reclass_bs.get("partial_cost")
+                or reclass_bs.get("remaining_cost_usd") != 9.95
+                or reclass_pace is None
+                or reclass_pace.get("session_cost_usd") != "$0.05"
+                or reclass_pace.get("cost_remaining_usd") != "$9.95"
+            ):
+                raise AssertionError(
+                    f"Expected unpriced->priced reclassification to unlatch partial_cost cleanly: "
+                    f"task_unpriced={reloaded_task.used_unpriced_tokens}, bs={reclass_bs}, pace={reclass_pace}"
+                )
+            # Sibling consumers of `harness_budgets` aliases: `with_standby_harness_allocations` must accept
+            # `"claude_code"` without `ValueError`, and `extend_paused_session_budget` must merge colliding
+            # `{"antigravity": 20_000, "agy": 20_001}` aliases cleanly onto canonical `"antigravity"`.
+            from forersi.ui.tui.work_progress.pause_recovery import extend_paused_session_budget
+
+            async def fake_standby_targets() -> tuple[tuple[str, str, str], ...]:
+                return (("claude", "claude-opus-4-6", "claude-sonnet-4-6"),)
+
+            orig_standby = acct_wf.resolve_standby_harness_targets
+            acct_wf.resolve_standby_harness_targets = fake_standby_targets  # type: ignore[method-assign]
+            try:
+                assert acct_wf.task.current_task is not None
+                alias_constraints = (
+                    acct_wf.task.current_task.task_submission.constraints.model_copy(
+                        update={
+                            "harness_budgets": {
+                                "claude_code": HarnessBudget(token_budget=50_000, cost_budget=5.0),
+                                "antigravity": HarnessBudget(token_budget=20_000),
+                                "agy": HarnessBudget(token_budget=20_001),
+                            }
+                        }
+                    )
+                )
+                standby_roles = await acct_wf.with_standby_harness_allocations(
+                    acct_wf.task.current_task.task_submission.agent_team.roles,
+                    constraints=alias_constraints,
+                )
+                if not any(
+                    a.harness == "claude" and a.quota == 0
+                    for a in standby_roles.get("Explorer", ())
+                ):
+                    raise AssertionError(
+                        f"Expected `with_standby_harness_allocations` to handle `claude_code` alias: {standby_roles}"
+                    )
+                if (
+                    alias_constraints.normalized_harness_budgets()["antigravity"].token_budget
+                    != 20_000
+                ):
+                    raise AssertionError(
+                        f"Expected reversed alias collision to keep tighter 20_000 cap: "
+                        f"{alias_constraints.normalized_harness_budgets()}"
+                    )
+                acct_wf.task.publish_task(
+                    acct_wf.task.current_task.task_submission.model_copy(
+                        update={"constraints": alias_constraints}
+                    )
+                )
+                agy_hit_usage = SessionUsageSummary(
+                    total=TokenUsage(
+                        turns=2, input_tokens=20_000, priced_tokens=20_000, cost_usd=0.05
+                    ),
+                    by_harness={
+                        "agy": TokenUsage(
+                            turns=2, input_tokens=20_000, priced_tokens=20_000, cost_usd=0.05
+                        )
+                    },
+                )
+                save_session_usage(acct_wf.session_directory, agy_hit_usage)
+                ext_err = await extend_paused_session_budget(
+                    acct_wf.session_directory,
+                    diagnostic_kind="budget",
+                    viewed_directory=acct_wf.session_directory,
+                    viewed_usage=agy_hit_usage,
+                )
+                ext_task = Task(acct_wf.session_directory, auto_start_clock=False)
+                assert ext_task.current_task is not None
+                ext_hb = ext_task.current_task.task_submission.constraints.harness_budgets
+                if (
+                    ext_err is not None
+                    or set(ext_hb) != {"antigravity", "claude"}
+                    or ext_hb["antigravity"].token_budget is None
+                    or ext_hb["antigravity"].token_budget <= 20_001
+                ):
+                    raise AssertionError(
+                        f"Expected `extend_paused_session_budget` to collapse and extend colliding alias caps: "
+                        f"err={ext_err!r}, hb={ext_hb}"
+                    )
+            finally:
+                acct_wf.resolve_standby_harness_targets = orig_standby  # type: ignore[method-assign]
+        finally:
+            await cleanup_wave0_wf(acct_wf)
+
+        # 5b. `$0.00`-priced total without `by_harness`, plus `harness_unpriced` folding when top-level unpriced=0.
+        free_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "free-tier-priced-no-harness",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+            cost_budget=5.0,
+        )
+        try:
+            free_wf.task.sync_usage(total_tokens=5_000, cost_usd=0.0, priced_tokens=5_000)
+            free_bs = free_wf.task.budget_status()
+            free_pace = free_wf.pace_telemetry()
+            if (
+                free_bs is None
+                or free_bs.get("remaining_cost_usd") != 5.0
+                or free_pace is None
+                or free_pace.get("cost_remaining_usd") != "$5.00"
+            ):
+                raise AssertionError(
+                    f"Expected $0.00-priced total without by_harness to report remaining cost: "
+                    f"bs={free_bs}, pace={free_pace}"
+                )
+            free_wf.task.sync_usage(
+                total_tokens=6_000,
+                cost_usd=0.0,
+                by_harness={
+                    "codex": TokenUsage(turns=1, input_tokens=1_000, unpriced_tokens=1_000)
+                },
+            )
+            if free_wf.task.used_unpriced_tokens != 1_000:
+                raise AssertionError(
+                    f"Expected harness unpriced tokens folded into `Task.used_unpriced_tokens`: "
+                    f"{free_wf.task.used_unpriced_tokens}"
+                )
+        finally:
+            await cleanup_wave0_wf(free_wf)
+
+        # 5c. `RsiDefaultWorkflow.on_usage_updated()` sums outer `"claude"` (1,000) + inner `"claude_code"` (500)
+        # into canonical `"claude"` == 1,500 (never under-counting via `max(1000, 500)`) and propagates unpriced tokens.
+        rsi_wf = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            root / "rsi-alias-sum-outer",
+            cache_directory=cache,
+        )
+        inner_dir = root / "rsi-alias-sum-inner"
+        inner_dir.mkdir(parents=True, exist_ok=True)
+        save_session_usage(
+            inner_dir,
+            SessionUsageSummary(
+                total=TokenUsage(turns=2, input_tokens=400, output_tokens=100, unpriced_tokens=500),
+                by_harness={
+                    "claude_code": TokenUsage(
+                        turns=2, input_tokens=400, output_tokens=100, unpriced_tokens=500
+                    )
+                },
+            ),
+        )
+        rsi_wf.checkpoint.managed_inner_sessions.append(inner_dir.name)
+        rsi_wf.on_usage_updated(
+            SessionUsageSummary(
+                total=TokenUsage(
+                    turns=1, input_tokens=800, output_tokens=200, priced_tokens=1_000, cost_usd=0.02
+                ),
+                by_harness={
+                    "claude": TokenUsage(
+                        turns=1,
+                        input_tokens=800,
+                        output_tokens=200,
+                        priced_tokens=1_000,
+                        cost_usd=0.02,
+                    )
+                },
+            )
+        )
+        claude_sum = rsi_wf.task.by_harness_usage.get("claude")
+        if (
+            rsi_wf.task.used_tokens != 1_500
+            or rsi_wf.task.used_priced_tokens != 1_000
+            or rsi_wf.task.used_unpriced_tokens != 500
+            or set(rsi_wf.task.by_harness_usage) != {"claude"}
+            or claude_sum is None
+            or claude_sum.total_tokens != 1_500
+            or claude_sum.priced_tokens != 1_000
+            or claude_sum.unpriced_tokens != 500
+        ):
+            raise AssertionError(
+                f"Expected RSI outer `claude` + inner `claude_code` summed to 1,500: "
+                f"used={rsi_wf.task.used_tokens}, priced={rsi_wf.task.used_priced_tokens}, "
+                f"unpriced={rsi_wf.task.used_unpriced_tokens}, by_harness={rsi_wf.task.by_harness_usage}"
+            )
+
     with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
         root = Path(tmp_str)
         cache = root / "cache"
@@ -10079,1065 +11549,11 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         git_base.mkdir(parents=True, exist_ok=True)
         write_private_text(git_base / "engine.py", "VERSION = 1\n")
 
-        # 1. Quota == 1 queues `#0` before studying `target_profile.md` + preserves refresh flag on mid-study failure.
-        q1_wf, _ = await build_wave0_wf(root, cache, "q1", explorer_quota=1)
-        q1_events: list[str] = []
-
-        class QuotaOneExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def prepare_baseline(
-                self, *, allow_reference_adoption: bool = True, feedback: str | None = None
-            ) -> None:
-                del allow_reference_adoption, feedback
-                q1_events.append(f"prepare:{self.agent_name}")
-                await register_baseline_item(self, git_base)
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                if "0" not in self.workflow.exploration.in_flight_experiments:
-                    raise AssertionError("Expected quota=1 `#0` queued before `study_framework`.")
-                q1_events.append(f"study:{self.agent_name}")
-                write_private_text(self.workflow.target_profile_path, "# Quota-1 Profile\n")
-
-        bind_explorer_factory(q1_wf, QuotaOneExplorer)
-        try:
-            await initialize_explorers(q1_wf.exploration)
-            if (
-                set(q1_wf.exploration.slots) != {"explorer-1"}
-                or "0" not in q1_wf.exploration.in_flight_experiments
-                or q1_events != ["prepare:explorer-1"]
-            ):
-                raise AssertionError(f"Unexpected quota=1 init state: {q1_events}")
-            q1_slot = q1_wf.exploration.slots["explorer-1"]
-            q1_state = await q1_wf.exploration.prepare_target_profile_before_step(
-                q1_slot, allow_over_quota=False
-            )
-            if (
-                q1_state != "yielded"
-                or q1_slot.explorer is None
-                or q1_events != ["prepare:explorer-1", "study:explorer-1"]
-            ):
-                raise AssertionError(f"Expected quota=1 study after `#0` queued, got {q1_events}")
-            q1_wf.reference_profile_needs_refresh = True
-            q1_wf.exploration.target_profile_attempted = False
-            mid_refresh_flag: bool | None = None
-
-            async def failing_refresh(task_file: Path) -> None:
-                del task_file
-                nonlocal mid_refresh_flag
-                q1_wf.save_checkpoint()
-                mid_refresh_flag = q1_wf.reference_profile_needs_refresh
-                raise RuntimeError("interrupted mid-refresh")
-
-            q1_slot.explorer.study_framework = failing_refresh  # type: ignore[method-assign]
-            try:
-                await q1_wf.exploration.prepare_target_profile_before_step(
-                    q1_slot, allow_over_quota=False
-                )
-                raise AssertionError("Expected mid-refresh RuntimeError to propagate.")
-            except RuntimeError as refresh_err:
-                if "interrupted mid-refresh" not in str(refresh_err):
-                    raise
-            if (
-                mid_refresh_flag is not True
-                or not q1_wf.reference_profile_needs_refresh
-                or q1_wf.exploration.target_profile_attempted
-            ):
-                raise AssertionError("Expected `reference_profile_needs_refresh` to survive crash.")
-        finally:
-            await cleanup_wave0_wf(q1_wf)
-
-        # 2. Normal `study_framework` return WITHOUT writing `target_profile.md` must NOT cause a retry storm.
-        nowrite_wf, _ = await build_wave0_wf(root, cache, "no-write-no-storm", explorer_quota=2)
-        nowrite_calls: list[str] = []
-
-        class NoWriteStudyExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def prepare_baseline(
-                self, *, allow_reference_adoption: bool = True, feedback: str | None = None
-            ) -> None:
-                del allow_reference_adoption, feedback
-                await register_baseline_item(self, git_base)
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                nowrite_calls.append(self.agent_name)
-                # Intentionally returns normally without creating `shared/target_profile.md`.
-
-        bind_explorer_factory(nowrite_wf, NoWriteStudyExplorer)
-        try:
-            await asyncio.wait_for(initialize_explorers(nowrite_wf.exploration), timeout=20.0)
-            peer_sl = nowrite_wf.exploration.slots["explorer-2"]
-            if peer_sl.driver_task is not None:
-                await asyncio.wait_for(peer_sl.driver_task, timeout=20.0)
-            lead_sl = nowrite_wf.exploration.slots["explorer-1"]
-            st_sel = await nowrite_wf.exploration.prepare_target_profile_before_step(
-                lead_sl, allow_over_quota=False
-            )
-            st_impl = await nowrite_wf.exploration.prepare_target_profile_before_step(
-                lead_sl, allow_over_quota=True
-            )
-            if (
-                nowrite_calls != ["explorer-2"]
-                or st_sel != "ready"
-                or st_impl != "ready"
-                or not nowrite_wf.exploration.target_profile_attempted
-            ):
-                raise AssertionError(
-                    f"Expected normal non-writing `study_framework` not to retry across later steps: "
-                    f"calls={nowrite_calls}, states={(st_sel, st_impl)}"
-                )
-        finally:
-            await cleanup_wave0_wf(nowrite_wf)
-
-        # 3. Wave-0 peer transient failures (`study`, `start`) and mid-startup quota shrink `2 -> 1`.
-        async def run_resilience_mode(fault_mode: str) -> None:
-            res_wf, res_roles = await build_wave0_wf(root, cache, f"res-{fault_mode}")
-            peer_started = asyncio.Event()
-            study_calls: list[str] = []
-
-            class ResilientExplorer(ExplorerAgent):
-                def __init__(self, *args: Any, **kwargs: Any) -> None:
-                    super().__init__(*args, **kwargs)
-                    bind_noop(self)
-
-                async def prepare_baseline(
-                    self, *, allow_reference_adoption: bool = True, feedback: str | None = None
-                ) -> None:
-                    del allow_reference_adoption, feedback
-                    if fault_mode == "quota_shrink_to_1":
-                        shrunk = {
-                            **res_roles,
-                            "Explorer": [
-                                AgentAllocation(
-                                    harness="codex", model="gpt-5.4", effort="high", quota=1
-                                )
-                            ],
-                        }
-                        async with self.workflow.agent_scheduler.role_quota_update(shrunk):
-                            pass
-                    else:
-                        await asyncio.wait_for(peer_started.wait(), timeout=20.0)
-                    await register_baseline_item(self, git_base)
-
-                async def study_framework(self, task_file: Path) -> None:
-                    del task_file
-                    study_calls.append(self.agent_name)
-                    if fault_mode == "peer_transient_study" and self.agent_name == "explorer-2":
-                        peer_started.set()
-                        raise AgentTransientTurnError("transient peer study outage")
-                    write_private_text(self.workflow.target_profile_path, "# Fallback Profile\n")
-
-            def on_create(kwargs: dict[str, Any]) -> None:
-                if (
-                    fault_mode == "peer_transient_start"
-                    and kwargs.get("saved_agent_name") == "explorer-2"
-                ):
-                    peer_started.set()
-                    raise AgentTransientTurnError("transient peer start outage")
-
-            bind_explorer_factory(res_wf, ResilientExplorer, on_create=on_create)
-            try:
-                await asyncio.wait_for(initialize_explorers(res_wf.exploration), timeout=20.0)
-                peer_slot = res_wf.exploration.slots.get("explorer-2")
-                if peer_slot is not None and peer_slot.driver_task is not None:
-                    await asyncio.wait_for(peer_slot.driver_task, timeout=20.0)
-                await asyncio.wait_for(
-                    res_wf.exploration.wait_for_pending_target_profile(), timeout=20.0
-                )
-                lead_slot = res_wf.exploration.slots["explorer-1"]
-                lead_state = await asyncio.wait_for(
-                    res_wf.exploration.prepare_target_profile_before_step(
-                        lead_slot, allow_over_quota=False
-                    ),
-                    timeout=20.0,
-                )
-                if (
-                    lead_state == "stopped"
-                    or not res_wf.has_target_profile()
-                    or "0" not in res_wf.exploration.in_flight_experiments
-                    or "explorer-1" not in study_calls
-                    or (fault_mode == "quota_shrink_to_1" and "explorer-2" in study_calls)
-                ):
-                    raise AssertionError(
-                        f"Wave-0 resilience failed ({fault_mode}): calls={study_calls}, state={lead_state}"
-                    )
-            finally:
-                await cleanup_wave0_wf(res_wf)
-
-        for mode in ("peer_transient_study", "peer_transient_start", "quota_shrink_to_1"):
-            await run_resilience_mode(mode)
-
-        # 4. Blocked `await_slot_explorer_start` wakes on mid-create quota shrink, overlay cap=1, and resumable pause.
-        async def run_edge_wake_mode(wake_mode: str) -> None:
-            edge_wf, edge_roles = await build_wave0_wf(
-                root, cache, f"edge-{wake_mode}", include_experimenter=False, units={}
-            )
-            entered_create = asyncio.Event()
-            never_release = asyncio.Event()
-
-            async def blocked_create(**kwargs: Any) -> Any:
-                del kwargs
-                entered_create.set()
-                await never_release.wait()
-                raise AssertionError("Expected blocked create_agent to be cancelled.")
-
-            edge_wf.agent_scheduler.create_agent = blocked_create  # type: ignore[method-assign]
-            slot2 = edge_wf.exploration.slot("explorer-2")
-            edge_wf.exploration.target_profile_done.clear()
-            ensure_coro = asyncio.create_task(
-                edge_wf.exploration.await_slot_explorer_start(
-                    slot2, allow_over_quota=False, min_quota=2
-                )
-            )
-            wait_peer_coro = (
-                asyncio.create_task(
-                    edge_wf.exploration.prepare_target_profile_before_step(
-                        edge_wf.exploration.slot("explorer-1")
-                    )
-                )
-                if wake_mode == "resumable_pause"
-                else None
-            )
-            try:
-                await asyncio.wait_for(entered_create.wait(), timeout=20.0)
-                if wake_mode == "mid_create_quota_shrink":
-                    shrunk = {
-                        **edge_roles,
-                        "Explorer": [
-                            AgentAllocation(
-                                harness="codex", model="gpt-5.4", effort="high", quota=1
-                            )
-                        ],
-                    }
-                    async with edge_wf.agent_scheduler.role_quota_update(shrunk):
-                        pass
-                elif wake_mode == "overlay_cap_1":
-                    edge_wf.explorer_quota_cap = 1
-                    edge_wf.exploration.wake_dispatcher()
-                else:
-                    edge_wf.shutting_down = True
-                    edge_wf.stop_requested.set()
-                if await asyncio.wait_for(ensure_coro, timeout=20.0) is not None:
-                    raise AssertionError(f"Expected clean abort for {wake_mode}.")
-                if wake_mode != "resumable_pause" and not slot2.dormant:
-                    raise AssertionError(f"Expected `explorer-2` parked dormant on {wake_mode}.")
-                if wait_peer_coro is not None:
-                    peer_state = await asyncio.wait_for(wait_peer_coro, timeout=20.0)
-                    if peer_state != "stopped" or edge_wf.task.should_stop:
-                        raise AssertionError(f"Expected resumable pause stop, got {peer_state!r}")
-            finally:
-                for pending in (ensure_coro, wait_peer_coro):
-                    if pending is not None and not pending.done():
-                        pending.cancel()
-                        with suppress(BaseException):
-                            await pending
-                await cleanup_wave0_wf(edge_wf)
-
-        for wake_mode in ("mid_create_quota_shrink", "overlay_cap_1", "resumable_pause"):
-            await run_edge_wake_mode(wake_mode)
-
-        # 5. Sole-model Explorer quota exhaustion on `explorer-2` propagates across happy, transient-lead, and unmeasured `#0`.
-        async def run_sole_quota_exhaust_mode(lead_mode: str) -> None:
-            qex_wf, _ = await build_wave0_wf(
-                root,
-                cache,
-                f"sole-qex-{lead_mode}",
-                include_experimenter=(lead_mode != "unmeasured"),
-                units={} if lead_mode == "unmeasured" else None,
-            )
-            peer_ready = asyncio.Event()
-            lead_done = asyncio.Event()
-
-            class SoleQuotaExplorer(ExplorerAgent):
-                def __init__(self, *args: Any, **kwargs: Any) -> None:
-                    super().__init__(*args, **kwargs)
-                    bind_noop(self)
-
-                async def prepare_baseline(
-                    self, *, allow_reference_adoption: bool = True, feedback: str | None = None
-                ) -> None:
-                    del allow_reference_adoption, feedback
-                    await asyncio.wait_for(peer_ready.wait(), timeout=20.0)
-                    if lead_mode == "transient_lead":
-                        peer_sl = self.workflow.exploration.slots["explorer-2"]
-                        if peer_sl.driver_task is not None:
-                            with suppress(BaseException):
-                                await asyncio.wait_for(peer_sl.driver_task, timeout=20.0)
-                        raise AgentTransientTurnError("lead transient after peer quota exhausted")
-                    await register_baseline_item(
-                        self, git_base, with_spec=(lead_mode != "unmeasured")
-                    )
-                    lead_done.set()
-
-                async def study_framework(self, task_file: Path) -> None:
-                    del task_file
-                    peer_ready.set()
-                    if lead_mode == "unmeasured":
-                        await asyncio.wait_for(lead_done.wait(), timeout=20.0)
-                        await asyncio.sleep(0.05)
-                    raise AgentQuotaExhaustedError(
-                        "sole explorer model quota exhausted", agent=self
-                    )
-
-            bind_explorer_factory(qex_wf, SoleQuotaExplorer)
-            try:
-                caught = False
-                try:
-                    await asyncio.wait_for(initialize_explorers(qex_wf.exploration), timeout=20.0)
-                except AgentQuotaExhaustedError:
-                    caught = True
-                if not caught:
-                    raise AssertionError(f"Expected `AgentQuotaExhaustedError` for {lead_mode}.")
-            finally:
-                await cleanup_wave0_wf(qex_wf)
-
-        for lead_mode in ("happy", "transient_lead", "unmeasured"):
-            await run_sole_quota_exhaust_mode(lead_mode)
-
-        # 6. Early peer completion AND READY-state transient exit release scheduler slot before `explorer-1` quota=1 respawn.
-        async def run_early_release_mode(peer_outcome: str) -> None:
-            rel_wf, rel_roles = await build_wave0_wf(root, cache, f"release-{peer_outcome}")
-            peer_done_ev = asyncio.Event()
-            prepare_attempts = 0
-
-            class ReleasePeerExplorer(ExplorerAgent):
-                def __init__(self, *args: Any, **kwargs: Any) -> None:
-                    super().__init__(*args, **kwargs)
-                    bind_noop(self)
-
-                async def study_framework(self, task_file: Path) -> None:
-                    del task_file
-                    if peer_outcome == "ready_transient" and self.agent_name == "explorer-2":
-                        await self.set_state(AgentState.READY)
-                        peer_done_ev.set()
-                        raise AgentTransientTurnError("transient peer error while READY")
-                    write_private_text(self.workflow.target_profile_path, "# Early Profile\n")
-                    peer_done_ev.set()
-
-                async def prepare_baseline(
-                    self, *, allow_reference_adoption: bool = True, feedback: str | None = None
-                ) -> None:
-                    del allow_reference_adoption, feedback
-                    nonlocal prepare_attempts
-                    prepare_attempts += 1
-                    if prepare_attempts == 1:
-                        await asyncio.wait_for(peer_done_ev.wait(), timeout=20.0)
-                        peer_sl = self.workflow.exploration.slots["explorer-2"]
-                        if peer_sl.driver_task is not None:
-                            await asyncio.wait_for(peer_sl.driver_task, timeout=20.0)
-                        shrunk = {
-                            **rel_roles,
-                            "Explorer": [
-                                AgentAllocation(
-                                    harness="codex", model="gpt-5.4", effort="high", quota=1
-                                )
-                            ],
-                        }
-                        async with self.workflow.agent_scheduler.role_quota_update(shrunk):
-                            pass
-                        await self.set_state(AgentState.FAILED)
-                        raise AgentTransientTurnError("lead disconnect after peer exit")
-                    await register_baseline_item(self, git_base)
-
-            bind_explorer_factory(rel_wf, ReleasePeerExplorer)
-            try:
-                await asyncio.wait_for(initialize_explorers(rel_wf.exploration), timeout=20.0)
-                if prepare_attempts != 2 or "0" not in rel_wf.exploration.in_flight_experiments:
-                    raise AssertionError(
-                        f"Expected `explorer-1` respawn on quota=1 ({peer_outcome}), attempts={prepare_attempts}"
-                    )
-            finally:
-                await cleanup_wave0_wf(rel_wf)
-
-        for peer_outcome in ("normal_early", "ready_transient"):
-            await run_early_release_mode(peer_outcome)
-
-        # 7. Wave-1 takeover outside `llm_step_gate`, model rebalance `A -> B` & `quota == 0` gate,
-        # post-wait `execute_slot_round` surplus parking + Priority-1 `#0` conclusion, and `run()` resumable pause.
-        takeover_wf, _ = await build_wave0_wf(
-            root, cache, "wave1-takeover", include_experimenter=False, units={}
-        )
-        takeover_wf.exploration.baseline_initialized = True
-        writer_entered = asyncio.Event()
-        release_writer = asyncio.Event()
-        takeover_authors: list[str] = []
-
-        class TakeoverExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                takeover_authors.append(self.agent_name)
-                if self.agent_name == "explorer-1":
-                    writer_entered.set()
-                    await asyncio.wait_for(release_writer.wait(), timeout=20.0)
-                    raise AgentTransientTurnError("writer transient failure")
-                write_private_text(self.workflow.target_profile_path, "# Takeover Profile\n")
-
-        bind_explorer_factory(takeover_wf, TakeoverExplorer)
-        try:
-            slot_a = takeover_wf.exploration.slot("explorer-1")
-            slot_b = takeover_wf.exploration.slot("explorer-2")
-            task_a = asyncio.create_task(
-                takeover_wf.exploration.prepare_target_profile_before_step(slot_a)
-            )
-            await asyncio.wait_for(writer_entered.wait(), timeout=20.0)
-            task_b = asyncio.create_task(
-                takeover_wf.exploration.prepare_target_profile_before_step(slot_b)
-            )
-            await asyncio.sleep(0.05)
-            if not slot_a.active_llm_step or slot_b.active_llm_step:
-                raise AssertionError(
-                    f"Expected waiting peer outside `llm_step_gate`: a={slot_a.active_llm_step}, b={slot_b.active_llm_step}"
-                )
-            release_writer.set()
-            writer_failed = False
-            try:
-                await asyncio.wait_for(task_a, timeout=20.0)
-            except AgentTransientTurnError:
-                writer_failed = True
-            peer_state = await asyncio.wait_for(task_b, timeout=20.0)
-            if (
-                not writer_failed
-                or peer_state != "yielded"
-                or not takeover_wf.has_target_profile()
-                or takeover_authors != ["explorer-1", "explorer-2"]
-            ):
-                raise AssertionError(
-                    f"Expected peer takeover after writer transient error: authors={takeover_authors}"
-                )
-        finally:
-            await cleanup_wave0_wf(takeover_wf)
-
-        rebal_wf, model_a_roles = await build_wave0_wf(
-            root, cache, "rebal-gate", explorer_quota=1, include_experimenter=False, units={}
-        )
-        rebal_wf.exploration.baseline_initialized = True
-        studied_models: list[str | None] = []
-
-        class RebalExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                studied_models.append(self.agent_runtime.agent_config.model)
-                write_private_text(self.workflow.target_profile_path, "# Rebalanced Profile\n")
-
-        bind_explorer_factory(rebal_wf, RebalExplorer)
-        try:
-            rslot = rebal_wf.exploration.slot("explorer-1")
-            initial_ex = await rebal_wf.exploration.ensure_slot_explorer(rslot)
-            assert (
-                initial_ex is not None and initial_ex.agent_runtime.agent_config.model == "gpt-5.4"
-            )
-            zero_roles = {
-                **model_a_roles,
-                "Explorer": [
-                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
-                ],
-            }
-            async with rebal_wf.agent_scheduler.role_quota_update(zero_roles):
-                pass
-            gated_task = asyncio.create_task(
-                rebal_wf.exploration.prepare_target_profile_before_step(
-                    rslot, allow_over_quota=False, require_baseline_initialized=False
-                )
-            )
-            await asyncio.sleep(0.05)
-            if gated_task.done() or studied_models:
-                raise AssertionError(
-                    "Expected `prepare_target_profile_before_step` blocked at quota==0."
-                )
-            model_b_roles = {
-                **model_a_roles,
-                "Explorer": [
-                    AgentAllocation(
-                        harness="claude", model="claude-opus-4-6", effort="high", quota=1
-                    )
-                ],
-            }
-            async with rebal_wf.agent_scheduler.role_quota_update(model_b_roles):
-                pass
-            if await asyncio.wait_for(gated_task, timeout=20.0) != "yielded" or studied_models != [
-                "claude-opus-4-6"
-            ]:
-                raise AssertionError(
-                    f"Expected Model A replaced by Model B before study, got {studied_models}"
-                )
-        finally:
-            await cleanup_wave0_wf(rebal_wf)
-
-        # Dropping `quota -> 0` mid-start across `replace_reconfigured_slot_member` must abort cleanly
-        # (releasing `target_profile_done` & `active_llm_step` instead of wedging or returning `"stopped"`),
-        # then finish once quota restores `0 -> 1`.
-        mid0_wf, mid0_roles = await build_wave0_wf(
-            root,
-            cache,
-            "mid-start-quota-zero",
-            explorer_quota=1,
-            include_experimenter=False,
-            units={},
-        )
-        mid0_create_entered = asyncio.Event()
-        mid0_never = asyncio.Event()
-        mid0_studied: list[str] = []
-        mid0_create_calls = 0
-
-        class MidZeroExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                mid0_studied.append(self.agent_name)
-                write_private_text(self.workflow.target_profile_path, "# Mid-Zero Profile\n")
-
-        async def block_first_create(kwargs: dict[str, Any]) -> None:
-            del kwargs
-            nonlocal mid0_create_calls
-            mid0_create_calls += 1
-            if mid0_create_calls == 1:
-                mid0_create_entered.set()
-                await mid0_never.wait()
-
-        bind_explorer_factory(mid0_wf, MidZeroExplorer, on_create=block_first_create)
-        try:
-            m0_slot = mid0_wf.exploration.slot("explorer-1")
-            m0_task = asyncio.create_task(
-                mid0_wf.exploration.prepare_target_profile_before_step(
-                    m0_slot, allow_over_quota=False, require_baseline_initialized=False
-                )
-            )
-            await asyncio.wait_for(mid0_create_entered.wait(), timeout=20.0)
-            mid0_zero = {
-                **mid0_roles,
-                "Explorer": [
-                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
-                ],
-            }
-            async with mid0_wf.agent_scheduler.role_quota_update(mid0_zero):
-                pass
-            await asyncio.sleep(0.05)
-            if (
-                m0_task.done()
-                or m0_slot.active_llm_step
-                or not mid0_wf.exploration.target_profile_done.is_set()
-            ):
-                raise AssertionError(
-                    f"Expected quota=0 mid-start abort to release barrier and re-wait without returning stopped: "
-                    f"done={m0_task.done()}, active_llm={m0_slot.active_llm_step}, barrier_set={mid0_wf.exploration.target_profile_done.is_set()}"
-                )
-            async with mid0_wf.agent_scheduler.role_quota_update(mid0_roles):
-                pass
-            m0_state = await asyncio.wait_for(m0_task, timeout=20.0)
-            if (
-                m0_state != "yielded"
-                or not mid0_wf.has_target_profile()
-                or mid0_studied != ["explorer-1"]
-            ):
-                raise AssertionError(
-                    f"Expected quota restore 0 -> 1 to complete study cleanly: state={m0_state!r}, studied={mid0_studied}"
-                )
-        finally:
-            await cleanup_wave0_wf(mid0_wf)
-
-        # Post-wait `execute_slot_round` re-checks `should_park_surplus` AND Priority-1 `ready_to_conclude`.
-        p1_wf, p1_roles = await build_wave0_wf(
-            root, cache, "post-wait-p1-and-surplus", explorer_quota=3
-        )
-        p1_wf.exploration.baseline_initialized = True
-        p1_wf.exploration.claim_target_profile_barrier()
-        p1_actions: list[str] = []
-
-        class PostWaitExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def propose_direction(
-                self, feedback: str | None, required_parent_exploration_id: str | None
-            ) -> str | None:
-                del feedback, required_parent_exploration_id
-                p1_actions.append(f"propose:{self.agent_name}")
-                return None
-
-        bind_explorer_factory(p1_wf, PostWaitExplorer)
-        try:
-            s1 = p1_wf.exploration.slot("explorer-1")
-            s3 = p1_wf.exploration.slot("explorer-3")
-            s1.explorer = await p1_wf.exploration.ensure_slot_explorer(s1)
-            s3.explorer = await p1_wf.exploration.ensure_slot_explorer(s3)
-            assert s1.explorer is not None
-            await register_baseline_item(s1.explorer, git_base)
-
-            async def fake_drive_item(slot_arg: Any, item_id_arg: str) -> Any:
-                p1_actions.append(f"drive:{slot_arg.explorer_name}:{item_id_arg}")
-                return "task_stopped"
-
-            p1_wf.exploration.drive_item = fake_drive_item  # type: ignore[method-assign]
-            t1 = asyncio.create_task(p1_wf.exploration.execute_slot_round(s1))
-            t3 = asyncio.create_task(p1_wf.exploration.execute_slot_round(s3))
-            await asyncio.sleep(0.05)
-            # Shrink quota 3 -> 1 and land `#0` in `ready_to_conclude` while both wait on `target_profile_done`.
-            shrunk_p1 = {
-                **p1_roles,
-                "Explorer": [
-                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
-                ],
-            }
-            async with p1_wf.agent_scheduler.role_quota_update(shrunk_p1):
-                pass
-            p1_wf.exploration.enqueue_ready_conclusion("0")
-            write_private_text(p1_wf.target_profile_path, "# Profile Ready\n")
-            p1_wf.exploration.release_target_profile_barrier(study_completed=True)
-            await asyncio.wait_for(asyncio.gather(t1, t3), timeout=20.0)
-            working_after = [
-                s.explorer_name for s in p1_wf.exploration.slots.values() if s.is_working_slot()
-            ]
-            if (
-                any(act.startswith("propose:") for act in p1_actions)
-                or p1_actions != ["drive:explorer-1:0"]
-                or len(working_after) != 1
-            ):
-                raise AssertionError(
-                    f"Expected post-wait Priority-1 conclusion + surplus parking: actions={p1_actions}, working={working_after}"
-                )
-        finally:
-            await cleanup_wave0_wf(p1_wf)
-
-        # `ExplorationSubflow.run()` exits cleanly on resumable pause (`stop_requested` with `task.should_stop=False`) without spin.
-        pause_wf, _ = await build_wave0_wf(
-            root,
-            cache,
-            "run-resumable-pause",
-            explorer_quota=2,
-            include_experimenter=False,
-            units={},
-        )
-        pause_wf.exploration.baseline_initialized = True
-        pause_wf.exploration.claim_target_profile_barrier()
-        run_slot_entries = 0
-        orig_run_slot = pause_wf.exploration.run_slot
-
-        async def counted_run_slot(slot_arg: Any) -> None:
-            nonlocal run_slot_entries
-            run_slot_entries += 1
-            await orig_run_slot(slot_arg)
-
-        pause_wf.exploration.run_slot = counted_run_slot  # type: ignore[method-assign]
-        bind_explorer_factory(pause_wf, PostWaitExplorer)
-        try:
-            pause_wf.exploration.slot("explorer-1")
-            run_task = asyncio.create_task(pause_wf.exploration.run())
-            await asyncio.sleep(0.05)
-            pause_wf.shutting_down = True
-            pause_wf.stop_requested.set()
-            await asyncio.wait_for(run_task, timeout=20.0)
-            if pause_wf.task.should_stop or run_slot_entries > 4:
-                raise AssertionError(
-                    f"Expected `ExplorationSubflow.run()` to exit cleanly on resumable pause without respawn spin: entries={run_slot_entries}"
-                )
-        finally:
-            await cleanup_wave0_wf(pause_wf)
-
-        # 8. Surplus `explorer-2` (`allow_over_quota=False`) after `2 -> 1` shrink yields WITHOUT spawning
-        # an over-quota 2nd agent (letting lead `explorer-1` complete study), while a non-surplus slot
-        # still does not deadlock when a non-working sibling temporarily holds the scheduler slot.
-        ovq_wf, ovq_roles = await build_wave0_wf(
-            root,
-            cache,
-            "prepare-surplus-yield-and-non-deadlock",
-            explorer_quota=2,
-            include_experimenter=False,
-            units={},
-        )
-        ovq_wf.exploration.baseline_initialized = True
-        ovq_authors: list[str] = []
-
-        class SiblingActiveExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                ovq_authors.append(self.agent_name)
-                write_private_text(self.workflow.target_profile_path, "# Non-Deadlocking Profile\n")
-
-        bind_explorer_factory(ovq_wf, SiblingActiveExplorer)
-        try:
-            s_lead = ovq_wf.exploration.slot("explorer-1")
-            s_peer = ovq_wf.exploration.slot("explorer-2")
-            assert await ovq_wf.exploration.ensure_slot_explorer(s_lead) is not None
-            shrunk_ovq = {
-                **ovq_roles,
-                "Explorer": [
-                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
-                ],
-            }
-            async with ovq_wf.agent_scheduler.role_quota_update(shrunk_ovq):
-                pass
-            # Both slots are working (`len==2 > quota==1`), so surplus `s_peer` must yield without spawning.
-            peer_prep = asyncio.create_task(
-                ovq_wf.exploration.prepare_target_profile_before_step(
-                    s_peer, allow_over_quota=False
-                )
-            )
-            res_peer = await asyncio.wait_for(peer_prep, timeout=20.0)
-            if res_peer != "yielded" or s_peer.explorer is not None or ovq_authors:
-                raise AssertionError(
-                    f"Expected surplus `explorer-2` to yield without spawning over-quota agent: "
-                    f"res={res_peer!r}, explorer={s_peer.explorer!r}, authors={ovq_authors}"
-                )
-            # When `elastic_slots` allows a 2nd non-dormant slot (`max_total=2`) and `s_lead` is
-            # passively awaiting an experiment (`is_working_slot()==False`) while temporarily still
-            # holding `active_agents`, `s_peer` is NOT surplus (`1 <= 1`) and completes study without deadlocking.
-            shrunk_elastic = {
-                **ovq_roles,
-                "Explorer": [
-                    AgentAllocation(
-                        harness="codex",
-                        model="gpt-5.4",
-                        effort="high",
-                        quota=1,
-                        elastic_slots=True,
-                    )
-                ],
-            }
-            async with ovq_wf.agent_scheduler.role_quota_update(shrunk_elastic):
-                pass
-            s_lead.awaiting_experiment_id = "1"
-            res_peer_non_surplus = await asyncio.wait_for(
-                ovq_wf.exploration.prepare_target_profile_before_step(
-                    s_peer, allow_over_quota=False
-                ),
-                timeout=20.0,
-            )
-            if (
-                res_peer_non_surplus != "yielded"
-                or not ovq_wf.has_target_profile()
-                or ovq_authors != ["explorer-2"]
-            ):
-                raise AssertionError(
-                    f"Expected non-surplus `explorer-2` to complete study without deadlocking: "
-                    f"res={res_peer_non_surplus!r}, authors={ovq_authors}"
-                )
-        finally:
-            await cleanup_wave0_wf(ovq_wf)
-
-        # 9. Resumable pause (`stop_requested` with `task.should_stop=False`) skips `study_framework`
-        # follow-up nudge AND preserves a just-proposed direction in `select_direction` without retiring it.
-        pause_turn_wf, _ = await build_wave0_wf(
-            root,
-            cache,
-            "pause-study-and-select",
-            explorer_quota=1,
-            include_experimenter=False,
-            units={},
-        )
-        study_turn_count = 0
-
-        class PauseTurnExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def run_unstructured_turn(
-                self, prompt: str, *, step: str, allow_empty: bool = False
-            ) -> str:
-                del prompt, step, allow_empty
-                nonlocal study_turn_count
-                study_turn_count += 1
-                self.workflow.stop_requested.set()
-                return "paused before writing file"
-
-            async def propose_direction(
-                self, feedback: str | None, required_parent_exploration_id: str | None
-            ) -> str | None:
-                del feedback, required_parent_exploration_id
-                await register_baseline_item(self, git_base, with_spec=False)
-                self.workflow.stop_requested.set()
-                return "0"
-
-        bind_explorer_factory(pause_turn_wf, PauseTurnExplorer)
-        try:
-            pause_turn_wf.exploration.baseline_initialized = True
-            pause_turn_wf.reference_profile_needs_refresh = True
-            pslot = pause_turn_wf.exploration.slot("explorer-1")
-            pex = await pause_turn_wf.exploration.ensure_slot_explorer(pslot)
-            assert pex is not None
-            pause_prep_state = await pause_turn_wf.exploration.prepare_target_profile_before_step(
-                pslot, allow_over_quota=False
-            )
-            if (
-                pause_prep_state != "stopped"
-                or study_turn_count != 1
-                or pause_turn_wf.task.should_stop
-                or not pause_turn_wf.reference_profile_needs_refresh
-                or pause_turn_wf.exploration.target_profile_attempted
-            ):
-                raise AssertionError(
-                    f"Expected resumable pause during `study_framework` to skip follow-up AND preserve `reference_profile_needs_refresh`: "
-                    f"state={pause_prep_state!r}, turns={study_turn_count}, refresh={pause_turn_wf.reference_profile_needs_refresh}, "
-                    f"attempted={pause_turn_wf.exploration.target_profile_attempted}"
-                )
-            pause_turn_wf.stop_requested.clear()
-            from forersi.workflows.task.default.subflows.explorer_pool import NewExplorationRound
-
-            sel_res = await pause_turn_wf.exploration.select_direction(pslot, NewExplorationRound())
-            preserved_item = pause_turn_wf.exploration_pool.get("0")
-            if (
-                sel_res is not None
-                or pslot.stage != "implement"
-                or pslot.item_id != "0"
-                or preserved_item.status == "retired"
-            ):
-                raise AssertionError(
-                    f"Expected `select_direction` on resumable pause to preserve proposed item without retiring it: "
-                    f"res={sel_res!r}, stage={pslot.stage!r}, item_id={pslot.item_id!r}, status={preserved_item.status!r}"
-                )
-        finally:
-            await cleanup_wave0_wf(pause_turn_wf)
-
-        # 10. Temporary `Explorer` `quota == 0` during `ensure_initial_slot()` must keep
-        # `ExplorationSubflow.run()` alive (never exiting cleanly with `baseline_initialized=False`
-        # or leaking active scheduler slots), and finish `#0` once `quota` restores `0 -> 1`.
-        init0_wf, init0_roles = await build_wave0_wf(
-            root, cache, "init-quota-zero-keepalive", explorer_quota=1
-        )
-        init0_create_entered = asyncio.Event()
-        init0_never = asyncio.Event()
-        init0_baseline_queued = asyncio.Event()
-        init0_create_calls = 0
-
-        class InitZeroExplorer(ExplorerAgent):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                bind_noop(self)
-
-            async def prepare_baseline(
-                self, *, allow_reference_adoption: bool = True, feedback: str | None = None
-            ) -> None:
-                del allow_reference_adoption, feedback
-                await register_baseline_item(self, git_base)
-                init0_baseline_queued.set()
-
-            async def study_framework(self, task_file: Path) -> None:
-                del task_file
-                write_private_text(self.workflow.target_profile_path, "# Init-Zero Profile\n")
-
-            async def propose_direction(
-                self, feedback: str | None, required_parent_exploration_id: str | None
-            ) -> str | None:
-                del feedback, required_parent_exploration_id
-                self.workflow.stop_requested.set()
-                return None
-
-        async def block_init_create(kwargs: dict[str, Any]) -> None:
-            del kwargs
-            nonlocal init0_create_calls
-            init0_create_calls += 1
-            if init0_create_calls == 1:
-                init0_create_entered.set()
-                await init0_never.wait()
-
-        bind_explorer_factory(init0_wf, InitZeroExplorer, on_create=block_init_create)
-        init0_run_task = asyncio.create_task(init0_wf.exploration.run())
-        try:
-            await asyncio.wait_for(init0_create_entered.wait(), timeout=20.0)
-            init0_zero = {
-                **init0_roles,
-                "Explorer": [
-                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
-                ],
-            }
-            async with init0_wf.agent_scheduler.role_quota_update(init0_zero):
-                pass
-            await asyncio.sleep(0.05)
-            if (
-                init0_run_task.done()
-                or init0_wf.exploration.baseline_initialized
-                or len(init0_wf.agent_scheduler.active_agents) != 0
-            ):
-                raise AssertionError(
-                    f"Expected `ExplorationSubflow.run()` to stay alive at quota=0 without active slot leak: "
-                    f"done={init0_run_task.done()}, init={init0_wf.exploration.baseline_initialized}, "
-                    f"active={len(init0_wf.agent_scheduler.active_agents)}"
-                )
-            async with init0_wf.agent_scheduler.role_quota_update(init0_roles):
-                pass
-            await asyncio.wait_for(init0_run_task, timeout=20.0)
-            if (
-                not init0_baseline_queued.is_set()
-                or not init0_wf.exploration.baseline_initialized
-                or not init0_wf.has_target_profile()
-                or init0_wf.exploration_pool.get("0").exploration_id != "0"
-            ):
-                raise AssertionError(
-                    f"Expected `#0` to initialize cleanly after quota restored `0 -> 1`: "
-                    f"init={init0_wf.exploration.baseline_initialized}, profile={init0_wf.has_target_profile()}"
-                )
-        finally:
-            if not init0_run_task.done():
-                init0_run_task.cancel()
-                with suppress(BaseException):
-                    await init0_run_task
-            await cleanup_wave0_wf(init0_wf)
-
-        # 11. `reconcile_explorer_pool` propagates a fatal standalone Wave-0 `driver_task` exception
-        # that arrives during Stage-1 awaits instead of overwriting `slot.driver_task`.
-        fatal_wf, _ = await build_wave0_wf(
-            root,
-            cache,
-            "reconcile-fatal-wave0-driver",
-            explorer_quota=2,
-            include_experimenter=False,
-            units={},
-        )
-        fatal_wf.exploration.baseline_initialized = True
-        fail_trigger = asyncio.Event()
-
-        async def failing_wave0_driver() -> None:
-            await fail_trigger.wait()
-            raise RuntimeError("fatal standalone wave0 failure")
-
-        try:
-            fslot = fatal_wf.exploration.slot("explorer-2")
-            fslot.driver_task = asyncio.create_task(failing_wave0_driver())
-            assert fatal_wf.checker_sidecar is not None
-
-            async def trigger_during_stage1() -> None:
-                fail_trigger.set()
-                await asyncio.sleep(0)
-
-            fatal_wf.checker_sidecar.reconcile_idle_members = trigger_during_stage1  # type: ignore[method-assign]
-            fatal_caught = False
-            try:
-                async with asyncio.TaskGroup() as rec_tg:
-                    await fatal_wf.exploration.reconcile_explorer_pool(2, rec_tg)
-            except* RuntimeError as rec_eg:
-                fatal_caught = any(
-                    "fatal standalone wave0 failure" in str(err) for err in rec_eg.exceptions
-                )
-            if not fatal_caught or fslot.driver_task is not None:
-                raise AssertionError(
-                    f"Expected `reconcile_explorer_pool` to propagate and consume fatal Wave-0 driver: "
-                    f"caught={fatal_caught}, driver={fslot.driver_task!r}"
-                )
-        finally:
-            await cleanup_wave0_wf(fatal_wf)
-
-        # 12. Live model rescue after peer `AgentQuotaExhaustedError` consumes `driver_task` ONCE
-        # without infinite spin, discards the exhausted peer member, and completes `#0` on Model M2.
-        rescue_wf, rescue_roles = await build_wave0_wf(
-            root,
-            cache,
-            "live-model-rescue-no-spin",
-            explorer_quota=2,
-            include_experimenter=False,
-            units={},
-        )
-        peer_exhausted_done = asyncio.Event()
-        rescue_models_used: list[str | None] = []
-        wired_rescue_agents: set[int] = set()
-        orig_publish_states = rescue_wf.publish_agent_states
-
-        def wire_rescue_explorers() -> None:
-            for agent_obj in tuple(rescue_wf.agent_scheduler.active_agents):
-                if (
-                    isinstance(agent_obj, ExplorerAgent)
-                    and id(agent_obj) not in wired_rescue_agents
-                ):
-                    wired_rescue_agents.add(id(agent_obj))
-                    bind_noop(agent_obj)
-
-                    async def rescue_study(
-                        task_file: Path, *, member_explorer: ExplorerAgent = agent_obj
-                    ) -> None:
-                        del task_file
-                        if member_explorer.agent_runtime.agent_config.model == "gpt-5.4":
-                            raise AgentQuotaExhaustedError(
-                                "M1 quota exhausted", agent=member_explorer
-                            )
-                        write_private_text(
-                            member_explorer.workflow.target_profile_path, "# Rescued Profile\n"
-                        )
-
-                    async def rescue_prepare(
-                        *,
-                        allow_reference_adoption: bool = True,
-                        feedback: str | None = None,
-                        member_explorer: ExplorerAgent = agent_obj,
-                    ) -> None:
-                        del allow_reference_adoption, feedback
-                        rescue_models_used.append(member_explorer.agent_runtime.agent_config.model)
-                        if member_explorer.agent_runtime.agent_config.model == "gpt-5.4":
-                            peer_sl = member_explorer.workflow.exploration.slots["explorer-2"]
-                            assert peer_sl.driver_task is not None
-                            while not peer_sl.driver_task.done():
-                                await asyncio.sleep(0.01)
-                            peer_exhausted_done.set()
-                            # Operator adds healthy fallback Model M2 before lead hits `raise_failed_slot_drivers()`.
-                            rescued_roles = {
-                                **rescue_roles,
-                                "Explorer": [
-                                    AgentAllocation(
-                                        harness="codex", model="gpt-5.4", effort="high", quota=2
-                                    ),
-                                    AgentAllocation(
-                                        harness="claude",
-                                        model="claude-opus-4-6",
-                                        effort="high",
-                                        quota=1,
-                                    ),
-                                ],
-                            }
-                            async with member_explorer.workflow.agent_scheduler.role_quota_update(
-                                rescued_roles
-                            ):
-                                pass
-                            return
-                        await register_baseline_item(member_explorer, git_base, with_spec=False)
-
-                    agent_obj.study_framework = rescue_study  # type: ignore[method-assign]
-                    agent_obj.prepare_baseline = rescue_prepare  # type: ignore[method-assign]
-            orig_publish_states()
-
-        rescue_wf.publish_agent_states = wire_rescue_explorers  # type: ignore[method-assign]
-        try:
-            await asyncio.wait_for(initialize_explorers(rescue_wf.exploration), timeout=20.0)
-            peer_sl = rescue_wf.exploration.slots["explorer-2"]
-            peer_model = (
-                peer_sl.explorer.agent_runtime.agent_config.model
-                if peer_sl.explorer is not None
-                else None
-            )
-            if (
-                not peer_exhausted_done.is_set()
-                or peer_sl.driver_task is not None
-                or peer_model not in (None, "claude-opus-4-6")
-                or "claude-opus-4-6" not in rescue_models_used
-                or not rescue_wf.exploration.baseline_initialized
-                or not rescue_wf.has_target_profile()
-            ):
-                raise AssertionError(
-                    f"Expected live M2 rescue to consume peer quota error once and finish `#0`: "
-                    f"models={rescue_models_used}, peer_driver={peer_sl.driver_task!r}, peer_model={peer_model!r}"
-                )
-        finally:
-            await cleanup_wave0_wf(rescue_wf)
+        await run_quota1_and_unmeasured_checks(root, cache, git_base)
+        await run_parallel_resilience_and_resume_checks(root, cache, git_base)
+        await run_taskgroup_and_failover_checks(root, cache, git_base)
+        await run_live_concurrency_and_pause_checks(root, cache, git_base)
+        await run_budget_accounting_and_alias_checks(root, cache)
 
 
 async def verify_directory_workflow_and_live_switching() -> None:

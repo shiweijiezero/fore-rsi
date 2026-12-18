@@ -26,7 +26,7 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import AgentTool
-from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
 from forersi.config import WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -68,10 +68,7 @@ from forersi.workflow_runtimes.task import (
     find_unpriced_budget_models,
 )
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
-from forersi.workflow_runtimes.task_state import (
-    compute_cost_budget_remaining,
-    normalize_budget_harness_key,
-)
+from forersi.workflow_runtimes.task_state import compute_cost_budget_remaining
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 from forersi.workflows.sidecar.checker import (
@@ -802,12 +799,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def maybe_request_foundation_watchdog_review(self) -> None:
         """Wake Watchdog once initial `target_profile.md`, runbook, and Wave-1 candidates exist."""
-        if self.watchdog_foundation_audited or self.task.should_stop:
+        if (
+            self.watchdog_foundation_audited
+            or self.task.should_stop
+            or self.stop_requested.is_set()
+            or self.shutting_down
+        ):
             return
-        if not self.has_target_profile():
+        if self.needs_target_profile_study():
             return
-        experimenter_enabled = self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
-        if experimenter_enabled and not self.has_experiment_runbook():
+        experimenter_enabled = (
+            ExperimenterAgent in self.active_required_roles()
+            and self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
+        )
+        if experimenter_enabled and self.needs_runbook_study():
             return
         if not any(item.exploration_id != BASELINE_ID for item in self.exploration_pool.list()):
             return
@@ -1863,7 +1868,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 propagate_value_error=False,
             )
             if isinstance(extra, Mapping):
-                base_ctx = {**base_ctx, **extra, "pace_telemetry": base_ctx["pace_telemetry"]}
+                base_ctx = {
+                    **base_ctx,
+                    **extra,
+                    "pace_telemetry": base_ctx.get("pace_telemetry", self.pace_telemetry()),
+                }
         return base_ctx
 
     def render_role_prompt(
@@ -1919,19 +1928,48 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         elapsed = self.task.elapsed_seconds
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
-        has_tokens = tot is not None and tot.total_tokens > 0
+        effective_total, effective_by_harness, partial_cost = self.task.effective_usage_snapshot(
+            usage
+        )
+        used_tokens = effective_total.total_tokens
+        used_cost_usd = effective_total.cost_usd
+        has_cost = effective_total.has_cost or any(
+            harness_usage.has_cost for harness_usage in effective_by_harness.values()
+        )
         if self.cached_compute_totals[0] != self.report_dirty_seq:
-            wall_secs = 0
-            unit_secs = 0
-            for item in self.exploration_pool.list():
-                secs = item.total_experiment_seconds()
-                if secs > 0:
-                    wall_secs += secs
-                    unit_secs += item.total_experiment_unit_seconds()
+            items = self.exploration_pool.list()
+            wall_secs = sum(max(0, it.total_experiment_seconds()) for it in items)
+            unit_secs = sum(
+                it.total_experiment_unit_seconds()
+                for it in items
+                if it.total_experiment_seconds() > 0
+            )
             self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
         _, pool_wall, pool_unit = self.cached_compute_totals
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
         exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
+
+        def record_cost_budget(
+            target: dict[str, object],
+            budget_usd: float,
+            spent_usage: TokenUsage | None,
+            *,
+            cost_recorded: bool,
+            cost_partial: bool,
+        ) -> None:
+            status = compute_cost_budget_remaining(
+                budget_usd,
+                used_tokens=spent_usage.total_tokens if spent_usage is not None else 0,
+                used_cost_usd=spent_usage.cost_usd if spent_usage is not None else 0.0,
+                has_cost=cost_recorded,
+                partial_cost=cost_partial,
+            )
+            target["cost_budget"] = format_usd(status.budget_usd)
+            if status.remaining_usd is not None:
+                remaining_label = format_usd(status.remaining_usd)
+                target["cost_remaining_usd"] = (
+                    f"<={remaining_label}" if status.partial else remaining_label
+                )
 
         telemetry: dict[str, object] = {}
         if elapsed >= 1.0:
@@ -1947,86 +1985,40 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             telemetry["time_remaining_seconds"] = rem_secs
         if constraints.token_budget is not None:
             has_budget = True
-            used_tokens = max(tot.total_tokens if tot is not None else 0, self.task.used_tokens)
             telemetry["token_budget"] = format_token_count(constraints.token_budget)
             telemetry["tokens_remaining"] = format_token_count(
                 max(0, constraints.token_budget - used_tokens)
             )
-        partial_cost = (
-            bool(usage and usage.unpriced_models)
-            or (tot is not None and tot.unpriced_tokens > 0)
-            or self.task.used_unpriced_tokens > 0
-            or any(
-                harness_usage.unpriced_tokens > 0
-                for harness_usage in self.task.by_harness_usage.values()
-            )
-        )
         if constraints.cost_budget is not None:
             has_budget = True
-            cached_has_cost = tot is not None and tot.has_cost
-            whole_cost = compute_cost_budget_remaining(
+            record_cost_budget(
+                telemetry,
                 float(constraints.cost_budget),
-                used_tokens=max(tot.total_tokens if tot is not None else 0, self.task.used_tokens),
-                used_cost_usd=max(
-                    tot.cost_usd if cached_has_cost and tot is not None else 0.0,
-                    self.task.used_cost_usd,
-                ),
-                has_cost=cached_has_cost
-                or self.task.used_cost_usd > 0.0
-                or any(
-                    harness_usage.has_cost for harness_usage in self.task.by_harness_usage.values()
-                ),
-                partial_cost=partial_cost,
+                effective_total,
+                cost_recorded=has_cost,
+                cost_partial=partial_cost,
             )
-            telemetry["cost_budget"] = format_usd(whole_cost.budget_usd)
-            if whole_cost.remaining_usd is not None:
-                remaining_label = format_usd(whole_cost.remaining_usd)
-                telemetry["cost_remaining_usd"] = (
-                    f"<={remaining_label}" if whole_cost.partial else remaining_label
-                )
-        if constraints.harness_budgets:
+        normalized_harnesses = constraints.normalized_harness_budgets()
+        if normalized_harnesses:
             harness_telemetry: dict[str, dict[str, object]] = {}
-            for raw_harness, spec in constraints.harness_budgets.items():
-                harness_key = normalize_budget_harness_key(raw_harness)
-                cached_harness = usage.by_harness.get(harness_key) if usage is not None else None
-                task_harness = self.task.by_harness_usage.get(harness_key)
-                harness_used_tokens = max(
-                    cached_harness.total_tokens if cached_harness is not None else 0,
-                    task_harness.total_tokens if task_harness is not None else 0,
-                )
+            for harness_key, spec in normalized_harnesses.items():
+                merged_harness = effective_by_harness.get(harness_key)
                 harness_entry: dict[str, object] = {}
                 if spec.token_budget is not None:
+                    harness_used = merged_harness.total_tokens if merged_harness is not None else 0
                     harness_entry["token_budget"] = format_token_count(spec.token_budget)
                     harness_entry["tokens_remaining"] = format_token_count(
-                        max(0, spec.token_budget - harness_used_tokens)
+                        max(0, spec.token_budget - harness_used)
                     )
                 if spec.cost_budget is not None:
-                    harness_cost = compute_cost_budget_remaining(
-                        float(spec.cost_budget),
-                        used_tokens=harness_used_tokens,
-                        used_cost_usd=max(
-                            cached_harness.cost_usd
-                            if cached_harness is not None and cached_harness.has_cost
-                            else 0.0,
-                            task_harness.cost_usd
-                            if task_harness is not None and task_harness.has_cost
-                            else 0.0,
-                        ),
-                        has_cost=(cached_harness is not None and cached_harness.has_cost)
-                        or (task_harness is not None and task_harness.has_cost),
-                        partial_cost=(
-                            cached_harness is not None and cached_harness.unpriced_tokens > 0
-                        )
-                        or (task_harness is not None and task_harness.unpriced_tokens > 0),
+                    record_cost_budget(
+                        harness_entry,
+                        spec.cost_budget,
+                        merged_harness,
+                        cost_recorded=merged_harness is not None and merged_harness.has_cost,
+                        cost_partial=merged_harness is not None
+                        and merged_harness.unpriced_tokens > 0,
                     )
-                    harness_entry["cost_budget"] = format_usd(harness_cost.budget_usd)
-                    if harness_cost.remaining_usd is not None:
-                        harness_remaining_label = format_usd(harness_cost.remaining_usd)
-                        harness_entry["cost_remaining_usd"] = (
-                            f"<={harness_remaining_label}"
-                            if harness_cost.partial
-                            else harness_remaining_label
-                        )
                 if harness_entry:
                     harness_telemetry[harness_key] = harness_entry
             if harness_telemetry:
@@ -2034,13 +2026,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 telemetry["harness_budgets"] = harness_telemetry
         if not has_budget:
             telemetry["budget"] = "unbounded"
-        if has_tokens and tot is not None:
-            telemetry["session_tokens"] = format_token_count(tot.total_tokens)
+        if used_tokens > 0:
+            telemetry["session_tokens"] = format_token_count(used_tokens)
+        if tot is not None and (tot.turns > 0 or tot.total_tokens > 0):
             telemetry["session_calls"] = tot.turns
-            if tot.has_cost:
-                telemetry["session_cost_usd"] = format_usd(tot.cost_usd, partial=partial_cost)
-            if tot.cache_hit_rate is not None:
-                telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
+        if has_cost:
+            telemetry["session_cost_usd"] = format_usd(used_cost_usd, partial=partial_cost)
+        if tot is not None and tot.cache_hit_rate is not None:
+            telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
         if exp_wall > 0:
             telemetry["experiment_compute"] = (
                 f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"

@@ -56,9 +56,11 @@ from .explorer_pool import (
     ReadyToConclude,
     RoundDecision,
     SearchState,
+    TargetProfileBarrier,
     TaskStopped,
     explorer_sort_key,
 )
+from .target_profile_lifecycle import prepare_target_profile_before_step
 
 if TYPE_CHECKING:
     from ..workflow import TaskDefaultWorkflow
@@ -86,16 +88,16 @@ class ExplorationSubflow(ExplorerPoolBase):
     checkpoint serialization live in `ExplorerPoolBase` (`explorer_pool.py`).
 
     Exploration flow:
-        [Wave-0 startup] (`baseline_lifecycle.py`)
+        [Wave-0 startup] (`baseline_lifecycle.py`, inside `run()`'s `TaskGroup`)
             +-- `--reference` attached --> `initialize_empty_pool` (adopt `#0..#K` & `shared/` docs,
-            |                              or fall back to fresh `#0` + `prepare_target_profile_before_step`)
+            |                              or fall back to fresh `#0` + parallel `target_profile.md`)
             +-- cold start             --> `explorer-1` runs `prepare_baseline` (`#0`) in parallel with
             |                              `experimenter-1` (`experiment_runbook.md`) and, when Explorer
             |                              quota >= 2, peer `explorer-2` (`target_profile.md`); when
             |                              quota == 1, `#0` queues first and `explorer-1` studies next
             +-- `experiment_spec` set  --> head-queue `#0` (`register_in_flight_experiment`) &
             |                              launch full `explorer-1..K` pool in parallel while `#0` runs
-            +-- `experiment_spec` null --> `prepare_target_profile_before_step` --> conclude & review `#0` (`mature`)
+            +-- `experiment_spec` null --> enter `conclude` `#0` directly without blocking on `target_profile.md`
         [`explorers/explorer-1..K` slot coroutines (`run_slot`)]
             Priority 1: pop `ready_to_conclude` --> author-preferred continuous session --> `conclude_item`
                         (`retry_experiment` / `advance_experiment` stays in same session)
@@ -120,9 +122,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.baseline_initialized = False
         self.baseline_settled = False
         self.baseline_attempts = 0
-        self.target_profile_attempted = False
-        self.target_profile_done = asyncio.Event()
-        self.target_profile_done.set()
+        self.target_profile = TargetProfileBarrier()
         self.consecutive_no_direction_count = 0
         self.settled_candidates_total = 0
         self.startup_audit_requested = False
@@ -140,27 +140,27 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.workflow.initial_reference_resolved.set()
             return
         try:
-            if not self.baseline_initialized:
-                try:
-                    await initialize_explorers(self)
-                finally:
-                    self.workflow.initial_reference_resolved.set()
-                if not self.baseline_initialized or self.is_stopping():
-                    return
-            else:
-                self.workflow.initial_reference_resolved.set()
-                await self.wait_for_team_quota()
-
             scheduler = self.workflow.agent_scheduler
             async with asyncio.TaskGroup() as tasks:
+                if not self.baseline_initialized:
+                    try:
+                        await initialize_explorers(self, tasks)
+                    finally:
+                        self.workflow.initial_reference_resolved.set()
+                    if not self.baseline_initialized or self.is_stopping():
+                        for slot in self.slots.values():
+                            if slot.driver_task is not None and not slot.driver_task.done():
+                                slot.driver_task.cancel()
+                        return
+                else:
+                    self.workflow.initial_reference_resolved.set()
+                    await self.wait_for_team_quota()
+
                 while not self.is_stopping():
                     state_changed = self.state_changed
                     quota_changed = scheduler.quota_changed
                     quota = self.explorer_pool_quota()
-                    self.raise_failed_slot_drivers()
                     await self.reconcile_explorer_pool(quota, tasks)
-
-                    self.raise_failed_slot_drivers()
 
                     running_drivers = [
                         slot
@@ -191,24 +191,16 @@ class ExplorationSubflow(ExplorerPoolBase):
                     await self.wait_for_signal(
                         state_changed, quota_changed, self.workflow.stop_requested
                     )
+                if self.is_stopping():
+                    for slot in self.slots.values():
+                        if slot.driver_task is not None and not slot.driver_task.done():
+                            slot.driver_task.cancel()
 
             if not self.is_stopping() and (paused := self.paused_errors()):
                 raise paused[0]
         finally:
-            stray_drivers = [
-                slot.driver_task
-                for slot in self.slots.values()
-                if slot.driver_task is not None and not slot.driver_task.done()
-            ]
-            for driver in stray_drivers:
-                driver.cancel()
-            if stray_drivers:
-                await asyncio.gather(*stray_drivers, return_exceptions=True)
             for slot in self.slots.values():
-                if slot.driver_task is not None and slot.driver_task.done():
-                    with suppress(BaseException):
-                        slot.driver_task.result()
-                    slot.driver_task = None
+                slot.driver_task = None
             for watcher in tuple(self.in_flight_experiments.values()):
                 if not watcher.done():
                     watcher.cancel()
@@ -542,6 +534,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                         self.workflow.save_checkpoint()
                         return
         finally:
+            if slot.driver_task is asyncio.current_task():
+                slot.driver_task = None
             self.wake_dispatcher()
 
     async def execute_slot_round(self, slot: ExplorerSlot) -> RoundDecision:
@@ -606,8 +600,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, deferred_id)
 
-            profile_state = await self.prepare_target_profile_before_step(
-                slot, allow_over_quota=False
+            profile_state = await prepare_target_profile_before_step(
+                self, slot, allow_over_quota=False
             )
             if profile_state == "stopped":
                 return "task_stopped"
@@ -692,11 +686,10 @@ class ExplorationSubflow(ExplorerPoolBase):
         while not self.is_stopping():
             if slot.stage == "implement":
                 if (
-                    await self.prepare_target_profile_before_step(slot, allow_over_quota=True)
+                    item_id != BASELINE_ID
+                    and await prepare_target_profile_before_step(self, slot, allow_over_quota=True)
                     == "stopped"
                 ):
-                    if item_id == BASELINE_ID:
-                        self.mark_baseline_settled()
                     return "task_stopped"
                 async with self.llm_step_gate(slot):
                     if self.is_stopping():
@@ -725,13 +718,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                         return decision
 
             await self.wait_until_can_conclude(item_id)
-            if (
-                await self.prepare_target_profile_before_step(slot, allow_over_quota=True)
-                == "stopped"
-            ):
-                if item_id == BASELINE_ID:
-                    self.mark_baseline_settled()
-                return "task_stopped"
 
             async with self.llm_step_gate(slot):
                 if self.is_stopping():

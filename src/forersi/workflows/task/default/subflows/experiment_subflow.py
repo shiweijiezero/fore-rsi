@@ -166,7 +166,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
             async with asyncio.TaskGroup() as tasks:
                 watcher = tasks.create_task(self.watch_running_experiments())
                 try:
-                    while not self.workflow.task.should_stop:
+                    while not self.is_stopping():
                         self.dispatch_requested.clear()
                         # Restore missing resource holds before offering capacity to another worker.
                         reconcile_experiment_ownership(self, monotonic())
@@ -244,7 +244,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
                         self.exploration_pool.set_experiment_blocker(
                             blocker, set(self.unassigned_waiting_ids)
                         )
-                        await self.dispatch_requested.wait()
+                        if self.is_stopping():
+                            break
+                        await self.workflow.wait_for_first_signal(
+                            self.dispatch_requested.wait(),
+                            self.workflow.stop_requested.wait(),
+                        )
                 finally:
                     watcher.cancel()
         finally:
@@ -726,7 +731,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
             `Experimenter` role present --> `ExperimentEntry(mode='team', phase='queued')`
             `Experimenter` role omitted --> `ExperimentEntry(mode='external', phase='queued')`
         """
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             return None
         exploration_item = self.exploration_pool.get(exploration_item_id)
         if exploration_item.experiment_result is not None:
@@ -975,7 +980,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
-            if not self.workflow.task.should_stop:
+            if not self.is_stopping():
                 failure_reason = await member.check_experiments(due_ids)
                 self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
@@ -1019,7 +1024,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
     ) -> None:
         """Dispatch an idle Experimenter to verify and release `cleanup_pending` resource holds."""
         try:
-            if not self.workflow.task.should_stop:
+            if not self.is_stopping():
                 await member.reclaim_cleanup_holds(cleanup_ids)
                 self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:

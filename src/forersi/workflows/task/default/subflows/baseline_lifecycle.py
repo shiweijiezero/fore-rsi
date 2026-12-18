@@ -21,6 +21,7 @@ from ..reference_adoption import (
     commit_reference_adoption,
     format_adoption_plan_for_review,
 )
+from .target_profile_lifecycle import start_cold_start_target_profile
 
 if TYPE_CHECKING:
     from .exploration_subflow import ExplorationSubflow, ExplorerSlot
@@ -35,7 +36,10 @@ __all__ = [
 ]
 
 
-async def initialize_explorers(subflow: ExplorationSubflow) -> None:
+async def initialize_explorers(
+    subflow: ExplorationSubflow,
+    tasks: asyncio.TaskGroup,
+) -> None:
     """Prepare `#0` (or adopt `--reference` frontier) on `explorer-1` in `explorers` and dispatch `#0`.
 
     Baseline initialization flow:
@@ -45,20 +49,19 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             |                                                 or fresh `#0`)
             +-- `pool.is_empty()` (cold start)           --> release `initial_reference_resolved`
             |                                                (`ExperimentSubflow` starts `experiment_runbook.md`),
-            |                                                launch `target_profile.md` concurrently on a peer
+            |                                                launch `target_profile.md` under `tasks` on a peer
             |                                                Explorer when `Explorer` quota >= 2, and run
             |                                                `initialize_empty_pool` (`prepare_baseline` `#0`)
             --> `#0` registered:
                 +-- `#0.experiment_spec` non-null --> head-queue `#0` (`register_in_flight_experiment`)
                 |                                     & return immediately so peer Explorers (and any
                 |                                     single-slot `target_profile.md`) run in parallel
-                +-- `#0.experiment_spec` null     --> `prepare_target_profile_before_step` --> conclude `#0`
+                +-- `#0.experiment_spec` null     --> enter `conclude` `#0` directly without blocking
     """
     workflow = subflow.workflow
     await subflow.wait_for_team_quota()
     transient_failures = 0
     while not subflow.is_stopping():
-        subflow.raise_failed_slot_drivers()
         slot: ExplorerSlot | None = None
         try:
             slot = await subflow.ensure_initial_slot()
@@ -76,18 +79,16 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
 
             pool = workflow.exploration_pool
             if pool.is_empty():
-                async with subflow.llm_step_gate(slot):
+                async with subflow.llm_step_gate(slot, exempt_quota=True):
                     if subflow.is_stopping():
                         return
-                    subflow.raise_failed_slot_drivers()
                     if not workflow.reference_sessions:
                         workflow.initial_reference_resolved.set()
-                        subflow.start_cold_start_target_profile(exclude_slot=slot)
-                    await initialize_empty_pool(subflow, slot)
+                        start_cold_start_target_profile(subflow, exclude_slot=slot, tasks=tasks)
+                    await initialize_empty_pool(subflow, slot, tasks)
                 workflow.initial_reference_resolved.set()
                 if subflow.is_stopping():
                     return
-                subflow.raise_failed_slot_drivers()
             else:
                 workflow.initial_reference_resolved.set()
 
@@ -103,18 +104,6 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                     subflow.baseline_initialized = True
                     await activate_initial_slot(subflow, slot)
                 else:
-                    if (
-                        await subflow.prepare_target_profile_before_step(
-                            slot,
-                            allow_over_quota=False,
-                            require_baseline_initialized=False,
-                        )
-                        == "stopped"
-                    ):
-                        return
-                    if subflow.is_stopping():
-                        return
-                    subflow.raise_failed_slot_drivers()
                     slot.enter_conclude(BASELINE_ID)
                     subflow.baseline_initialized = True
                 workflow.save_checkpoint()
@@ -132,7 +121,6 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             workflow.save_checkpoint()
             if subflow.is_stopping():
                 return
-            subflow.raise_failed_slot_drivers()
             if transient_failures >= workflow.config.max_attempts:
                 raise
             delay = min(30.0, subflow.PAUSED_SLOT_COOLDOWN_SECONDS)
@@ -145,7 +133,6 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             )
             deadline = asyncio.get_running_loop().time() + delay
             while not subflow.is_stopping():
-                subflow.raise_failed_slot_drivers()
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     break
@@ -177,11 +164,14 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             raise
     if subflow.is_stopping():
         return
-    subflow.raise_failed_slot_drivers()
     await subflow.wait_for_team_quota()
 
 
-async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot) -> None:
+async def initialize_empty_pool(
+    subflow: ExplorationSubflow,
+    slot: ExplorerSlot,
+    tasks: asyncio.TaskGroup,
+) -> None:
     """Populate an empty `ExplorationPool` via Checker-approved `--reference` adoption or fresh `#0`."""
     workflow = subflow.workflow
     explorer = slot.explorer
@@ -225,7 +215,7 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
                 await workflow.ensure_fresh_report()
                 return
             workflow.initial_reference_resolved.set()
-            subflow.start_cold_start_target_profile(exclude_slot=slot)
+            start_cold_start_target_profile(subflow, exclude_slot=slot, tasks=tasks)
             await explorer.prepare_baseline(allow_reference_adoption=False)
             return
         feedback = reason
@@ -237,7 +227,7 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
     )
     if not subflow.is_stopping() and pool.is_empty():
         workflow.initial_reference_resolved.set()
-        subflow.start_cold_start_target_profile(exclude_slot=slot)
+        start_cold_start_target_profile(subflow, exclude_slot=slot, tasks=tasks)
         await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
 
 

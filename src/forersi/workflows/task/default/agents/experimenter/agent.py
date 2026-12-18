@@ -202,8 +202,8 @@ class ExperimenterAgent(BaseAgent):
                 "now so resident Experimenters can consult it on demand.",
                 step="study_framework",
             )
-        self.workflow.request_report_refresh()
-        self.workflow.maybe_request_foundation_watchdog_review()
+        if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+            self.workflow.request_report_refresh()
 
     async def run_experiments(
         self,
