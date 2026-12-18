@@ -171,6 +171,12 @@ def write_frontier_brief(
                 if isinstance(raw_settled, int | float | str) and raw_settled != ""
                 else 0
             )
+            raw_mature = entry.get("mature_since_best")
+            mature_since = (
+                int(raw_mature)
+                if isinstance(raw_mature, int | float | str) and raw_mature != ""
+                else 0
+            )
             ref_val = entry.get("best_reference_value")
             ref_src = entry.get("best_reference_source")
             ref_vs_base = entry.get("best_reference_vs_baseline")
@@ -186,8 +192,11 @@ def write_frontier_brief(
                     )
                 if best_val is not None and best_src is not None:
                     delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
+                    mature_clause = f"（含 {mature_since} 个成熟节点）" if mature_since > 0 else ""
                     streak_clause = (
-                        f"，此后 {settled_since} 个结项节点未刷新" if settled_since >= 3 else ""
+                        f"，此后 {settled_since} 个结项节点未刷新{mature_clause}"
+                        if settled_since >= 3
+                        else ""
                     )
                     best_note = (
                         f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
@@ -210,8 +219,9 @@ def write_frontier_brief(
                     )
                 if best_val is not None and best_src is not None:
                     delta_clause = f", {best_vs_base} vs baseline" if best_vs_base else ""
+                    mature_clause = f" ({mature_since} mature)" if mature_since > 0 else ""
                     streak_clause = (
-                        f", unbeaten across {settled_since} subsequent settled nodes"
+                        f", unbeaten across {settled_since} subsequent settled nodes{mature_clause}"
                         if settled_since >= 3
                         else ""
                     )

@@ -21958,6 +21958,222 @@ async def verify_checker_pool_and_subagents() -> None:
         if sub_wf.watchdog_wake_settled_target is not None:
             raise AssertionError("Expected `watchdog_wake_settled_target` to clear after firing.")
 
+        # Verify per-metric `mature_since_best` divergence telemetry, EN/ZH reporting, and
+        # Watchdog divergence wakeup when secondary/proxy promotions advance while a primary
+        # metric stays flat at `#0`.
+        from tempfile import TemporaryDirectory as DivTemporaryDirectory
+
+        from forersi.reporting.frontier_brief import write_frontier_brief as write_div_brief
+        from forersi.reporting.task_report import write_task_report as write_div_report
+        from forersi.workflow_runtimes.experiment_report import (
+            ExperimentMetricResult as DivMetricResult,
+        )
+        from forersi.workflow_runtimes.experiment_report import (
+            MetricTarget as DivMetricTarget,
+        )
+
+        with DivTemporaryDirectory(prefix="forersi-div-") as div_tmp:
+            div_root = Path(div_tmp)
+            div_wf = TaskDefaultWorkflow(
+                WorkflowConfig(),
+                div_root / "div-check",
+                cache_directory=div_root / "cache",
+            )
+            div_wf.exploration = ExplorationSubflow(div_wf, "w1")
+            div_wf.exploration.baseline_settled = True
+            div_wf.exploration.startup_audit_requested = True
+            div_wf.exploration_pool.add(
+                ExplorationItem(
+                    exploration_id="0",
+                    name="Baseline",
+                    description="Initial baseline",
+                    status="mature",
+                    target_metrics=[
+                        DivMetricTarget(
+                            condition="primary",
+                            metric="score",
+                            unit="pts",
+                            direction="lower",
+                        ),
+                        DivMetricTarget(
+                            condition="diagnostic",
+                            metric="proxy_score",
+                            unit="pts",
+                            direction="lower",
+                        ),
+                    ],
+                    measurements=[
+                        DivMetricResult(
+                            condition="primary",
+                            metric="score",
+                            unit="pts",
+                            direction="lower",
+                            status="valid",
+                            value=100.0,
+                            evidence="base-primary",
+                        ),
+                        DivMetricResult(
+                            condition="diagnostic",
+                            metric="proxy_score",
+                            unit="pts",
+                            direction="lower",
+                            status="valid",
+                            value=50.0,
+                            evidence="base-diag",
+                        ),
+                    ],
+                    completed_at_seconds=10.0,
+                ),
+                task_revision_number=1,
+            )
+            div_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Reused Reference Seed",
+                    description="Inherited reference node should not inflate session divergence",
+                    status="mature",
+                    reused_from="prior-session#1",
+                    parent_exploration_ids=["0"],
+                    completed_at_seconds=11.0,
+                ),
+                task_revision_number=1,
+            )
+            div_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Retired Miss",
+                    description="Retired branch with no gain",
+                    status="retired",
+                    parent_exploration_ids=["0"],
+                    measurements=[
+                        DivMetricResult(
+                            condition="primary",
+                            metric="score",
+                            unit="pts",
+                            direction="lower",
+                            status="valid",
+                            value=100.0,
+                            evidence="retired-miss",
+                        ),
+                    ],
+                    completed_at_seconds=20.0,
+                ),
+                task_revision_number=1,
+            )
+            proxy_ids: list[str] = []
+            for step_idx in range(1, 5):
+                proxy_id = div_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name=f"Proxy Gain {step_idx}",
+                        description="Improves diagnostic proxy only while primary stays tied",
+                        status="mature",
+                        parent_exploration_ids=["0"],
+                        adopted_conditions=["diagnostic"],
+                        measurements=[
+                            DivMetricResult(
+                                condition="primary",
+                                metric="score",
+                                unit="pts",
+                                direction="lower",
+                                status="valid",
+                                value=100.0,
+                                evidence=f"proxy-{step_idx}-primary",
+                            ),
+                            DivMetricResult(
+                                condition="diagnostic",
+                                metric="proxy_score",
+                                unit="pts",
+                                direction="lower",
+                                status="valid",
+                                value=50.0 - float(step_idx),
+                                evidence=f"proxy-{step_idx}-diag",
+                            ),
+                        ],
+                        completed_at_seconds=30.0 + float(step_idx * 10),
+                    ),
+                    task_revision_number=1,
+                )
+                proxy_ids.append(proxy_id)
+                div_wf.consume_watchdog_wake_reasons()
+                div_wf.exploration.record_settlement_telemetry(proxy_id, published=True)
+                wake_reasons = div_wf.consume_watchdog_wake_reasons()
+                if step_idx < 4 and wake_reasons:
+                    raise AssertionError(
+                        f"Expected no divergence wake before 4th mature promotion, got {wake_reasons}"
+                    )
+                if step_idx == 4 and not any(
+                    "Metric divergence detected after 4 mature promotions" in r
+                    and "primary/score" in r
+                    for r in wake_reasons
+                ):
+                    raise AssertionError(
+                        f"Expected Watchdog divergence wake on 4th proxy-only promotion, got {wake_reasons}"
+                    )
+            div_catalog = {
+                (str(row["condition"]), str(row["metric"])): row
+                for row in div_wf.exploration_pool.comparison_catalog()
+            }
+            primary_row = div_catalog[("primary", "score")]
+            diag_row = div_catalog[("diagnostic", "proxy_score")]
+            if (
+                primary_row["settled_since_best"] != 5
+                or primary_row["mature_since_best"] != 4
+                or diag_row["settled_since_best"] != 0
+                or diag_row["mature_since_best"] != 0
+            ):
+                raise AssertionError(
+                    f"Unexpected divergence catalog counters: primary={primary_row}, diagnostic={diag_row}"
+                )
+            en_div_brief = write_div_brief(
+                div_wf.exploration_pool, "Minimize primary score"
+            ).read_text(encoding="utf-8")
+            zh_div_brief = write_div_brief(div_wf.exploration_pool, "最小化核心指标").read_text(
+                encoding="utf-8"
+            )
+            en_div_report = write_div_report(
+                div_wf.exploration_pool, "Minimize primary score"
+            ).read_text(encoding="utf-8")
+            zh_div_report = write_div_report(div_wf.exploration_pool, "最小化核心指标").read_text(
+                encoding="utf-8"
+            )
+            if (
+                "unbeaten across 5 subsequent settled nodes (4 mature)" not in en_div_brief
+                or "此后 5 个结项节点未刷新（含 4 个成熟节点）" not in zh_div_brief
+                or "unbeaten for 5 nodes (4 mature)" not in en_div_report
+                or "此后 5 个结项节点未刷新（含 4 个成熟节点）" not in zh_div_report
+                or "**" in en_div_brief
+                or "**" in zh_div_brief
+            ):
+                raise AssertionError(
+                    f"Expected EN/ZH divergence badges in frontier_brief and report:\n"
+                    f"{en_div_brief}\n---\n{zh_div_brief}\n---\n{en_div_report}"
+                )
+            div_wf.exploration_pool.update(proxy_ids[-1], status="retired")
+            demoted_primary = {
+                (str(row["condition"]), str(row["metric"])): row
+                for row in div_wf.exploration_pool.comparison_catalog()
+            }[("primary", "score")]
+            if (
+                demoted_primary["settled_since_best"] != 5
+                or demoted_primary["mature_since_best"] != 3
+            ):
+                raise AssertionError(
+                    f"Expected demotion to decrement `mature_since_best` cleanly: {demoted_primary}"
+                )
+            import forersi.workflows as workflows_pkg
+
+            workflows_pkg_dir = Path(workflows_pkg.__file__ or "").parent
+            for rel_template in (
+                "sidecar/watchdog/prompts/auditor/diagnose_dynamics.j2",
+                "sidecar/checker/prompts/checker/check_publication.j2",
+                "task/default/prompts/explorer/select_direction.j2",
+                "task/default/prompts/explorer/conclude_exploration.j2",
+                "task/default/prompts/experimenter/run_experiment.j2",
+            ):
+                template_src = (workflows_pkg_dir / rel_template).read_text(encoding="utf-8")
+                if "mature_since_best" not in template_src:
+                    raise AssertionError(
+                        f"Expected anti-proxy-divergence guard referencing `mature_since_best` in {rel_template}"
+                    )
+
         # Verify:
         # (a) Multi-unit coalescing hold does NOT freeze free GPUs away from 1-unit candidates,
         # (b) External shared-cluster contention (`free >= eff_req` while peer runs) schedules a
