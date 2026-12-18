@@ -413,7 +413,14 @@ class ExperimenterPoolBase:
             and self.pending_team_revision is revision
             and not self.is_stopping()
         ):
-            batch_size = 1 if self.dormant_members else (team_size - len(self.members))
+            batch_size = (
+                1
+                if (
+                    self.dormant_members
+                    or (self.workflow.needs_runbook_study() and not self.runbook_study_attempted)
+                )
+                else (team_size - len(self.members))
+            )
             pending: set[asyncio.Task[ExperimenterAgent | None]] = {
                 asyncio.create_task(self.start_experimenter()) for _ in range(batch_size)
             }

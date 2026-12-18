@@ -542,6 +542,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.resume and self.task.current_task is not None:
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
+            if not self.needs_runbook_study():
+                self.experiments.runbook_study_attempted = True
+            if not self.needs_target_profile_study():
+                self.exploration.target_profile.attempted = True
             if self.needs_runbook_study() or self.experiments.has_runnable_team_work():
                 self.experiments.request_team_update(None, self.task.current_task)
 
@@ -2149,17 +2153,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         if self.cached_pace_telemetry is not None and self.cached_pace_telemetry[0] == cache_key:
             cached_value = self.cached_pace_telemetry[1]
-            if cached_value is None:
-                return None
-            copied = dict(cached_value)
-            if isinstance(cached_harnesses := copied.get("harness_budgets"), dict):
-                copied["harness_budgets"] = {
-                    harness_key: dict(harness_value)
-                    if isinstance(harness_value, dict)
-                    else harness_value
-                    for harness_key, harness_value in cached_harnesses.items()
-                }
-            return copied
+            return self.clone_pace_telemetry(cached_value) if cached_value is not None else None
 
         if self.cached_pool_pace_stats is None or self.cached_pool_pace_stats[0] != pool_token:
             wall_secs = 0
@@ -2184,6 +2178,70 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
         exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
 
+        telemetry: dict[str, object] = {}
+        if elapsed >= 1.0:
+            telemetry["active_runtime"] = format_seconds(round(elapsed))
+            telemetry["elapsed_seconds"] = round(elapsed)
+        self.populate_pace_budget_fields(
+            telemetry,
+            constraints=constraints,
+            normalized_harnesses=normalized_harnesses,
+            remaining_seconds=rem_secs,
+            effective_total=effective_total,
+            effective_by_harness=effective_by_harness,
+            has_cost=has_cost,
+            partial_cost=partial_cost,
+        )
+        if used_tokens > 0:
+            telemetry["session_tokens"] = format_token_count(used_tokens)
+        if tot is not None and (tot.turns > 0 or tot.total_tokens > 0):
+            telemetry["session_calls"] = tot.turns
+        if has_cost:
+            telemetry["session_cost_usd"] = format_usd(used_cost_usd, partial=partial_cost)
+        if tot is not None and tot.cache_hit_rate is not None:
+            telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
+        if exp_wall > 0:
+            telemetry["experiment_compute"] = (
+                f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
+                if exp_unit > exp_wall
+                else format_seconds(exp_wall)
+            )
+            if median_dur is not None:
+                telemetry["median_experiment_seconds"] = median_dur
+        if total_units > 0 or queued_count > 0:
+            telemetry["compute_units_total"] = total_units
+            telemetry["compute_units_in_use"] = leased_units
+            telemetry["queued_experiments"] = queued_count
+        self.cached_pace_telemetry = (cache_key, self.clone_pace_telemetry(telemetry))
+        return telemetry
+
+    @staticmethod
+    def clone_pace_telemetry(telemetry: Mapping[str, object]) -> dict[str, object]:
+        """Return an isolated copy of cached `pace_telemetry` including nested `harness_budgets`."""
+        copied = dict(telemetry)
+        if isinstance(raw_harnesses := copied.get("harness_budgets"), dict):
+            copied["harness_budgets"] = {
+                harness_key: dict(harness_value)
+                if isinstance(harness_value, dict)
+                else harness_value
+                for harness_key, harness_value in raw_harnesses.items()
+            }
+        return copied
+
+    @staticmethod
+    def populate_pace_budget_fields(
+        telemetry: dict[str, object],
+        *,
+        constraints: Any,
+        normalized_harnesses: Mapping[str, Any],
+        remaining_seconds: int | None,
+        effective_total: TokenUsage,
+        effective_by_harness: Mapping[str, TokenUsage],
+        has_cost: bool,
+        partial_cost: bool,
+    ) -> None:
+        """Populate whole-task and per-harness budget headroom fields on `telemetry`."""
+
         def record_cost_budget(
             target: dict[str, object],
             budget_usd: float,
@@ -2206,21 +2264,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     f"<={remaining_label}" if status.partial else remaining_label
                 )
 
-        telemetry: dict[str, object] = {}
-        if elapsed >= 1.0:
-            telemetry["active_runtime"] = format_seconds(round(elapsed))
-            telemetry["elapsed_seconds"] = round(elapsed)
         has_budget = False
-        if constraints.time_budget is not None and rem_secs is not None:
+        if constraints.time_budget is not None and remaining_seconds is not None:
             has_budget = True
             telemetry["time_budget"] = format_seconds(round(constraints.time_budget))
-            telemetry["time_remaining"] = format_seconds(rem_secs)
-            telemetry["time_remaining_seconds"] = rem_secs
+            telemetry["time_remaining"] = format_seconds(remaining_seconds)
+            telemetry["time_remaining_seconds"] = remaining_seconds
         if constraints.token_budget is not None:
             has_budget = True
             telemetry["token_budget"] = format_token_count(constraints.token_budget)
             telemetry["tokens_remaining"] = format_token_count(
-                max(0, constraints.token_budget - used_tokens)
+                max(0, constraints.token_budget - effective_total.total_tokens)
             )
         if constraints.cost_budget is not None:
             has_budget = True
@@ -2258,36 +2312,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 telemetry["harness_budgets"] = harness_telemetry
         if not has_budget:
             telemetry["budget"] = "unbounded"
-        if used_tokens > 0:
-            telemetry["session_tokens"] = format_token_count(used_tokens)
-        if tot is not None and (tot.turns > 0 or tot.total_tokens > 0):
-            telemetry["session_calls"] = tot.turns
-        if has_cost:
-            telemetry["session_cost_usd"] = format_usd(used_cost_usd, partial=partial_cost)
-        if tot is not None and tot.cache_hit_rate is not None:
-            telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
-        if exp_wall > 0:
-            telemetry["experiment_compute"] = (
-                f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
-                if exp_unit > exp_wall
-                else format_seconds(exp_wall)
-            )
-            if median_dur is not None:
-                telemetry["median_experiment_seconds"] = median_dur
-        if total_units > 0 or queued_count > 0:
-            telemetry["compute_units_total"] = total_units
-            telemetry["compute_units_in_use"] = leased_units
-            telemetry["queued_experiments"] = queued_count
-        cached_copy = dict(telemetry)
-        if isinstance(raw_harnesses := cached_copy.get("harness_budgets"), dict):
-            cached_copy["harness_budgets"] = {
-                harness_key: dict(harness_value)
-                if isinstance(harness_value, dict)
-                else harness_value
-                for harness_key, harness_value in raw_harnesses.items()
-            }
-        self.cached_pace_telemetry = (cache_key, cached_copy)
-        return telemetry
 
     def node_spend_telemetry(self, exploration_id: str | None) -> dict[str, object] | None:
         """Return O(1) accumulated turns, tokens, USD cost, and experiment duration for `exploration_id`."""

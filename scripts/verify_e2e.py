@@ -10866,6 +10866,14 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         wf.exploration.in_flight_experiments.clear()
         if wf.checker_sidecar is not None:
             await wf.checker_sidecar.close()
+        if wf.pending_usage_handle is not None:
+            wf.pending_usage_handle.cancel()
+            wf.pending_usage_handle = None
+        if wf.portable_snapshot_task is not None and not wf.portable_snapshot_task.done():
+            with suppress(BaseException):
+                await wf.portable_snapshot_task
+        if wf.experiments.background_io_tasks:
+            await asyncio.gather(*tuple(wf.experiments.background_io_tasks), return_exceptions=True)
 
     async def register_baseline_item(
         explorer: ExplorerAgent,
@@ -12724,9 +12732,10 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         finally:
             await cleanup_wave0_wf(stop_retire_wf)
 
-        # 6f. Resumed session with pre-existing `experiment_runbook.md` must NOT flip
-        # `is_wave0_runbook_blocking` to True or park Explorers if `experiment_runbook.md` is
-        # transiently truncated/removed mid-session or across `Experimenter` `quota: 1 -> 0 -> 1`.
+        # 6f. Lazy-resumed session (`ensure_subflows_restored()` with `has_runnable_team_work() == False`
+        # and pre-existing `experiment_runbook.md` / `target_profile.md`) must NOT flip
+        # `is_wave0_runbook_blocking` to True, re-trigger `target_profile.md`, or park Explorers if
+        # either file is transiently truncated/removed mid-session or across `Experimenter` `1 -> 0 -> 1`.
         resumed_rb_wf, resumed_rb_roles = await build_wave0_wf(
             root,
             cache,
@@ -12748,31 +12757,43 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
             task_revision_number=1,
         )
         resumed_rb_wf.exploration.baseline_settled = True
+        resumed_rb_wf.save_checkpoint()
         wire_wave0_agents(resumed_rb_wf)
         try:
+            # Simulate real lazy `forersi resume` with zero queued experiments (`members == []`).
+            resumed_rb_wf.resume = True
+            resumed_rb_wf.subflows_restored = False
+            resumed_rb_wf.experiments.runbook_study_attempted = False
+            resumed_rb_wf.exploration.target_profile.attempted = False
+            resumed_rb_wf.ensure_subflows_restored()
             resumed_rb_wf.experiments.running = True
-            started_exp = await resumed_rb_wf.experiments.start_experimenter()
-            assert started_exp is not None
-            resumed_rb_wf.experiments.members.append(started_exp)
             if (
-                not resumed_rb_wf.experiments.runbook_study_attempted
-                or resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                resumed_rb_wf.experiments.members
+                or not resumed_rb_wf.experiments.runbook_study_attempted
+                or not resumed_rb_wf.exploration.target_profile.attempted
             ):
                 raise AssertionError(
-                    "Expected resumed Experimenter start with existing runbook to mark "
-                    "`runbook_study_attempted=True` and keep `is_wave0_runbook_blocking=False`."
+                    "Expected lazy `ensure_subflows_restored()` with pre-existing Wave-0 docs to mark "
+                    "both `runbook_study_attempted` and `target_profile.attempted` without starting Experimenters."
                 )
-            # Simulate mid-session `cat > shared/experiment_runbook.md` truncation (0 bytes) and removal.
+            # Mid-session non-atomic truncation (`>`) or removal before any Experimenter spawns.
             write_private_text(resumed_rb_wf.runbook_path, "")
+            write_private_text(resumed_rb_wf.target_profile_path, "")
             if (
                 resumed_rb_wf.experiments.is_wave0_runbook_blocking
                 or not resumed_rb_wf.exploration.can_start_new_direction()
+                or resumed_rb_wf.exploration.needs_unclaimed_target_profile_study()
             ):
                 raise AssertionError(
-                    "Expected mid-session runbook truncation not to block Wave-1+ exploration."
+                    "Expected lazy-resumed session not to deadlock Wave-1 or re-trigger profile study "
+                    "on mid-session runbook/profile truncation."
                 )
+            # Also verify dormant Experimenter reactivation (`quota: 1 -> 0 -> 1`) with missing runbook.
+            write_private_text(resumed_rb_wf.runbook_path, "# Restored Runbook\n")
+            started_exp = await resumed_rb_wf.experiments.start_experimenter()
+            assert started_exp is not None
+            resumed_rb_wf.experiments.members.append(started_exp)
             resumed_rb_wf.runbook_path.unlink(missing_ok=True)
-            # Simulate `Experimenter` `quota: 1 -> 0 -> 1` dormant reactivation with empty runbook.
             resumed_rb_wf.experiments.members.remove(started_exp)
             resumed_rb_wf.experiments.dormant_members.append(started_exp)
             async with resumed_rb_wf.agent_scheduler.role_quota_update(
@@ -12813,6 +12834,126 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         finally:
             resumed_rb_wf.experiments.running = False
             await cleanup_wave0_wf(resumed_rb_wf)
+
+        # 6g. Multi-Experimenter cold start (`quota=2` transient retry and `{M1: 1, M2: 1}` quota failover):
+        # `resize_team` must serialize the first Wave-0 `study_framework` slot so `self.members` stays empty
+        # during backoff (preserving `is_wave0_runbook_blocking=True`) and quota failover still runs
+        # `study_framework` on the healthy backup model instead of skipping `experiment_runbook.md`.
+        multi_exp_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "multi-exp-wave0-transient-and-failover",
+            explorer_quota=1,
+            include_experimenter=True,
+            units={"cpu0": "cpu0", "cpu1": "cpu1"},
+        )
+        multi_exp_roles = {
+            "Coordinator": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+            ],
+            "Explorer": [AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)],
+            "Experimenter": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+                AgentAllocation(harness="pi", model="claude-sonnet-4-6", effort="high", quota=1),
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
+            ],
+        }
+        async with multi_exp_wf.agent_scheduler.role_quota_update(multi_exp_roles):
+            pass
+        assert multi_exp_wf.task.current_task is not None
+        multi_exp_rev = multi_exp_wf.task.publish_task(
+            multi_exp_wf.task.current_task.task_submission.model_copy(
+                update={
+                    "agent_team": multi_exp_wf.task.current_task.task_submission.agent_team.model_copy(
+                        update={"roles": multi_exp_roles}
+                    )
+                }
+            )
+        )
+        write_private_text(multi_exp_wf.target_profile_path, "# Ready Target Profile\n")
+        multi_exp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Base 0",
+                description="Settled baseline",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(git_base),
+            ),
+            task_revision_number=multi_exp_rev.revision_number,
+        )
+        multi_exp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Cand 1",
+                description="Wave-1 candidate",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(git_base),
+            ),
+            task_revision_number=multi_exp_rev.revision_number,
+        )
+        multi_exp_wf.exploration.baseline_settled = True
+        study_attempts: list[str] = []
+
+        async def multi_exp_study(member: ExperimenterAgent, task_file: Path) -> None:
+            del task_file
+            model_name = member.agent_runtime.agent_config.model or ""
+            study_attempts.append(model_name)
+            if len(study_attempts) == 1:
+                raise AgentTransientTurnError("transient study error before runbook")
+            if len(study_attempts) == 2:
+                raise AgentQuotaExhaustedError(
+                    "M1 quota exhausted during Wave-0 runbook", agent=member
+                )
+            write_private_text(member.workflow.runbook_path, "# Backup Model Runbook\n")
+
+        wire_wave0_agents(multi_exp_wf, on_exp_study=multi_exp_study)
+        try:
+            multi_exp_wf.experiments.running = True
+            multi_exp_wf.experiments.request_team_update(None, multi_exp_rev)
+            # Attempt 1: transient error must leave `members == []` and keep Wave-1 blocked.
+            try:
+                await multi_exp_wf.experiments.resize_team(multi_exp_rev, 2)
+            except AgentTransientTurnError:
+                pass
+            else:
+                raise AssertionError(
+                    "Expected first Wave-0 `study_framework` call to raise transient error."
+                )
+            if (
+                multi_exp_wf.experiments.members
+                or not multi_exp_wf.experiments.is_wave0_runbook_blocking
+                or multi_exp_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected multi-Experimenter transient error during Wave-0 `study_framework` to keep "
+                    f"`members == []` and `is_wave0_runbook_blocking=True`, got members={multi_exp_wf.experiments.members!r}"
+                )
+            # Attempt 2 -> 3: `M1` quota exhaustion fails over to `M2`, writes `experiment_runbook.md`,
+            # and latches Foundation Watchdog audit once `#1` and both docs exist.
+            await multi_exp_wf.experiments.resize_team(multi_exp_rev, 2)
+            if (
+                not multi_exp_wf.has_experiment_runbook()
+                or not multi_exp_wf.experiments.members
+                or not all(
+                    m.agent_runtime.agent_config.model == "claude-sonnet-4-6"
+                    for m in multi_exp_wf.experiments.members
+                )
+                or multi_exp_wf.experiments.is_wave0_runbook_blocking
+                or not multi_exp_wf.watchdog_foundation_audited
+                or study_attempts != ["gpt-5.4", "gpt-5.4", "claude-sonnet-4-6"]
+            ):
+                raise AssertionError(
+                    "Expected `{M1: 1, M2: 1}` Wave-0 quota failover to run `study_framework` on `M2` "
+                    f"and latch Foundation Watchdog: attempts={study_attempts}, "
+                    f"has_runbook={multi_exp_wf.has_experiment_runbook()}, "
+                    f"members={[m.agent_runtime.agent_config.model for m in multi_exp_wf.experiments.members]}, "
+                    f"wd_audited={multi_exp_wf.watchdog_foundation_audited}"
+                )
+        finally:
+            multi_exp_wf.experiments.running = False
+            await cleanup_wave0_wf(multi_exp_wf)
 
     with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
         root = Path(tmp_str)
@@ -26354,6 +26495,21 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(
                 "Expected `conclude_exploration` to pass primary file pointers without inlining `record.md`."
             )
+        # Drain async portable snapshot / background reclaim threads before TemporaryDirectory exits.
+        for live_wf in (wf, sub_wf, fast_wf, budget_wf, budget_resumed_wf, cap_wf, elastic_wf):
+            if live_wf.pending_usage_handle is not None:
+                live_wf.pending_usage_handle.cancel()
+                live_wf.pending_usage_handle = None
+            if (
+                live_wf.portable_snapshot_task is not None
+                and not live_wf.portable_snapshot_task.done()
+            ):
+                with suppress(BaseException):
+                    await live_wf.portable_snapshot_task
+            if hasattr(live_wf, "experiments") and live_wf.experiments.background_io_tasks:
+                await asyncio.gather(
+                    *tuple(live_wf.experiments.background_io_tasks), return_exceptions=True
+                )
 
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:
