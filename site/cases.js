@@ -97,7 +97,7 @@ window.FORERSI_SITE_COPY = {
     beTitle: "Works natively with your local agent CLIs",
     qsTitle: "Start your first run",
     qsDesc:
-      "Try the Kaggle House Prices task locally on CPU, or point ForeRSI at your own repository; detach anytime.",
+      "Try the built-in CPU House Prices task from any directory, or point ForeRSI at your own repository; detach anytime.",
     d1Title: "User Guide",
     d1Desc: "Workflow choice, task specs, live steering & reports.",
     d2Title: "Workflows & SDK",
@@ -105,8 +105,8 @@ window.FORERSI_SITE_COPY = {
     d3Title: "CLI Reference",
     d3Desc: "Commands, startup flags, exit codes & session layout.",
     d4Title: "Example Tasks",
-    d4Desc: "Kaggle CPU ML, SGLang GPU inference & workflow RSI.",
-    qCpu: "Kaggle House Prices",
+    d4Desc: "Bundled CPU ML, SGLang GPU inference & workflow RSI.",
+    qCpu: "House Prices (CPU)",
     qInf: "SGLang Inference",
     qRsi: "Workflow RSI",
     qSess: "SSH & Migration",
@@ -139,18 +139,12 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on Kaggle House Prices:",
+        summary: "Run from any directory with the bundled MIT Ames Housing dataset (no clone, GPU, or signup):",
         code:
-`# Download dataset & launch Kaggle House Prices session
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
-
-forersi --session kaggle-house-prices \\
+`# Built-in CPU dataset (no GPU/signup)
+forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu.md`,
+  --task house-prices-cpu`,
       },
       inference: {
         summary: "Launch an SGLang throughput & P95 interactivity optimization session on GPU:",
@@ -277,7 +271,7 @@ forersi stop --session sglang-throughput`,
     beTitle: "直接复用本机已有的 Agent CLI",
     qsTitle: "几分钟跑通第一次演进",
     qsDesc:
-      "在本地 CPU 运行 Kaggle 房价预测示例任务，或直接指向你自己的代码库启动，随时可退至后台。",
+      "在任意目录直接运行内置本地 CPU 房价预测示例，或指向你自己的代码库启动，随时可退至后台。",
     d1Title: "用户指南",
     d1Desc: "工作流选型、任务编写、运行调控与报告解读。",
     d2Title: "工作流与 Python SDK",
@@ -285,8 +279,8 @@ forersi stop --session sglang-throughput`,
     d3Title: "CLI 参考",
     d3Desc: "命令语法、启动参数、退出码与会话目录结构。",
     d4Title: "示例任务模板",
-    d4Desc: "Kaggle 建模、SGLang 推理优化与工作流演进模板。",
-    qCpu: "Kaggle 房价预测",
+    d4Desc: "内置本地 CPU 建模、SGLang 推理优化与工作流演进模板。",
+    qCpu: "本地 CPU 房价预测",
     qInf: "SGLang 推理优化",
     qRsi: "工作流演进",
     qSess: "SSH 与跨机迁移",
@@ -319,18 +313,12 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "在本地环境运行 Kaggle 房价预测的多分支特征探索、防泄漏审查与模型融合：",
+        summary: "在任意目录直接用内置 MIT 许可 Ames 数据集启动（免克隆、免 GPU、免注册）：",
         code:
-`# 下载数据并启动 Kaggle 房价预测任务会话
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
-
-forersi --session kaggle-house-prices \\
+`# 内置 CPU 数据集，免 GPU 与注册
+forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu_zh.md`,
+  --task house-prices-cpu_zh`,
       },
       inference: {
         summary: "在 GPU 环境启动 SGLang 推理吞吐与流式尾延迟优化工作流：",
