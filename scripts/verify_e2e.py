@@ -89,6 +89,7 @@ async def verify_end_to_end(
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
+    await verify_worker_dispatch()
     await verify_submit_and_failure_reporting()
     await verify_multi_parent_merge_and_fingerprint_gates()
     await verify_multi_gpu_experimenter_dispatch()
@@ -2364,6 +2365,174 @@ async def verify_agy_post_error_retry_state_machine() -> None:
             ]
             if remaining != [keep_cid]:
                 raise AssertionError(f"Unexpected remaining conversation summaries: {remaining!r}")
+
+
+async def verify_worker_dispatch() -> None:
+    """Dispatch through the normal headless lifecycle against a local Codex protocol peer."""
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import ServerConnection, serve
+
+    from forersi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServerError
+    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+    from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
+    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+    from forersi.config import AgentConfig
+
+    peers: asyncio.Queue[ServerConnection] = asyncio.Queue()
+
+    async def accept(connection: ServerConnection) -> None:
+        peers.put_nowait(connection)
+        await connection.wait_closed()
+
+    async def accept_input(socket: ServerConnection, turn_id: str) -> None:
+        request = json.loads(await socket.recv())
+        assert request["method"] == "turn/start"
+        client = request["params"]["clientUserMessageId"]
+        item = {"type": "userMessage", "clientId": client}
+        started = {"threadId": "worker", "turnId": turn_id, "item": item}
+        await socket.send(json.dumps({"method": "item/started", "params": started}))
+
+    class LocalCodex(CodexAgentRuntime):
+        DISPATCH_TIMEOUT_SECONDS = 0.5
+
+        async def open_conversation(self) -> None:
+            server = CodexAppServer(on_prompt_accepted=self.mark_prompt_accepted)
+            server.thread_id = "worker"
+            server.connection = await connect(f"ws://127.0.0.1:{port}", proxy=None)
+            server.reader = asyncio.create_task(server.read_messages(server.connection))
+            self.app_server = server
+
+    class LocalPane(LocalCodex):
+        async def get_agent(self) -> dict | None:
+            return None if self.closed else {"terminal_id": "entry"}
+
+    with tempfile.TemporaryDirectory(prefix="frsi-dispatch-") as folder:
+        host = ToolMcpHost()
+        runtime = LocalCodex(
+            AgentConfig(harness="codex", model="gpt-5"),
+            Path(folder),
+            workgroup_name="explorers",
+            agent_name="explorer-1",
+            tool_mcp_host=host,
+        )
+        manager = get_pane_activation_manager(runtime.terminal_session_name)
+        async with asyncio.timeout(15), host.serve(), serve(accept, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            await runtime.start("", initial_state="idle")
+            try:
+                for failure in ("timed out", "rejected", "disconnected", "cancelled"):
+                    sending = asyncio.create_task(runtime.send_message(failure))
+                    socket = await peers.get()
+                    request = json.loads(await socket.recv())
+                    if failure == "rejected":
+                        reply = {"id": request["id"], "error": {"message": "rejected"}}
+                        await socket.send(json.dumps(reply))
+                    elif failure == "disconnected":
+                        await socket.close()
+                    elif failure == "cancelled":
+                        sending.cancel()
+                    (error,) = await asyncio.gather(sending, return_exceptions=True)
+                    if failure == "cancelled":
+                        assert isinstance(error, asyncio.CancelledError)
+                    else:
+                        assert isinstance(error, CodexAppServerError)
+                        assert failure in str(error)
+                    assert runtime.dormant and runtime not in manager.headless_permit_holders
+                    await socket.wait_closed()
+
+                # Losing the transport mid-tool must fail this turn and allow a fresh one.
+                sending = asyncio.create_task(runtime.send_message("disconnect"))
+                socket = await peers.get()
+                await accept_input(socket, "lost")
+                await sending
+                server = runtime.app_server
+                assert server is not None
+                child = {"threadId": "child", "turn": {"id": "child-turn"}}
+                await socket.send(json.dumps({"method": "turn/started", "params": child}))
+                tool = {
+                    "id": "tool",
+                    "type": "collabAgentToolCall",
+                    "agentsStates": {"child": {"status": "running"}},
+                }
+                started = {"threadId": "worker", "turnId": "lost", "item": tool}
+                await socket.send(json.dumps({"method": "item/started", "params": started}))
+                await socket.close()
+                (error,) = await asyncio.gather(runtime.wait_for_settle(), return_exceptions=True)
+                assert isinstance(error, CodexAppServerError) and "disconnected" in str(error)
+                assert not server.in_flight_items and not server.active_subagents_count()
+                assert runtime.dormant and runtime not in manager.headless_permit_holders
+
+                # Retry on a fresh connection. A stalled steer must leave this turn running.
+                sending = asyncio.create_task(runtime.send_message("retry"))
+                socket = await peers.get()
+                request = json.loads(await socket.recv())
+                assert request["method"] == "turn/start"
+                turn = {"id": "one"}
+                await socket.send(json.dumps({"id": request["id"], "result": {"turn": turn}}))
+                await sending
+                # A confirmed steer must finish before the caller falls back to the inbox.
+                async with asyncio.timeout(2):
+                    steering = asyncio.create_task(runtime.send_message("accepted", mode="steer"))
+                    await accept_input(socket, "one")
+                    await steering
+                try:
+                    async with asyncio.timeout(0.1):
+                        await runtime.send_message("revision", mode="steer")
+                except TimeoutError:
+                    pass
+                else:
+                    raise AssertionError("An unanswered steer should time out.")
+                assert json.loads(await socket.recv())["method"] == "turn/start"
+                try:
+                    await runtime.send_message("follow-up")
+                except CodexAppServerError as error:
+                    assert "timed out" in str(error)
+                else:
+                    raise AssertionError("Codex accepted an unacknowledged follow-up.")
+                assert json.loads(await socket.recv())["method"] == "thread/queue/add"
+                assert await runtime.is_healthy() and runtime in manager.headless_permit_holders
+                turn["status"] = "completed"
+                completed = {"threadId": "worker", "turn": turn}
+                await socket.send(json.dumps({"method": "turn/completed", "params": completed}))
+                await runtime.wait_for_settle()
+
+                # A matching acceptance survives a lost reply, including late EOF.
+                for disconnect in (False, True):
+                    sending = asyncio.create_task(runtime.send_message("next"))
+                    if disconnect:
+                        socket = await peers.get()
+                    turn["id"] = "two"
+                    await accept_input(socket, "two")
+                    await socket.send(json.dumps({"method": "turn/completed", "params": completed}))
+                    await sending
+                    assert runtime.last_prompt_accepted
+                    if not disconnect:
+                        await runtime.wait_for_settle()
+                    await socket.close()
+                    assert runtime.app_server is not None and runtime.app_server.reader
+                    await runtime.app_server.reader
+                    if disconnect:
+                        await runtime.wait_for_settle()
+                assert runtime.dormant and runtime not in manager.headless_permit_holders
+            finally:
+                await runtime.close(fast=True)
+
+            # An attached pane can remain live while its app-server stops responding.
+            pane = LocalPane(
+                runtime.agent_config,
+                Path(folder),
+                workgroup_name="coordinators",
+                agent_name="coordinator",
+                tool_mcp_host=host,
+            )
+            await pane.open_conversation()
+            try:
+                assert await pane.is_healthy()
+                (error,) = await asyncio.gather(pane.send_message("idle"), return_exceptions=True)
+                assert isinstance(error, CodexAppServerError) and "timed out" in str(error)
+                assert not await pane.is_healthy()
+            finally:
+                await pane.close(fast=True)
 
 
 async def verify_submit_and_failure_reporting() -> None:
@@ -29747,7 +29916,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         read_next_protocol_frame,
                         remote_python_shell_command,
                     )
-                    from forersi.utils.process import process_create_time
+                    from forersi.utils.process import process_create_time, read_stream_line
                     from forersi.workflow_runtimes import WorkflowRunner
                     from forersi.workflow_runtimes.task_pool_workflow import (
                         enqueue_coordinator_prompt,
@@ -29797,9 +29966,42 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                     shutil.rmtree(port_root / "src", ignore_errors=True)
 
+                    limited_stream = asyncio.StreamReader(limit=4096)
+                    overlong_first = b"A" * 90_000 + b"\n"
+                    pipelined_second = b'{"pipelined":true}\n'
+                    limited_stream.feed_data(overlong_first + pipelined_second)
+                    limited_stream.feed_eof()
+                    parsed_first = await read_stream_line(limited_stream)
+                    parsed_second = await read_stream_line(limited_stream)
+                    parsed_eof = await read_stream_line(limited_stream)
+                    if (
+                        parsed_first != overlong_first
+                        or parsed_second != pipelined_second
+                        or parsed_eof != b""
+                    ):
+                        raise AssertionError(
+                            "Expected `read_stream_line` to read over-limit frames without dropping pipelined lines."
+                        )
+
+                    import base64 as std_b64
+
                     custom_meta = imp_dir / "custom_notes" / "summary.json"
                     write_private_text(custom_meta, '{"custom": true}\n')
-                    agy_transcript = (
+                    large_alpha_payload = std_b64.b85encode(os.urandom(520_000)).decode("ascii")
+                    large_beta_payload = std_b64.b85encode(os.urandom(520_000)).decode("ascii")
+                    write_private_text(
+                        imp_dir / "custom_notes" / "large_alpha.json",
+                        json.dumps({"blob": large_alpha_payload}) + "\n",
+                    )
+                    write_private_text(
+                        imp_dir / "custom_notes" / "large_beta.json",
+                        json.dumps({"blob": large_beta_payload}) + "\n",
+                    )
+                    write_private_text(
+                        imp_dir / "custom_notes" / "ignored_archive.tar.xz",
+                        "compressed-archive-excluded\n",
+                    )
+                    agy_system_root = (
                         imp_dir
                         / "runtime"
                         / "harnesses"
@@ -29808,10 +30010,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         / "coordinator"
                         / "uuid-1"
                         / ".system_generated"
-                        / "logs"
-                        / "transcript.jsonl"
                     )
+                    agy_transcript = agy_system_root / "logs" / "transcript.jsonl"
                     write_private_text(agy_transcript, '{"role":"assistant","text":"ok"}\n')
+                    write_private_text(
+                        agy_system_root / "steps" / "1" / "output.txt",
+                        "internal-step-scratch-excluded\n",
+                    )
+                    write_private_text(
+                        agy_system_root / "tasks" / "task-1.log",
+                        "internal-task-log-excluded\n",
+                    )
+                    write_private_text(
+                        agy_system_root / "logs" / "chunks" / "transcript" / "00000000.jsonl",
+                        '{"chunk":0}\n',
+                    )
                     fake_codex_home = port_root / "remote_codex_home"
                     codex_thread_id = "0196e2e0-0000-7000-8000-00000000c0de"
                     codex_active_id = "0196e2e0-0000-7000-8000-00000000ac71"
@@ -30156,13 +30369,24 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 "Expected `RemoteSessionMirror` initial SQLite snapshot to match source items."
                             )
-                        if not (
-                            mirror.mirror_directory / "custom_notes" / "summary.json"
-                        ).is_file():
+                        if (
+                            not (
+                                mirror.mirror_directory / "custom_notes" / "summary.json"
+                            ).is_file()
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "large_alpha.json"
+                            ).is_file()
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "large_beta.json"
+                            ).is_file()
+                            or (
+                                mirror.mirror_directory / "custom_notes" / "ignored_archive.tar.xz"
+                            ).exists()
+                        ):
                             raise AssertionError(
-                                "Expected `RemoteSessionMirror` exclusion filter to sync custom non-heavy metadata directories."
+                                "Expected multi-frame `RemoteSessionMirror` `initial=True` batch to retain all >64 KiB frames across >1 MiB initial snapshot while excluding binary archives."
                             )
-                        if not (
+                        mirrored_agy_system = (
                             mirror.mirror_directory
                             / "runtime"
                             / "harnesses"
@@ -30171,11 +30395,15 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             / "coordinator"
                             / "uuid-1"
                             / ".system_generated"
-                            / "logs"
-                            / "transcript.jsonl"
-                        ).is_file():
+                        )
+                        if (
+                            not (mirrored_agy_system / "logs" / "transcript.jsonl").is_file()
+                            or (mirrored_agy_system / "steps").exists()
+                            or (mirrored_agy_system / "tasks").exists()
+                            or (mirrored_agy_system / "logs" / "chunks").exists()
+                        ):
                             raise AssertionError(
-                                "Expected `RemoteSessionMirror` to sync Antigravity `.system_generated/logs/transcript.jsonl` transcripts."
+                                "Expected `RemoteSessionMirror` to sync Antigravity `.system_generated/logs/transcript.jsonl` while pruning `.system_generated/{steps,tasks,logs/chunks}`."
                             )
                         if (
                             mirror.mirror_directory / "workspaces" / "heavy-node" / "weights.bin"
@@ -30239,8 +30467,28 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 f"Expected `collect_session_usage` on `--ssh` mirror to read merged pre/post-import Codex parent & subagent rollouts: {mirrored_usage.members!r}"
                             )
-                        import base64 as std_b64
                         import zlib as std_zlib
+
+                        partial_note_blob = std_b64.b64encode(
+                            std_zlib.compress(b'{"part": 1}\n')
+                        ).decode("ascii")
+                        partial_changed = mirror.apply_delta_frame(
+                            {
+                                "updates": {"custom_notes/part1.json": partial_note_blob},
+                                "removed": [],
+                                "batch_complete": False,
+                            },
+                            initial=False,
+                        )
+                        if (
+                            partial_changed
+                            or not mirror.batch_in_progress
+                            or (mirror.mirror_directory / "custom_notes" / "part1.json").exists()
+                        ):
+                            raise AssertionError(
+                                "Expected `apply_delta_frame(batch_complete=False)` to stage updates in memory without writing partial files to disk."
+                            )
+                        await mirror.forward_local_controls()
 
                         incremental_subwf_blob = std_b64.b64encode(
                             std_zlib.compress(
@@ -30260,13 +30508,27 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 ).encode("utf-8")
                             )
                         ).decode("ascii")
-                        mirror.apply_delta_frame(
+                        completed_changed = mirror.apply_delta_frame(
                             {
                                 "updates": {"runtime/subworkflows.json": incremental_subwf_blob},
                                 "removed": [],
+                                "batch_complete": True,
                             },
                             initial=False,
                         )
+                        if (
+                            mirror.batch_in_progress
+                            or not {
+                                "custom_notes/part1.json",
+                                "runtime/subworkflows.json",
+                            }.issubset(completed_changed)
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "part1.json"
+                            ).is_file()
+                        ):
+                            raise AssertionError(
+                                f"Expected final `batch_complete=True` frame to materialize and flush union of batch paths: {completed_changed!r}"
+                            )
                         mirrored_bindings = read_subworkflow_bindings(mirror.mirror_directory)
                         raw_subwf_record = json.loads(
                             (mirror.mirror_directory / "runtime" / "subworkflows.json").read_text(
@@ -30379,7 +30641,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 read_next_protocol_frame(
                                     mirror.process, ssh_target="tester@gpu-host"
                                 ),
-                                timeout=10.0,
+                                timeout=20.0,
                             )
                             if (
                                 finish_frame.get("type") == "ack"
