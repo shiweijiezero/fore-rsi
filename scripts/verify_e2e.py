@@ -6927,6 +6927,58 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected `refresh_tools_if_needed` to reconnect in place without resetting conversation: calls={reconnect_calls}"
                 )
 
+            # Verify live non-dormant `config_restart_pending` (for example after external
+            # directory or quota updates) ALSO reconnects in place before queued turn dispatch
+            # and clears `config_restart_pending` without requiring `pending_tool_refresh`.
+            from forersi.workflow_runtimes.base_agent import AgentState
+
+            orig_is_healthy = exp1.agent_runtime.is_healthy
+            orig_wait_operator = exp1.agent_runtime.wait_for_operator_turn
+            orig_runtime_send = exp1.agent_runtime.send_message
+            queued_dispatches = 0
+
+            async def unhealthy_pending_config() -> bool:
+                return not exp1.agent_runtime.config_restart_pending
+
+            async def immediate_operator_turn() -> None:
+                return None
+
+            async def record_runtime_send(
+                prompt: str, *, mode: str = "queue"
+            ) -> None:
+                nonlocal queued_dispatches
+                del prompt, mode
+                queued_dispatches += 1
+
+            exp1.agent_runtime.reconnect = count_reconnect  # type: ignore[method-assign]
+            exp1.agent_runtime.is_healthy = unhealthy_pending_config  # type: ignore[method-assign]
+            exp1.agent_runtime.wait_for_operator_turn = immediate_operator_turn  # type: ignore[method-assign]
+            exp1.agent_runtime.send_message = record_runtime_send  # type: ignore[method-assign]
+            saved_exp1_state = exp1.state
+            saved_exp1_dormant = exp1.agent_runtime.dormant
+            try:
+                exp1.state = AgentState.SLEEPING
+                exp1.pending_tool_refresh = False
+                exp1.agent_runtime.dormant = False
+                exp1.agent_runtime.config_restart_pending = True
+                await exp1.send_message("Next queued turn after config change", mode="queue")
+            finally:
+                exp1.agent_runtime.reconnect = orig_reconnect  # type: ignore[method-assign]
+                exp1.agent_runtime.is_healthy = orig_is_healthy  # type: ignore[method-assign]
+                exp1.agent_runtime.wait_for_operator_turn = orig_wait_operator  # type: ignore[method-assign]
+                exp1.agent_runtime.send_message = orig_runtime_send  # type: ignore[method-assign]
+                exp1.agent_runtime.dormant = saved_exp1_dormant
+                exp1.state = saved_exp1_state
+            if (
+                reconnect_calls != 2
+                or queued_dispatches != 1
+                or exp1.agent_runtime.config_restart_pending
+            ):
+                raise AssertionError(
+                    f"Expected queued `send_message` to consume live `config_restart_pending` via in-place reconnect: "
+                    f"reconnect_calls={reconnect_calls}, dispatches={queued_dispatches}, pending={exp1.agent_runtime.config_restart_pending!r}"
+                )
+
             # Occupy remaining `gpu3`; `mux_item_id` must NOT multiplex onto `exp1` until `accept_additional=True`.
             team.entries["hold-3"] = ExperimentEntry(
                 exploration_id="hold-3",
@@ -12699,6 +12751,54 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if portable_b0_kernel.read_text(encoding="utf-8") != "VERSION = 2\n":
             raise AssertionError(
                 f"Expected approved Watchdog edit in external `#0` to refresh `workspaces/0-portable`: got {portable_b0_kernel.read_text(encoding='utf-8')!r}"
+            )
+        # On the original host with an external `#0` repo, `workspaces/0-portable` is a read-only
+        # portability mirror and must NOT be snapshotted as a mutable `non_git_workspace`. After
+        # relocation (when `#0` points to a repaired Git `workspaces/0-portable`), `pool.list()`
+        # MUST include it as a `git_workspace`.
+        portable_b0_dir = (ext_b0_sess / "workspaces" / "0-portable").resolve()
+        orig_ext_b0_snap = snapshot_watchdog_mutable_files(ext_b0_sess)
+        if (
+            str(portable_b0_dir) in orig_ext_b0_snap.non_git_workspaces
+            or str(portable_b0_dir) in orig_ext_b0_snap.git_workspaces
+        ):
+            raise AssertionError(
+                f"Expected original-host `workspaces/0-portable` mirror to be excluded from Watchdog snapshot: "
+                f"non_git={orig_ext_b0_snap.non_git_workspaces!r}, git={orig_ext_b0_snap.git_workspaces!r}"
+            )
+        reloc_b0_sess = ev_outputs / "ext-b0-wd-reloc-copy"
+        shutil.copytree(ext_b0_sess, reloc_b0_sess)
+        reloc_b0_portable = (reloc_b0_sess / "workspaces" / "0-portable").resolve()
+        reloc_b0_git = reloc_b0_portable / ".git"
+        if reloc_b0_git.is_file():
+            reloc_b0_git.unlink()
+        subprocess.run(["git", "-C", str(reloc_b0_portable), "init"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "config", "user.email", "test@forersi.local"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "config", "user.name", "ForeRSI Test"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(reloc_b0_portable), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "commit", "-m", "init portable"],
+            check=True,
+            capture_output=True,
+        )
+        with sqlite3.connect(reloc_b0_sess / "explorations" / "lineage.sqlite3") as reloc_conn:
+            reloc_conn.execute(
+                "UPDATE explorations SET code_workspace_path = ? WHERE exploration_id = '0'",
+                (str(reloc_b0_portable),),
+            )
+        reloc_b0_snap = snapshot_watchdog_mutable_files(reloc_b0_sess)
+        if str(reloc_b0_portable) not in reloc_b0_snap.git_workspaces:
+            raise AssertionError(
+                f"Expected relocated `#0` pointing to `workspaces/0-portable` to be captured in `git_workspaces`: "
+                f"git={reloc_b0_snap.git_workspaces!r}, non_git={reloc_b0_snap.non_git_workspaces!r}"
             )
 
         # Dead standalone `.watchdog-audit-active` marker must unlink unapproved `.workflow-switch`,

@@ -127,6 +127,7 @@ class AgentRuntime(ABC):
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
+        self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -219,6 +220,7 @@ class AgentRuntime(ABC):
                 self.dormant = True
                 self.headless_active = False
                 self.failed_pane_id = None
+                self.config_restart_pending = False
                 return
             except BaseException:
                 await self.rollback_failed_start()
@@ -1270,6 +1272,7 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False
+            self.config_restart_pending = False
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
 

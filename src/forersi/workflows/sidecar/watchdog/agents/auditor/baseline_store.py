@@ -29,7 +29,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     KNOWLEDGE_BASE_DIR_NAME,
 )
-from forersi.workflow_runtimes.session_location import current_host_name
+from forersi.workflow_runtimes.session_location import (
+    PORTABLE_BASELINE_WORKSPACE_NAME,
+    current_host_name,
+)
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -752,6 +755,8 @@ def collect_unleased_target_workspaces(
             for child in sorted(workspaces_root.iterdir()):
                 if child.is_dir() and not child.is_symlink():
                     resolved_child = child.resolve()
+                    if resolved_child.name == PORTABLE_BASELINE_WORKSPACE_NAME:
+                        continue
                     prefix = resolved_child.name.split("-", 1)[0]
                     if prefix not in excluded_item_ids and resolved_child not in workspaces:
                         workspaces.append(resolved_child)

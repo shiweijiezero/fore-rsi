@@ -1014,24 +1014,36 @@ class BaseAgent:
         return reset
 
     async def refresh_tools_if_needed(self) -> bool:
-        """Reconnect the live CLI in place when `extra_role_tools` changed, preserving conversation history."""
-        if not self.pending_tool_refresh:
+        """Reconnect the live CLI in place when MCP tools or runtime config changed, preserving conversation history."""
+        config_restart_pending = self.agent_runtime.config_restart_pending
+        if not self.pending_tool_refresh and not config_restart_pending:
             return False
-        self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
             or self.agent_runtime.closed
             or self.agent_runtime.dormant
         ):
+            self.pending_tool_refresh = False
+            if self.agent_runtime.dormant or self.agent_runtime.closed:
+                self.agent_runtime.config_restart_pending = False
             return False
+        if (
+            config_restart_pending
+            and not self.pending_tool_refresh
+            and await self.agent_runtime.is_healthy()
+        ):
+            # Respect each runtime's own idle-boundary guard (`is_healthy()` checks no in-flight turn).
+            return False
+        self.pending_tool_refresh = False
         if not self.agent_runtime.has_saved_conversation():
             return False
         with suppress(*TURN_RUNTIME_EXCEPTIONS):
             reconnected = await self.agent_runtime.reconnect(initial_state=self.state.value)
             if reconnected:
+                self.agent_runtime.config_restart_pending = False
                 logger.info(
-                    "{} reconnected in place to refresh MCP tools while preserving conversation",
+                    "{} reconnected in place to apply updated tools or runtime config while preserving conversation",
                     self.get_full_name(),
                 )
             return reconnected
