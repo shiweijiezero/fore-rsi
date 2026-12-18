@@ -39,6 +39,7 @@ from ..agents.auditor.audit_marker import (
     write_watchdog_audit_active_marker,
 )
 from ..agents.auditor.baseline_snapshot import (
+    collect_auditor_head_reset_roots,
     detect_changed_target_mutable_files,
     rollback_orphaned_watchdog_baseline,
     rollback_uncommitted_watchdog_mutations,
@@ -299,11 +300,18 @@ async def execute_watchdog_decision(
                 workflow=workflow,
                 auditor=auditor,
             )
+            allowed_head_reset_roots = collect_auditor_head_reset_roots(
+                auditor.pre_turn_mutable_snapshot,
+                target_dir,
+                workflow=workflow,
+                auditor=auditor,
+            )
             rolled_back = rollback_unapproved_watchdog_edits(
                 auditor.pre_turn_mutable_snapshot,
                 (*attributed_changes, *decision.modified_paths),
                 target_dir,
                 allowed_concurrent_paths=attributed_changes,
+                allowed_head_reset_roots=allowed_head_reset_roots,
             )
             clear_pending_watchdog_baseline(workflow.session_directory)
             auditor.clear_turn_mutable_snapshot()
@@ -329,11 +337,18 @@ async def execute_watchdog_decision(
             workflow=workflow,
             auditor=auditor,
         )
+        allowed_head_reset_roots = collect_auditor_head_reset_roots(
+            auditor.pre_turn_mutable_snapshot,
+            target_dir,
+            workflow=workflow,
+            auditor=auditor,
+        )
         rolled_back = rollback_unapproved_watchdog_edits(
             auditor.pre_turn_mutable_snapshot,
             (*attributed_changes, *decision.modified_paths),
             target_dir,
             allowed_concurrent_paths=attributed_changes,
+            allowed_head_reset_roots=allowed_head_reset_roots,
         )
         clear_pending_watchdog_baseline(workflow.session_directory)
         auditor.clear_turn_mutable_snapshot()

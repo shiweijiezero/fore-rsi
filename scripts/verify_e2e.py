@@ -26957,6 +26957,235 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     f"rolled={reloc_rolled!r}, broken={reloc_broken_file.read_text(encoding='utf-8')!r}, team={reloc_teammate_file.read_text(encoding='utf-8')!r}"
                                 )
 
+                            # Regression: (1) `advance_baseline_before_settlement` under concurrent
+                            # activity preserves `source_target_directory` and advances non-Auditor
+                            # external Git HEAD commits; (2) `cd <target>/<bucket|workspace> && ...`
+                            # matches the exact file while protecting concurrent siblings; (3) partial
+                            # rollback of an external Git repo preserves concurrent external commits
+                            # (`HEAD_2`) while reverting only `Auditor`'s unapproved file edit.
+                            cd_shared_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/shared && printf 'bad\\n' > helper.py",
+                                }
+                            )
+                            cd_kb_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/knowledge_base/knowledge && printf 'bad\\n' > lesson.md",
+                                }
+                            )
+                            cd_meta_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/knowledge_base/meta-knowledge && printf 'bad\\n' > rule.md",
+                                }
+                            )
+                            cd_ws_member_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/workspaces/1-exp && printf 'bad\\n' > main.py",
+                                }
+                            )
+                            if (
+                                not path_referenced_in_write_payloads(
+                                    str(cwd_rel_helper.resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_shared_payload,),
+                                )
+                                or not path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "knowledge_base" / "knowledge" / "lesson.md").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_kb_payload,),
+                                )
+                                or not path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "knowledge_base" / "meta-knowledge" / "rule.md").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_meta_payload,),
+                                )
+                                or not path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "main.py").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_ws_member_payload,),
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "teammate.py").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_ws_member_payload,),
+                                )
+                            ):
+                                raise AssertionError(
+                                    "Expected `cd <target>/<bucket|workspace> && ... <file>` payloads to attribute exact targets while protecting sibling files."
+                                )
+
+                            ext_git_conc_repo = port_root / "ext-git-concurrent-head"
+                            ext_git_conc_target = ext_git_conc_repo / "target.py"
+                            ext_git_conc_other = ext_git_conc_repo / "other.py"
+                            write_private_text(ext_git_conc_target, "TARGET_V1 = 1\n")
+                            write_private_text(ext_git_conc_other, "OTHER_V1 = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "config", "user.email", "t@local"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "config", "user.name", "Test"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "commit", "-m", "head1"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_1 = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            ext_conc_sess = port_root / "ext-git-conc-sess"
+                            ext_conc_sidecar = ext_conc_sess / "subworkflows" / "sidecar-watchdog"
+                            ExplorationPool(ext_conc_sess).add(
+                                ExplorationItem(
+                                    exploration_id="0",
+                                    name="Ext Git Conc",
+                                    description="External Git repo",
+                                    code_workspace_path=str(ext_git_conc_repo.resolve()),
+                                    status="mature",
+                                ),
+                                task_revision_number=1,
+                            )
+                            ext_conc_wd = SidecarWatchdogWorkflow(
+                                WorkflowConfig(workflow_name="sidecar-watchdog"),
+                                ext_conc_sidecar,
+                            )
+                            ext_conc_snap_1 = RelocMutableSnapshot(
+                                target_directory=str(ext_conc_sess.resolve()),
+                                source_target_directory="/hostA/outputs/ext-git-conc-sess",
+                                review_number=1,
+                                backup_directory=str(
+                                    (
+                                        ext_conc_sidecar
+                                        / "runtime"
+                                        / "workflow"
+                                        / "pending_audit_baseline"
+                                        / "backups"
+                                    ).resolve()
+                                ),
+                                git_workspaces={str(ext_git_conc_repo.resolve()): ext_head_1},
+                                has_workflow_context=True,
+                                workers_active_at_snapshot=True,
+                            )
+                            # Concurrent external commit HEAD_2 happens during Steps 1-4:
+                            write_private_text(ext_git_conc_target, "TARGET_V2 = 2\n")
+                            write_private_text(ext_git_conc_other, "OTHER_V2 = 2\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "commit", "-m", "head2"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_2 = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            ext_conc_auditor = AuditorAgent(
+                                "auditor-1",
+                                ext_conc_wd.workgroups.ensure("auditors"),
+                                AgentConfig(),
+                                workflow=ext_conc_wd,
+                            )
+                            ext_conc_advanced = port_watchdog_baseline.advance_baseline_before_settlement(
+                                ext_conc_snap_1,
+                                ext_conc_sess,
+                                workflow=ext_conc_wd,
+                                auditor=ext_conc_auditor,
+                            )
+                            ext_adv_manifest = json.loads(
+                                (
+                                    ext_conc_sidecar
+                                    / "runtime"
+                                    / "workflow"
+                                    / "pending_audit_baseline"
+                                    / "manifest.json"
+                                ).read_text(encoding="utf-8")
+                            )
+                            if (
+                                ext_conc_advanced.source_target_directory
+                                != "/hostA/outputs/ext-git-conc-sess"
+                                or ext_adv_manifest.get("target_directory")
+                                != "/hostA/outputs/ext-git-conc-sess"
+                                or ext_conc_advanced.git_workspaces.get(
+                                    str(ext_git_conc_repo.resolve())
+                                )
+                                != ext_head_2
+                            ):
+                                raise AssertionError(
+                                    f"Expected concurrent `advance_baseline_before_settlement` to preserve `source_target_directory` and advance external non-Auditor Git HEAD: "
+                                    f"source={ext_conc_advanced.source_target_directory!r}, manifest={ext_adv_manifest.get('target_directory')!r}, git={ext_conc_advanced.git_workspaces!r}"
+                                )
+                            # Even when an external commit HEAD_3 lands AFTER Step-5 settlement lock
+                            # while Auditor edits only `target.py`, rollback must preserve HEAD_3 and
+                            # `other.py`, reverting only `target.py` to HEAD_3.
+                            write_private_text(ext_git_conc_target, "TARGET_V3 = 3\n")
+                            write_private_text(ext_git_conc_other, "OTHER_V3 = 3\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "commit", "-m", "head3"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_3 = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            write_private_text(ext_git_conc_target, "AUDITOR_UNAPPROVED = 999\n")
+                            rollback_cwd_edits(
+                                ext_conc_advanced,
+                                [str(ext_git_conc_target.resolve())],
+                                ext_conc_sess,
+                                allowed_head_reset_roots=(),
+                            )
+                            ext_head_after_partial = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            if (
+                                ext_head_after_partial != ext_head_3
+                                or ext_git_conc_target.read_text(encoding="utf-8")
+                                != "TARGET_V3 = 3\n"
+                                or ext_git_conc_other.read_text(encoding="utf-8") != "OTHER_V3 = 3\n"
+                            ):
+                                raise AssertionError(
+                                    f"Expected partial external Git rollback to preserve concurrent commit HEAD_3 and revert only `target.py`: "
+                                    f"head={ext_head_after_partial!r} vs {ext_head_3!r}, target={ext_git_conc_target.read_text(encoding='utf-8')!r}, other={ext_git_conc_other.read_text(encoding='utf-8')!r}"
+                                )
+
                             # Regression: Same-path cross-host copy (different `host_name`, identical
                             # directory path) must filter external repos from `manifest.json`, reject
                             # foreign `.watchdog-audit-active` without deleting `.workflow-switch`,

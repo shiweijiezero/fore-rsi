@@ -33,6 +33,7 @@ __all__ = [
     "capture_auditor_transcript_offsets",
     "collect_auditor_write_tool_payloads",
     "discover_saved_auditor_transcript_files",
+    "git_head_mutated_in_write_payloads",
     "path_referenced_in_write_payloads",
 ]
 
@@ -98,6 +99,10 @@ FIND_MUTATION_FLAG_RE = re.compile(
     r"(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b"
 )
 GIT_OUTPUT_FLAG_RE = re.compile(r"(?:^|\s)(?:-o|--output)(?:=|\s|$)")
+GIT_HEAD_MUTATION_RE = re.compile(
+    r"\bgit\b.*\b(?:commit|reset|checkout|switch|merge|rebase|cherry-pick|revert|pull|am|update-ref|branch\s+-[fM])\b",
+    re.IGNORECASE,
+)
 TOP_LEVEL_MUTABLE_BUCKETS: frozenset[str] = frozenset(
     {
         "shared",
@@ -268,8 +273,11 @@ def path_referenced_in_write_payloads(
         )
         for ancestor in ancestor_tokens
     )
-    external_pairs = collect_external_workspace_match_patterns(
+    paired_root_patterns = collect_paired_root_match_patterns(
         path_text,
+        relative_posix=relative_posix,
+        resolved_target=resolved_target,
+        source_target_directory=normalized_source,
         external_workspace_roots=external_workspace_roots,
         resolved_cwd=resolved_cwd,
         case_insensitive=case_insensitive,
@@ -284,13 +292,54 @@ def path_referenced_in_write_payloads(
                 return True
             if any(pattern.search(haystack) for pattern in ancestor_patterns):
                 return True
-        if external_pairs and haystacks:
+        if paired_root_patterns and haystacks:
             combined_haystack = "\n".join(haystacks)
-            for root_patterns, member_patterns in external_pairs:
+            for root_patterns, member_patterns in paired_root_patterns:
                 if any(pattern.search(combined_haystack) for pattern in root_patterns) and any(
                     pattern.search(combined_haystack) for pattern in member_patterns
                 ):
                     return True
+    return False
+
+
+def git_head_mutated_in_write_payloads(
+    workspace_root: Path,
+    write_payloads: Sequence[str],
+) -> bool:
+    """Return `True` when `Auditor` ran a `HEAD`-mutating Git command targeting `workspace_root`."""
+    if not write_payloads:
+        return False
+    resolved_root = workspace_root.expanduser().resolve()
+    normalized_root = str(resolved_root).replace("\\", "/").rstrip("/")
+    case_insensitive = os.name == "nt" or (
+        len(normalized_root) >= 2 and normalized_root[0].isalpha() and normalized_root[1] == ":"
+    )
+    root_tokens = [normalized_root]
+    resolved_cwd: Path | None = None
+    with suppress(OSError):
+        resolved_cwd = Path.cwd().resolve()
+    cwd_is_root = resolved_cwd == resolved_root
+    if resolved_cwd is not None and not cwd_is_root:
+        with suppress(ValueError):
+            cwd_root = resolved_root.relative_to(resolved_cwd).as_posix()
+            if cwd_root and cwd_root != "." and cwd_root not in root_tokens:
+                root_tokens.append(cwd_root)
+    root_patterns = tuple(
+        compile_boundary_path_pattern(
+            token, case_insensitive=case_insensitive, allow_trailing_slash=True
+        )
+        for token in root_tokens
+    )
+    for payload in write_payloads:
+        decoded_strings = extract_decoded_payload_strings(payload)
+        if not decoded_strings:
+            continue
+        combined = "\n".join(decoded_strings)
+        if not GIT_HEAD_MUTATION_RE.search(combined):
+            continue
+        haystack = combined.lower() if case_insensitive else combined
+        if cwd_is_root or any(pattern.search(haystack) for pattern in root_patterns):
+            return True
     return False
 
 
@@ -406,40 +455,30 @@ def compile_boundary_path_pattern(
     )
 
 
-def collect_external_workspace_match_patterns(
+def collect_paired_root_match_patterns(
     path_text: str,
     *,
+    relative_posix: str,
+    resolved_target: Path,
+    source_target_directory: str,
     external_workspace_roots: Sequence[Path],
     resolved_cwd: Path | None,
     case_insensitive: bool,
 ) -> tuple[tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]], ...]:
-    """Build `(root_patterns, relative_member_patterns)` pairs for `cd <ext_repo> && ... <rel>` commands."""
-    if not external_workspace_roots:
-        return ()
-    candidate = Path(path_text)
+    """Build `(root_patterns, member_patterns)` pairs for `cd <bucket_or_repo> && ... <rel>` commands."""
     pairs: list[tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]] = []
-    for raw_root in external_workspace_roots:
-        resolved_root = raw_root.expanduser().resolve()
-        try:
-            ext_rel = candidate.relative_to(resolved_root).as_posix()
-        except ValueError:
-            continue
-        if not ext_rel:
-            continue
-        root_tokens = [str(resolved_root).replace("\\", "/").rstrip("/")]
-        if resolved_cwd is not None:
-            with suppress(ValueError):
-                cwd_root = resolved_root.relative_to(resolved_cwd).as_posix()
-                if cwd_root and cwd_root != "." and cwd_root not in root_tokens:
-                    root_tokens.append(cwd_root)
+
+    def append_pair(root_tokens: Sequence[str], member_rel: str) -> None:
+        if not root_tokens or not member_rel:
+            return
         member_patterns: list[re.Pattern[str]] = [
-            compile_boundary_path_pattern(ext_rel, case_insensitive=case_insensitive)
+            compile_boundary_path_pattern(member_rel, case_insensitive=case_insensitive)
         ]
-        ext_parts = [part for part in ext_rel.split("/") if part]
-        for depth in range(1, len(ext_parts)):
+        member_parts = [part for part in member_rel.split("/") if part]
+        for depth in range(1, len(member_parts)):
             member_patterns.append(
                 compile_boundary_path_pattern(
-                    "/".join(ext_parts[:depth]),
+                    "/".join(member_parts[:depth]),
                     case_insensitive=case_insensitive,
                     allow_trailing_slash=True,
                 )
@@ -448,9 +487,60 @@ def collect_external_workspace_match_patterns(
             compile_boundary_path_pattern(
                 root_token, case_insensitive=case_insensitive, allow_trailing_slash=True
             )
-            for root_token in root_tokens
+            for root_token in dict.fromkeys(root_tokens)
         )
         pairs.append((root_patterns, tuple(member_patterns)))
+
+    if relative_posix and "/" in relative_posix:
+        parts = [part for part in relative_posix.split("/") if part]
+        normalized_target = str(resolved_target).replace("\\", "/").rstrip("/")
+        normalized_source = source_target_directory.replace("\\", "/").rstrip("/")
+        cwd_target_prefix = ""
+        if resolved_cwd is not None:
+            with suppress(ValueError):
+                cwd_target_prefix = resolved_target.relative_to(resolved_cwd).as_posix()
+                if cwd_target_prefix == ".":
+                    cwd_target_prefix = ""
+        in_session_buckets: list[str] = []
+        if parts[0] in {"shared", "knowledge_base"}:
+            in_session_buckets.append(parts[0])
+            if (
+                parts[0] == "knowledge_base"
+                and len(parts) >= 3
+                and parts[1] in {"knowledge", "meta-knowledge"}
+            ):
+                in_session_buckets.append(f"knowledge_base/{parts[1]}")
+        elif parts[0] == "workspaces" and len(parts) >= 3:
+            in_session_buckets.append(f"workspaces/{parts[1]}")
+        for bucket in in_session_buckets:
+            bucket_prefix = f"{bucket}/"
+            if not relative_posix.startswith(bucket_prefix):
+                continue
+            member_rel = relative_posix[len(bucket_prefix) :]
+            bucket_roots = [bucket, f"{normalized_target}/{bucket}"]
+            if normalized_source:
+                bucket_roots.append(f"{normalized_source}/{bucket}")
+            if cwd_target_prefix:
+                bucket_roots.append(f"{cwd_target_prefix}/{bucket}")
+            append_pair(bucket_roots, member_rel)
+
+    if external_workspace_roots:
+        candidate = Path(path_text)
+        for raw_root in external_workspace_roots:
+            resolved_root = raw_root.expanduser().resolve()
+            try:
+                ext_rel = candidate.relative_to(resolved_root).as_posix()
+            except ValueError:
+                continue
+            if not ext_rel:
+                continue
+            root_tokens = [str(resolved_root).replace("\\", "/").rstrip("/")]
+            if resolved_cwd is not None:
+                with suppress(ValueError):
+                    cwd_root = resolved_root.relative_to(resolved_cwd).as_posix()
+                    if cwd_root and cwd_root != "." and cwd_root not in root_tokens:
+                        root_tokens.append(cwd_root)
+            append_pair(root_tokens, ext_rel)
     return tuple(pairs)
 
 

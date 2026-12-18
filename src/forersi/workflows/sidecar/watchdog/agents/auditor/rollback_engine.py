@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -43,6 +43,7 @@ def rollback_unapproved_watchdog_edits(
     target_dir: Path,
     *,
     allowed_concurrent_paths: Sequence[str] | None = None,
+    allowed_head_reset_roots: Collection[Path] | None = None,
 ) -> list[str]:
     """Restore unapproved `modified_paths` (files, symlinks, or directories) across allowed Watchdog scopes.
 
@@ -103,7 +104,18 @@ def rollback_unapproved_watchdog_edits(
         protected_roots=protected_roots,
         allowed_concurrent_paths=allowed_concurrent_paths,
     )
-    reset_git_roots = reset_affected_git_workspaces(expanded_paths, git_roots)
+    permitted_head_resets = {
+        git_root for git_root in git_roots if git_root.is_relative_to(resolved_target)
+    }
+    if allowed_head_reset_roots:
+        permitted_head_resets.update(
+            root.expanduser().resolve() for root in allowed_head_reset_roots
+        )
+    reset_git_roots, effective_git_heads = reset_affected_git_workspaces(
+        expanded_paths,
+        git_roots,
+        permitted_head_resets=permitted_head_resets,
+    )
 
     rolled_back: list[str] = [str(git_root) for git_root in reset_git_roots]
     seen_paths: set[str] = set()
@@ -125,7 +137,9 @@ def rollback_unapproved_watchdog_edits(
             if rollback_git_workspace_path(
                 resolved,
                 workspace_root=matching_git_root,
-                head_commit=git_roots[matching_git_root],
+                head_commit=effective_git_heads.get(
+                    matching_git_root, git_roots[matching_git_root]
+                ),
                 baseline_snapshot=baseline_snapshot,
                 backups_dir=backups_dir,
                 was_pre_deleted=key in deleted_git_set,
@@ -392,8 +406,10 @@ def expand_deleted_rollback_directory(
 def reset_affected_git_workspaces(
     expanded_paths: Sequence[Path],
     git_roots: dict[Path, str],
-) -> list[Path]:
-    """Reset committed Git `HEAD` drift or path-scoped `.git/index` entries for affected workspaces."""
+    *,
+    permitted_head_resets: set[Path],
+) -> tuple[list[Path], dict[Path, str]]:
+    """Reset committed Git `HEAD` drift (when authorized) or path-scoped `.git/index` entries."""
     relative_paths_by_git_root: dict[Path, list[str]] = {}
     for resolved in expanded_paths:
         matching_git_root = next(
@@ -411,23 +427,33 @@ def reset_affected_git_workspaces(
                 if relative_posix not in entries:
                     entries.append(relative_posix)
     reset_head_roots: list[Path] = []
+    effective_heads: dict[Path, str] = dict(git_roots)
     for git_root, relative_paths in relative_paths_by_git_root.items():
-        if reset_git_workspace_index(git_root, git_roots[git_root], relative_paths):
+        did_reset_head, checkout_head = reset_git_workspace_index(
+            git_root,
+            git_roots[git_root],
+            relative_paths,
+            allow_head_reset=git_root in permitted_head_resets,
+        )
+        effective_heads[git_root] = checkout_head
+        if did_reset_head:
             reset_head_roots.append(git_root)
-    return reset_head_roots
+    return reset_head_roots, effective_heads
 
 
 def reset_git_workspace_index(
     workspace_root: Path,
     baseline_head: str,
     relative_paths: Sequence[str],
-) -> bool:
-    """Reset committed `HEAD` drift or path-scoped `.git/index` mutations back to `baseline_head`."""
+    *,
+    allow_head_reset: bool,
+) -> tuple[bool, str]:
+    """Reset committed `HEAD` drift (when authorized) or path-scoped `.git/index` mutations, returning `(did_reset_head, checkout_head)`."""
     current_head = read_git_head_commit(workspace_root)
     if current_head is None:
-        return False
+        return False, baseline_head
     with suppress(OSError, subprocess.SubprocessError):
-        if current_head != baseline_head:
+        if current_head != baseline_head and allow_head_reset:
             reset_process = subprocess.run(
                 ["git", "-C", str(workspace_root), "reset", "--mixed", "-q", baseline_head],
                 stdin=subprocess.DEVNULL,
@@ -436,7 +462,9 @@ def reset_git_workspace_index(
                 check=False,
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
-            return reset_process.returncode == 0
+            if reset_process.returncode == 0:
+                return True, baseline_head
+        effective_head = current_head if current_head != baseline_head else baseline_head
         if relative_paths:
             subprocess.run(
                 [
@@ -446,7 +474,7 @@ def reset_git_workspace_index(
                     str(workspace_root),
                     "reset",
                     "-q",
-                    baseline_head,
+                    effective_head,
                     "--",
                     *relative_paths,
                 ],
@@ -456,7 +484,8 @@ def reset_git_workspace_index(
                 check=False,
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
-    return False
+        return False, effective_head
+    return False, baseline_head
 
 
 def rollback_git_workspace_path(

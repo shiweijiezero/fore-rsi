@@ -50,6 +50,7 @@ from .write_attribution import (
     capture_auditor_transcript_offsets,
     collect_auditor_write_tool_payloads,
     discover_saved_auditor_transcript_files,
+    git_head_mutated_in_write_payloads,
     path_referenced_in_write_payloads,
 )
 
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "advance_baseline_before_settlement",
+    "collect_auditor_head_reset_roots",
     "detect_changed_target_mutable_files",
     "ensure_pending_watchdog_baseline",
     "rollback_orphaned_watchdog_baseline",
@@ -197,12 +199,26 @@ def advance_baseline_before_settlement(
         for raw_non_git in baseline_snapshot.non_git_workspaces
         if Path(raw_non_git).resolve() not in reclaimed_non_git_roots
     )
+    merged_git_workspaces = dict(fresh.git_workspaces)
+    for raw_root, baseline_head in baseline_snapshot.git_workspaces.items():
+        resolved_git_root = Path(raw_root).resolve()
+        fresh_head = fresh.git_workspaces.get(raw_root)
+        if (
+            fresh_head is not None
+            and fresh_head != baseline_head
+            and not resolved_git_root.is_relative_to(resolved_target)
+            and not git_head_mutated_in_write_payloads(resolved_git_root, write_payloads)
+        ):
+            merged_git_workspaces[raw_root] = fresh_head
+        else:
+            merged_git_workspaces[raw_root] = baseline_head
     advanced = TargetMutableSnapshot(
         target_directory=str(resolved_target),
+        source_target_directory=baseline_snapshot.source_target_directory or str(resolved_target),
         review_number=baseline_snapshot.review_number,
         backup_directory=str(backups_dir),
         digests=merged_digests,
-        git_workspaces={**fresh.git_workspaces, **baseline_snapshot.git_workspaces},
+        git_workspaces=merged_git_workspaces,
         non_git_workspaces=tuple(
             dict.fromkeys((*surviving_non_git_workspaces, *fresh.non_git_workspaces))
         ),
@@ -396,6 +412,42 @@ def detect_changed_target_mutable_files(
     return attributed
 
 
+def collect_auditor_head_reset_roots(
+    baseline_snapshot: TargetMutableSnapshot | None,
+    target_dir: Path,
+    *,
+    workflow: SidecarWatchdogWorkflow | None = None,
+    auditor: AuditorAgent | None = None,
+    sidecar_session_dir: Path | None = None,
+) -> tuple[Path, ...]:
+    """Return external Git roots whose `HEAD` mutation is evidenced in `Auditor` write payloads."""
+    if baseline_snapshot is None or not baseline_snapshot.git_workspaces:
+        return ()
+    resolved_target = target_dir.expanduser().resolve()
+    external_git_roots = tuple(
+        resolved_root
+        for raw_root in baseline_snapshot.git_workspaces
+        if not (resolved_root := Path(raw_root).resolve()).is_relative_to(resolved_target)
+    )
+    if not external_git_roots:
+        return ()
+    effective_sidecar_dir = resolve_effective_sidecar_dir(
+        baseline_snapshot,
+        workflow=workflow,
+        sidecar_session_dir=sidecar_session_dir,
+    )
+    write_payloads, _ = collect_auditor_write_tool_payloads(
+        auditor,
+        baseline_snapshot.auditor_transcript_offsets,
+        sidecar_session_dir=effective_sidecar_dir,
+    )
+    return tuple(
+        git_root
+        for git_root in external_git_roots
+        if git_head_mutated_in_write_payloads(git_root, write_payloads)
+    )
+
+
 def rollback_uncommitted_watchdog_mutations(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
@@ -419,7 +471,19 @@ def rollback_uncommitted_watchdog_mutations(
         auditor=auditor,
         sidecar_session_dir=workflow.session_directory,
     )
-    rolled_back = rollback_unapproved_watchdog_edits(baseline, changed_paths, target_dir)
+    allowed_head_reset_roots = collect_auditor_head_reset_roots(
+        baseline,
+        target_dir,
+        workflow=workflow,
+        auditor=auditor,
+        sidecar_session_dir=workflow.session_directory,
+    )
+    rolled_back = rollback_unapproved_watchdog_edits(
+        baseline,
+        changed_paths,
+        target_dir,
+        allowed_head_reset_roots=allowed_head_reset_roots,
+    )
     clear_pending_watchdog_baseline(workflow.session_directory)
     if auditor is not None:
         auditor.clear_turn_mutable_snapshot()
@@ -464,7 +528,18 @@ def rollback_orphaned_watchdog_baseline(
         workflow=workflow,
         sidecar_session_dir=resolved_sidecar,
     )
-    rolled_back = rollback_unapproved_watchdog_edits(baseline, changed_paths, resolved_target)
+    allowed_head_reset_roots = collect_auditor_head_reset_roots(
+        baseline,
+        resolved_target,
+        workflow=workflow,
+        sidecar_session_dir=resolved_sidecar,
+    )
+    rolled_back = rollback_unapproved_watchdog_edits(
+        baseline,
+        changed_paths,
+        resolved_target,
+        allowed_head_reset_roots=allowed_head_reset_roots,
+    )
     clear_pending_watchdog_baseline(resolved_sidecar)
     if rolled_back:
         record_orphan_rollback_feedback(resolved_sidecar, rolled_back)
