@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
+from ...reference_adoption import REFERENCE_RUNBOOK_NOTE_RE
 from .lineage import find_unmerged_component_leaders
 from .tools import (
     ConclusionDecision,
@@ -161,40 +162,32 @@ class ExplorerAgent(BaseAgent):
                 baseline_registered = True
                 baseline_workspace = baseline_item.code_workspace_path
             has_experimenter = ExperimenterAgent in self.workflow.active_required_roles()
-            prompt = merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": self.workgroup.workgroup_name,
-                            "viewer_member": self.get_full_name(),
-                        },
-                    ),
-                    self.workflow.render_role_prompt(
-                        "explorer/study_framework.j2",
-                        {
-                            "task_file": task_file,
-                            "shared_cache": self.workflow.shared_cache,
-                            "refresh_existing": refresh_existing,
-                            "baseline_registered": baseline_registered,
-                            "baseline_workspace_path": baseline_workspace,
-                            "has_experimenter": has_experimenter,
-                        },
-                    ),
-                ]
+            prompt = self.render_user_prompt(
+                "explorer/study_framework.j2",
+                {
+                    "task_file": task_file,
+                    "shared_cache": self.workflow.shared_cache,
+                    "refresh_existing": refresh_existing,
+                    "baseline_registered": baseline_registered,
+                    "baseline_workspace_path": baseline_workspace,
+                    "has_experimenter": has_experimenter,
+                },
             )
             await self.run_unstructured_turn(prompt, step="study_framework")
-            if (
-                not self.workflow.has_target_profile()
-                and not self.workflow.task.should_stop
-                and not self.workflow.stop_requested.is_set()
-            ):
+            stale_ref = refresh_existing and bool(
+                self.workflow.has_target_profile()
+                and REFERENCE_RUNBOOK_NOTE_RE.search(
+                    self.workflow.target_profile_path.read_text(encoding="utf-8", errors="replace")
+                )
+            )
+            live = not (self.workflow.task.should_stop or self.workflow.stop_requested.is_set())
+            if live and (not self.workflow.has_target_profile() or stale_ref):
                 await self.run_unstructured_turn(
-                    f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
-                    "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",
+                    f"Write the refreshed target profile directly to `{self.workflow.target_profile_path}` "
+                    "(removing any inherited reference banner and stale prior-session assumptions) now.",
                     step="study_framework",
                 )
-            if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+            if not (self.workflow.task.should_stop or self.workflow.stop_requested.is_set()):
                 self.workflow.request_report_refresh()
         finally:
             self.current_exploration_item_id = previous_item_id
@@ -451,47 +444,24 @@ class ExplorerAgent(BaseAgent):
                 node_spend=self.workflow.node_spend_telemetry(exploration_item_id),
             )
         pinned_node_id = exploration_item_id if step != "select_direction" else None
-        step_prompt = self.workflow.render_role_prompt(
-            f"explorer/{step}.j2",
-            context,
-            exploration_id=pinned_node_id,
-        )
         prompt = (
-            merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": self.workgroup.workgroup_name,
-                            "viewer_member": self.get_full_name(),
-                        },
-                        exploration_id=pinned_node_id,
-                    ),
-                    step_prompt,
-                ]
-            )
+            self.render_user_prompt(f"explorer/{step}.j2", context, exploration_id=pinned_node_id)
             if step in ("prepare_baseline", "select_direction", "exploration")
-            else step_prompt
+            else self.workflow.render_role_prompt(
+                f"explorer/{step}.j2", context, exploration_id=pinned_node_id
+            )
         )
         if self.consume_compaction_notice():
-            reanchor_paths = [
-                f"`{path}`"
-                for path in (
-                    self.workflow.frontier_brief_path,
-                    self.workflow.target_profile_path,
-                    self.workflow.runbook_path,
-                    record_draft_path if record_draft_path.is_file() else None,
-                )
-                if path is not None and path.is_file()
-            ]
+            candidates = (
+                self.workflow.frontier_brief_path,
+                self.workflow.target_profile_path,
+                self.workflow.runbook_path,
+                record_draft_path,
+            )
+            reanchor_paths = [f"`{p}`" for p in candidates if p is not None and p.is_file()]
             if reanchor_paths:
-                prompt = merge_prompts(
-                    [
-                        "Context compaction detected in your active conversation. Re-read primary "
-                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
-                        prompt,
-                    ]
-                )
+                lead = "Context compaction detected in your active conversation. Re-read primary state directly before acting: "
+                prompt = merge_prompts([f"{lead}{', '.join(reanchor_paths)}.", prompt])
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path
@@ -527,3 +497,24 @@ class ExplorerAgent(BaseAgent):
             record_draft_path.unlink(missing_ok=True)
             if spec_draft_path is not None:
                 spec_draft_path.unlink(missing_ok=True)
+
+    def render_user_prompt(
+        self,
+        template_name: str,
+        context: dict[str, object],
+        *,
+        exploration_id: str | None = None,
+    ) -> str:
+        """Render `common/user.j2` followed by `template_name` for this Explorer member."""
+        user_header = self.workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": self.workgroup.workgroup_name,
+                "viewer_member": self.get_full_name(),
+            },
+            exploration_id=exploration_id,
+        )
+        step_body = self.workflow.render_role_prompt(
+            template_name, context, exploration_id=exploration_id
+        )
+        return merge_prompts([user_header, step_body])

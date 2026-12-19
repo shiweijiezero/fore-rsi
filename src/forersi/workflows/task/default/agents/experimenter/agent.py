@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Experimenter role designing, estimating, and executing measurements under shared-pool leases.
+"""Experimenter role owning solver environments, shared harnesses, and measurements under pool leases.
 
-When `shared/experiment_runbook.md` does not yet exist on disk, the first resident
-`ExperimenterAgent` audits the task's evaluation pipeline and prepares shared native host
-environments/caches and `experiment_runbook.md` once; resident Experimenters start from clean
-zero-context conversations, consult `experiment_runbook.md` on demand, estimate runtime
-(`estimated_seconds`) before running, construct concrete `experiment_commands` on their leased
-units while keeping candidate checkouts untouched, reuse warm state, and publish
-`experiment_report.md` + `experiment_report.json`.
+During Wave 0 (when `shared/experiment_runbook.md` is absent or inherited from `--reference`),
+the lead `ExperimenterAgent` provisions multi-host solver toolchains, shared reference assets,
+and `experiment_runbook.md`, aligns with `target_profile.md`, and joins the resident pool to run
+candidate waves, status checks, targeted infrastructure requests, and 1x/epoch idle hardening.
 """
 
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -34,6 +31,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.workgroup import Workgroup
 
+from ...reference_adoption import REFERENCE_RUNBOOK_NOTE_RE
 from .tools import (
     assess_queued_experiment,
     claim_experiment,
@@ -50,15 +48,30 @@ if TYPE_CHECKING:
     from ...checkpoint import ExperimentQueueHint
     from ...workflow import TaskDefaultWorkflow
 
-__all__ = ["ExperimenterAgent"]
+__all__ = ["ExperimenterAgent", "is_actionable_experimenter_notice"]
+
+ACTIONABLE_INBOX_PREFIXES = (
+    "[Watchdog #",
+    "[Team message · workgroup:experimenters ",
+    "[Team message · direct ",
+)
+
+
+def is_actionable_experimenter_notice(entry: Mapping[str, object]) -> bool:
+    """Return True when `entry` is a non-peer Watchdog nudge or targeted `experimenters` request."""
+    message = str(entry.get("message", ""))
+    sender = str(entry.get("sender", ""))
+    return not sender.startswith(("workflow", "experimenters/")) and message.startswith(
+        ACTIONABLE_INBOX_PREFIXES
+    )
 
 
 class ExperimenterAgent(BaseAgent):
-    """Execute assigned measurements under dynamic per-experiment leases and report outcomes.
+    """Own solver/evaluation infrastructure and execute measurements under dynamic pool leases.
 
-    Session lifecycle managed by `ExperimentSubflow`:
-        [runbook absent]        `study_framework` (`shared/experiment_runbook.md`) --> joins resident pool
-        [resident Experimenter] [loop: `run_experiments` | `check_experiments`]
+    Lifecycle managed by `ExperimentSubflow`:
+        [Wave 0 / `--reference`] `study_framework` + `profile_alignment` --> joins resident pool
+        [resident Experimenter]  [loop: `run_experiments` | `check_experiments` | `study_framework(maintenance_mode)`]
     """
 
     role_name = "Experimenter"
@@ -140,83 +153,105 @@ class ExperimenterAgent(BaseAgent):
         )
 
     # ------------------------------------------------------------------
-    # Seed study, menu selection / launch, and status-check turns
+    # Bring-up / infrastructure maintenance, menu launch, and check turns
     # ------------------------------------------------------------------
 
-    def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Attribute Experimenter turns to the exploration item(s) being claimed, dispatched, or checked."""
-        return self.current_usage_node_ids
+    async def study_framework(self, task_file: Path, *, maintenance_mode: str = "") -> None:
+        """Bring up or upgrade solver toolchains, shared open-source assets, probes, and `experiment_runbook.md`.
 
-    def active_work_node_ids(self) -> tuple[str, ...]:
-        """Return currently unsettled exploration ID(s) actively being worked on in this turn."""
-        if not self.tracking_experiment_turn:
-            return ()
-        candidates = dict.fromkeys((*self.turn_initial_target_ids, *self.turn_claimed_ids))
-        return tuple(eid for eid in candidates if eid and eid not in self.turn_settled_ids)
-
-    def record_turn_node_id(self, exploration_id: str) -> None:
-        """Append `exploration_id` onto `current_usage_node_ids` when claimed or settled mid-turn."""
-        if exploration_id and exploration_id not in self.current_usage_node_ids:
-            self.current_usage_node_ids = (*self.current_usage_node_ids, exploration_id)
-
-    async def study_framework(self, task_file: Path) -> None:
-        """Audit the evaluation setup, prepare shared host caches/environments, and write `experiment_runbook.md`.
-
-        Called once by `ExperimentSubflow.start_experimenter` when `shared/experiment_runbook.md`
-        is absent or freshly inherited from an earlier `--reference` session.
+        Modes:
+            `""`                  --> Wave-0 bring-up (+ `--reference` refresh & Phase-0b `target_profile.md` sync)
+            `"profile_alignment"` --> Converge solver toolchains & reference repos with finalized `target_profile.md`
+            `"idle_hardening"`    --> 1x/frontier-epoch per-bucket loss/latency breakdown & fast-screen probes
+            `"inbox_request"`     --> Fulfill targeted teammate or Watchdog infrastructure request across hosts
         """
         self.turn_settled_ids.clear()
         self.turn_claimed_ids.clear()
         self.turn_assessed_ids.clear()
         self.turn_initial_target_ids = ()
         self.current_usage_node_ids = ()
-        baseline_registered = False
-        baseline_workspace: str | None = None
-        baseline_spec: str | None = None
-        baseline_commands: list[str] = []
+        from ...subflows.experiment_leases import free_units, resource_assignments
+
+        team = self.workflow.experiments
+        refresh_existing = not maintenance_mode and self.workflow.has_experiment_runbook()
+        had_pending_profile = not maintenance_mode and self.workflow.needs_target_profile_study()
+        if had_pending_profile:
+            team.needs_profile_alignment = True
+        base_item: ExplorationItem | None = None
         with suppress(FileNotFoundError, KeyError):
             base_item = self.workflow.exploration_pool.get(BASELINE_ID)
-            baseline_registered = True
-            baseline_workspace = base_item.code_workspace_path
-            baseline_spec = base_item.experiment_spec
-            baseline_commands = list(base_item.experiment_commands)
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/user.j2",
-                    {
-                        "viewer_workgroup": self.workgroup.workgroup_name,
-                        "viewer_member": self.get_full_name(),
-                    },
-                ),
-                self.workflow.render_role_prompt(
-                    "experimenter/study_framework.j2",
-                    {
-                        "task_file": task_file,
-                        "runbook_path": self.workflow.runbook_path,
-                        "shared_cache": self.workflow.shared_cache,
-                        "refresh_existing": self.workflow.has_experiment_runbook(),
-                        "baseline_registered": baseline_registered,
-                        "baseline_workspace_path": baseline_workspace,
-                        "baseline_experiment_spec": baseline_spec,
-                        "baseline_experiment_commands": baseline_commands,
-                        "resource_units": dict(self.workflow.experiments.resource_units),
-                    },
-                ),
-            ]
+        pool_items = self.workflow.exploration_pool.list() if maintenance_mode else ()
+        active_items = [
+            {"id": item.exploration_id, "name": item.name, "description": item.description}
+            for item in pool_items
+            if item.exploration_id not in (None, BASELINE_ID) and item.status == "exploring"
+        ]
+        prompt = self.prepend_compaction_reanchor(
+            self.render_turn_prompt(
+                "experimenter/study_framework.j2",
+                {
+                    "task_file": task_file,
+                    "runbook_path": self.workflow.runbook_path,
+                    "shared_cache": self.workflow.shared_cache,
+                    "maintenance_mode": maintenance_mode,
+                    "refresh_existing": refresh_existing,
+                    "baseline_registered": base_item is not None,
+                    "baseline_workspace_path": base_item.code_workspace_path if base_item else None,
+                    "baseline_experiment_spec": base_item.experiment_spec if base_item else None,
+                    "baseline_experiment_commands": (
+                        list(base_item.experiment_commands) if base_item else []
+                    ),
+                    "active_items": active_items,
+                    "selecting_focuses": list(self.workflow.live_selecting_focuses()),
+                    "resource_units": dict(team.resource_units),
+                    "free_units": list(free_units(team)),
+                    "allocations": resource_assignments(team),
+                },
+            )
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
+        if maintenance_mode == "profile_alignment" and not self.is_workflow_stopping():
+            team.needs_profile_alignment = False
+        stale_ref = refresh_existing and bool(
+            self.workflow.has_experiment_runbook()
+            and REFERENCE_RUNBOOK_NOTE_RE.search(
+                self.workflow.runbook_path.read_text(encoding="utf-8", errors="replace")
+            )
+        )
         if (
-            not self.workflow.has_experiment_runbook()
-            and not self.workflow.task.should_stop
-            and not self.workflow.stop_requested.is_set()
+            not self.is_workflow_stopping()
+            and not maintenance_mode
+            and (not self.workflow.has_experiment_runbook() or stale_ref)
         ):
             await self.run_unstructured_turn(
-                f"Write the distilled shared experiment runbook directly to `{self.workflow.runbook_path}` "
-                "now so resident Experimenters can consult it on demand.",
+                f"Write the updated current-session experiment runbook directly to `{self.workflow.runbook_path}` "
+                "(removing any inherited reference banner and stale prior-session paths) now.",
                 step="study_framework",
             )
-        if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+        # Stage: When `target_profile.md` was studied in parallel during Wave 0 (including `--reference`
+        # refreshes where `target_profile.done` remains set), wait on `state_changed` and converge once.
+        exploration = getattr(self.workflow, "exploration", None)
+        while (
+            had_pending_profile
+            and exploration is not None
+            and not self.is_workflow_stopping()
+            and self.workflow.needs_target_profile_study()
+            and any(slot.studying_target_profile for slot in exploration.slots.values())
+        ):
+            state_changed = exploration.state_changed
+            if any(slot.studying_target_profile for slot in exploration.slots.values()):
+                await self.workflow.wait_for_first_signal(
+                    state_changed.wait(), self.workflow.stop_requested.wait()
+                )
+        if (
+            had_pending_profile
+            and not self.is_workflow_stopping()
+            and self.workflow.has_target_profile()
+            and not self.workflow.needs_target_profile_study()
+        ):
+            await self.study_framework(task_file, maintenance_mode="profile_alignment")
+            return
+        if not self.is_workflow_stopping():
             self.workflow.request_report_refresh()
 
     async def run_experiments(
@@ -230,16 +265,10 @@ class ExperimenterAgent(BaseAgent):
     ) -> str | None:
         """Execute mandatory `#0`/resumed assignments or self-select candidates from `menu_item_ids`.
 
-        Called by `ExperimentSubflow.measure_exploration_items` (`assignments` non-empty for `#0` or
-        interrupted `resume_pin` runs) and `ExperimentSubflow.select_and_measure_menu` (`assignments`
-        empty and `menu_item_ids` listing the pending candidate menu).
-
-        Execution and retry safety flow:
-            [attempt 1: `run_experiment.j2`]
-                +-- menu selection              --> `claim_experiment(...)` + `track_experiment` / `submit_experiment_report`
-                +-- duplicate / falsified item  --> `return_queued_experiment(exploration_id=..., reason=..., retire=...)`
-                +-- team capacity currently full -> `track_experiment(exploration_id=..., state="waiting_for_capacity", ...)`
-                +-- any claimed item unsettled  --> retry prompt settles claimed items ONLY (never reruns!)
+        Submission flow (`measure_exploration_items` / `select_and_measure_menu`):
+            `run_experiment.j2` --> `claim_experiment` + (`submit_experiment_report` | `track_experiment`)
+                                +-- `return_queued_experiment` | `assess_queued_experiment`
+                                +-- [unsettled claim] retry settles claimed items ONLY (never reruns)
         """
         if not assignments and not menu_item_ids:
             return None
@@ -274,43 +303,39 @@ class ExperimenterAgent(BaseAgent):
         exploration_pool = self.workflow.exploration_pool
         assigned_id_set = {eid for eid, _ in assignments}
 
+        def build_item_paths(item_id: str, item: ExplorationItem) -> dict[str, object]:
+            return {
+                "exploration_item": item,
+                "exploration_record_path": exploration_pool.exploration_record_path(
+                    item_id, name=item.name
+                ),
+                "artifacts_directory": (
+                    exploration_pool.item_directory(item_id, item.name) / "artifacts"
+                ).resolve(),
+                "report_path": exploration_pool.item_file(
+                    item_id, EXPERIMENT_REPORT_FILENAME, name=item.name
+                ),
+                "report_markdown_path": exploration_pool.item_file(
+                    item_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=item.name
+                ),
+                "node_spend": self.workflow.node_spend_telemetry(item_id),
+            }
+
         batch_entries: list[dict[str, object]] = []
         for exploration_item_id, resource_grant in assignments:
             exploration_item = exploration_pool.get(exploration_item_id)
             entry = team.entries.get(exploration_item_id)
-            report_path = exploration_pool.item_file(
-                exploration_item_id,
-                EXPERIMENT_REPORT_FILENAME,
-                name=exploration_item.name,
-            )
-            report_markdown_path = exploration_pool.item_file(
-                exploration_item_id,
-                EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-                name=exploration_item.name,
-            )
             ancestors = sorted(
                 exploration_pool.ancestor_ids(exploration_item_id),
                 key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
             )
             resume_pin = entry.resume_pin if entry is not None else None
-            artifacts_directory = (
-                exploration_pool.item_directory(exploration_item_id, exploration_item.name)
-                / "artifacts"
-            ).resolve()
             batch_entries.append(
                 {
-                    "exploration_item": exploration_item,
+                    **build_item_paths(exploration_item_id, exploration_item),
                     "ancestor_ids": ancestors,
-                    "exploration_record_path": exploration_pool.exploration_record_path(
-                        exploration_item_id,
-                        name=exploration_item.name,
-                    ),
-                    "artifacts_directory": artifacts_directory,
-                    "report_path": report_path,
-                    "report_markdown_path": report_markdown_path,
                     "resource_grant": resource_grant,
                     "leased_units": list(entry.leased_units) if entry is not None else [],
-                    "node_spend": self.workflow.node_spend_telemetry(exploration_item_id),
                     "resumed_interrupted": resume_pin is not None,
                     "interrupted_note": (
                         resume_pin.note if resume_pin is not None and resume_pin.note else None
@@ -346,9 +371,6 @@ class ExperimenterAgent(BaseAgent):
                 items_by_id=all_items_by_id,
                 leader_ids=leader_ids,
             )
-            artifacts_directory = (
-                exploration_pool.item_directory(candidate_id, cand_item.name) / "artifacts"
-            ).resolve()
             warm_units = sorted(
                 (
                     -lvl,
@@ -367,18 +389,8 @@ class ExperimenterAgent(BaseAgent):
                 (
                     sort_key,
                     {
-                        "exploration_item": cand_item,
+                        **build_item_paths(candidate_id, cand_item),
                         "retired_ancestors": retired_ancs,
-                        "exploration_record_path": exploration_pool.exploration_record_path(
-                            candidate_id, name=cand_item.name
-                        ),
-                        "artifacts_directory": artifacts_directory,
-                        "report_path": exploration_pool.item_file(
-                            candidate_id, EXPERIMENT_REPORT_FILENAME, name=cand_item.name
-                        ),
-                        "report_markdown_path": exploration_pool.item_file(
-                            candidate_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=cand_item.name
-                        ),
                         "evaluation_mode": entry.hint.evaluation_mode,
                         "requested_direction": is_requested,
                         "deferred": entry.hint.deferred,
@@ -390,7 +402,6 @@ class ExperimenterAgent(BaseAgent):
                             {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
                             for neg_lvl, u, last_id in warm_units
                         ],
-                        "node_spend": self.workflow.node_spend_telemetry(candidate_id),
                     },
                 )
             )
@@ -420,84 +431,58 @@ class ExperimenterAgent(BaseAgent):
             for m in menu_entries
             if isinstance(item := m["exploration_item"], ExplorationItem)
         }
-        current_prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/user.j2",
-                    {
-                        "viewer_workgroup": self.workgroup.workgroup_name,
-                        "viewer_member": self.get_full_name(),
-                    },
-                ),
-                self.workflow.render_role_prompt(
-                    "experimenter/run_experiment.j2",
-                    {
-                        "task_file": self.workflow.task.current_revision_file,
-                        "runbook_path": self.workflow.runbook_path,
-                        "shared_cache": self.workflow.shared_cache,
-                        "menu_mode": menu_mode,
-                        "triage_only": triage_only,
-                        "menu_entries": menu_entries,
-                        "calibration_ledger": calibration_ledger,
-                        "wave_index": wave_index,
-                        "wave_size": wave_size,
-                        "wave_peers": list(wave_peers),
-                        "artifacts_directory": primary["artifacts_directory"],
-                        "exploration_item": primary["exploration_item"],
-                        "ancestor_ids": primary.get("ancestor_ids", []),
-                        "exploration_record_path": primary["exploration_record_path"],
-                        "report_path": primary["report_path"],
-                        "report_markdown_path": primary["report_markdown_path"],
-                        "resource_grant": primary.get("resource_grant", ""),
-                        "leased_units": primary.get("leased_units", []),
-                        "node_spend": primary.get("node_spend"),
-                        "resumed_interrupted": primary.get("resumed_interrupted", False),
-                        "interrupted_note": primary.get("interrupted_note"),
-                        "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
-                        "inventory": team.resource_units,
-                        "free_units": list(free_now),
-                        "allocations": resource_assignments(team),
-                        "warm_context": describe_member_warm_state(team, self),
-                        "warm_resources": describe_warm_units(team),
-                        "active_experiments": [
-                            run
-                            for run in describe_member_runs(team, self)
-                            if str(run["exploration_id"]) not in assigned_id_set
-                        ],
-                        "peer_active_experiments": describe_peer_runs(team, self),
-                        "queued_experiments": [
-                            q
-                            for q in queued_experiment_summaries(team, self)
-                            if str(q["exploration_id"]) not in (assigned_id_set | menu_id_set)
-                        ],
-                        "comparison_catalog": exploration_pool.comparison_catalog(),
-                        "tool": report_tool,
-                        "track_tool": track_tool,
-                        "claim_tool": claim_tool,
-                        "return_tool": return_tool,
-                        "assess_tool": assess_tool,
-                    },
-                ),
-            ]
+        current_prompt = self.prepend_compaction_reanchor(
+            self.render_turn_prompt(
+                "experimenter/run_experiment.j2",
+                {
+                    "task_file": self.workflow.task.current_revision_file,
+                    "runbook_path": self.workflow.runbook_path,
+                    "shared_cache": self.workflow.shared_cache,
+                    "menu_mode": menu_mode,
+                    "triage_only": triage_only,
+                    "menu_entries": menu_entries,
+                    "calibration_ledger": calibration_ledger,
+                    "wave_index": wave_index,
+                    "wave_size": wave_size,
+                    "wave_peers": list(wave_peers),
+                    "artifacts_directory": primary["artifacts_directory"],
+                    "exploration_item": primary["exploration_item"],
+                    "ancestor_ids": primary.get("ancestor_ids", []),
+                    "exploration_record_path": primary["exploration_record_path"],
+                    "report_path": primary["report_path"],
+                    "report_markdown_path": primary["report_markdown_path"],
+                    "resource_grant": primary.get("resource_grant", ""),
+                    "leased_units": primary.get("leased_units", []),
+                    "node_spend": primary.get("node_spend"),
+                    "resumed_interrupted": primary.get("resumed_interrupted", False),
+                    "interrupted_note": primary.get("interrupted_note"),
+                    "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
+                    "inventory": team.resource_units,
+                    "free_units": list(free_now),
+                    "allocations": resource_assignments(team),
+                    "warm_context": describe_member_warm_state(team, self),
+                    "warm_resources": describe_warm_units(team),
+                    "active_experiments": [
+                        run
+                        for run in describe_member_runs(team, self)
+                        if str(run["exploration_id"]) not in assigned_id_set
+                    ],
+                    "peer_active_experiments": describe_peer_runs(team, self),
+                    "queued_experiments": [
+                        q
+                        for q in queued_experiment_summaries(team, self)
+                        if str(q["exploration_id"]) not in (assigned_id_set | menu_id_set)
+                    ],
+                    "comparison_catalog": exploration_pool.comparison_catalog(),
+                    "tool": report_tool,
+                    "track_tool": track_tool,
+                    "claim_tool": claim_tool,
+                    "return_tool": return_tool,
+                    "assess_tool": assess_tool,
+                },
+            ),
+            primary.get("exploration_record_path"),
         )
-        if self.consume_compaction_notice():
-            reanchor_paths = [
-                f"`{path}`"
-                for path in (
-                    self.workflow.runbook_path,
-                    self.workflow.frontier_brief_path,
-                    primary.get("exploration_record_path"),
-                )
-                if isinstance(path, Path) and path.is_file()
-            ]
-            if reanchor_paths:
-                current_prompt = merge_prompts(
-                    [
-                        "Context compaction detected in your active conversation. Re-read primary "
-                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
-                        current_prompt,
-                    ]
-                )
 
         def unsettled_ids() -> list[str]:
             owned_targets = [
@@ -561,69 +546,31 @@ class ExperimenterAgent(BaseAgent):
                 f"`{report_tool}(exploration_id=...)`. Set resources_released only if reuse is confirmed safe."
             )
 
-        limit = max(1, self.workflow_config.max_attempts)
-        attempts_used = 0
-        first_turn = True
-        initial_targets = tuple(dict.fromkeys(eid for eid, _ in assignments))
-        self.turn_initial_target_ids = initial_targets
-        self.current_usage_node_ids = initial_targets
-        self.tracking_experiment_turn = True
-        try:
-            while attempts_used < limit:
-                if is_turn_complete():
-                    return None
-                remaining = unsettled_ids()
-                previous_settled = len(self.turn_settled_ids)
-                previous_assessed = len(self.turn_assessed_ids)
-                previous_remaining = len(remaining)
-                if triage_only and not remaining:
-                    expected = self.triage_tools
-                elif first_turn or (menu_mode and not remaining):
-                    expected = self.dispatch_tools
-                else:
-                    expected = self.settle_tools
-                first_turn = False
-                settle_prompt = build_settle_prompt(remaining)
-                submitted = await self.request_submission(
-                    current_prompt,
-                    expected,
-                    max_attempts=limit - attempts_used,
-                    retry_prompt=settle_prompt,
-                    is_step_complete=is_turn_complete,
-                )
-                if is_turn_complete():
-                    return None
-                remaining = unsettled_ids()
-                made_progress = (
-                    len(self.turn_settled_ids) > previous_settled
-                    or (triage_only and len(self.turn_assessed_ids) > previous_assessed)
-                    or (bool(previous_remaining) and len(remaining) < previous_remaining)
-                )
-                if made_progress:
-                    attempts_used = 0
-                else:
-                    attempts_used += (
-                        self.step_tool_calls.attempt_number if self.step_tool_calls else 1
+        with self.track_turn_targets((eid for eid, _ in assignments), preserve_claims=True):
+            settled = await self.submit_until_settled(
+                current_prompt,
+                unsettled_ids,
+                build_settle_prompt,
+                select_expected=lambda first, rem: (
+                    self.triage_tools
+                    if (triage_only and not rem)
+                    else (
+                        self.dispatch_tools
+                        if (first or (menu_mode and not rem))
+                        else self.settle_tools
                     )
-                    if not submitted:
-                        break
-                current_prompt = build_settle_prompt(remaining)
-        finally:
-            self.tracking_experiment_turn = False
-            self.turn_initial_target_ids = ()
-            self.current_usage_node_ids = ()
-        return "Report or tracking submission attempts exhausted."
+                ),
+                is_complete=is_turn_complete,
+                extra_progress=lambda prev_s, prev_a: (
+                    len(self.turn_settled_ids) > prev_s
+                    or (triage_only and len(self.turn_assessed_ids) > prev_a)
+                ),
+            )
+        return None if settled else "Report or tracking submission attempts exhausted."
 
     async def check_experiments(self, due_ids: tuple[str, ...]) -> str | None:
-        """Inspect due or exited background experiments and settle or refresh each one.
-
-        Called by `ExperimentSubflow.check_member_experiments` when a tracked PID exits or
-        `next_check_at` elapses.
-
-        Status-check flow:
-            wait for any reactive background wakeup --> skip runs already reported or rescheduled
-                +-- no remaining due runs --> return `None` without a redundant LLM poll
-                +-- due runs remain       --> `check_experiments.j2` --> `submit_experiment_report` | `track_experiment`
+        """Inspect due or exited background experiments (`check_member_experiments`) and settle or refresh each:
+        wait for reactive wakeup --> skip settled runs --> `check_experiments.j2` --> report | track | bounce.
         """
         from ...subflows.experiment_leases import (
             describe_member_runs,
@@ -678,23 +625,7 @@ class ExperimenterAgent(BaseAgent):
                 "return_tool": return_tool,
             },
         )
-        if self.consume_compaction_notice():
-            reanchor_paths = [
-                f"`{path}`"
-                for path in (
-                    self.workflow.runbook_path,
-                    self.workflow.frontier_brief_path,
-                )
-                if path.is_file()
-            ]
-            if reanchor_paths:
-                current_prompt = merge_prompts(
-                    [
-                        "Context compaction detected in your active conversation. Re-read primary "
-                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
-                        current_prompt,
-                    ]
-                )
+        current_prompt = self.prepend_compaction_reanchor(current_prompt)
 
         def unsettled_due_ids() -> list[str]:
             return [
@@ -705,58 +636,23 @@ class ExperimenterAgent(BaseAgent):
                 and item_id not in self.turn_settled_ids
             ]
 
-        limit = max(1, self.workflow_config.max_attempts)
-        attempts_used = 0
-        first_turn = True
-        initial_due = tuple(dict.fromkeys(due_ids))
-        self.turn_initial_target_ids = initial_due
-        self.current_usage_node_ids = initial_due
-        self.tracking_experiment_turn = True
-        try:
-            while attempts_used < limit:
-                remaining = unsettled_due_ids()
-                if not remaining:
-                    return None
-                previous_remaining = len(remaining)
-                expected = self.check_tools if first_turn else self.settle_tools
-                first_turn = False
-                retry_prompt = (
+        with self.track_turn_targets(due_ids, preserve_claims=True):
+            settled = await self.submit_until_settled(
+                current_prompt,
+                unsettled_due_ids,
+                lambda remaining: (
                     f"Account for due experiment(s) {remaining} without starting duplicate jobs: "
                     f"for each item, if it crashed during pre-measurement build/import/startup preflight after processes exited cleanly, "
                     f"fast-bounce it to its Explorer via `{return_tool}(exploration_id=..., reason=..., retire=False, resources_released=True)`; "
                     f"otherwise either write its `experiment_report.md` and `experiment_report.json` after verifying cleanup and call "
                     f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
-                )
-                submitted = await self.request_submission(
-                    current_prompt,
-                    expected,
-                    max_attempts=limit - attempts_used,
-                    retry_prompt=retry_prompt,
-                    is_step_complete=lambda: not unsettled_due_ids(),
-                )
-                remaining = unsettled_due_ids()
-                if not remaining:
-                    return None
-                if len(remaining) < previous_remaining:
-                    attempts_used = 0
-                else:
-                    attempts_used += (
-                        self.step_tool_calls.attempt_number if self.step_tool_calls else 1
-                    )
-                    if not submitted:
-                        break
-                current_prompt = (
-                    f"Account for the remaining due experiment(s) {remaining} without starting duplicate jobs: "
-                    f"for each item, either write its `experiment_report.md` and `experiment_report.json` after verifying cleanup and call "
-                    f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
-                    f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
-                )
-        finally:
-            self.tracking_experiment_turn = False
-            self.turn_initial_target_ids = ()
-            self.current_usage_node_ids = ()
-        return "Experiment status-check attempts exhausted."
+                ),
+                select_expected=lambda first, _rem: (
+                    self.check_tools if first else self.settle_tools
+                ),
+            )
+        return None if settled else "Experiment status-check attempts exhausted."
 
     async def reclaim_cleanup_holds(self, cleanup_ids: tuple[str, ...]) -> None:
         """Verify host resource cleanup and call `confirm_experiment_cleanup` for `cleanup_pending` holds."""
@@ -796,55 +692,139 @@ class ExperimenterAgent(BaseAgent):
                 f"- Item {item_id} ({item.name}): held_units={list(entry.leased_units)}, "
                 f"commands={list(item.experiment_commands)}, record=`{record_path}`"
             )
-        current_prompt = "\n".join(lines)
-        limit = max(1, self.workflow_config.max_attempts)
-        attempts_used = 0
-        self.turn_settled_ids = set()
-        self.turn_claimed_ids = set()
-        initial_pending = tuple(dict.fromkeys(pending))
-        self.turn_initial_target_ids = initial_pending
-        self.current_usage_node_ids = initial_pending
-        self.tracking_experiment_turn = True
-        try:
-            while attempts_used < limit:
-                still_pending = remaining_holds()
-                if not still_pending:
-                    return
-                previous_count = len(still_pending)
-                retry_prompt = (
+        with self.track_turn_targets(pending):
+            await self.submit_until_settled(
+                "\n".join(lines),
+                remaining_holds,
+                lambda still_pending: (
                     f"Call `{cleanup_tool}(exploration_id=..., evidence=...)` for each verified clean item "
                     f"among {still_pending} after confirming its processes and resources are released."
-                )
-                submitted = await self.request_submission(
-                    current_prompt,
-                    self.cleanup_tools,
-                    max_attempts=limit - attempts_used,
-                    retry_prompt=retry_prompt,
-                    is_step_complete=lambda: not remaining_holds(),
-                )
-                after_pending = remaining_holds()
-                if not after_pending:
-                    return
-                if len(after_pending) < previous_count:
-                    attempts_used = 0
-                else:
-                    attempts_used += (
-                        self.step_tool_calls.attempt_number if self.step_tool_calls else 1
-                    )
-                    if not submitted:
-                        break
-                current_prompt = (
-                    f"Call `{cleanup_tool}(exploration_id=..., evidence=...)` for each remaining "
-                    f"cleanup-pending item {after_pending} after confirming its processes and resources are released."
-                )
+                ),
+                select_expected=lambda _first, _rem: self.cleanup_tools,
+            )
+
+    # ------------------------------------------------------------------
+    # Turn tracking, inbox wakeup, prompt rendering, and fallback helpers
+    # ------------------------------------------------------------------
+
+    def is_workflow_stopping(self) -> bool:
+        """Return True when the parent task stopped or a resumable pause was requested."""
+        return self.workflow.task.should_stop or self.workflow.stop_requested.is_set()
+
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Attribute Experimenter turns to the exploration item(s) being claimed, dispatched, or checked."""
+        return self.current_usage_node_ids
+
+    def active_work_node_ids(self) -> tuple[str, ...]:
+        """Return currently unsettled exploration ID(s) actively being worked on in this turn."""
+        if not self.tracking_experiment_turn:
+            return ()
+        candidates = dict.fromkeys((*self.turn_initial_target_ids, *self.turn_claimed_ids))
+        return tuple(eid for eid in candidates if eid and eid not in self.turn_settled_ids)
+
+    def record_turn_node_id(self, exploration_id: str) -> None:
+        """Append `exploration_id` onto `current_usage_node_ids` when claimed or settled mid-turn."""
+        if exploration_id and exploration_id not in self.current_usage_node_ids:
+            self.current_usage_node_ids = (*self.current_usage_node_ids, exploration_id)
+
+    def has_actionable_inbox_request(self) -> bool:
+        """Return True when unread `self.inbox` holds a non-peer Watchdog or targeted request."""
+        return any(is_actionable_experimenter_notice(entry) for entry in self.inbox)
+
+    def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
+        """Wake `ExperimentSubflow` on targeted requests or newly settled frontier milestones."""
+        latest = str(self.inbox[-1].get("message", "")) if self.inbox else ""
+        if self.has_actionable_inbox_request() or latest.startswith(
+            ("[Baseline #", "[Mature node #")
+        ):
+            self.workflow.experiments.dispatch_requested.set()
+
+    def render_turn_prompt(self, template_name: str, context: Mapping[str, object]) -> str:
+        """Render `common/user.j2` followed by `template_name` for this Experimenter member."""
+        user_header = self.workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": self.workgroup.workgroup_name,
+                "viewer_member": self.get_full_name(),
+            },
+        )
+        return merge_prompts(
+            [user_header, self.workflow.render_role_prompt(template_name, context)]
+        )
+
+    def prepend_compaction_reanchor(self, prompt: str, extra_path: object = None) -> str:
+        """Prepend a primary-file re-read notice onto `prompt` when context compaction occurred."""
+        if not self.consume_compaction_notice():
+            return prompt
+        candidates = (self.workflow.runbook_path, self.workflow.frontier_brief_path, extra_path)
+        paths = [f"`{path}`" for path in candidates if isinstance(path, Path) and path.is_file()]
+        if not paths:
+            return prompt
+        lead = "Context compaction detected in your active conversation. Re-read primary state directly before acting: "
+        return merge_prompts([f"{lead}{', '.join(paths)}.", prompt])
+
+    @contextmanager
+    def track_turn_targets(
+        self, target_ids: Iterable[str], *, preserve_claims: bool = False
+    ) -> Generator[None]:
+        """Bind `turn_initial_target_ids` and `tracking_experiment_turn` for the duration of a turn."""
+        if not preserve_claims:
+            self.turn_settled_ids = set()
+            self.turn_claimed_ids = set()
+        initial_targets = tuple(dict.fromkeys(target_ids))
+        self.turn_initial_target_ids = initial_targets
+        self.current_usage_node_ids = initial_targets
+        self.tracking_experiment_turn = True
+        try:
+            yield
         finally:
             self.tracking_experiment_turn = False
             self.turn_initial_target_ids = ()
             self.current_usage_node_ids = ()
 
-    # ------------------------------------------------------------------
-    # Unsettled cleanup fallback
-    # ------------------------------------------------------------------
+    async def submit_until_settled(
+        self,
+        initial_prompt: str,
+        remaining_ids: Callable[[], list[str]],
+        build_retry_prompt: Callable[[list[str]], str],
+        *,
+        select_expected: Callable[[bool, list[str]], ExpectedToolCalls],
+        is_complete: Callable[[], bool] | None = None,
+        extra_progress: Callable[[int, int], bool] | None = None,
+    ) -> bool:
+        """Drive bounded retry submissions until `is_complete()` holds or attempts exhaust."""
+        done = is_complete or (lambda: not remaining_ids())
+        limit = max(1, self.workflow_config.max_attempts)
+        attempts_used, first_turn, current_prompt = 0, True, initial_prompt
+        while attempts_used < limit:
+            if done():
+                return True
+            remaining = remaining_ids()
+            prev_settled, prev_assessed = len(self.turn_settled_ids), len(self.turn_assessed_ids)
+            expected = select_expected(first_turn, remaining)
+            first_turn = False
+            retry_prompt = build_retry_prompt(remaining)
+            submitted = await self.request_submission(
+                current_prompt,
+                expected,
+                max_attempts=limit - attempts_used,
+                retry_prompt=retry_prompt,
+                is_step_complete=done,
+            )
+            if done():
+                return True
+            after = remaining_ids()
+            made_progress = (bool(remaining) and len(after) < len(remaining)) or (
+                extra_progress is not None and extra_progress(prev_settled, prev_assessed)
+            )
+            if made_progress:
+                attempts_used = 0
+            else:
+                attempts_used += self.step_tool_calls.attempt_number if self.step_tool_calls else 1
+                if not submitted:
+                    break
+            current_prompt = build_retry_prompt(after)
+        return done()
 
     def unsettled_report(self, reason: str) -> ExperimentReport:
         """Return an `ExperimentReport` with `resources_released=False` for an unsettled measurement."""

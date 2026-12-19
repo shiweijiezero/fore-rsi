@@ -11108,6 +11108,27 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
                     )
+            for maint_mode, expected_marker in (
+                ("profile_alignment", "Wave-0 solver & reference alignment"),
+                ("inbox_request", "Targeted infrastructure maintenance turn"),
+                ("idle_hardening", "Bounded 1x-per-frontier-epoch idle hardening turn"),
+            ):
+                maint_rendered = wf.render_role_prompt(
+                    "experimenter/study_framework.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "runbook_path": wf.runbook_path,
+                        "shared_cache": wf.shared_cache,
+                        "maintenance_mode": maint_mode,
+                        "active_items": [{"id": "1", "name": "Probe", "description": "Fast gate"}],
+                        "selecting_focuses": ["rust solver"],
+                        "resource_units": {"u0": "host-a", "u1": "host-b"},
+                    },
+                )
+                if expected_marker not in maint_rendered or "index.md" not in maint_rendered:
+                    raise AssertionError(
+                        f"{wf.workflow_name} `experimenter/study_framework` missing `{maint_mode}` branch."
+                    )
             if (
                 "Pending Candidate Menu" not in renders["experimenter/run_experiment_menu"]
                 or "claim_experiment" not in renders["experimenter/run_experiment_menu"]
@@ -39668,6 +39689,209 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"Expected Wave-1 gated during Wave-0 runbook challenge and exactly 1 challenge + follow-up: "
                 f"blocked={wave1_blocked_during_challenge}, calls={challenge_calls}, followups={runbook_followups}"
             )
+
+        # 6a-ii. `--reference` stale-banner fallback + Phase-0b `target_profile.md` alignment +
+        #        targeted `workgroup:experimenters` wakeup (with peer pruning) + 1x/epoch `idle_hardening`.
+        peer_exp = ExperimenterAgent(
+            "experimenter-2",
+            exp_team_wg,
+            AgentConfig(harness="codex", model="gpt-5.4"),
+            workflow=wf,
+        )
+        infra_turns: list[tuple[str, str]] = []
+
+        def bind_infra_stub(target_member: ExperimenterAgent) -> None:
+            async def record_infra_turn(prompt: str, *, step: str) -> None:
+                target_member.take_inbox()
+                infra_turns.append((f"{target_member.agent_name}:{step}", prompt))
+                if "removing any inherited reference banner" in prompt:
+                    write_private_text(wf.runbook_path, "# Refreshed Runbook\n")
+                    write_private_text(
+                        wf.target_profile_path, "# Target Profile: rustc + ortools\n"
+                    )
+                    wf.reference_profile_needs_refresh = False
+                    stagnant_slot.studying_target_profile = False
+                    wf.exploration.target_profile.release(study_completed=True, needs_study=False)
+                    wf.exploration.wake_dispatcher()
+
+            target_member.run_unstructured_turn = record_infra_turn  # type: ignore[method-assign]
+
+        bind_infra_stub(exp_member)
+        bind_infra_stub(peer_exp)
+        exp_team.members = [exp_member, peer_exp]
+        saved_units = dict(exp_team.resource_units)
+        saved_exp_running = exp_team.running
+        saved_slot_stage = stagnant_slot.stage
+        saved_driver_task = stagnant_slot.driver_task
+        hold_explorer_event = asyncio.Event()
+        try:
+            write_private_text(
+                wf.runbook_path,
+                "# Heading\n> Inherited from reference session `old-sess`: isolate paths.\n\n# Legacy Runbook\n",
+            )
+            write_private_text(
+                wf.target_profile_path,
+                "> Inherited from reference session `old-sess`: refresh profile.\n\n# Legacy Profile\n",
+            )
+            wf.reference_runbook_needs_refresh = True
+            wf.reference_profile_needs_refresh = True
+            wf.exploration.target_profile.claim(has_profile=True)
+            assert wf.exploration.target_profile.done.is_set()
+            stagnant_slot.studying_target_profile = True
+            await asyncio.wait_for(
+                exp_member.study_framework(wf.task.current_revision_file), timeout=5.0
+            )
+            wf.reference_runbook_needs_refresh = False
+            if (
+                len(infra_turns) != 3
+                or "Inherited from reference session" in wf.runbook_path.read_text(encoding="utf-8")
+                or "Wave-0 solver & reference alignment" not in infra_turns[2][1]
+                or exp_team.needs_profile_alignment
+            ):
+                raise AssertionError(
+                    f"Expected initial turn + stale-ref fallback + Phase-0b profile alignment (3 turns): "
+                    f"count={len(infra_turns)}, needs_align={exp_team.needs_profile_alignment}"
+                )
+
+            async def run_one_idle_dispatch() -> None:
+                async with asyncio.TaskGroup() as tg:
+                    exp_team.dispatch_to_idle_experimenters(tg, refresh_pids=False)
+
+            # Deferred `quota == 1` / transient-failover alignment: Wave-0 finishes before profile starts,
+            # then blocks Wave-1 and dispatches `profile_alignment` once `target_profile.md` lands.
+            infra_turns.clear()
+            exp_team.resource_units = {"u0": "zxcpu6", "u1": "zxcpu1"}
+            exp_team.prepared_team_revision = wf.task.current_task
+            exp_team.pending_team_revision = None
+            wf.reference_profile_needs_refresh = True
+            await asyncio.wait_for(
+                exp_member.study_framework(wf.task.current_revision_file), timeout=5.0
+            )
+            if not exp_team.needs_profile_alignment or exp_team.is_wave0_runbook_blocking:
+                raise AssertionError(
+                    "Unfinished target_profile must not deadlock #0 before landing."
+                )
+            wf.reference_profile_needs_refresh = False
+            if not exp_team.is_wave0_runbook_blocking:
+                raise AssertionError("Finalized target_profile must hold Wave-1 until aligned.")
+            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
+            if (
+                exp_team.needs_profile_alignment
+                or exp_team.is_wave0_runbook_blocking
+                or "Wave-0 solver & reference alignment" not in infra_turns[-1][1]
+            ):
+                raise AssertionError(f"Expected deferred profile_alignment dispatch: {infra_turns}")
+
+            # Lazy-resumed `restore_from_checkpoint` (`members == []`) stashes `workgroup:experimenters`.
+            from forersi.workflows.task.default.checkpoint import TaskDefaultWorkflowCheckpoint
+
+            exp_team.members = []
+            wf.workgroups.workgroups_by_name.pop("experimenters", None)
+            exp_team.restore_from_checkpoint(
+                TaskDefaultWorkflowCheckpoint(
+                    baseline_settled=True, experimenter_pool_agents=["experimenter-1"]
+                )
+            )
+            lazy_delivery = await wf.send_team_message(
+                scope="workgroup",
+                target="experimenters",
+                message="Need rustc on zxcpu6",
+                sender=ex_claude,
+            )
+            if not lazy_delivery.get("delivered_to") or not exp_team.has_runnable_team_work():
+                raise AssertionError(f"Lazy-resumed workgroup message dropped: {lazy_delivery}")
+            wf.workgroups.ensure("experimenters").saved_inboxes.clear()
+            exp_team.saved_experimenter_names.clear()
+            wf.workgroups.workgroups_by_name["experimenters"] = exp_team_wg
+            exp_team.members = [exp_member, peer_exp]
+
+            infra_turns.clear()
+            exp_team.dispatch_requested.clear()
+            exp_member.add_to_inbox(
+                "[Team message · global from explorers/explorer-1]\nFYI", sender=ex_claude
+            )
+            if exp_team.dispatch_requested.is_set() or exp_team.has_runnable_team_work():
+                raise AssertionError("Global chatter must not wake idle Experimenters.")
+            exp_member.take_inbox()
+            wg_req = (
+                "[Team message · workgroup:experimenters from explorers/explorer-1 (`shared`)]\n"
+                "Install ortools across zxcpu6 and zxcpu1"
+            )
+            exp_member.add_to_inbox(wg_req, sender=ex_claude)
+            peer_exp.add_to_inbox(wg_req, sender=ex_claude)
+            if not exp_team.dispatch_requested.is_set() or not exp_team.has_runnable_team_work():
+                raise AssertionError(
+                    "Targeted workgroup:experimenters request must mark runnable team work."
+                )
+            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
+            if (
+                len(infra_turns) != 1
+                or "Targeted infrastructure maintenance turn" not in infra_turns[0][1]
+                or "Shared free pool:" not in infra_turns[0][1]
+                or peer_exp.has_actionable_inbox_request()
+                or exp_team.has_runnable_team_work()
+            ):
+                raise AssertionError(
+                    f"Expected 1 inbox_request turn with free-pool lease context and peer pruning: "
+                    f"turns={len(infra_turns)}, peer_pending={peer_exp.inbox}"
+                )
+
+            infra_turns.clear()
+            exp_team.last_hardened_frontier_key = None
+            exp_team.running = True
+            wf.exploration.baseline_settled = True
+            stagnant_slot.stage = "implement"
+            stagnant_slot.driver_task = asyncio.create_task(hold_explorer_event.wait())
+            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
+            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
+            first_epoch_key = exp_team.last_hardened_frontier_key
+            if (
+                len(infra_turns) != 1
+                or "Bounded 1x-per-frontier-epoch idle hardening turn" not in infra_turns[0][1]
+                or not first_epoch_key
+            ):
+                raise AssertionError(
+                    f"Expected exactly 1 non-polling idle_hardening turn per frontier epoch: "
+                    f"turns={len(infra_turns)}, key={first_epoch_key!r}"
+                )
+            epoch2_id = wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Epoch2 Mature Milestone",
+                    description="New mature milestone unlocking next idle hardening epoch",
+                    parent_exploration_ids=[frontier_id],
+                    code_workspace_path=str(wf.workspaces_directory),
+                    status="mature",
+                ),
+                task_revision_number=1,
+            )
+            assert epoch2_id is not None
+            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
+            if len(infra_turns) != 2 or exp_team.last_hardened_frontier_key == first_epoch_key:
+                raise AssertionError(
+                    f"Expected new mature node #{epoch2_id} to unlock 1 new idle_hardening epoch: "
+                    f"turns={len(infra_turns)}, key={exp_team.last_hardened_frontier_key!r}"
+                )
+        finally:
+            hold_explorer_event.set()
+            if (
+                stagnant_slot.driver_task is not None
+                and stagnant_slot.driver_task is not saved_driver_task
+            ):
+                with suppress(BaseException):
+                    await asyncio.wait_for(stagnant_slot.driver_task, timeout=2.0)
+            stagnant_slot.driver_task = saved_driver_task
+            stagnant_slot.stage = saved_slot_stage
+            stagnant_slot.studying_target_profile = False
+            wf.reference_profile_needs_refresh = False
+            wf.reference_runbook_needs_refresh = False
+            wf.exploration.target_profile.done.set()
+            exp_team.running = saved_exp_running
+            exp_team.resource_units = saved_units
+            exp_team.members = [exp_member]
+            exp_team_wg.agents.pop("experimenter-2", None)
+            if "epoch2_id" in locals() and epoch2_id is not None:
+                wf.exploration_pool.update(epoch2_id, status="retired")
+            exp_member.run_unstructured_turn = stub_unstructured_turn  # type: ignore[method-assign]
 
         # 6b. Experimenter unilateral `return_queued_experiment(disposition='retire')` triggers Socratic
         #     challenge on first call (preventing premature kill) and succeeds on second call.
