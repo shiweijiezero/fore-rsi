@@ -18,6 +18,7 @@ Primary node files (read directly on disk):
 {% include "principles/core_principles.j2" %}
 
 Conclusion rules:
+- For `paired_measurements`, compare each candidate with its own same-run control. Summarize gains separately per condition and parent, including losses. Keep screen evidence distinct from verified gains.
 - {% block conclusion_integrity_checks %}{% endblock %}Verify primary `artifacts/` and executed scripts directly against `#0`, contributing parents, the frontier, and `{{ target_profile_path }}` (expectations: {{ exploration_item.model_dump(mode="json")["target_metrics"] | tojson }}).
 - Separate true physical/problem limits from wrapper/flag bugs or conditional assumptions; if integrated code never triggered in logs/counters, distinguish missing workload coverage from a wiring bug before concluding it is ineffective, and keep `{{ exploration_item.code_workspace_path }}` unmodified during conclusion.
 {% if exploration_item.parent_exploration_ids | length > 1 %}- Multi-parent merge (primary base `#{{ exploration_item.provisioned_from_parent_id or exploration_item.parent_exploration_ids[0] }}`): distinguish mechanism interaction (overlap/contention) from primary-parent choice or porting friction.

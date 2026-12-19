@@ -115,6 +115,30 @@ forersi --session sglang-throughput \
 - 18 类推理领域知识库：在 `forersi/workflows/task/inference/knowledge_base/` 内置涵盖注意力、MoE、投机解码、量化、算子融合、CUDA Graph、集合通信与 KV 调度等分类知识，供成员按需检索并持续补充实验结论。
 - 全栈探索、分级快筛与工作量对等校验：持久化共享编译缓存与热权重，在质量底线内开放更优量化/混合精度权重、更优投机 Drafter 及内核与执行图协同演进；先用秒级微基准或短窗快筛（`reference`）核验单点收益，再以完整完成请求与词元工作量对等检验多并发正式评测（`valid`）并合流至统一主干。
 
+### 与父节点重复配对评测
+
+在 `experiment_report.json` 中，每个条件下的同一指标只写一行。`value` 保留约定的主测量值，用于排名和固定基线比较。与主测量值同轮取得的对照分可以写入 `parents`。如果候选分别和不同父节点运行，或同一组对照测了多次，在这一行增加 `paired_measurements`，逐轮记录双方实测值和证据。
+
+```json
+{
+  "condition": "12 cases, single thread, 300 ms",
+  "metric": "score",
+  "unit": "points",
+  "direction": "higher",
+  "status": "reference",
+  "value": 81,
+  "evidence": "artifacts/a.log#candidate",
+  "paired_measurements": [
+    {"run_id": "a", "parent_id": "1", "candidate_value": 81, "parent_value": 80, "candidate_evidence": "artifacts/a.log#candidate", "parent_evidence": "artifacts/a.log#control"},
+    {"run_id": "b", "parent_id": "2", "candidate_value": 78, "parent_value": 79, "candidate_evidence": "artifacts/b.log#candidate", "parent_evidence": "artifacts/b.log#control"}
+  ]
+}
+```
+
+上例中候选比 #1 高 1 分，比 #2 低 1 分。同一父节点的每轮 `run_id` 必须唯一。可选填 `seed` 和 `execution_order`。工作负载或时间预算不同要分行。同一父节点只能用一种方式记录。只收录完整配对，失败和缺测在 Markdown 报告中说明，快筛仍标记为 `reference`。
+
+报告按父节点显示原单位下的平均增益和胜平负次数。指标方向为 `lower` 时，数值下降计为胜。节点页对正式结果逐轮计算百分比增益，分母取同轮对照值的绝对值，再对各轮取平均。任一对照为零时，只显示绝对增益。展开“父节点实验对照”即可查看逐轮数据。旧版单轮报告无需迁移。
+
 ## 伴随子工作流（`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）
 
 位于 `forersi/workflows/sidecar/` 下的三款伴随工作流均可内嵌挂载或配合 `--reference` 独立启动：

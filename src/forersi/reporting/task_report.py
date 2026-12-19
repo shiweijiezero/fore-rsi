@@ -58,6 +58,7 @@ from . import (
     comparable_groups,
     comparison_baseline,
     format_improvement_percent,
+    format_paired_gains,
     group_measurements,
     improvement_percent,
 )
@@ -399,6 +400,7 @@ def render_comparisons(
             )
             results[row.exploration_id] = {
                 "measurement": measurement,
+                "paired_gains": format_paired_gains(measurement, is_zh=is_zh),
                 "formatted_value": (
                     format_report_metric_value(measurement.value)
                     if measurement.value is not None

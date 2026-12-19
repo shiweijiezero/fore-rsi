@@ -11,9 +11,11 @@ and `WorkProgressApp` compare candidates against baseline `#0` and ancestor expl
 """
 
 import re
+from collections import defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from statistics import mean, median, stdev
 from typing import Literal, Self
 
 from pydantic import (
@@ -35,6 +37,8 @@ __all__ = [
     "ExperimentReport",
     "ExperimentReportSubmission",
     "MetricTarget",
+    "PairedMeasurement",
+    "PairedSummary",
     "ParentMetricValue",
     "StageEvaluationRecord",
     "evidence_path_candidates",
@@ -86,8 +90,63 @@ class ParentMetricValue(BaseModel):
     )
 
 
+class PairedMeasurement(BaseModel):
+    """One complete candidate/control run under the enclosing metric's exact condition."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    run_id: SingleLineText
+    parent_id: SingleLineText
+    candidate_value: FiniteFloat
+    parent_value: FiniteFloat
+    candidate_evidence: RequiredText
+    parent_evidence: RequiredText
+    execution_order: SingleLineText | None = None
+    seed: int | SingleLineText | None = None
+
+
+@dataclass(frozen=True)
+class PairedSummary:
+    """Within-run changes for one parent and metric. Positive always means better."""
+
+    sample_count: int
+    mean_delta: float
+    median_delta: float
+    min_delta: float
+    std_delta: float | None
+    win_count: int
+    tie_count: int
+    loss_count: int
+    mean_percent: float | None
+
+    @classmethod
+    def from_runs(
+        cls, runs: Sequence[PairedMeasurement], direction: Literal["higher", "lower"]
+    ) -> Self:
+        """Aggregate paired differences before rounding, without mixing headline values into runs."""
+        sign = 1 if direction == "higher" else -1
+        deltas = [sign * (run.candidate_value - run.parent_value) for run in runs]
+        # A zero control makes the percentage undefined. Never silently drop that run.
+        percent = None
+        if all(run.parent_value != 0 for run in runs):
+            percent = mean(
+                delta / abs(run.parent_value) * 100 for delta, run in zip(deltas, runs, strict=True)
+            )
+        return cls(
+            sample_count=len(deltas),
+            mean_delta=mean(deltas),
+            median_delta=median(deltas),
+            min_delta=min(deltas),
+            std_delta=stdev(deltas) if len(deltas) > 1 else None,
+            win_count=sum(d > 0 for d in deltas),
+            tie_count=deltas.count(0),
+            loss_count=sum(d < 0 for d in deltas),
+            mean_percent=percent,
+        )
+
+
 class ExperimentMetricResult(BaseModel):
-    """Single quantitative metric observation (or failed attempt) under one named condition."""
+    """One headline observation per metric and condition, optionally with matched controls."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -139,14 +198,45 @@ class ExperimentMetricResult(BaseModel):
         default_factory=list,
         description="Ancestor configurations (such as baseline #0 or direct parents) actually measured under this row's condition, metric and unit.",
     )
+    paired_measurements: list[PairedMeasurement] = Field(
+        default_factory=list,
+        description=(
+            "Complete same-run pairs for separate or repeated controls. Each (parent_id, run_id) "
+            "must be unique. Do not also list that parent in parents. Keep value as the declared "
+            "headline measurement and record failed attempts separately in the report."
+        ),
+    )
+
+    @property
+    def paired_summaries(self) -> dict[str, PairedSummary]:
+        """Keep parents separate within this condition, metric, unit and direction."""
+        grouped: dict[str, list[PairedMeasurement]] = defaultdict(list)
+        for run in self.paired_measurements:
+            grouped[run.parent_id].append(run)
+        return {
+            parent_id: PairedSummary.from_runs(runs, self.direction)
+            for parent_id, runs in grouped.items()
+        }
 
     @model_validator(mode="after")
     def check_value(self) -> Self:
-        """Enforce that `valid` rows carry a finite number and `failed` rows omit `value`."""
+        """Keep failed rows out of comparisons and give each parent one source of truth."""
         if self.status == "valid" and self.value is None:
             raise ValueError("A valid measurement requires a value.")
         if self.status == "failed" and self.value is not None:
             raise ValueError("A failed measurement cannot have a value.")
+        if self.paired_measurements:
+            if self.status == "failed":
+                raise ValueError("A failed measurement cannot contain completed pairs.")
+            controls = {parent.exploration_id for parent in self.parents}
+            seen: set[tuple[str, str]] = set()
+            for run in self.paired_measurements:
+                if run.parent_id in controls:
+                    raise ValueError(f"Parent {run.parent_id!r} also appears in parents.")
+                key = run.parent_id, run.run_id
+                if key in seen:
+                    raise ValueError(f"Duplicate paired measurement for parent and run {key!r}.")
+                seen.add(key)
         return self
 
 
@@ -185,8 +275,8 @@ class ExperimentReport:
         Called by `ExperimentSubflow.read_experiment_report` before accepting a report.
 
         Validation pipeline per `ExperimentMetricResult`:
-            check unique (condition, metric) --> check unique & valid ancestor `parents` IDs
-                --> verify candidate `evidence` path --> verify each parent's `evidence` path
+            check unique (condition, metric) --> check ancestor IDs for both kinds of controls
+                --> verify headline citations --> verify both citations for every pair
         """
         seen: set[tuple[str, str]] = set()
         for measurement in self.measurements:
@@ -204,7 +294,8 @@ class ExperimentReport:
                 raise ValueError(
                     f"Repeated parent comparison for condition {key[0]!r} and metric {key[1]!r}."
                 )
-            if unrelated := set(ids).difference(ancestor_ids):
+            measured_ids = set(ids).union(run.parent_id for run in measurement.paired_measurements)
+            if unrelated := measured_ids.difference(ancestor_ids):
                 raise ValueError(
                     f"Not ancestors for {key[0]!r} / {key[1]!r}: {', '.join(sorted(unrelated))}."
                 )
@@ -217,6 +308,11 @@ class ExperimentReport:
                 validate_local_evidence(
                     parent.evidence, local_roots=local_roots, relative_base=relative_base
                 )
+            for run in measurement.paired_measurements:
+                for evidence in (run.candidate_evidence, run.parent_evidence):
+                    validate_local_evidence(
+                        evidence, local_roots=local_roots, relative_base=relative_base
+                    )
 
     def parent_record_entries(self) -> dict[str, str]:
         """Format measured parent observations as attributed Markdown bullets keyed by `parent_id`.
@@ -230,6 +326,12 @@ class ExperimentReport:
                 entries.setdefault(parent.exploration_id, []).append(
                     f"- {measurement.condition} / {measurement.metric}: {parent.value} "
                     f"{measurement.unit} — {parent.evidence}"
+                )
+            for run in measurement.paired_measurements:
+                entries.setdefault(run.parent_id, []).append(
+                    f"- {measurement.condition} / {measurement.metric} ({run.run_id}): "
+                    f"candidate {run.candidate_value} ({run.candidate_evidence}), "
+                    f"parent {run.parent_value} ({run.parent_evidence}) {measurement.unit}"
                 )
         return {parent_id: "\n".join(lines) for parent_id, lines in entries.items()}
 

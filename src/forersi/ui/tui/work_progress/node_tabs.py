@@ -21,6 +21,7 @@ from forersi.reporting import (
     BASELINE_ID,
     comparison_key,
     format_improvement_percent,
+    format_paired_gains,
     relative_improvement_percent,
 )
 from forersi.workflow_runtimes.exploration_pool import format_seconds
@@ -185,6 +186,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     if item.measurements:
         parts.append(Text(""))
         parts.extend(render_measurements(details, item))
+    parts.extend(render_collapsible_controls(details, item))
 
     # Section 3 & 4: Collapsible experiment notes (expanded by default when short, collapsed when lengthy) + disclosures.
     disclosures: list[list[RenderableType]] = []
@@ -478,18 +480,8 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
         reference_targets = [BASELINE_ID, *non_baseline_parents]
 
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
-    control_entries: list[tuple[str, str, list]] = []
     for result in item.measurements:
         by_condition[result.condition].append(result)
-        if result.parents:
-            short_unit = compact_metric_unit(result.unit)
-            control_entries.append(
-                (
-                    result.condition,
-                    f"{result.metric} ({short_unit or result.unit})",
-                    result.parents,
-                )
-            )
 
     avail_width = details.available_content_width()
     max_ref_cols = max(2, (avail_width - 48) // 20)
@@ -583,9 +575,6 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
 
         blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
 
-    if control_entries:
-        blocks.append(Text(""))
-        blocks.extend(render_collapsible_controls(details, control_entries))
     return blocks
 
 
@@ -690,7 +679,18 @@ def format_reference_comparison_cell(
     ref_status = "missing"
     ref_note = ""
 
-    # Priority 1: Explicit same-run control recorded on `result.parents` for `#pid`.
+    # Paired runs have their own candidate values, independent of the headline number.
+    paired = result.paired_summaries.get(pid)
+    if paired is not None:
+        sample = f"n={paired.sample_count}"
+        if result.status != "valid" or paired.mean_percent is None:
+            return Text(f"Δ {paired.mean_delta:+.5g} ({sample})", style="dim", no_wrap=True)
+        gain = paired.mean_percent
+        style = COLOR_GREEN if gain > 0.05 else COLOR_ROSE if gain < -0.05 else "dim"
+        label = app.tr("Mean {gain}").format(gain=format_improvement_percent(gain))
+        return Text(f"{label} ({sample})", style=style, no_wrap=True)
+
+    # Explicit same-run control recorded on `result.parents` for `#pid`.
     control = next((c for c in result.parents if c.exploration_id == pid), None)
     if control is not None:
         ref_value = control.value
@@ -854,10 +854,21 @@ def render_collapsible_commands(
 
 def render_collapsible_controls(
     details: ProgressDetails,
-    control_entries: list[tuple[str, str, list]],
+    item: ExplorationItem,
 ) -> list[RenderableType]:
-    """Render a clickable major-section toggle for measured parent control baselines."""
-    total = sum(len(parents) for _, _, parents in control_entries)
+    """Show current controls and preserve earlier pairs while a follow-up stage is queued."""
+    control_entries: list[tuple[int | None, ExperimentMetricResult]] = [
+        (None, row) for row in item.measurements if row.parents or row.paired_measurements
+    ]
+    control_entries.extend(
+        (stage.stage, row)
+        for stage in item.prior_stage_evaluations
+        for row in stage.measurements
+        if row.paired_measurements
+    )
+    if not control_entries:
+        return []
+    total = sum(len(row.parents) + len(row.paired_measurements) for _, row in control_entries)
     header, _ = details.collapsible_section_heading(
         details.app.tr("Parent controls"),
         section_key="node:controls",
@@ -869,14 +880,29 @@ def render_collapsible_controls(
         return [header]
 
     body = Text()
-    for idx, (condition, metric_label, parents) in enumerate(control_entries):
+    for idx, (stage_number, row) in enumerate(control_entries):
         if idx:
             body.append("\n")
-        body.append(f"{condition} · {metric_label}\n", style="bold")
-        for parent in parents:
+        if stage_number is not None:
+            stage_label = details.app.tr("Stage {stage}").format(stage=stage_number)
+            body.append(f"{stage_label} · ", style="bold dim")
+        unit = compact_metric_unit(row.unit) or row.unit
+        body.append(f"{row.condition} · {row.metric} ({unit})\n", style="bold")
+        for parent in row.parents:
             body.append(f"  #{parent.exploration_id}: ", style=f"bold {COLOR_BLUE}")
             body.append(f"{parent.value}")
             body.append(f" · {parent.evidence}\n", style="dim")
+        if row.paired_measurements:
+            body.append(format_paired_gains(row, is_zh=details.app.language == "zh") + "\n")
+            for run in row.paired_measurements:
+                body.append(f"  #{run.parent_id} · {run.run_id}  ", style=f"bold {COLOR_BLUE}")
+                body.append(f"{run.candidate_value} vs {run.parent_value}")
+                if run.seed is not None:
+                    body.append(f" · seed={run.seed}", style="dim")
+                if run.execution_order:
+                    body.append(f" · {run.execution_order}", style="dim")
+                body.append("\n")
+                body.append(f"    {run.candidate_evidence} · {run.parent_evidence}\n", style="dim")
     return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
 
 

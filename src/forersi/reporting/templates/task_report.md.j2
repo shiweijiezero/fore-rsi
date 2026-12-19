@@ -11,6 +11,7 @@
   {%- elif result.improvement_label is not none -%}{{ result.formatted_value | default(result.measurement.value, true) }} ({{ result.improvement_label }})
   {%- else -%}{{ result.formatted_value | default(result.measurement.value, true) }}
   {%- endif -%}
+  {%- if result and result.paired_gains | default('') -%}<br>{{ markdown_cell(result.paired_gains) }}{%- endif -%}
 {%- endmacro -%}
 # {{ '任务概览' if is_zh else 'Overview' }}
 

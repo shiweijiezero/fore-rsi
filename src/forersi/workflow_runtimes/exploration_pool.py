@@ -1707,6 +1707,7 @@ class ExplorationPool:
                                 update={
                                     "status": "failed",
                                     "value": None,
+                                    "paired_measurements": [],
                                     "evidence": new_ev,
                                 }
                             )
@@ -1871,6 +1872,7 @@ class ExplorationPool:
                                 update={
                                     "status": "failed",
                                     "value": None,
+                                    "paired_measurements": [],
                                     "evidence": updated_evidence,
                                 }
                             )
@@ -2789,6 +2791,12 @@ def progress_markdown(item: ExplorationItem) -> str:
             for parent in measurement.parents:
                 comparison = f"- Measured parent #{parent.exploration_id}: {parent.value} ({parent.evidence})\n"
                 sections.append(indent(comparison, "  "))
+            for run in measurement.paired_measurements:
+                sections.append(
+                    f"  - Run {run.run_id} vs #{run.parent_id}: "
+                    f"{run.candidate_value} ({run.candidate_evidence}) vs "
+                    f"{run.parent_value} ({run.parent_evidence})\n"
+                )
     if item.analysis_summary or item.adopted_conditions:
         sections.append("\n## Analysis\n\n")
         if item.analysis_summary:

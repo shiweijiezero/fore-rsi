@@ -36,6 +36,7 @@ Relevant ExplorationPool lineage ({{ pool_items | length }} of {{ total_pool_ite
 {% include "principles/core_principles.j2" %}
 
 Zero-cheat-sheet blind review rules:
+- For `paired_measurements`, verify both citations in each run against the raw artifacts. Check that the candidate and control used the same workload and budget. Recompute gains per parent from those pairs, excluding failed attempts and reporting any missing runs.
 - Author conclusions and upstream praise notes are deliberately withheld. Reconstruct independently what changed from `diff -ru` across all `parent_workspaces`, complete owning modules, `shared/` scripts, and raw `artifacts/` outputs (`independent_reconstruction`, recording underlying read files in `inspected_primary_paths`, never `record.md` or `experiment_report.md` alone).
 - Run a concrete adversarial, boundary, holdout, build/test, or parity probe inside `verification_workspace` (or a temporary scratch path when absent, never mutating the candidate checkout) trying to break the change (`adversarial_probe_attempted`).
 - Verify 100% workload parity vs `#0` (set `approved=false` and `invalidate_measurements=true` on truncated, leaked, or broken-parity measurements) and verify `workspace_verification` matches the measured checkout; on multi-parent merges, verify `parent_exploration_ids` matches actual diffs, claimed merged mechanisms triggered at runtime, and gains hold against contributing parents.

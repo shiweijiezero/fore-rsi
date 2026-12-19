@@ -144,6 +144,7 @@ def measurement_parent_gains(
     key = comparison_key(measurement)
     gains: list[float] = []
     seen_roots: set[str] = set()
+    paired = measurement.paired_summaries
     for direct_pid in dict.fromkeys(item.parent_exploration_ids):
         control = next((c for c in measurement.parents if c.exploration_id == direct_pid), None)
         if control is not None:
@@ -158,6 +159,12 @@ def measurement_parent_gains(
             if pid in visited:
                 continue
             visited.add(pid)
+            if pid in paired:
+                gain = paired[pid].mean_percent
+                if measurement.status == "valid" and gain is not None and pid not in seen_roots:
+                    seen_roots.add(pid)
+                    gains.append(gain)
+                continue
             ref_value: float | None = None
             if pid == BASELINE_ID:
                 if (base := baselines.get(key)) is not None:
@@ -747,6 +754,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experiment request": "实验需求",
     "Commands": "执行命令",
     "Parent controls": "父节点实验对照",
+    "Mean {gain}": "平均 {gain}",
+    "Stage {stage}": "第 {stage} 阶段",
     "Measurements": "测量指标",
     "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",

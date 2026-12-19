@@ -30,6 +30,7 @@ __all__ = [
     "compute_ancestors_map",
     "format_improvement_percent",
     "format_multiplier",
+    "format_paired_gains",
     "group_measurements",
     "improvement_percent",
     "relative_improvement_percent",
@@ -213,6 +214,20 @@ def comparison_baseline(
         ):
             return MeasuredBaseline(row.measurement.value, row)
     return None
+
+
+def format_paired_gains(result: ExperimentMetricResult, *, is_zh: bool) -> str:
+    """Label mean direction-adjusted gains in metric units, separately from baseline percentages."""
+    groups = result.paired_summaries
+    if not groups:
+        return ""
+    label = "配对平均增益（胜/平/负）" if is_zh else "Mean paired gain (W/T/L)"
+    values = ", ".join(
+        f"#{parent_id} {stats.mean_delta:+.5g} "
+        f"({stats.win_count}/{stats.tie_count}/{stats.loss_count})"
+        for parent_id, stats in groups.items()
+    )
+    return f"{label} {values}"
 
 
 def relative_improvement_percent(

@@ -115,6 +115,30 @@ It extends `TaskDefaultWorkflow` with three domain capabilities:
 - 18-category inference knowledge base: Ships structured guidance covering attention, MoE, speculative decoding, quantization, kernel fusion, CUDA Graphs, collectives, disaggregated serving, and KV scheduling under `forersi/workflows/task/inference/knowledge_base/`.
 - Tiered warm screening and parity checks: Persists compiler and weight caches across runs, explores better quantized weights/mixed-precision recipes and speculative drafters alongside kernel/graph architectures within the task's quality floor, screens local edits in seconds (`status: "reference"`), verifies completed request/token workload parity against `#0` (`status: "valid"`), and merges orthogonal wins into one clean trunk.
 
+### Repeated comparisons with parent nodes
+
+Keep one row per condition and metric in `experiment_report.json`. Keep the declared `value` for the leaderboard and fixed baseline comparison. Use `parents` for a control measured alongside that value. If the candidate ran separately against different parents or you repeated a comparison, add `paired_measurements` to the row. Each pair records both observed values and their evidence.
+
+```json
+{
+  "condition": "12 cases, single thread, 300 ms",
+  "metric": "score",
+  "unit": "points",
+  "direction": "higher",
+  "status": "reference",
+  "value": 81,
+  "evidence": "artifacts/a.log#candidate",
+  "paired_measurements": [
+    {"run_id": "a", "parent_id": "1", "candidate_value": 81, "parent_value": 80, "candidate_evidence": "artifacts/a.log#candidate", "parent_evidence": "artifacts/a.log#control"},
+    {"run_id": "b", "parent_id": "2", "candidate_value": 78, "parent_value": 79, "candidate_evidence": "artifacts/b.log#candidate", "parent_evidence": "artifacts/b.log#control"}
+  ]
+}
+```
+
+Here the gain over #1 is +1 and the gain over #2 is −1. Give each run a unique ID per parent. Optionally record `seed` and `execution_order`. Keep different workloads or time budgets in separate conditions. Each parent may appear in only one of the two fields. Include only complete pairs, document failed or missing runs in the Markdown report and keep screens as `reference`.
+
+Reports show mean gain in metric units and wins/ties/losses per parent. For `lower` metrics, a decrease is a win. The node view averages individual percentage gains for valid pairs using each absolute control value as the denominator. If any control is zero, only absolute gains are available. Expand Parent controls to inspect each run. Existing single-run reports need no migration.
+
 ## Companion Sidecar Workflows (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`)
 
 Sidecar workflows under `forersi/workflows/sidecar/` encapsulate verification, oversight, and knowledge curation as modular subworkflows:

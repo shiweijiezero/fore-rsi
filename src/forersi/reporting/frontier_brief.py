@@ -47,6 +47,7 @@ from . import (
     comparison_baseline,
     compute_ancestors_map,
     format_improvement_percent,
+    format_paired_gains,
     group_measurements,
     improvement_percent,
     relative_improvement_percent,
@@ -146,7 +147,7 @@ def write_frontier_brief(
     counts = Counter(item.status for item in resolved_items)
     catalog = pool.comparison_catalog()
     ancestors_by_id = compute_ancestors_map(resolved_items)
-    metrics = summarize_frontier_metrics(resolved_items)
+    metrics = summarize_frontier_metrics(resolved_items, is_zh=is_zh)
     mature_items = [
         item
         for item in resolved_items
@@ -479,11 +480,15 @@ def write_frontier_brief(
                 ):
                     assert item.code_workspace_path is not None
                     latest_stage = item.prior_stage_evaluations[-1]
-                    measured_stage_vals = [
-                        f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
-                        for m in latest_stage.measurements
-                        if m.value is not None
-                    ]
+                    measured_stage_vals = []
+                    for measurement in latest_stage.measurements:
+                        if measurement.value is None and not measurement.paired_measurements:
+                            continue
+                        name = f"{measurement.condition}/{measurement.metric}"
+                        if measurement.value is not None:
+                            name += f"={measurement.value:g} {measurement.unit}"
+                        gains = format_paired_gains(measurement, is_zh=is_zh)
+                        measured_stage_vals.append(f"{name} {gains}".strip())
                     stage_vals = "; ".join(measured_stage_vals[:3])
                     ws_p = Path(item.code_workspace_path)
                     rel_ws = (
@@ -872,7 +877,9 @@ def format_budget_brief_line(
     return ("预算余量：" if is_zh else "Budget status: ") + " | ".join(clauses)
 
 
-def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSummary:
+def summarize_frontier_metrics(
+    items: list[ExplorationItem], *, is_zh: bool = False
+) -> FrontierMetricSummary:
     """Summarize per-node comparable gains and non-dominated Pareto IDs across `items`.
 
     Called by `write_frontier_brief` once per snapshot. Deduplicates valid observations per
@@ -944,6 +951,8 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
                     annotations.append("★best")
                 elif vs_best is not None:
                     annotations.append(f"vs #{best_id} {format_improvement_percent(vs_best)}")
+            if paired := format_paired_gains(obs.measurement, is_zh=is_zh):
+                annotations.append(paired)
             gain_str = f" ({', '.join(annotations)})" if annotations else ""
             clause = f"{condition}/{metric}={val} {unit}{gain_str}".strip()
             headlines_by_id.setdefault(obs.exploration_id, {})[key] = clause

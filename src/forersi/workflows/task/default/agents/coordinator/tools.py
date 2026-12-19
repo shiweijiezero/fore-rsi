@@ -173,7 +173,9 @@ async def relay_experiment_result(
     `status` valid/reference/failed, `value` or null, `evidence`, and optional `parents` with
     `exploration_id`, `value` and `evidence` for measured ancestor configurations; use
     `status='reference'` or `'failed'` on screening stages and reserve `status='valid'` for full
-    evaluations). Use `[]` if there are no quantitative measurements or identifiable metric attempts.
+    evaluations). For repeated controls use `paired_measurements` with `run_id`, `parent_id`,
+    `candidate_value`, `parent_value`, `candidate_evidence` and `parent_evidence` per run.
+    Omit those controls from `parents`. Use `[]` if there are no measurements or metric attempts.
     """
     # Validates `<item>/experiment_report.json` and resolves the waiting Explorer's Future.
     try:

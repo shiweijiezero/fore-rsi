@@ -2007,6 +2007,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
     verify_windows_launcher_resolution()
+    verify_paired_measurements()
     verify_atomic_replace_retry()
 
     quota_err, quota_delay = classify_turn_error(
@@ -35995,6 +35996,143 @@ def verify_windows_launcher_resolution() -> None:
                     os.environ.pop("CODEX_INSTALL_DIR", None)
                 else:
                     os.environ["CODEX_INSTALL_DIR"] = prev_install
+
+
+def verify_paired_measurements() -> None:
+    """Exercise paired report validation, comparison, round trips and reference adoption offline."""
+    from forersi.reporting import format_paired_gains
+    from forersi.ui.tui.work_progress.i18n import measurement_parent_gains
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+        ExperimentReport,
+        PairedMeasurement,
+        ParentMetricValue,
+    )
+    from forersi.workflow_runtimes.exploration_pool import (
+        ExplorationItem,
+        ExplorationPool,
+        progress_markdown,
+    )
+    from forersi.workflows.task.default.reference_adoption import remap_measurements
+
+    with tempfile.TemporaryDirectory(prefix="frsi-pairs-") as tmp:
+        root = Path(tmp)
+        evidence = root / "artifacts"
+        evidence.mkdir()
+        log = evidence / "runs.log"
+        log.touch()
+        runs = [
+            PairedMeasurement(
+                run_id=run,
+                parent_id=parent,
+                candidate_value=candidate,
+                parent_value=control,
+                candidate_evidence=f"{log}#{run}-candidate",
+                parent_evidence=f"{log}#{run}-parent-{parent}",
+            )
+            for parent, run, candidate, control in (
+                ("1", "a", 110, 100),
+                ("1", "b", 60, 50),
+                ("2", "a", 19, 20),
+                ("2", "b", 0, 0),
+            )
+        ]
+        result = ExperimentMetricResult(
+            condition="workload",
+            metric="throughput",
+            unit="items/s",
+            direction="higher",
+            status="valid",
+            value=110,
+            evidence=str(log),
+            paired_measurements=runs,
+        )
+        report = ExperimentReport("Measured", None, True, [result])
+        report.validate_measurements(["1", "2"], local_roots=[root], relative_base=root)
+        assert ExperimentMetricResult.model_validate_json(result.model_dump_json()) == result
+        stats = result.paired_summaries
+        assert stats["1"].mean_percent == 15 and stats["1"].std_delta == 0
+        assert stats["2"].mean_percent is None and stats["2"].median_delta == -0.5
+        assert stats["2"].loss_count == stats["2"].tie_count == 1
+        assert "#2 -0.5 (0/1/1)" in format_paired_gains(result, is_zh=False)
+        assert "candidate 19" in report.parent_record_entries()["2"]
+        item = ExplorationItem(
+            name="Combined",
+            description="Two controls",
+            exploration_id="3",
+            parent_exploration_ids=["1", "2"],
+            measurements=[result],
+        )
+        assert "Run a vs #2" in progress_markdown(item)
+        assert measurement_parent_gains(item, result, baselines={}, items_by_id={}) == [15]
+        lower = result.model_copy(update={"direction": "lower"})
+        assert lower.paired_summaries["2"].win_count == 1
+        assert lower.paired_summaries["1"].min_delta == -10
+        screen = result.model_copy(update={"status": "reference"})
+        assert not measurement_parent_gains(item, screen, baselines={}, items_by_id={})
+
+        legacy = result.model_dump(exclude={"paired_measurements"})
+        legacy["parents"] = [ParentMetricValue(exploration_id="1", value=100, evidence=str(log))]
+        old = ExperimentMetricResult.model_validate(legacy)
+        assert measurement_parent_gains(item, old, baselines={}, items_by_id={}) == [10]
+        adopted = remap_measurements(
+            [result],
+            new_id_map={"1": "0"},
+            source_item_dir=root,
+            source_workspace=root / "workspace",
+            dest_item_dir=root / "copy",
+            dest_workspace=root / "copy/workspace",
+        )[0]
+        assert set(adopted.paired_summaries) == {"0"}
+        assert adopted.paired_summaries["0"] == stats["1"]
+        for pair in adopted.paired_measurements:
+            assert str(root / "copy") in pair.parent_evidence
+            assert str(root / "copy") in pair.candidate_evidence
+
+        for invalid in (
+            {"paired_measurements": runs * 2},
+            {"parents": legacy["parents"]},
+            {"status": "failed", "value": None},
+            {"paired_measurements": [runs[0].model_dump(exclude={"candidate_value"})]},
+            {"paired_measurements": [dict(runs[0].model_dump(), parent_id="99")]},
+            {
+                "paired_measurements": [
+                    dict(runs[0].model_dump(), parent_evidence="artifacts/missing")
+                ]
+            },
+            {
+                "paired_measurements": [
+                    dict(runs[0].model_dump(), candidate_evidence="artifacts/missing")
+                ]
+            },
+        ):
+            try:
+                row = ExperimentMetricResult.model_validate({**result.model_dump(), **invalid})
+                ExperimentReport("Bad", None, True, [row]).validate_measurements(
+                    ["1", "2"], local_roots=[root], relative_base=root
+                )
+            except ValueError:
+                continue
+            raise AssertionError(f"Accepted invalid paired measurement: {invalid}")
+
+        # Both audit paths rewrite measurements in SQLite without running model validators.
+        pool = ExplorationPool(root / "audit")
+        for i in range(3):
+            pool.add(
+                ExplorationItem(name=f"Control {i}", description="Control", status="mature"),
+                task_revision_number=1,
+            )
+        for node_id in ("3", "4"):
+            pool.add(
+                item.model_copy(update={"exploration_id": node_id, "status": "mature"}),
+                task_revision_number=1,
+            )
+            assert pool.get(node_id).measurements == [result]
+        assert pool.invalidate_measurements("3", "Wrong workload") == ["workload"]
+        assert pool.demote_mature_item("4", "Invalid run")
+        for node_id in ("3", "4"):
+            failed = pool.get(node_id).measurements[0]
+            assert failed.status == "failed" and not failed.paired_measurements
 
 
 def verify_atomic_replace_retry() -> None:

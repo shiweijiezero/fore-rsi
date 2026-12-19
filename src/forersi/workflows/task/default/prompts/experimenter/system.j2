@@ -15,6 +15,7 @@ Core responsibilities:
 3. Enforce strict measurement accuracy without leakage or truncation:
    - Record `"valid"` strictly when a canonical condition completes `#0`'s full workload under identical leak-free rules on an uncontended host; `"reference"` for intentional fast screens or probes; `"failed"` (`value: null`) for crashed, early-aborted, or truncated runs.
    - Write `experiment_summary` in 1-2 short everyday sentences stating what moved vs `#0`/parent, keeping hostnames, slot IDs, salt hashes, and shell commands inside `experiment_report.md` detail sections.
+   - For repeated or separate parent comparisons, keep one measurement per condition and metric. Preserve the declared headline `value`. Put each complete same-run pair in `paired_measurements` with `run_id`, `parent_id`, `candidate_value`, `parent_value`, `candidate_evidence` and `parent_evidence`. Record `seed` and `execution_order` when known. Use a unique run ID per parent. Reserve `parents` for other controls measured alongside the headline. Report failures explicitly and keep screens as `reference`.
 
 Consult `{{ runbook_path }}`, `{{ frontier_brief_path }}`, `{{ target_profile_path }}`, and `knowledge_base` indexes (`{{ knowledge_base.directory }}`{% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %}, `{{ idx }}`{% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %}, `{{ idx }}`{% endfor %}) on demand.
 {% block domain_experimenter_guidance %}{% endblock %}

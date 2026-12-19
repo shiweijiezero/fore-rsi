@@ -41,6 +41,7 @@ from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentMetricResult,
     ExperimentReportSubmission,
+    PairedMeasurement,
     ParentMetricValue,
 )
 from forersi.workflow_runtimes.exploration_pool import (
@@ -739,7 +740,7 @@ def remap_measurements(
     dest_item_dir: Path,
     dest_workspace: Path,
 ) -> list[ExperimentMetricResult]:
-    """Remap `measurement.parents` IDs to `new_id_map` and rewrite copied local evidence paths."""
+    """Keep only adopted controls and remap both sides of every paired evidence citation."""
     replacements = (
         (str(source_item_dir.resolve()), str(dest_item_dir.resolve())),
         (str(source_workspace.resolve()), str(dest_workspace.resolve())),
@@ -769,6 +770,20 @@ def remap_measurements(
                     evidence=rewrite_evidence(parent.evidence),
                 )
             )
+        pairs: list[PairedMeasurement] = []
+        for run in m.paired_measurements:
+            mapped_pid = new_id_map.get(run.parent_id)
+            if mapped_pid is None:
+                continue
+            pairs.append(
+                run.model_copy(
+                    update={
+                        "parent_id": mapped_pid,
+                        "candidate_evidence": rewrite_evidence(run.candidate_evidence),
+                        "parent_evidence": rewrite_evidence(run.parent_evidence),
+                    }
+                )
+            )
         remapped.append(
             ExperimentMetricResult(
                 condition=m.condition,
@@ -779,6 +794,7 @@ def remap_measurements(
                 value=m.value,
                 evidence=rewrite_evidence(m.evidence),
                 parents=new_parents,
+                paired_measurements=pairs,
             )
         )
     return remapped
