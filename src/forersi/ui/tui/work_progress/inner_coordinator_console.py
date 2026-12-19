@@ -58,7 +58,7 @@ class InnerCoordinatorConsole(App[None]):
     #console-header-bar {
         height: 2;
         padding: 0 2;
-        border-bottom: solid #e2e8f0;
+        border-bottom: solid $panel;
         background: $background;
         align-vertical: middle;
     }
@@ -72,20 +72,21 @@ class InnerCoordinatorConsole(App[None]):
     #btn-toggle-folds:hover,
     #btn-toggle-folds:focus,
     #btn-toggle-folds.-active {
+        width: auto;
+        min-width: 0;
         height: 1;
         min-height: 1;
-        min-width: 10;
-        padding: 0 1;
+        padding: 0;
         border: none !important;
         tint: transparent;
-        background: #f1f5f9 !important;
-        color: #334155 !important;
-        text-style: none;
+        background: $surface !important;
+        color: $text !important;
+        text-style: bold;
     }
     #btn-toggle-folds:hover,
     #btn-toggle-folds:focus {
-        background: #e2e8f0 !important;
-        color: #0f172a !important;
+        background: $panel !important;
+        color: #38bdf8 !important;
     }
     #transcript-scroll {
         height: 1fr;
@@ -107,7 +108,7 @@ class InnerCoordinatorConsole(App[None]):
         padding: 0;
     }
     .transcript-fold-row:hover {
-        background: #f8fafc;
+        background: $surface;
     }
     #pending-echo-block {
         width: 1fr;
@@ -117,14 +118,14 @@ class InnerCoordinatorConsole(App[None]):
     #composer-bar {
         height: 3;
         padding: 1 2 0 2;
-        border-top: solid #e2e8f0;
+        border-top: solid $panel;
         background: $background;
         align-vertical: middle;
     }
     #composer-prompt-mark {
         width: 2;
         height: 1;
-        color: #2563eb;
+        color: #38bdf8;
         text-style: bold;
     }
     #composer-input,
@@ -134,16 +135,16 @@ class InnerCoordinatorConsole(App[None]):
         min-height: 1;
         border: none !important;
         padding: 0 1;
-        background: #f1f5f9 !important;
-        color: #0f172a !important;
+        background: $surface !important;
+        color: $text !important;
         text-style: none;
     }
     #composer-input:focus {
-        background: #eff6ff !important;
-        color: #1e3a8a !important;
+        background: $panel !important;
+        color: $text !important;
     }
     #composer-input > .input--placeholder {
-        color: #64748b !important;
+        color: $text-muted !important;
     }
     #composer-input > .input--cursor {
         background: #2563eb !important;
@@ -153,11 +154,12 @@ class InnerCoordinatorConsole(App[None]):
     #btn-send-prompt:hover,
     #btn-send-prompt:focus,
     #btn-send-prompt.-active {
+        width: auto;
+        min-width: 0;
         height: 1;
         min-height: 1;
-        min-width: 8;
         margin-left: 1;
-        padding: 0 2;
+        padding: 0;
         border: none !important;
         tint: transparent;
         background: #2563eb !important;
@@ -169,8 +171,8 @@ class InnerCoordinatorConsole(App[None]):
         background: #1d4ed8 !important;
     }
     #btn-send-prompt:disabled {
-        background: #e2e8f0 !important;
-        color: #94a3b8 !important;
+        background: $surface !important;
+        color: $text-muted !important;
     }
     """
 
@@ -209,7 +211,7 @@ class InnerCoordinatorConsole(App[None]):
             with Horizontal(id="console-header-bar"):
                 yield Static("", id="console-header-title", markup=False)
                 yield Button(
-                    "展开详情" if is_zh else "Expand all",
+                    Text("[展开详情]" if is_zh else "[Expand all]"),
                     id="btn-toggle-folds",
                 )
             with VerticalScroll(id="transcript-scroll"):
@@ -218,7 +220,7 @@ class InnerCoordinatorConsole(App[None]):
             with Horizontal(id="composer-bar"):
                 yield Static("› ", id="composer-prompt-mark", markup=False)
                 yield Input(placeholder=placeholder, id="composer-input")
-                yield Button("发送" if is_zh else "Send", id="btn-send-prompt")
+                yield Button(Text("[发送]" if is_zh else "[Send]"), id="btn-send-prompt")
 
     async def on_mount(self) -> None:
         """Perform the initial transcript render, focus the composer, and poll disk updates."""
@@ -269,10 +271,14 @@ class InnerCoordinatorConsole(App[None]):
         all_open = bool(self.known_fold_ids) and len(self.expanded_fold_ids) >= len(
             self.known_fold_ids
         )
-        if self.is_zh:
-            toggle_button.label = "折叠详情" if all_open else "展开详情"
-        else:
-            toggle_button.label = "Collapse all" if all_open else "Expand all"
+        next_toggle_label = (
+            ("[折叠详情]" if all_open else "[展开详情]")
+            if self.is_zh
+            else ("[Collapse all]" if all_open else "[Expand all]")
+        )
+        if str(toggle_button.label) != next_toggle_label:
+            toggle_button.label = Text(next_toggle_label)
+            toggle_button.refresh(layout=True)
 
     def toggle_fold(self, fold_id: int) -> None:
         """Toggle a single `TranscriptFoldRow` in place without rebuilding the scroll container."""
@@ -446,7 +452,11 @@ class InnerCoordinatorConsole(App[None]):
 
         send_button = self.query_one("#btn-send-prompt", Button)
         prompt_input = self.query_one("#composer-input", Input)
-        send_button.label = "发送" if is_zh else "Send"
+        next_send_label = "[发送]" if is_zh else "[Send]"
+        if str(send_button.label) != next_send_label:
+            send_button.label = Text(next_send_label)
+            send_button.refresh(layout=True)
+        self.update_fold_button_label()
         prompt_input.placeholder = self.composer_placeholder()
         send_button.disabled = not session_live
         prompt_input.disabled = not session_live
