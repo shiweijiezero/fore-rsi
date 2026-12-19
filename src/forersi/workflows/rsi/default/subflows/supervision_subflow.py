@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -80,6 +81,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     last_observe_session: str | None = None
     last_observe_settled_items: int | None = None
     last_observe_mature_items: int | None = None
+    last_observe_stage_progress: tuple[int, int] | None = None
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -197,6 +199,16 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 last_observe_session=last_observe_session,
                 last_observe_settled_items=last_observe_settled_items,
                 last_observe_mature_items=last_observe_mature_items,
+                wake_reasons=wake_reasons,
+                last_observe_stage_progress=last_observe_stage_progress,
+            )
+            last_observe_stage_progress = (
+                (
+                    post_snapshot.stage_evaluations_count,
+                    post_snapshot.completed_stages_count,
+                )
+                if post_snapshot is not None and post_snapshot.baseline_settled
+                else None
             )
             post_settled = post_snapshot.settled_items if post_snapshot is not None else 0
             post_mature = post_snapshot.mature_items if post_snapshot is not None else 0
@@ -760,9 +772,24 @@ def evaluate_rsi_stage_machine(
         for node_row in nodes
         if isinstance(node_row, dict)
         and str(node_row.get("id") or "") != "0"
+        and not node_row.get("reused_from")
         and node_row.get("status") in ("mature", "retired")
         and matches_active_workflow(node_row)
     ]
+    session_settled_non_baseline = sum(
+        1
+        for node_row in nodes
+        if isinstance(node_row, dict)
+        and str(node_row.get("id") or "") != "0"
+        and not node_row.get("reused_from")
+        and node_row.get("status") in ("mature", "retired", "rejected")
+    )
+    current_session_settled = (
+        (1 if snapshot is not None and snapshot.baseline_settled else 0)
+        + session_settled_non_baseline
+        if nodes
+        else (snapshot.settled_items if snapshot is not None else 0)
+    )
     settled_non_baseline = len(active_workflow_rows)
     mature_on_active_workflow = sum(
         1 for node_row in active_workflow_rows if node_row.get("status") == "mature"
@@ -792,7 +819,7 @@ def evaluate_rsi_stage_machine(
         and observing_candidate_id in unsettled_outer_ids
         and snapshot is not None
         and snapshot.exists
-        and snapshot.settled_items >= 1
+        and current_session_settled >= 1
         and not stagnating_on_current_workflow
     )
 
@@ -807,7 +834,7 @@ def evaluate_rsi_stage_machine(
     ):
         stage = "bootstrap_baseline"
         objective = "Initialize `#0`, verify full-workload inner `#0` evaluation accuracy and minute-0 live setup."
-    elif snapshot is not None and snapshot.exists and snapshot.settled_items < 3:
+    elif snapshot is not None and snapshot.exists and current_session_settled < 3:
         stage = "velocity_and_screening"
         objective = "Compress evaluation turnaround via reusable `shared/` fast-screening funnels and align role quotas with execution capacity."
     elif (
@@ -839,6 +866,8 @@ def evaluate_rsi_stage_machine(
         "unmerged_mature_leaves": unmerged_mature_leaves,
         "unsettled_outer_candidates": unsettled_outer_ids,
         "ready_for_milestone_promotion": milestone_ready,
+        "settled_on_active_workflow": settled_non_baseline,
+        "mature_on_active_workflow": mature_on_active_workflow,
         "stagnating_on_current_workflow": stagnating_on_current_workflow,
         "has_quantitative_catalog": has_quantitative_catalog,
         "primary_settled_since_best": primary_settled_since_best,
@@ -896,6 +925,8 @@ def advance_stagnant_observe_state(
     last_observe_session: str | None,
     last_observe_settled_items: int | None,
     last_observe_mature_items: int | None,
+    wake_reasons: Sequence[str] = (),
+    last_observe_stage_progress: tuple[int, int] | None = None,
 ) -> tuple[int, str | None, int | None, int | None]:
     """Advance pure-observe stagnation counter after `execute_supervision_decision` using `post_snapshot`."""
     if (
@@ -925,18 +956,44 @@ def advance_stagnant_observe_state(
             post_snapshot.mature_items,
         )
 
+    stage_advanced = last_observe_stage_progress is not None and (
+        post_snapshot.stage_evaluations_count > last_observe_stage_progress[0]
+        or post_snapshot.completed_stages_count > last_observe_stage_progress[1]
+    )
     if (
-        post_snapshot.settled_items <= last_observe_settled_items
-        and post_snapshot.mature_items <= last_observe_mature_items
+        post_snapshot.settled_items > last_observe_settled_items
+        or post_snapshot.mature_items > last_observe_mature_items
+        or stage_advanced
     ):
         return (
-            consecutive_stagnant_observes + 1,
+            0,
             active_inner_session,
             post_snapshot.settled_items,
             post_snapshot.mature_items,
         )
+
+    # Do not count intermediate non-timeout wakeups (such as Watchdog report notifications before
+    # the scheduled observation window elapses) or healthy queued/running inner evaluations as
+    # stagnant observe cycles.
+    early_event_wakeup = bool(wake_reasons) and not any(
+        reason == "scheduled_check_window" or reason.endswith("scheduled_check_window")
+        for reason in wake_reasons
+    )
+    evaluations_in_flight = (
+        post_snapshot.state == "running"
+        and not post_snapshot.experiment_blocker
+        and (post_snapshot.experimenting_items > 0 or post_snapshot.queued_items > 0)
+    )
+    if early_event_wakeup or evaluations_in_flight:
+        return (
+            consecutive_stagnant_observes,
+            active_inner_session,
+            post_snapshot.settled_items,
+            post_snapshot.mature_items,
+        )
+
     return (
-        0,
+        consecutive_stagnant_observes + 1,
         active_inner_session,
         post_snapshot.settled_items,
         post_snapshot.mature_items,

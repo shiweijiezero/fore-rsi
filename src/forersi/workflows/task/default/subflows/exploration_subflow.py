@@ -763,6 +763,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                     seeded_high=seeded_high,
                 )
                 match impl_outcome:
+                    case InNodeContinuation(feedback=fb):
+                        slot.enter_implement(selected, feedback=fb)
+                        self.workflow.save_checkpoint()
+                        return await self.drive_item(slot, selected)
                     case ReadyToConclude(initial_feedback=fb):
                         slot.enter_conclude(selected)
                         self.workflow.save_checkpoint()
@@ -882,6 +886,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                         initial_feedback=slot.direction_feedback,
                     )
                 match impl_outcome:
+                    case InNodeContinuation(feedback=fb):
+                        slot.enter_implement(item_id, feedback=fb)
+                        self.workflow.save_checkpoint()
+                        continue
                     case ReadyToConclude(initial_feedback=fb):
                         conclude_feedback = fb
                         slot.enter_conclude(item_id)
@@ -974,7 +982,9 @@ class ExplorationSubflow(ExplorerPoolBase):
             if exploration_item_id is not None:
                 stop = self.workflow.task.stop_decision
                 already_submitted = explorer.turn_submitted_update_id == exploration_item_id
+                continue_exploring_on_stop = explorer.turn_continue_exploring
                 explorer.turn_submitted_update_id = None
+                explorer.turn_continue_exploring = False
                 if stop is None or stop.is_budget_limit:
                     if already_submitted:
                         submitted_item = self.workflow.exploration_pool.get(exploration_item_id)
@@ -1011,6 +1021,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                             if exploration_item_id != BASELINE_ID:
                                 slot.awaiting_experiment_id = exploration_item_id
                             slot.begin_round(NewExplorationRound())
+                        elif continue_exploring_on_stop:
+                            slot.required_parent_exploration_id = None
+                            slot.suggested_direction = None
+                            slot.enter_implement(exploration_item_id)
                         else:
                             slot.required_parent_exploration_id = None
                             slot.suggested_direction = None
@@ -1112,6 +1126,12 @@ class ExplorationSubflow(ExplorerPoolBase):
         explorer = slot.explorer
         assert explorer is not None
         item = workflow.exploration_pool.get(exploration_item_id)
+        if explorer.turn_continue_exploring:
+            explorer.turn_continue_exploring = False
+            slot.consecutive_aborted_rounds = 0
+            slot.enter_implement(exploration_item_id)
+            workflow.save_checkpoint()
+            return InNodeContinuation()
         if exploration_item_id == BASELINE_ID:
             broadcast_baseline_notice(
                 self,
