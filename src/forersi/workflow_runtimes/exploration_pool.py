@@ -69,6 +69,7 @@ __all__ = [
     "ExplorationItemStatus",
     "ExplorationPool",
     "ExplorationSubmission",
+    "ReferenceExplorationPool",
     "SessionProgress",
     "database_commit_token",
     "format_compact_duration",
@@ -2601,6 +2602,24 @@ class ExplorationPool:
                 text = progress_markdown(item_from_row(row))
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     write_private_text(path, text)
+
+
+class ReferenceExplorationPool(ExplorationPool):
+    """Resolve artifacts against a reference session but open SQLite only on private copies."""
+
+    def __init__(self, workspace: Path) -> None:
+        """Keep original workspace paths for checkout, patch and bundle resolution."""
+        super().__init__(workspace, read_only=True)
+
+    @contextmanager
+    def connection(self, *, check_same_thread: bool = True) -> Generator[sqlite3.Connection]:
+        """Avoid creating WAL/SHM files in the source even when SQLite uses mode=ro."""
+        from forersi.workflow_runtimes.session_access import public_snapshot
+
+        with public_snapshot(self.workspace, lineage_only=True) as snapshot:
+            staged = ExplorationPool(snapshot, read_only=True)
+            with staged.connection(check_same_thread=check_same_thread) as database:
+                yield database
 
 
 # ------------------------------------------------------------------

@@ -45,7 +45,7 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
-    ExplorationPool,
+    ReferenceExplorationPool,
 )
 from forersi.workflow_runtimes.git_lineage import (
     NodeSnapshotRef,
@@ -235,7 +235,7 @@ def plan_reference_adoption(
     # Stage 2: Load the reference pool read-only and verify every selected node is either settled
     # `mature` or a settled `retired` frontier winner with `valid` measurements, backed by an
     # intact checkout or a deterministically reconstructable `workspace.patch`.
-    ref_pool = ExplorationPool(ref.directory, read_only=True)
+    ref_pool = ReferenceExplorationPool(ref.directory)
     try:
         ref_items = ref_pool.list()
     except (
@@ -914,7 +914,7 @@ def resolve_reference_explorer_model(
         if upstream_dir is None:
             return None
         with suppress(OSError, ValueError, FileNotFoundError):
-            upstream_item = ExplorationPool(upstream_dir, read_only=True).get(ref_id.strip())
+            upstream_item = ReferenceExplorationPool(upstream_dir).get(ref_id.strip())
             if upstream_item.explorer_model:
                 return upstream_item.explorer_model
             if upstream_item.reused_from:

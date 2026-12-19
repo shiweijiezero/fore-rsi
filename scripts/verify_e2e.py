@@ -2186,10 +2186,16 @@ async def verify_read_only_archives() -> None:
     from textual.widgets import TextArea
 
     from forersi.cli.parser import parse_args
+    from forersi.config import WorkflowConfig
     from forersi.main import validate_session_launch_state
     from forersi.sessions.remote_responder import snapshot_sqlite_database_bytes
     from forersi.ui.tui.archive import ArchiveApp
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.exploration_pool import (
+        ExplorationItem,
+        ExplorationPool,
+        ReferenceExplorationPool,
+    )
+    from forersi.workflow_runtimes.loader import load_workflow_class
     from forersi.workflow_runtimes.session_access import CHECKPOINT, RECORD, inspect_session
     from forersi.workflow_runtimes.session_portability import (
         inspect_cli_session_target,
@@ -2354,6 +2360,9 @@ async def verify_read_only_archives() -> None:
                 refs = WorkflowRunner.resolve_reference_sessions((directory.name,), output)
                 if refs[0].directory != directory:
                     raise AssertionError(refs)
+                reference_pool = ReferenceExplorationPool(refs[0].directory)
+                if reference_pool.get("2").description != "committed in WAL":
+                    raise AssertionError("Reference reader missed a committed WAL update")
                 app = ArchiveApp(directory, access)
                 app.load_pages()
                 if not any(
@@ -2373,6 +2382,20 @@ async def verify_read_only_archives() -> None:
                     raise AssertionError(refused)
                 if inventory(directory) != before:
                     raise AssertionError("Archive or WAL modified by preflight, reference or view")
+
+            # A closed WAL database may have no sidecars. Even opening it with mode=ro
+            # can create them when the consumer discovers its accessible directories.
+            before = inventory(directory)
+            consumer = WorkflowRunner(
+                load_workflow_class("task-default"),
+                WorkflowConfig(workflow_name="task-default", references=(directory.name,)),
+                f"consumer-{workflow}",
+                output,
+                cache_dir=output / "cache",
+            )
+            consumer.workflow.workflow_accessible_directories()
+            if inventory(directory) != before:
+                raise AssertionError("Discovering reference directories changed the source")
 
             # Reject future formats independently. Keep the public store usable across private changes.
             metadata.update(workflow_name="task-default", session_schema_version=1)

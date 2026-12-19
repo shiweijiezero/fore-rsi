@@ -276,6 +276,7 @@ class BaseWorkflow(ABC):
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
         # Break import cycle with session_monitor -> base_workflow.
+        from forersi.workflow_runtimes.exploration_pool import ReferenceExplorationPool
         from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
 
         pool = getattr(self, "exploration_pool", None)
@@ -284,7 +285,11 @@ class BaseWorkflow(ABC):
             self.cache_directory.expanduser().resolve(),
         ]
         for reference in self.reference_sessions:
-            candidates.extend(collect_target_accessible_directories(reference.directory))
+            candidates.extend(
+                collect_target_accessible_directories(
+                    reference.directory, pool=ReferenceExplorationPool(reference.directory)
+                )
+            )
         return prune_covered_directories(candidates)
 
     def team_graph_metadata(self) -> dict[str, object]:
