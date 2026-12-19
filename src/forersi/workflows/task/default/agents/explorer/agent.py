@@ -256,20 +256,29 @@ class ExplorerAgent(BaseAgent):
                 if hasattr(self.workflow, "exploration")
                 else []
             )
-            explorer_lane: str | None = None
-            if hasattr(self.workflow, "exploration"):
-                slot_names = sorted(
-                    {self.agent_name, *self.workflow.exploration.slots.keys()},
-                    key=lambda name: (
-                        (0, int(name.rsplit("-", 1)[-1]))
-                        if "-" in name and name.rsplit("-", 1)[-1].isdecimal()
-                        else (1, name)
+            counts_by_parent: dict[str, dict[str, int]] = {}
+            for item in self.workflow.exploration_pool.list():
+                if item.status == "rejected":
+                    continue
+                for parent_id in dict.fromkeys(item.parent_exploration_ids):
+                    row = counts_by_parent.setdefault(
+                        parent_id, {"children": 0, "mature": 0, "retired": 0}
+                    )
+                    row["children"] += 1
+                    if item.status in ("mature", "retired"):
+                        row[item.status] += 1
+            parent_branch_counts = [
+                {"parent": f"#{parent_id}", **row}
+                for parent_id, row in sorted(
+                    counts_by_parent.items(),
+                    key=lambda entry: (
+                        -entry[1]["children"],
+                        -entry[1]["retired"],
+                        int(entry[0]) if entry[0].isdecimal() else -1,
+                        entry[0],
                     ),
-                )
-                quota = self.workflow.exploration.explorer_pool_quota()
-                lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
-                if lane_total > 1 and self.agent_name in slot_names:
-                    explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
+                )[:6]
+            ]
             if await self.request_step(
                 "select_direction",
                 submit_exploration_item,
@@ -286,8 +295,8 @@ class ExplorerAgent(BaseAgent):
                 exploration_item_id=required_parent_exploration_id,
                 feedback=feedback,
                 explorer_name=self.agent_name,
-                explorer_lane=explorer_lane,
                 selecting_peers=selecting_peers,
+                parent_branch_counts=parent_branch_counts,
                 active_items=self.workflow.exploration_pool.active_items_summary(),
                 unmerged_component_leaders=find_unmerged_component_leaders(
                     self.workflow.exploration_pool

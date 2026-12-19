@@ -6324,6 +6324,59 @@ async def verify_submit_and_failure_reporting() -> None:
             raise AssertionError("Expected `ExplorationSubmission` to reject `estimated_seconds`.")
         except ValidationError:
             pass
+        from forersi.workflows.task.default.agents.explorer import ExplorerAgent
+
+        # Verify `ExplorerAgent.propose_direction` computes `parent_branch_counts` from live pool
+        # lineage (deduplicating duplicate parents, excluding `rejected`, breaking ties numerically).
+        for item_id, item_status, item_parents in (
+            ("0", "mature", []),
+            ("1", "mature", ["0", "0"]),
+            ("2", "retired", ["0"]),
+            ("3", "rejected", ["0"]),
+            ("10", "retired", ["2"]),
+            ("11", "retired", ["10"]),
+            ("12", "retired", ["2"]),
+            ("13", "retired", ["10"]),
+        ):
+            unpriced_hb_wf.exploration_pool.add(
+                ExplorationItem(
+                    exploration_id=item_id,
+                    name=f"Branch {item_id}",
+                    description=f"Test node {item_id}",
+                    status=item_status,
+                    parent_exploration_ids=item_parents,
+                ),
+                task_revision_number=1,
+            )
+        captured_step_kwargs: dict[str, object] = {}
+        count_explorer = ExplorerAgent(
+            "explorer-1",
+            unpriced_hb_wf.workgroups.ensure("explorers"),
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=unpriced_hb_wf,
+        )
+
+        async def capture_select_step(step_name: str, *tools: object, **kwargs: object) -> bool:
+            del step_name, tools
+            captured_step_kwargs.update(kwargs)
+            return True
+
+        count_explorer.request_step = capture_select_step  # type: ignore[method-assign]
+        await count_explorer.propose_direction(None, None)
+        computed_branch_counts = captured_step_kwargs.get("parent_branch_counts")
+        expected_branch_counts = [
+            {"parent": "#2", "children": 2, "mature": 0, "retired": 2},
+            {"parent": "#10", "children": 2, "mature": 0, "retired": 2},
+            {"parent": "#0", "children": 2, "mature": 1, "retired": 1},
+        ]
+        if (
+            computed_branch_counts != expected_branch_counts
+            or "explorer_lane" in captured_step_kwargs
+        ):
+            raise AssertionError(
+                f"Unexpected `parent_branch_counts` or leftover `explorer_lane`: "
+                f"{captured_step_kwargs!r}"
+            )
         rendered_sel = wf.render_role_prompt(
             "explorer/select_direction.j2",
             {
@@ -6335,6 +6388,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 "feedback": None,
                 "explorer_name": "explorer-1",
                 "selecting_peers": ["explorer-2", "explorer-3"],
+                "parent_branch_counts": computed_branch_counts,
                 "active_items": active_sibs,
             },
         )
@@ -6379,6 +6433,8 @@ async def verify_submit_and_failure_reporting() -> None:
             "Session budget status:" in rendered_sel
             or "Session resource telemetry:" not in rendered_sel
             or "Active in-flight branches" not in rendered_sel
+            or "Direct child counts by parent" not in rendered_sel
+            or "Parallel Explorer lane" in rendered_sel
             or "Concurrent Explorers currently selecting" not in rendered_sel
             or "Session resource telemetry:" not in rendered_conc_spend
             or "Current node usage:" not in rendered_conc_spend
@@ -7644,9 +7700,12 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                 "feedback": None,
             },
         )
-        if "On multi-parent merges" not in inf_select:
+        if (
+            "On multi-parent merges" not in inf_select
+            or "never hand-scaled estimates alone" not in inf_select
+        ):
             raise AssertionError(
-                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan:\n{inf_select}"
+                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan and direct-probe rule:\n{inf_select}"
             )
 
 
@@ -25014,6 +25073,7 @@ async def verify_checker_pool_and_subagents() -> None:
         if (
             "## Knowledge Base Digest" not in kb_brief_text
             or "kernels/tile-bounds.md" not in kb_brief_text
+            or "saturates 96 KB SMEM" in kb_brief_text
         ):
             raise AssertionError(
                 f"Expected `write_frontier_brief` to render `Knowledge Base Digest`:\n{kb_brief_text}"
