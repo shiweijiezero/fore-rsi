@@ -88,6 +88,7 @@ async def verify_end_to_end(
     from forersi.workflow_runtimes import WorkflowRunner
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
+    await verify_read_only_archives()
     await verify_deferred_steers()
     await verify_agy_post_error_retry_state_machine()
     await verify_worker_dispatch()
@@ -468,6 +469,9 @@ async def verify_end_to_end(
 
         ref_runner.write_session_record(WorkflowState.STOPPED, None)
         ref_record_path = WorkflowRunner.session_record_path(output_dir, ref_session_name)
+        written = json.loads(ref_record_path.read_text(encoding="utf-8"))
+        if written.get("session_schema_version") != 1 or not written.get("forersi_version"):
+            raise AssertionError("Missing session format or producer version")
         ref_resumed = WorkflowRunner(
             inference_cls,
             WorkflowConfig(workflow_name="task-inference"),
@@ -2167,6 +2171,260 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     nudge = build_step_retry_prompt(expected_step, sample_calls)
     if "missing goals" not in nudge or "Do not repeat" not in nudge:
         raise AssertionError(f"Unexpected default step retry prompt: {nudge!r}")
+
+
+async def verify_read_only_archives() -> None:
+    """Exercise the real SQLite readers, Textual navigation and CLI rejection on generated archives."""
+    import hashlib
+    import json
+    import sqlite3
+    from contextlib import chdir, closing, redirect_stderr
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from textual.widgets import TextArea
+
+    from forersi.cli.parser import parse_args
+    from forersi.main import validate_session_launch_state
+    from forersi.sessions.remote_responder import snapshot_sqlite_database_bytes
+    from forersi.ui.tui.archive import ArchiveApp
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.session_access import CHECKPOINT, RECORD, inspect_session
+    from forersi.workflow_runtimes.session_portability import (
+        inspect_cli_session_target,
+        rebase_subworkflow_records,
+    )
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflows.task.default.checkpoint import (
+        TaskDefaultWorkflowCheckpoint,
+        save_checkpoint,
+    )
+
+    def inventory(directory: Path) -> dict[Path, tuple[int, bytes]]:
+        """Include SQLite sidecars, additions, mtime and content, including same-content rewrites."""
+        return {
+            path: (
+                path.stat().st_mtime_ns,
+                hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"",
+            )
+            for path in directory.rglob("*")
+        }
+
+    def check_open(directory: Path, *options: str, conflict: bool = False) -> None:
+        """Exercise creation flag checks without starting a terminal or a workflow."""
+        args = ["--session", str(directory), *options]
+        config = parse_args(args)
+        errors = StringIO()
+        try:
+            with redirect_stderr(errors):
+                validate_session_launch_state(
+                    config, args, name=directory.name, record=directory / RECORD, saved=True
+                )
+        except SystemExit as error:
+            if not conflict or error.code != 2:
+                raise AssertionError(errors.getvalue()) from error
+        else:
+            if conflict:
+                raise AssertionError(f"Accepted conflicting archive options: {options}")
+
+    with TemporaryDirectory() as temp:
+        output = Path(temp).resolve()
+        report_only = output / "report-only"
+        report_only.mkdir()
+        (report_only / "report.md").write_text("Recovered", encoding="utf-8")
+        before = inventory(report_only)
+        check_open(report_only)
+        check_open(report_only, "--workflow=task-default", conflict=True)
+        # Only viewing may accept a report in the absence of a workflow record.
+        refused = run_cli(["delete", "--session", str(report_only)])
+        if not refused.returncode or inventory(report_only) != before:
+            raise AssertionError("Management command accepted an unrelated folder")
+        target = inspect_cli_session_target(
+            report_only.name,
+            output / "elsewhere",
+            bindings={report_only.name: output},
+            allow_new_directory=True,
+            allow_archive=True,
+        )
+        if target.session_directory != report_only or target.stale_bound_output:
+            raise AssertionError("Lost a report-only session binding")
+        cwd = output / "cwd"
+        other_record = cwd / report_only.name / RECORD
+        other_record.parent.mkdir(parents=True)
+        other_record.write_text("{}", encoding="utf-8")
+        with chdir(cwd):
+            target = inspect_cli_session_target(
+                report_only.name, output, bindings={}, allow_archive=True
+            )
+            if target.session_directory != report_only or target.saved_record_exists:
+                raise AssertionError("Opening a listed report selected a same-named CWD session")
+        marker = output / "unexpected-import"
+        custom = output / "custom"
+        custom_file = custom / "workflow.py"
+        (custom / RECORD).parent.mkdir(parents=True)
+        custom_file.write_text(f"open({str(marker)!r}, 'w').close()", encoding="utf-8")
+        (custom / RECORD).write_text(
+            json.dumps(
+                dict(
+                    session_name=custom.name,
+                    workflow_name="default",
+                    workflow_spec=str(custom_file),
+                    state="stopped",
+                )
+            ),
+            encoding="utf-8",
+        )
+        if not inspect_session(custom).custom or marker.exists():
+            raise AssertionError("Custom workflow was aliased or imported by inspection")
+        child = custom / "subworkflows" / "future"
+        (child / RECORD).parent.mkdir(parents=True)
+        (child / RECORD).write_text(
+            json.dumps(
+                dict(
+                    session_name=child.name,
+                    workflow_name="task-default",
+                    session_schema_version=42,
+                    state="completed",
+                )
+            ),
+            encoding="utf-8",
+        )
+        before = inventory(child)
+        rebase_subworkflow_records(custom, cache_dir=output / "cache")
+        if inventory(child) != before:
+            raise AssertionError("Rewrote an unsupported child")
+        for workflow in ("default", "inference"):
+            directory = output / f"archive-{workflow}"
+            record = directory / RECORD
+            checkpoint = directory / CHECKPOINT
+            checkpoint.parent.mkdir(parents=True)
+            metadata = dict(
+                session_name=directory.name, workflow_name=workflow, state="failed", harness="pi"
+            )
+            record.write_text(json.dumps(metadata), encoding="utf-8")
+            checkpoint.write_text(
+                json.dumps(
+                    {
+                        "watchdog_pool_agents": {"watchdog-1": 4},
+                        "checker_pool_agents": ["checker-1"],
+                        "explorer_pool_slots": [{"needs_entry_reset": True}]
+                        if workflow == "inference"
+                        else [],
+                        "interrupted_runs": {"6": {"pid": 100, "status": "interrupted"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (directory / "report.md").write_text("Saved report", encoding="utf-8")
+            check_open(directory)
+            check_open(directory, "--workflow=task-default", conflict=True)
+            check_open(directory, "--harness", "pi")
+            check_open(directory, "--harness", "codex", conflict=True)
+            check_open(directory, "--task", "house-prices-cpu", conflict=True)
+            check_open(directory, "--reference", str(custom), conflict=True)
+            pool = ExplorationPool(directory)
+            with closing(sqlite3.connect(pool.database_path)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                for index, parents in enumerate(([], ["0"], ["1", "0"])):
+                    pool.add(
+                        ExplorationItem(
+                            name=f"node-{index}",
+                            description="Archive fixture",
+                            parent_exploration_ids=parents,
+                        ),
+                        task_revision_number=1,
+                    )
+                writer.execute(
+                    "UPDATE explorations SET description='committed in WAL' WHERE exploration_id='2'"
+                )
+                writer.commit()
+                before = inventory(directory)
+                mirror = output / "mirror.sqlite3"
+                mirror.write_bytes(snapshot_sqlite_database_bytes(pool.database_path))
+                with closing(sqlite3.connect(mirror)) as copied:
+                    if copied.execute(
+                        "SELECT description FROM explorations WHERE exploration_id='2'"
+                    ).fetchone() != ("committed in WAL",):
+                        raise AssertionError("Remote snapshot lost committed data")
+                access = inspect_session(directory)
+                if access.format != "legacy" or not access.resume_error or access.reference_error:
+                    raise AssertionError(access)
+                refs = WorkflowRunner.resolve_reference_sessions((directory.name,), output)
+                if refs[0].directory != directory:
+                    raise AssertionError(refs)
+                app = ArchiveApp(directory, access)
+                app.load_pages()
+                if not any(
+                    "#1, #0" in title and "committed in WAL" in str(page)
+                    for title, page in app.pages
+                ):
+                    raise AssertionError("Missing parent edges or committed WAL data")
+                async with app.run_test() as pilot:
+                    await pilot.press("down")
+                    await pilot.pause()
+                    reader = app.query_one(TextArea)
+                    if not reader.read_only or reader.text != "Saved report":
+                        raise AssertionError("Archive report navigation failed")
+                    await pilot.press("tab", "q")
+                refused = run_cli(["resume", "--detach", "--session", str(directory)])
+                if refused.returncode != 2 or "Legacy workflow" not in refused.stderr:
+                    raise AssertionError(refused)
+                if inventory(directory) != before:
+                    raise AssertionError("Archive or WAL modified by preflight, reference or view")
+
+            # Reject future formats independently. Keep the public store usable across private changes.
+            metadata.update(workflow_name="task-default", session_schema_version=1)
+            record.write_text(json.dumps(metadata), encoding="utf-8")
+            save_checkpoint(directory, TaskDefaultWorkflowCheckpoint())
+            if (
+                inspect_session(directory).resume_error
+                or json.loads(checkpoint.read_bytes())["checkpoint_schema_version"] != 1
+            ):
+                raise AssertionError("Current session did not round trip")
+            checkpoint.write_text('{"checkpoint_schema_version": 2}', encoding="utf-8")
+            access = inspect_session(directory)
+            if not access.resume_error or access.reference_error:
+                raise AssertionError(access)
+            record.write_text(
+                json.dumps(dict(metadata, session_schema_version=2)), encoding="utf-8"
+            )
+            if not inspect_session(directory).reference_error:
+                raise AssertionError("Future public schema accepted")
+            record.write_text(json.dumps(metadata), encoding="utf-8")
+            if not any(
+                row["session_name"] == directory.name and row["state"] == "incompatible"
+                for row in WorkflowRunner.list_workflow_sessions(output)
+            ):
+                raise AssertionError("Default list missed incompatible checkpoint")
+            save_checkpoint(directory, TaskDefaultWorkflowCheckpoint())
+            with closing(sqlite3.connect(pool.database_path)) as writer:
+                if writer.execute("PRAGMA user_version").fetchone()[0] != 1:
+                    raise AssertionError("Unversioned new node store")
+                writer.execute("PRAGMA user_version=2")
+            before = inventory(directory)
+            summary = {
+                row["session_name"]: row for row in WorkflowRunner.list_workflow_sessions(output)
+            }
+            if summary[directory.name]["state"] != "failed" or "details" in summary[directory.name]:
+                raise AssertionError("Default list should defer public store validation")
+            detailed = WorkflowRunner.list_workflow_sessions(output, details=True)
+            if not any(
+                row["session_name"] == directory.name and "user_version" in str(row["details"])
+                for row in detailed
+            ):
+                raise AssertionError("Detailed list missed unsupported SQLite version")
+            if not inspect_session(directory).reference_error or inventory(directory) != before:
+                raise AssertionError("Future node store accepted or changed by inspection")
+            record.write_text("{", encoding="utf-8")
+            check_open(directory)
+            check_open(directory, "--harness", "pi", conflict=True)
+            if inspect_session(directory).format != "unreadable":
+                raise AssertionError("Broken record treated as new")
+        listed = run_cli(["list", "--details", "--output-dir", str(output)])
+        if listed.returncode or "format=unreadable" not in listed.stdout or marker.exists():
+            raise AssertionError(listed)
 
 
 async def verify_deferred_steers() -> None:
@@ -4194,9 +4452,13 @@ async def verify_submit_and_failure_reporting() -> None:
                 )
             if wd_harness == "codex":
                 auditor_perm = rt.permission_settings()  # type: ignore[attr-defined]
+                # Compare decoded paths so Windows backslashes survive JSON escaping.
+                roots_prefix = "sandbox_workspace_write.writable_roots="
                 if not any(
-                    "sandbox_workspace_write.writable_roots=" in arg for arg in auditor_perm
-                ) or not any(str(wf.session_directory.resolve()) in arg for arg in auditor_perm):
+                    str(wf.session_directory.resolve()) in json.loads(arg.removeprefix(roots_prefix))
+                    for arg in auditor_perm
+                    if arg.startswith(roots_prefix)
+                ):
                     raise AssertionError(
                         f"Expected Codex Watchdog to expose `<target_session>` in `writable_roots`: {auditor_perm!r}"
                     )
@@ -19099,7 +19361,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             ),
             task_revision_number=1,
         )
-        with sqlite3.connect(legacy_seed.database_path) as legacy_conn:
+        with closing(sqlite3.connect(legacy_seed.database_path)) as legacy_conn:
             legacy_conn.execute("ALTER TABLE explorations DROP COLUMN active_work_seconds")
             legacy_conn.execute(
                 "ALTER TABLE explorations DROP COLUMN active_work_started_at_seconds"
@@ -37555,7 +37817,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
                 raise AssertionError(
                     f"Expected non-blocking WAL checkpoint under concurrent RO reader, took {slot_elapsed:.2f}s."
                 )
-        with sqlite3.connect(big_pool.database_path) as ext_conn:
+        with closing(sqlite3.connect(big_pool.database_path)) as ext_conn:
             ext_conn.execute("UPDATE session_progress SET active_explorers = 9")
             ext_conn.commit()
         big_pool.set_experiment_blocker("gpu busy", {"0"})

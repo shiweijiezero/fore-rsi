@@ -28,6 +28,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         parse_args --> config.ssh is set                       --> stream remote deltas & render locally --> END
                    +-> non-interactive session_action          --> dispatch_local_session_action --> END
                    +-> session route (`--detach` skips TTY & nested-pane checks)
+                           +-- archive-only record         --> ArchiveApp (no host or cleanup) --> END
                            +-- session_action == "resume"      --> resume_existing_workflow(standby=False)
                            +-- saved workflow record exists    --> resume_existing_workflow(standby=True)
                            +-- new session name                --> run_new_workflow (detached host)
@@ -94,39 +95,74 @@ async def main(args: Sequence[str] | None = None) -> None:
             project_output_dir,
             explicit_output_dir=explicit_output_dir,
             allow_new_directory=config.session_action in (None, "run"),
+            allow_archive=config.session_action is None,
         )
     except (OSError, ValueError, RuntimeError) as error:
         usage_error(str(error))
 
-    validate_session_launch_state(
-        config,
-        arguments,
-        name=inspected_target.session_name,
-        record=WorkflowRunner.session_record_path(
-            inspected_target.output_dir,
-            inspected_target.session_name,
-        ),
-        saved=inspected_target.saved_record_exists,
-        reference_output_dir=project_output_dir,
-        explicit_output_dir=explicit_output_dir,
-    )
-
-    if not config.detach and (
-        handed_off := maybe_handoff_to_gpu_terminal(
-            inspected_target.session_name,
-            tuple(arguments),
-        )
-    ):
-        print(handed_off)
-        return
+    from forersi.workflow_runtimes.session_access import inspect_session
 
     try:
         with session_startup(inspected_target.session_name):
-            name, config.output_dir = await asyncio.to_thread(
-                materialize_cli_session_target,
-                inspected_target,
-                cache_dir=config.cache_dir,
+            current = inspect_cli_session_target(
+                config.session,
+                project_output_dir,
+                explicit_output_dir=explicit_output_dir,
+                allow_new_directory=config.session_action in (None, "run"),
+                allow_archive=config.session_action is None,
             )
+            if current != inspected_target:
+                usage_error("Session binding changed during startup. Retry the command.")
+            archive = None
+            directory = current.session_directory
+            if (
+                not current.saved_record_exists
+                and directory.is_dir()
+                and any(directory.iterdir())
+                and not (directory / "report.md").is_file()
+            ):
+                usage_error(f"{directory} is not empty and has no runtime/workflow.json.")
+            existing = current.saved_record_exists or (directory / "report.md").is_file()
+            validate_session_launch_state(
+                config,
+                arguments,
+                name=current.session_name,
+                record=WorkflowRunner.session_record_path(current.output_dir, current.session_name),
+                saved=existing,
+                reference_output_dir=project_output_dir,
+                explicit_output_dir=explicit_output_dir,
+            )
+            if existing:
+                access = await asyncio.to_thread(inspect_session, directory)
+                if access.resume_error or (access.custom and config.session_action is None):
+                    if config.session_action is not None or config.detach:
+                        usage_error(
+                            f"Cannot start session {current.session_name!r}: {access.resume_error} "
+                            f"Open read-only with 'forersi --session {current.session_name}'."
+                        )
+                    from forersi.ui.tui.archive import ArchiveApp
+
+                    archive = ArchiveApp(directory, access)
+
+            if archive is None:
+                if not config.detach and (
+                    handed_off := maybe_handoff_to_gpu_terminal(
+                        inspected_target.session_name,
+                        tuple(arguments),
+                    )
+                ):
+                    print(handed_off)
+                    return
+
+                name, config.output_dir = await asyncio.to_thread(
+                    materialize_cli_session_target,
+                    inspected_target,
+                    cache_dir=config.cache_dir,
+                )
+        if archive is not None:
+            await asyncio.to_thread(archive.load_pages)
+            await archive.run_async()
+            return
         if not inspected_target.saved_record_exists and config.workflow.references:
             resolved_references = await asyncio.to_thread(
                 WorkflowRunner.resolve_reference_sessions,
@@ -141,9 +177,15 @@ async def main(args: Sequence[str] | None = None) -> None:
     except (OSError, ValueError, RuntimeError) as error:
         usage_error(str(error))
     config.session = name
-    config.output_dir = resolve_session_storage(name, config.output_dir)
-    record = WorkflowRunner.session_record_path(config.output_dir, name)
+    bound = resolve_session_storage(name, config.output_dir)
+    record = WorkflowRunner.session_record_path(bound, name)
     saved = record.is_file()
+    if (
+        bound.resolve() != config.output_dir.resolve()
+        or saved != inspected_target.saved_record_exists
+    ):
+        usage_error("Session storage changed during startup. Retry the command.")
+    config.output_dir = bound
 
     terminal = TuiRunner(name)
     try:
@@ -208,7 +250,7 @@ async def dispatch_local_session_action(
 
     setup_logging(config.logging)
     if config.session_action == "list":
-        await list_sessions(config.output_dir)
+        await list_sessions(config.output_dir, details=config.details)
         return
     try:
         inspected_action_target = await asyncio.to_thread(
@@ -267,12 +309,17 @@ def validate_session_launch_state(
         usage_error(
             f"Session {name!r} already exists; use '{resume_hint}' or choose a new session name."
         )
-    if saved and config.session_action is None:
+    supplied = supplied_option_names(arguments)
+    if saved and config.session_action is None and supplied.intersection(
+        {"--workflow", "--task", "--harness", "--reference"}
+    ):
+        if not record.is_file():
+            usage_error(f"Session {name!r} has no workflow record. Omit creation flags to view the report.")
         try:
             conflicts = WorkflowRunner.conflicting_new_session_options(
                 record,
                 config.workflow,
-                supplied_option_names(arguments),
+                supplied,
                 reference_output_dir=reference_output_dir,
                 explicit_output_dir=explicit_output_dir,
             )

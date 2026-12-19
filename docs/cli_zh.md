@@ -16,6 +16,7 @@ forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
 forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
+forersi [--output-dir PATH] list --details
 forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME | DIR
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME | DIR
 forersi -h | --help
@@ -79,6 +80,8 @@ forersi resume --session sglang-throughput --workflow outputs/rsi-inference/work
 forersi list
 ```
 
+本机默认列表检查元数据和内置断点。列表中的状态不能保证公共数据完整或会话能够续跑。可用 `forersi list --details` 查看记录中的状态、格式、公共数据检查结果和阻止恢复的原因。该选项不查询终端服务，不能与 `--ssh` 一起使用。通过格式检查后，恢复时仍须检查宿主、后端和资源。
+
 支持交互式与非交互式 Shell，向 `stdout` 输出 `SESSION`、`WORKFLOW`、`WORKFLOW_STATE`、`TERMINAL_SERVER` 四列表格，不接受 `--session` 或工作流参数，不修改任何磁盘记录。
 
 `WORKFLOW_STATE` 取值说明：
@@ -90,7 +93,7 @@ forersi list
 | `stopped` | 通过 `forersi stop`、`Ctrl+C`、Coordinator 指令、预算到点、满足停止条件或因额度/断网保护平稳停机 |
 | `failed` | 工作流宿主因未捕获异常退出 |
 | `interrupted` | 记录仍为 `running`，但宿主进程已不在（或 PID 已被其他进程复用） |
-| `incompatible` | 旧版或损坏的会话格式，可用 `forersi delete --session NAME` 清理 |
+| `incompatible` | 当前安装无法直接打开工作流。用 `list --details` 查看原因，用 `--session NAME` 只读查阅 |
 | `unknown` | 缺少进程标识信息，或操作系统拒绝查询该进程 |
 | `—` | 尚无 `runtime/workflow.json` 记录 |
 
@@ -142,7 +145,7 @@ forersi resume --session sglang-throughput
 ```
 
 - 会话在运行过程中会自动将外部任务 Markdown、外部目录型工作流定义、外部 `#0` 基线工作区（`workspaces/0-portable`）与外部原生 CLI 对话记录增量保存在 `<output-dir>/<session>/` 内部，即使运行中途或意外中断后直接拷走文件夹也不会丢失上下文。
-- 向 `forersi --session ...`、`forersi resume --session ...` 或 `--reference ...` 传入迁移后的文件夹名或文件夹路径时，会自动清理源机器残留的锁文件与临时启停控制标记，将任务、工作流、缓存、子工作流、SQLite 工作区路径与 Git worktree 元数据重定位到当前机器，并将源机器独有的原生 CLI 会话句柄归入 `.history-ids`（完整保留对话记录与 Token 账本）。通过 `--session` 打开的主会话会注册到 `sessions.sqlite3`，而 `--reference` 仅以只读方式挂载历史会话目录而不修改 `sessions.sqlite3`（`forersi list` 保持纯只读扫描，不改写磁盘文件）。
+- 打开兼容的原生工作区或显式恢复兼容的迁移副本时，会自动清理源机器残留的锁文件与临时启停控制标记，将任务、工作流、缓存、子工作流、SQLite 工作区路径与 Git worktree 元数据重定位到当前机器，并将源机器独有的原生 CLI 会话句柄归入 `.history-ids`（完整保留对话记录与 Token 账本）。通过 `--session` 打开的兼容原生会话会注册到 `sessions.sqlite3`，而 `--reference` 仅以只读方式挂载历史会话目录而不修改 `sessions.sqlite3`（`forersi list` 保持纯只读扫描，不改写磁盘文件）。
 
 ### 使用 `--ssh` 本地渲染查看远程服务器会话
 

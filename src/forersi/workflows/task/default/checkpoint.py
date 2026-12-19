@@ -139,6 +139,8 @@ class InterruptedRunCheckpoint(BaseModel):
 class TaskDefaultWorkflowCheckpoint(BaseModel):
     """Complete serializable orchestration checkpoint for `TaskDefaultWorkflow`."""
 
+    checkpoint_schema_version: Literal[1] = 1
+
     model_config = ConfigDict(extra="forbid")
 
     @model_validator(mode="before")

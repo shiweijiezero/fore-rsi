@@ -211,8 +211,15 @@ async def resume_existing_workflow(
     has_cli_overrides = bool(supplied_options & RESUME_OVERRIDE_OPTIONS)
 
     with session_startup(name):
-        config.output_dir = resolve_session_storage(name, config.output_dir)
-        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
+        from forersi.workflow_runtimes.session_access import inspect_session
+
+        bound = resolve_session_storage(name, config.output_dir)
+        if bound.resolve() != config.output_dir.resolve():
+            raise ValueError("Session binding changed before attach. Retry the command.")
+        session_dir = WorkflowRunner.session_directory(bound, name)
+        access = await asyncio.to_thread(inspect_session, session_dir)
+        if access.resume_error or (standby and access.custom):
+            raise ValueError(access.resume_error or "Open the custom workflow archive read-only.")
         rebase_relocated_session_directory(
             session_dir,
             output_dir=config.output_dir,
@@ -737,9 +744,7 @@ def deserialize_host_config(payload: str) -> Config:
         workflow=WorkflowConfig(
             workflow_name=workflow_payload["workflow_name"],
             task=(
-                Path(workflow_payload["task"])
-                if workflow_payload.get("task") is not None
-                else None
+                Path(workflow_payload["task"]) if workflow_payload.get("task") is not None else None
             ),
             references=tuple(workflow_payload.get("references") or ()),
             harness=workflow_payload.get("harness"),
@@ -754,9 +759,7 @@ def deserialize_host_config(payload: str) -> Config:
         logging=LoggingConfig(
             level=logging_payload["level"],
             file=(
-                Path(logging_payload["file"])
-                if logging_payload.get("file") is not None
-                else None
+                Path(logging_payload["file"]) if logging_payload.get("file") is not None else None
             ),
             format=logging_payload["format"],
         ),

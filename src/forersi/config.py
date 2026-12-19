@@ -173,6 +173,9 @@ class Config:
     # Start or resume the session in the background without attaching an interactive terminal client.
     detach: Annotated[bool, arg(prefix_name=False)] = False
 
+    # Show recorded state, public data checks and resume blockers for local list.
+    details: Annotated[bool, arg(prefix_name=False)] = False
+
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 

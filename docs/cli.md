@@ -16,6 +16,7 @@ forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
 forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
+forersi [--output-dir PATH] list --details
 forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME | DIR
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME | DIR
 forersi -h | --help
@@ -79,6 +80,8 @@ List registered workflow sessions across saved storage bindings, unbound workflo
 forersi list
 ```
 
+The default local list checks metadata and built-in checkpoint compatibility. A recorded state does not guarantee that the public stores are intact or that the session can resume. Use `forersi list --details` locally to see recorded state, format, public store checks and resume blockers. This skips the terminal inventory and cannot be combined with `--ssh`. A passing preflight still requires host, backend and resource checks at resume time.
+
 `list` runs in both interactive and non-interactive shells, writes a four-column table (`SESSION`, `WORKFLOW`, `WORKFLOW_STATE`, `TERMINAL_SERVER`) to `stdout`, does not accept `--session` or workflow options, and never modifies saved session files.
 
 `WORKFLOW_STATE` values:
@@ -90,7 +93,7 @@ forersi list
 | `stopped` | Workflow stopped cleanly via `forersi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time, token, or cost budget, a confirmed stop condition, or a resumable quota/network pause |
 | `failed` | Workflow host exited with an unhandled exception |
 | `interrupted` | Saved state is `running`, but the recorded host process exited or its PID was reused without recording shutdown |
-| `incompatible` | Saved session record or store uses a superseded or corrupted schema; remove it with `forersi delete --session NAME` |
+| `incompatible` | This installation cannot start the saved workflow. Use `list --details` for the reason or `--session NAME` to browse read-only |
 | `unknown` | Host PID or creation timestamp is missing, or the OS denied process inspection |
 | `—` | No `runtime/workflow.json` record or saved state exists for this session |
 
@@ -144,7 +147,7 @@ forersi resume --session sglang-throughput
 ```
 
 - ForeRSI snapshots external task Markdown files, external directory-based workflow specifications, external `#0` baseline workspaces (`workspaces/0-portable`), and external CLI transcripts inside `<output-dir>/<session>/` automatically as the session runs so even mid-run or crash-interrupted session folders can be copied directly.
-- Opening, resuming, or referencing a relocated session folder automatically clears foreign-host locks and transient control markers, rebases saved task/workflow/cache/subworkflow/SQLite workspace paths and Git worktree metadata to the destination host, and rotates unreachable source-host CLI thread IDs into `.history-ids` while preserving full transcripts and token usage. Primary sessions opened via `--session` are registered in `sessions.sqlite3`, whereas `--reference` mounts prior session folders read-only without modifying `sessions.sqlite3` (`forersi list` inspects sessions read-only without mutating files on disk).
+- Opening a compatible native workspace or explicitly resuming a compatible relocated session automatically clears foreign-host locks and transient control markers, rebases saved task/workflow/cache/subworkflow/SQLite workspace paths and Git worktree metadata to the destination host, and rotates unreachable source-host CLI thread IDs into `.history-ids` while preserving full transcripts and token usage. Compatible native sessions opened via `--session` are registered in `sessions.sqlite3`, whereas `--reference` mounts prior session folders read-only without modifying `sessions.sqlite3` (`forersi list` inspects sessions read-only without mutating files on disk).
 
 ### Remote server monitoring with `--ssh`
 

@@ -64,6 +64,10 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         print(f"forersi: {config.session_action} does not accept {options_list}.", file=sys.stderr)
         raise SystemExit(2)
 
+    if config.details and (config.session_action != "list" or config.ssh is not None):
+        print("forersi: --details requires local list.", file=sys.stderr)
+        raise SystemExit(2)
+
     if config.session_action == "list" and config.session is not None:
         print("forersi: list does not accept --session.", file=sys.stderr)
         raise SystemExit(2)

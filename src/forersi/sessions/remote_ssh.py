@@ -127,6 +127,19 @@ async def view_remote_ssh_session(
                 flush=True,
             )
             await mirror.start(resume_remote=resume_remote)
+            if not resume_remote:
+                from forersi.workflow_runtimes.session_access import inspect_session
+
+                access = await asyncio.to_thread(
+                    inspect_session, mirror.mirror_directory, remote_view=True
+                )
+                if access.resume_error or access.custom:
+                    from forersi.ui.tui.archive import ArchiveApp
+
+                    archive = ArchiveApp(mirror.mirror_directory, access)
+                    await asyncio.to_thread(archive.load_pages)
+                    await archive.run_async()
+                    return
             await reset_stopped_terminal_session(mirror.local_session_name)
             bind_session_storage(mirror.local_session_name, mirror.mirror_output_dir)
             storage_bound = True

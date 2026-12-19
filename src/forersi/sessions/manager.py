@@ -50,7 +50,7 @@ EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
 # ------------------------------------------------------------------
 
 
-async def list_sessions(output_dir: Path) -> None:
+async def list_sessions(output_dir: Path, *, details: bool = False) -> None:
     """Print a combined table of workflow records and local terminal server sessions to stdout.
 
     Called by `forersi list`. Combines bound sessions from `sessions.sqlite3`, unbound
@@ -67,10 +67,18 @@ async def list_sessions(output_dir: Path) -> None:
         scan_directories.setdefault(resolve_project_path(candidate).resolve(), candidate)
     workflows = {}
     for canonical_dir, directory in scan_directories.items():
-        for session in WorkflowRunner.list_workflow_sessions(directory):
+        for session in WorkflowRunner.list_workflow_sessions(directory, details=details):
             name = str(session["session_name"])
             if canonical_bindings.get(name, canonical_default) == canonical_dir:
                 workflows[name] = session
+    if details:
+        for name in sorted(bindings.keys() | workflows.keys()):
+            session = workflows.get(name)
+            if session is None:
+                print(f"{name}: missing runtime/workflow.json")
+            else:
+                print(f"{name}  {session['workflow_name']}  {session['details']}")
+        return
     result = await run_terminal(["session", "list", "--json"], capture_output=True)
     terminals = {session["name"]: session for session in json.loads(result.stdout)["sessions"]}
 

@@ -81,6 +81,8 @@ __all__ = [
 class LeadCheckerCheckpoint(BaseModel):
     """Base durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
+    checkpoint_schema_version: Literal[1] = 1
+
     model_config = ConfigDict(extra="forbid")
 
     agent_name_counters: dict[str, int] = Field(default_factory=dict)

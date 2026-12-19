@@ -59,6 +59,8 @@ WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
 def is_relocated_session_directory(
     session_directory: Path,
     record: Mapping[str, object] | None = None,
+    *,
+    markers_only: bool = False,
 ) -> bool:
     """Return whether `session_directory` is an unrebased copy or relocated folder rather than its original host path.
 
@@ -67,7 +69,7 @@ def is_relocated_session_directory(
             +-- `remote_ssh_target` set on session/root record --> `False` (managed local SSH mirror)
             +-- `.host-location.json` present and != `<hostname>:<root>` --> `True`
             +-- root `session_name` != `<root>.name` --> `True`
-            +-- root `.host-location.json` matched --> `False`
+            +-- root marker matched or list summary (`markers_only`) --> `False`
             +-- pre-marker legacy session --> `detect_unmarked_session_relocation`
     """
     resolved = session_directory.expanduser().resolve()
@@ -103,7 +105,7 @@ def is_relocated_session_directory(
     saved_name = root_record.get("session_name")
     if isinstance(saved_name, str) and saved_name and saved_name != root_session.name:
         return True
-    if has_root_marker:
+    if has_root_marker or markers_only:
         return False
     if detect_unmarked_session_relocation(root_session, root_record):
         return True
@@ -728,10 +730,13 @@ def detect_unmarked_lineage_relocation(session_root: Path) -> bool:
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
         return False
+    from forersi.workflow_runtimes.session_access import DATABASE, public_snapshot
+
     rows: list[tuple[object, object]] = []
     with (
-        suppress(sqlite3.Error),
-        closing(sqlite3.connect(database_path, timeout=5.0)) as connection,
+        suppress(sqlite3.Error, OSError, ValueError),
+        public_snapshot(session_root.resolve(), lineage_only=True) as snapshot,
+        closing(sqlite3.connect(snapshot / DATABASE, timeout=5.0)) as connection,
     ):
         rows = connection.execute(
             "SELECT exploration_id, code_workspace_path FROM explorations "

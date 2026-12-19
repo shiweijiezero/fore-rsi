@@ -11,6 +11,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, cast
@@ -37,6 +38,14 @@ from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_access import (
+    SESSION_SCHEMA_VERSION,
+    check_session_version,
+    inspect_session,
+    listed_session,
+    public_snapshot,
+    read_metadata,
+)
 from forersi.workflow_runtimes.session_location import (
     is_directory_usable_for_cache,
     is_foreign_os_path,
@@ -47,8 +56,8 @@ from forersi.workflow_runtimes.session_location import (
     rebase_workflow_spec,
 )
 from forersi.workflow_runtimes.session_portability import (
+    inspect_cli_session_target,
     rebase_relocated_session_directory,
-    resolve_cli_session_target,
 )
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_portable_session_assets,
@@ -121,6 +130,7 @@ class WorkflowRunner:
                 cache_dir=cache_dir,
             )
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
+            check_session_version(record)
             self.reference_sessions = parse_saved_reference_sessions(
                 record.get("references"),
                 output_dir=output_dir,
@@ -299,8 +309,8 @@ class WorkflowRunner:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def list_workflow_sessions(output_dir: Path) -> list[dict[str, object]]:
-        """Return readable session summaries under `output_dir` and warn about skipped records."""
+    def list_workflow_sessions(output_dir: Path, *, details: bool = False) -> list[dict[str, object]]:
+        """Return local summaries, staging the public stores only for detailed inspection."""
         try:
             session_directories = sorted(output_dir.iterdir())
         except FileNotFoundError:
@@ -310,45 +320,22 @@ class WorkflowRunner:
         for session_directory in session_directories:
             if not session_directory.is_dir():
                 continue
-            record_path = WorkflowRunner.session_record_path(output_dir, session_directory.name)
-            try:
-                session = WorkflowRunner.read_workflow_session(session_directory)
-            except (OSError, ValueError, TypeError, KeyError) as error:
-                with suppress(OSError, ValueError):
-                    raw = json.loads(record_path.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(raw, dict)
-                        and isinstance(raw.get("session_name"), str)
-                        and isinstance(raw.get("workflow_name"), str)
-                    ):
-                        sessions.append(
-                            {
-                                "session_name": session_directory.name,
-                                "workflow_name": raw["workflow_name"],
-                                "state": "incompatible",
-                            }
-                        )
-                        continue
-                logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
+            if not (
+                WorkflowRunner.session_record_path(output_dir, session_directory.name).is_file()
+                or (session_directory / "report.md").is_file()
+            ):
                 continue
-            if session is not None:
-                if session.get(
-                    "state"
-                ) != WorkflowState.RUNNING.value and not WorkflowRunner.is_saved_session_compatible(
-                    session_directory
-                ):
-                    session["state"] = "incompatible"
-                sessions.append(session)
+            session: dict[str, object] = {"session_name": session_directory.name}
+            if details:
+                access = inspect_session(session_directory)
+                session.update(
+                    workflow_name=access.workflow, state=access.state, details=access.details()
+                )
+            else:
+                workflow, state = listed_session(session_directory)
+                session.update(workflow_name=workflow, state=state)
+            sessions.append(session)
         return sessions
-
-    @staticmethod
-    def is_saved_session_compatible(session_directory: Path) -> bool:
-        """Return whether `session_directory`'s persisted record, harness, and stores match current schemas."""
-        try:
-            WorkflowRunner.validate_saved_session_directory(session_directory)
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError):
-            return False
-        return True
 
     @staticmethod
     def validate_reference_session_directory(session_directory: Path) -> dict[str, object]:
@@ -362,12 +349,8 @@ class WorkflowRunner:
         from forersi.agent_runtimes import canonical_harness_name
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
-        record_file = (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        record = json.loads(record_file.read_text(encoding="utf-8"))
-        if not isinstance(record, dict):
-            raise TypeError("Workflow record must contain a JSON object.")
+        record = read_metadata(session_directory.resolve())
+        check_session_version(record)
         canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
         BaseWorkflow.validate_saved_session(session_directory)
         return record
@@ -498,7 +481,11 @@ class WorkflowRunner:
         from forersi.agent_runtimes import canonical_harness_name
         from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
 
+        if record_path.resolve() != record_path.absolute():
+            raise ValueError("Cannot compare options against a linked workflow record.")
         record = json.loads(record_path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("Cannot compare options against an invalid workflow record.")
         session_root = record_path.parent.parent.resolve()
         output_root = session_root.parent
         relocated_copy = is_relocated_session_directory(session_root, record)
@@ -658,10 +645,9 @@ class WorkflowRunner:
         )
         for name in names:
             try:
-                reference_label, reference_parent = resolve_cli_session_target(
+                target = inspect_cli_session_target(
                     name,
                     resolved_output,
-                    cache_dir=cache_dir,
                     explicit_output_dir=explicit_output_dir,
                     allow_new_directory=False,
                     bind_storage=False,
@@ -671,18 +657,16 @@ class WorkflowRunner:
                 raise ValueError(
                     f"Referenced session {name!r} does not exist ({error})."
                 ) from error
-            reference_dir = WorkflowRunner.session_directory(
-                reference_parent, reference_label
-            ).resolve()
+            reference_dir = target.session_directory
+            reference_label = target.session_name
             reference_record = (
                 WorkflowRunner.runtime_directory(reference_dir) / WorkflowConfig.SESSION_RECORD_NAME
             )
             if not reference_record.is_file() and parent_output is not None:
                 try:
-                    fallback_label, fallback_parent = resolve_cli_session_target(
+                    fallback = inspect_cli_session_target(
                         name,
                         parent_output,
-                        cache_dir=cache_dir,
                         allow_new_directory=False,
                         bind_storage=False,
                         allow_bound_fallback=True,
@@ -690,15 +674,13 @@ class WorkflowRunner:
                 except (OSError, ValueError, RuntimeError):
                     pass
                 else:
-                    fallback_dir = WorkflowRunner.session_directory(
-                        fallback_parent, fallback_label
-                    ).resolve()
+                    fallback_dir = fallback.session_directory
                     fallback_record = (
                         WorkflowRunner.runtime_directory(fallback_dir)
                         / WorkflowConfig.SESSION_RECORD_NAME
                     )
                     if fallback_record.is_file():
-                        reference_label = fallback_label
+                        reference_label = fallback.session_name
                         reference_dir = fallback_dir
                         reference_record = fallback_record
             if not reference_record.is_file():
@@ -717,17 +699,21 @@ class WorkflowRunner:
                         suffix_index += 1
                     unique_label = f"{reference_label}-{suffix_index}"
             seen_names.add(unique_label)
-            rebase_relocated_session_directory(
-                reference_dir,
-                output_dir=reference_dir.parent,
-                cache_dir=cache_dir,
-            )
             try:
-                WorkflowRunner.validate_reference_session_directory(reference_dir)
-            except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                with public_snapshot(reference_dir) as snapshot:
+                    WorkflowRunner.validate_reference_session_directory(snapshot)
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                IndexError,
+                sqlite3.Error,
+                AttributeError,
+            ) as error:
                 raise ValueError(
-                    f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
-                    f"delete it with 'forersi delete --session {reference_label}' or omit '--reference {name}'."
+                    f"Referenced session {name!r} has unreadable public data ({error.__cause__ or error}). "
+                    f"Check the saved files or omit '--reference {name}'."
                 ) from error
             resolved.append(ReferenceSession(name=unique_label, directory=reference_dir))
         return tuple(resolved)
@@ -750,6 +736,7 @@ class WorkflowRunner:
             cache_dir=default_cache_dir,
         )
         record = json.loads(record_path.read_text(encoding="utf-8"))
+        check_session_version(record)
         state = WorkflowRunner.observe_workflow_state(
             WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
             record.get("pid"),
@@ -1380,6 +1367,7 @@ class WorkflowRunner:
 
         record: dict[str, object] = {
             "session_name": self.session_name,
+            "session_schema_version": SESSION_SCHEMA_VERSION,
             "workflow_name": self.workflow.workflow_name,
             "workflow_spec": self.workflow_spec,
             "harness": self.workflow.default_agent_config.harness,
@@ -1417,6 +1405,8 @@ class WorkflowRunner:
         elif process is not None:
             record["pid"] = process.pid
             record["process_created_at"] = process_create_time(process)
+        with suppress(PackageNotFoundError):
+            record["forersi_version"] = version("forersi")
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
         snapshot_portable_session_assets(
             self.session_dir,

@@ -93,6 +93,7 @@ def inspect_cli_session_target(
     output_dir: Path,
     *,
     bindings: Mapping[str, Path] | None = None,
+    allow_archive: bool = False,
     explicit_output_dir: bool = False,
     allow_new_directory: bool = False,
     bind_storage: bool = True,
@@ -139,6 +140,7 @@ def inspect_cli_session_target(
             expanded=expanded,
             active_bindings=active_bindings,
             allow_new_directory=allow_new_directory,
+            allow_archive=allow_archive,
             bind_storage=bind_storage,
         )
     return inspect_named_session_target(
@@ -148,6 +150,7 @@ def inspect_cli_session_target(
         explicit_output_dir=explicit_output_dir,
         bind_storage=bind_storage,
         allow_cwd_lookup=True,
+        allow_archive=allow_archive,
         allow_bound_fallback=allow_bound_fallback,
     )
 
@@ -262,6 +265,9 @@ def rebase_relocated_session_directory(
     if not isinstance(record, dict):
         return False
 
+    from forersi.workflow_runtimes.session_access import check_session_version
+
+    check_session_version(record)
     prior_session_name = str(record.get("session_name") or "").strip() or None
     name_changed = prior_session_name != session_root.name
     relocated_copy = (
@@ -362,6 +368,7 @@ def inspect_explicit_session_directory(
     expanded: Path,
     active_bindings: Mapping[str, Path],
     allow_new_directory: bool,
+    allow_archive: bool = False,
     bind_storage: bool,
 ) -> ResolvedSessionTarget:
     """Validate and inspect an explicit directory path passed to `--session` or `--reference`."""
@@ -386,6 +393,7 @@ def inspect_explicit_session_directory(
     if (
         not record_file.is_file()
         and resolved_directory.exists()
+        and not (allow_archive and (resolved_directory / "report.md").is_file())
         and (not allow_new_directory or cleaned in {".", ".."} or any(resolved_directory.iterdir()))
     ):
         raise ValueError(
@@ -401,7 +409,9 @@ def inspect_explicit_session_directory(
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if bound_record.is_file():
+        if bound_record.is_file() or (
+            bound_record.parent.parent.is_dir() and any(bound_record.parent.parent.iterdir())
+        ):
             if bind_storage:
                 raise ValueError(
                     f"Session {leaf_name!r} already exists at {bound_output.resolve() / leaf_name}; "
@@ -429,6 +439,7 @@ def inspect_named_session_target(
     explicit_output_dir: bool,
     bind_storage: bool,
     allow_cwd_lookup: bool,
+    allow_archive: bool = False,
     allow_bound_fallback: bool = False,
 ) -> ResolvedSessionTarget:
     """Resolve a plain session name across `sessions.sqlite3`, `<output_dir>/<name>`, and `<cwd>/<name>`."""
@@ -469,6 +480,18 @@ def inspect_named_session_target(
                     saved_record_exists=True,
                     bind_storage=bind_storage,
                 )
+        elif bind_storage and bound_session_dir.is_dir() and any(bound_session_dir.iterdir()):
+            if explicit_output_dir and resolved_bound != resolved_output:
+                raise ValueError(
+                    f"Session {session_name!r} still has files at {bound_session_dir}."
+                )
+            return ResolvedSessionTarget(
+                session_name=session_name,
+                output_dir=resolved_bound,
+                session_directory=bound_session_dir,
+                saved_record_exists=False,
+                bind_storage=True,
+            )
         else:
             stale_bound_plain = bound_output
 
@@ -489,7 +512,12 @@ def inspect_named_session_target(
     if live_bound_target is not None:
         return live_bound_target
 
-    if allow_cwd_lookup and not explicit_output_dir:
+    # Opening a listed report must never attach a same-named workspace in the CWD.
+    if (
+        allow_cwd_lookup
+        and not explicit_output_dir
+        and not (allow_archive and (output_candidate / "report.md").is_file())
+    ):
         cwd_candidate = (Path.cwd() / session_name).resolve()
         if (
             cwd_candidate / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -1427,8 +1455,12 @@ def rebase_subworkflow_records(
                         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                     )
     if subworkflows_root.is_dir():
+        from forersi.workflow_runtimes.session_access import inspect_session
+
         for child_directory in sorted(subworkflows_root.iterdir()):
-            if child_directory.is_dir():
+            if child_directory.is_dir() and child_directory.resolve() == child_directory:
+                if inspect_session(child_directory, remote_view=force).resume_error:
+                    continue
                 rebase_relocated_session_directory(
                     child_directory,
                     output_dir=subworkflows_root,

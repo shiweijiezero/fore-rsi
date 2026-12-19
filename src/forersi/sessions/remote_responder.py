@@ -27,8 +27,8 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -1168,15 +1168,11 @@ def detect_remote_unmarked_relocation(
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if database_path.is_file():
         rows: list[tuple[object, object]] = []
-        with suppress(Exception):
-            connection = sqlite3.connect(read_only_sqlite_uri(database_path), uri=True)
-            try:
-                rows = connection.execute(
-                    "SELECT exploration_id, code_workspace_path FROM explorations "
-                    "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-                ).fetchall()
-            finally:
-                connection.close()
+        with suppress(Exception), remote_lineage_reader(database_path) as connection:
+            rows = connection.execute(
+                "SELECT exploration_id, code_workspace_path FROM explorations "
+                "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+            ).fetchall()
         for exploration_id, raw_workspace_path in rows:
             workspace_path_text = str(raw_workspace_path).strip()
             if not workspace_path_text:
@@ -1782,26 +1778,53 @@ def build_remote_forersi_cli_command(
     ]
 
 
+@contextmanager
+def remote_lineage_reader(database_path: Path) -> Generator[sqlite3.Connection]:
+    """Open an isolated source for SSH snapshots without creating sidecars on the remote host.
+
+    The responder runs without ForeRSI installed. Stage a stable database and WAL together,
+    and let a later delta retry when a concurrent commit changes either input.
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        for suffix in ("", "-wal", "-journal"):
+            path = database_path.with_name(database_path.name + suffix)
+            if path.is_symlink():
+                raise OSError(f"Linked database file: {path.name}")
+        paths = [
+            database_path.with_name(database_path.name + suffix)
+            for suffix in ("", "-wal", "-journal")
+        ]
+        before = {path: path.stat() for path in paths if path.is_file()}
+        if database_path not in before:
+            raise FileNotFoundError(database_path)
+        for source in before:
+            shutil.copyfile(source, Path(temp) / source.name)
+        for path in paths:
+            if path not in before:
+                if path.exists():
+                    raise OSError("Database changed during snapshot")
+                continue
+            old, new = before[path], path.stat()
+            if (old.st_ino, old.st_size, old.st_mtime_ns) != (
+                new.st_ino,
+                new.st_size,
+                new.st_mtime_ns,
+            ):
+                raise OSError("Database changed during snapshot")
+        with closing(sqlite3.connect(Path(temp) / database_path.name)) as connection:
+            yield connection
+
+
 def snapshot_sqlite_database_bytes(database_path: Path) -> bytes:
-    """Copy a live WAL-mode SQLite database into a consistent single-file byte snapshot."""
-    with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as temp_handle:
-        temp_database_path = Path(temp_handle.name)
-    try:
-        source_connection = sqlite3.connect(
-            read_only_sqlite_uri(database_path), uri=True, timeout=10.0
-        )
-        try:
-            destination_connection = sqlite3.connect(temp_database_path)
-            try:
-                source_connection.backup(destination_connection)
-            finally:
-                destination_connection.close()
-        finally:
-            source_connection.close()
-        return temp_database_path.read_bytes()
-    finally:
-        with suppress(OSError):
-            temp_database_path.unlink(missing_ok=True)
+    """Consolidate committed WAL pages for the local mirror without mutating the source."""
+    with tempfile.TemporaryDirectory() as temp:
+        target = Path(temp) / database_path.name
+        with (
+            remote_lineage_reader(database_path) as source,
+            closing(sqlite3.connect(target)) as destination,
+        ):
+            source.backup(destination)
+        return target.read_bytes()
 
 
 def read_json_dictionary(json_path: Path) -> dict[str, object]:

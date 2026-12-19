@@ -276,6 +276,10 @@ class RemoteSessionMirror:
             for path in changed_paths
         )
         if needs_rebase:
+            from forersi.workflow_runtimes.session_access import inspect_session
+
+            if inspect_session(self.mirror_directory, remote_view=True).resume_error:
+                return changed_paths
             rebase_relocated_session_directory(
                 self.mirror_directory,
                 output_dir=self.mirror_output_dir,

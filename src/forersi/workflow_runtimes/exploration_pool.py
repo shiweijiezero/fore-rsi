@@ -2180,7 +2180,9 @@ class ExplorationPool:
     # Live session progress and viewer polling
     # ------------------------------------------------------------------
 
-    def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
+    def read_progress(
+        self, *, preserve_paths: bool = False
+    ) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
         """Read a single transactional snapshot of all items and team scheduling metadata.
 
         Called by `WorkProgressApp` to render the lineage graph, slot occupancy badge,
@@ -2190,7 +2192,9 @@ class ExplorationPool:
             with self.connection() as database, database:
                 database.execute("BEGIN")
                 validate_exploration_schema(database)
-                items = self.read_items(database, session_directory=self.directory.parent)
+                items = self.read_items(
+                    database, session_directory=None if preserve_paths else self.directory.parent
+                )
                 row = database.execute("SELECT * FROM session_progress").fetchone()
                 slots = (
                     None
@@ -2510,6 +2514,9 @@ class ExplorationPool:
                 database.execute("PRAGMA journal_mode=WAL")
                 database.execute("PRAGMA synchronous=NORMAL")
             database.execute("BEGIN IMMEDIATE")
+            if database.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                raise ValueError("Unsupported lineage.sqlite3 user_version.")
+            database.execute("PRAGMA user_version=1")
             database.execute("""CREATE TABLE IF NOT EXISTS explorations (
                 exploration_id TEXT PRIMARY KEY NOT NULL,
                 task_revision_number INTEGER NOT NULL,
@@ -2679,6 +2686,8 @@ def validate_parent_links(
 
 def validate_exploration_schema(database: sqlite3.Connection) -> None:
     """Verify that the `explorations` SQLite table matches `EXPECTED_EXPLORATION_COLUMNS`."""
+    if database.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+        raise ValueError("Unsupported lineage.sqlite3 user_version.")
     columns = {
         row["name"] for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }

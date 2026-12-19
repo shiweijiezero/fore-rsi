@@ -164,6 +164,14 @@ You can stop a running session from the Coordinator conversation, from the termi
 - Network and rate-limit recovery: Transient disconnects and rate limits (`429`) trigger exponential backoff and native conversation reconnection in place.
 - Multi-model quota failover and unattended rolling-quota recovery: When one `(harness, model)` allocation hits a billing or subscription cap, ForeRSI shifts slots onto remaining healthy or standby models on that role; if all models for a required role are exhausted, it checkpoints active branches and transitions cleanly to `stopped` for `forersi resume` (or resumes automatically once sub-day or multi-day rolling quota windows reset, and recovers unexpected `SIGKILL` / OOM host kills, when opted in via `--auto-resume-on-quota-reset`, `constraints.auto_resume_on_quota_reset`, or Accounts & budgets).
 
+### Read earlier sessions after an upgrade
+
+Run `forersi list --details` to check recorded state and blockers, then `forersi --session NAME`. Use a directory path for an unregistered copy. Legacy `default` and `inference` role pools, incompatible checkpoints and missing workflows open in a standalone read-only archive. Use the arrow keys to select reports, tasks, nodes and parents, patches, usage, Watchdog reviews or knowledge entries. Tab focuses the text. Press q to exit. Missing or damaged sections show diagnostics. A surviving report can be read on its own.
+
+Archive viewing skips registration, path rewrites, archived workflow imports and agent startup. Custom workflow archives also open read-only. Explicitly resume only trusted custom implementations. Legacy role pools cannot be converted or resumed directly. Keep the original folder for the old installation and avoid concurrent runs from different installations.
+
+`--reference` checks the public stores separately. A report alone cannot establish a reusable baseline. Check code provenance, workload and metric conditions. New workflow records and built-in checkpoints use `session_schema_version` and `checkpoint_schema_version` respectively. The lineage database uses SQLite `user_version`. Each starts at 1 and advances only for incompatible changes to that layer. Unversioned data is checked structurally without upgrading it on view. The package version is diagnostic only.
+
 ### Migrate across machines or start a fresh session referencing prior sessions
 
 To continue an existing session on another computer, copy its `<output-dir>/<session>/` directory directly and pass its folder name or folder path to `forersi --session ...` or `forersi resume --session ...`, with no separate `export` or `import` command needed. When an earlier session has gone through many iterations and you want a clean new session instead of continuing in place with `resume`, pass one or more prior session names or session folder paths via `--reference`:
