@@ -90,7 +90,7 @@ class InNodeContinuation:
 
 type TaskStopped = Literal["task_stopped"]
 type RoundDecision = NewExplorationRound | NoViableDirectionFound | TaskStopped
-type ImplementationOutcome = ReadyToConclude | RoundDecision
+type ImplementationOutcome = ReadyToConclude | InNodeContinuation | RoundDecision
 type ConclusionOutcome = InNodeContinuation | RoundDecision
 
 

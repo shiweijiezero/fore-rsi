@@ -104,7 +104,10 @@ async def initialize_explorers(
                     subflow.baseline_initialized = True
                     await activate_initial_slot(subflow, slot)
                 else:
-                    slot.enter_conclude(BASELINE_ID)
+                    if baseline_item.reused_from is not None:
+                        slot.enter_implement(BASELINE_ID)
+                    else:
+                        slot.enter_conclude(BASELINE_ID)
                     subflow.baseline_initialized = True
                 workflow.save_checkpoint()
             else:

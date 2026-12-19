@@ -86,6 +86,7 @@ class PoolCounters:
     settled_items: int = 0
     mature_items: int = 0
     stage_evaluations_count: int = 0
+    completed_stages_count: int = 0
     failed_attempts: int = 0
 
 
@@ -114,6 +115,7 @@ class SessionSnapshot:
     settled_items: int = 0
     mature_items: int = 0
     stage_evaluations_count: int = 0
+    completed_stages_count: int = 0
     failed_attempts: int = 0
     watchdog_reports_count: int = 0
     watchdog_interventions_count: int = 0
@@ -431,6 +433,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         settled_items=counters.settled_items,
         mature_items=counters.mature_items,
         stage_evaluations_count=counters.stage_evaluations_count,
+        completed_stages_count=counters.completed_stages_count,
         failed_attempts=counters.failed_attempts,
         watchdog_reports_count=watchdog_reports_count,
         watchdog_interventions_count=watchdog_interventions_count,
@@ -458,6 +461,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     settled_items = 0
     mature_items = 0
     stage_evaluations_count = 0
+    completed_stages_count = 0
     failed_attempts = 0
     baseline_settled = False
     experiment_blocker: str | None = None
@@ -482,6 +486,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
             stage_evaluations_count += len(item.prior_stage_evaluations)
+            completed_stages_count += len(item.prior_stage_durations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
     except Exception:
@@ -496,6 +501,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         settled_items=settled_items,
         mature_items=mature_items,
         stage_evaluations_count=stage_evaluations_count,
+        completed_stages_count=completed_stages_count,
         failed_attempts=failed_attempts,
     )
     if post_token is not None and post_token == token:

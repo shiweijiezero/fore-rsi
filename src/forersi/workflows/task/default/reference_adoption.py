@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Selective migration of baseline `#0`, strongest verified frontier nodes, and knowledge from `--reference` sessions.
+"""Selective migration of baseline `#0`, frontier/plateau/partial nodes, and knowledge from `--reference` sessions.
 
 When a session starts with `--reference <session> [...]` and an empty `ExplorationPool`,
-`ExplorationSubflow` lets `explorers/explorer-1` propose which settled `mature` or `valid`-verified
-frontier nodes (including seeding `#0` directly from the strongest prior node without re-benchmarking
-an older `#0`, and reconstructing reclaimed checkouts from archived `workspace.patch`) should be
-adopted directly into the new pool, verified by `Checker` before any node is committed:
+`ExplorationSubflow` lets `explorers/explorer-1` propose which settled `mature` nodes, `retired`
+frontier/plateau/stepping-stone nodes, or interrupted in-flight/queued code snapshots (including
+seeding `#0` directly from the strongest verified prior node without re-benchmarking an older `#0`,
+and reconstructing reclaimed checkouts from Git snapshots or archived `workspace.patch`) should be
+adopted into the new pool, verified by `Checker` before any node is committed. Imported non-`mature`
+plateau and half-finished nodes are committed as immutable `status="retired"` snapshots so subsequent
+work opens a new child node (`parent_exploration_ids=["<imported_id>"]`) instead of mutating them in place:
 
     Explorer calls `submit_reference_adoption(nodes=[...], knowledge_sessions=[...], rationale=...)`
         --> `plan_reference_adoption()` validates root ancestry, verified checkouts, & projected DAG
@@ -93,7 +96,7 @@ MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 
 class ReferenceNodeSelection(BaseModel):
-    """Identifier of one `mature` exploration node in an attached `--reference` session."""
+    """Identifier of one exploration node in an attached `--reference` session."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -103,7 +106,8 @@ class ReferenceNodeSelection(BaseModel):
     exploration_id: RequiredText = Field(
         description=(
             "Exploration ID in that reference session (pass the strongest verified node alone to "
-            "seed `#0` directly, or include `'0'` as common root when adopting multiple sibling nodes)."
+            "seed `#0` directly, or include `'0'` / a settled root ancestor when adopting multiple "
+            "frontier, plateau, stepping-stone, or interrupted partial/pending branches)."
         )
     )
 
@@ -116,10 +120,12 @@ class ReferenceAdoptionSubmission(BaseModel):
     nodes: list[ReferenceNodeSelection] = Field(
         default_factory=list,
         description=(
-            "Selected `mature` or `valid`-verified frontier nodes from one compatible `--reference` "
-            "session to materialize as starting nodes in this session's pool (pass the strongest "
-            "prior node alone to seed `#0` directly without re-testing old `#0`, or include `'0'` "
-            "alongside orthogonal frontier nodes; use `[]` when evaluation protocols differ)."
+            "Selected nodes from one compatible `--reference` session to materialize in this "
+            "session's pool: `mature` nodes, `retired` frontier/plateau/stepping-stone nodes, or "
+            "interrupted partial/queued code snapshots backed by a checkout, Git snapshot, or "
+            "`workspace.patch` (pass the strongest verified prior node alone to seed `#0` directly, "
+            "or include `'0'` alongside additional branches; imported non-`mature` snapshots stay "
+            "immutable so follow-up work opens a new child node; use `[]` when protocols differ)."
         ),
     )
     knowledge_sessions: list[SingleLineText] = Field(
@@ -196,7 +202,7 @@ def plan_reference_adoption(
 
     if not submission.nodes and not knowledge_refs:
         raise ValueError(
-            "Provide at least one mature node in `nodes` (or `knowledge_sessions` to import); "
+            "Provide at least one adoptable node in `nodes` (or `knowledge_sessions` to import); "
             "to start from scratch without importing, write a baseline proposal and call "
             "`submit_exploration_item` instead."
         )
@@ -232,9 +238,9 @@ def plan_reference_adoption(
         seen_ids.add(entry.exploration_id)
         requested_ids.append(entry.exploration_id)
 
-    # Stage 2: Load the reference pool read-only and verify every selected node is either settled
-    # `mature` or a settled `retired` frontier winner with `valid` measurements, backed by an
-    # intact checkout or a deterministically reconstructable `workspace.patch`.
+    # Stage 2: Load the reference pool read-only and verify every selected node is non-rejected,
+    # free of pending cleanup, rooted on a verified settled node (or reference `#0`), and backed
+    # by an intact checkout, Git snapshot, or `workspace.patch`.
     ref_pool = ExplorationPool(ref.directory, read_only=True)
     try:
         ref_items = ref_pool.list()
@@ -304,18 +310,24 @@ def plan_reference_adoption(
         return None
 
     resolved_sources: dict[str, tuple[Path, Path | None, NodeSnapshotRef | None]] = {}
-    for item in ordered_selected:
+    for idx, item in enumerate(ordered_selected):
         assert item.exploration_id is not None
         old_id = item.exploration_id
         has_valid_measurements = any(m.status == "valid" for m in item.measurements)
-        is_adoptable = not item.cleanup_pending and (
-            item.status == "mature" or (item.status == "retired" and has_valid_measurements)
-        )
-        if not is_adoptable:
+        if item.cleanup_pending or item.status == "rejected":
             raise ValueError(
-                f"Reference node #{old_id} ({item.name!r}) has status={item.status!r}; "
-                "only settled 'mature' nodes or 'retired' nodes with verified 'valid' measurements "
-                "can be adopted into the new pool."
+                f"Reference node #{old_id} ({item.name!r}) has status={item.status!r} "
+                f"(cleanup_pending={item.cleanup_pending}) and cannot be adopted."
+            )
+        is_verified_settled = item.status == "mature" or (
+            item.status == "retired" and has_valid_measurements
+        )
+        if idx == 0 and old_id != BASELINE_ID and not is_verified_settled:
+            raise ValueError(
+                f"Reference node #{old_id} ({item.name!r}, status={item.status!r}) cannot replace "
+                "root baseline #0 directly without verified 'valid' measurements or 'mature' status; "
+                "include '0' (or a verified settled ancestor) as the common root to import plateau, "
+                "stepping-stone, or interrupted partial branches alongside #0."
             )
         item_dir = ref_pool.item_directory(old_id, item.name)
         resolved_source = resolve_reference_node_source(old_id)
@@ -324,7 +336,7 @@ def plan_reference_adoption(
             continue
 
         patch_candidate = item_dir / "workspace.patch"
-        if not item.code_workspace_path and not patch_candidate.is_file():
+        if is_verified_settled and not item.code_workspace_path and not patch_candidate.is_file():
             anc_ids = ancestors_map.get(old_id, frozenset()) | {BASELINE_ID}
             fallback_source = next(
                 (
@@ -345,8 +357,8 @@ def plan_reference_adoption(
                 resolved_sources[old_id] = fallback_source
                 continue
         raise ValueError(
-            f"Reference node #{old_id} checkout is missing and cannot be reconstructed cleanly "
-            f"from `{patch_candidate}`."
+            f"Reference node #{old_id} ({item.name!r}, status={item.status!r}) has no live checkout, "
+            f"Git snapshot, or `{patch_candidate}` to adopt."
         )
 
     # Stage 3: Assign sequential IDs (`0`, `1`, ..., `K`) in pool/topological order and project
@@ -497,7 +509,9 @@ def commit_reference_adoption(
                 for each `PlannedReferenceNode` in topological order:
                     --> `clone_reference_workspace()` into `<session>/workspaces/<id>-<name>`
                     --> remap `measurements` parent IDs & local evidence paths
-                    --> `ExplorationPool.add()` with `status="mature"` & zeroed session compute time
+                    --> `ExplorationPool.add()` (`mature` for verified winners/milestones,
+                        `retired` immutable snapshots for non-`mature` plateau/WIP branches, or
+                        `exploring` when re-queuing an unsettled reference `#0`) & zeroed compute time
                     --> copy bounded `artifacts/` & write `experiment_report.json`
                 --> `rollback.pop_all()` on full success (or unwind created workspaces on error)
     """
@@ -577,9 +591,68 @@ def commit_reference_adoption(
                 else ""
             )
             source_record = strip_adoption_provenance(raw_source_record)
+            has_valid_measurements = any(m.status == "valid" for m in remapped_measurements)
+            cond_validity: dict[str, bool] = {}
+            for m in remapped_measurements:
+                cond_validity[m.condition] = (
+                    cond_validity.get(m.condition, True) and m.status == "valid"
+                )
+            if node.new_id == BASELINE_ID:
+                if src_item.status == "mature" or has_valid_measurements:
+                    adopted_status = "mature"
+                    adopted_conds = (
+                        list(src_item.adopted_conditions)
+                        if src_item.adopted_conditions
+                        else [cond for cond, all_valid in cond_validity.items() if all_valid]
+                    )
+                    adopted_exp_result: str | None = src_item.experiment_result or "succeeded"
+                else:
+                    adopted_status = "exploring"
+                    adopted_conds = []
+                    adopted_exp_result = None
+            elif src_item.status == "mature":
+                adopted_status = "mature"
+                adopted_conds = list(src_item.adopted_conditions)
+                adopted_exp_result = src_item.experiment_result or "succeeded"
+            else:
+                # Non-`mature` plateau, stepping-stone, and interrupted partial/queued nodes import
+                # as immutable `retired` snapshots: follow-up work always opens a new child node
+                # (`parent_exploration_ids=[node.new_id]`) instead of modifying them in place.
+                adopted_status = "retired"
+                adopted_conds = []
+                adopted_exp_result = src_item.experiment_result
+
+            is_unsettled_baseline = node.new_id == BASELINE_ID and adopted_status == "exploring"
+            adopted_exp_spec = (
+                rewrite_reference_local_paths(
+                    src_item.experiment_spec,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if is_unsettled_baseline and src_item.experiment_spec
+                else src_item.experiment_spec
+            )
+            adopted_exp_commands = [] if is_unsettled_baseline else src_item.experiment_commands
+            adopted_exp_summary = None if is_unsettled_baseline else src_item.experiment_summary
+            adopted_measurements = [] if is_unsettled_baseline else remapped_measurements
+            adopted_analysis = None if is_unsettled_baseline else src_item.analysis_summary
+            adopted_checker_name = None if is_unsettled_baseline else checker_name
+            adopted_checker_model = None if is_unsettled_baseline else checker_model
+
+            status_note = (
+                f"- Reference status: `{src_item.status}` -> `{adopted_status}` "
+                "(immutable snapshot; open a new child node to continue or evaluate)\n"
+                if node.new_id != BASELINE_ID and adopted_status == "retired"
+                else ""
+            )
             provenance = (
                 f"**Adopted from reference session `{node.reference.name}` "
                 f"(exploration `#{node.source_id}` -> `#{node.new_id}`):**\n\n"
+                f"{status_note}"
                 f"- Explorer rationale: {plan.rationale}\n"
                 f"- Checker review: {checker_reason}\n"
                 f"- Reference record: `{source_record_path}`\n"
@@ -595,16 +668,6 @@ def commit_reference_adoption(
 
             # Reset `estimated_seconds`, `prior_stage_durations`, and `experiment_duration_seconds`
             # so `sum_experiment_compute` attributes 0s of prior-session GPU time to this session.
-            cond_validity: dict[str, bool] = {}
-            for m in remapped_measurements:
-                cond_validity[m.condition] = (
-                    cond_validity.get(m.condition, True) and m.status == "valid"
-                )
-            adopted_conds = (
-                list(src_item.adopted_conditions)
-                if src_item.adopted_conditions
-                else [cond for cond, all_valid in cond_validity.items() if all_valid]
-            )
             adopted_targets = (
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
                 if node.new_id == BASELINE_ID
@@ -614,12 +677,12 @@ def commit_reference_adoption(
                 exploration_id=node.new_id,
                 name=src_item.name,
                 description=src_item.description,
-                status="mature",
+                status=adopted_status,
                 reused_from=f"{node.reference.name} #{node.source_id}",
                 parent_exploration_ids=node.remapped_parents,
                 code_workspace_path=str(dest_ws),
-                experiment_spec=src_item.experiment_spec,
-                experiment_commands=src_item.experiment_commands,
+                experiment_spec=adopted_exp_spec,
+                experiment_commands=adopted_exp_commands,
                 estimated_seconds=None,
                 prior_stage_durations=[],
                 prior_stage_unit_durations=[],
@@ -629,38 +692,38 @@ def commit_reference_adoption(
                 active_work_started_at_seconds=None,
                 required_units=src_item.required_units,
                 target_metrics=adopted_targets,
-                experiment_result=src_item.experiment_result or "succeeded",
-                experiment_summary=src_item.experiment_summary,
-                measurements=remapped_measurements,
-                analysis_summary=src_item.analysis_summary,
+                experiment_result=adopted_exp_result,
+                experiment_summary=adopted_exp_summary,
+                measurements=adopted_measurements,
+                analysis_summary=adopted_analysis,
                 adopted_conditions=adopted_conds,
                 workgroup_name=workgroup_name,
                 explorer_name=explorer_name,
                 explorer_model=origin_model,
-                checker_name=checker_name,
-                checker_model=checker_model,
+                checker_name=adopted_checker_name,
+                checker_model=adopted_checker_model,
                 experimenter_name=None,
-                experimenter_model=src_item.experimenter_model,
+                experimenter_model=None if is_unsettled_baseline else src_item.experimenter_model,
             )
             assigned_id = pool.add(
                 adopted_item,
                 task_revision_number=revision.revision_number,
                 record_entry=combined_record,
             )
-            copy_item_artifacts(node.source_item_dir, target_dir)
-            if src_item.experiment_result is not None:
+            if not is_unsettled_baseline:
+                copy_item_artifacts(node.source_item_dir, target_dir)
+            if adopted_exp_result is not None:
                 write_private_text(
                     target_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-                    src_item.experiment_result.rstrip() + "\n",
+                    adopted_exp_result.rstrip() + "\n",
                 )
                 report_payload = ExperimentReportSubmission(
                     exploration_id=assigned_id,
                     experiment_commands=src_item.experiment_commands,
                     estimated_seconds=None,
-                    experiment_summary=src_item.experiment_summary
-                    or "Adopted from reference session",
+                    experiment_summary=adopted_exp_summary or "Adopted from reference session",
                     resources_released=True,
-                    measurements=remapped_measurements,
+                    measurements=adopted_measurements,
                 )
                 write_private_text(
                     target_dir / EXPERIMENT_REPORT_FILENAME,
@@ -688,7 +751,7 @@ def commit_reference_adoption(
     workflow.reference_runbook_needs_refresh = workflow.has_experiment_runbook()
 
     logger.info(
-        "Adopted {} mature node(s) ({}) from reference session '{}'.",
+        "Adopted {} node(s) ({}) from reference session '{}'.",
         len(created_ids),
         ", ".join(f"#{cid}" for cid in created_ids),
         plan.nodes[0].reference.name,
@@ -730,6 +793,30 @@ def copy_item_artifacts(source_item_dir: Path, dest_item_dir: Path) -> None:
             shutil.copy2(candidate, target)
 
 
+def rewrite_reference_local_paths(
+    raw: str,
+    *,
+    source_session_dir: Path | None = None,
+    source_item_dir: Path,
+    source_workspace: Path,
+    dest_session_dir: Path | None = None,
+    dest_item_dir: Path,
+    dest_workspace: Path,
+) -> str:
+    """Rewrite reference item, workspace, and session paths in `raw` to destination paths."""
+    pairs: list[tuple[str, str]] = [
+        (str(source_item_dir.resolve()), str(dest_item_dir.resolve())),
+        (str(source_workspace.resolve()), str(dest_workspace.resolve())),
+    ]
+    if source_session_dir is not None and dest_session_dir is not None:
+        pairs.append((str(source_session_dir.resolve()), str(dest_session_dir.resolve())))
+    updated = raw
+    for old_prefix, new_prefix in pairs:
+        if old_prefix in updated:
+            updated = updated.replace(old_prefix, new_prefix)
+    return updated
+
+
 def remap_measurements(
     measurements: list[ExperimentMetricResult],
     *,
@@ -740,17 +827,15 @@ def remap_measurements(
     dest_workspace: Path,
 ) -> list[ExperimentMetricResult]:
     """Remap `measurement.parents` IDs to `new_id_map` and rewrite copied local evidence paths."""
-    replacements = (
-        (str(source_item_dir.resolve()), str(dest_item_dir.resolve())),
-        (str(source_workspace.resolve()), str(dest_workspace.resolve())),
-    )
 
     def rewrite_evidence(raw: str) -> str:
-        updated = raw
-        for old_prefix, new_prefix in replacements:
-            if old_prefix in updated:
-                updated = updated.replace(old_prefix, new_prefix)
-        return updated
+        return rewrite_reference_local_paths(
+            raw,
+            source_item_dir=source_item_dir,
+            source_workspace=source_workspace,
+            dest_item_dir=dest_item_dir,
+            dest_workspace=dest_workspace,
+        )
 
     remapped: list[ExperimentMetricResult] = []
     seen_parent_ids: set[str]
