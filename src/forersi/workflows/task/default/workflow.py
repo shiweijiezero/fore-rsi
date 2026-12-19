@@ -14,6 +14,8 @@ import asyncio
 import json
 import math
 import traceback
+import weakref
+from collections import deque
 from collections.abc import Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -22,15 +24,21 @@ from time import monotonic
 from typing import Any, ClassVar, Literal, cast
 
 from jinja2 import TemplateError
+from jinja2 import meta as jinja_meta
+from jinja2 import nodes as jinja_nodes
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import AgentTool
-from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
 from forersi.config import WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
+from forersi.utils.prompt_renderer import (
+    build_prompt_environment,
+    merge_prompts,
+    render_prompt_from_dirs,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
     AgentState,
@@ -38,17 +46,19 @@ from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
     ExplorationSubmission,
+    database_commit_token,
     format_seconds,
 )
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
+    evict_dynamic_workflow_package,
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -68,6 +78,7 @@ from forersi.workflow_runtimes.task import (
     find_unpriced_budget_models,
 )
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+from forersi.workflow_runtimes.task_state import compute_cost_budget_remaining
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 from forersi.workflows.sidecar.checker import (
@@ -75,17 +86,7 @@ from forersi.workflows.sidecar.checker import (
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 from forersi.workflows.sidecar.watchdog import (
-    ATTACHED_WATCHDOG_SIDECAR_NAME,
-)
-from forersi.workflows.sidecar.watchdog import (
     PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR,
-)
-from forersi.workflows.sidecar.watchdog.agents.auditor.audit_marker import (
-    clear_watchdog_audit_active_marker,
-    reconcile_watchdog_audit_marker,
-)
-from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
-    rollback_orphaned_watchdog_baseline,
 )
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -107,11 +108,19 @@ from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 
 __all__ = [
+    "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
     "TaskDefaultWorkflow",
+    "find_hot_switch_incompatible_overrides",
 ]
 
 WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
 ACTIVE_WORKFLOW_STATE_NAME = "active_workflow.json"
+MAX_OVERLAY_FALLBACK_STACK = 3
+HOT_SWITCH_INCOMPATIBLE_OVERRIDES: tuple[str, ...] = (
+    "__init__",
+    "agent_roles",
+    "extra_subflow_workers",
+)
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
@@ -124,6 +133,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "time_budget": True,
         "token_budget": True,
         "cost_budget": True,
+        "harness_budgets": True,
     },
 }
 OVERLAY_HOOK_RUNTIME_ERRORS = (
@@ -143,7 +153,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     Coordinator      --> parse user prompts / `--task` file into versioned `TaskSubmission`s
     Explorer         --> study codebase/literature, propose directions, implement changes, conclude items
     Experimenter     --> triage & rank pending menu, lease resources, run commands, & report metrics
-    sidecar-checker  --> Step-1 isolated `Verifier` probe + Step-2 blind `Checker` batch sign-off
+    sidecar-checker  --> 1-step isolated cross-family blind `Checker` verification & sign-off
     sidecar-watchdog --> zero-idle-token `Auditor` telemetry pulses + blind-checked `Checker` repairs
     """
 
@@ -181,15 +191,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checkpoint = TaskDefaultWorkflowCheckpoint()
         self.subflows_restored = True
         self.coordinator: CoordinatorAgent | None = None
-        self.cached_compute_totals: tuple[int, int, int] = (-1, 0, 0)
+        self.cached_pool_pace_stats: tuple[object, int, int, int | None] | None = None
+        self.cached_pace_telemetry: tuple[tuple[object, ...], dict[str, object] | None] | None = (
+            None
+        )
         self.watchdog_wake = asyncio.Event()
+        self.watchdog_urgent_wake = asyncio.Event()
+        self.watchdog_lifecycle_changed = asyncio.Event()
+        self.watchdog_sidecar_running = False
+        self.watchdog_review_seq = 0
+        self.watchdog_wake_pickup_seq = 0
+        self.watchdog_wake_pickup_review_seq = 0
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_next_interval_seconds: float | None = None
         self.watchdog_wake_settled_target: int | None = None
         self.watchdog_last_review_elapsed_seconds: float | None = None
         self.watchdog_foundation_audited = False
-        self.watchdog_audit_in_progress = False
-        self.watchdog_resume_interrupted_audit = False
         self.base_prompts_dirs = tuple(
             dict.fromkeys(
                 Path(p).resolve()
@@ -212,7 +229,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.host_workflow: TaskDefaultWorkflow = self
         self.active_overlay: WorkflowOverlay | None = None
         self.overlay_fallback_stack: list[WorkflowOverlay] = []
-        self.rolled_back_overlays: set[type[TaskDefaultWorkflow]] = set()
+        self.rolled_back_overlays: weakref.WeakSet[type[TaskDefaultWorkflow]] = weakref.WeakSet()
         self.syncing_overlay_team = False
         self.overlay_resync_task: asyncio.Task[None] | None = None
         self.checker_sidecar: AttachedCheckerSidecar | None = None
@@ -239,9 +256,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             workspace_id,
             parent_prompts_getter=self.active_prompts_dirs,
             conversation_records_getter=self.conversation_records,
-            active_concluders_checker=lambda: (
-                hasattr(self, "exploration") and self.exploration.has_active_concluders()
-            ),
             validate_conclusion_fn=lambda *, item, publish, is_finish, approved, adopted_conditions, conclusion: (
                 self.validate_conclusion_submission(
                     item,
@@ -310,7 +324,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.subflows_restored = not self.resume
 
         if self.resume:
-            self.reclaim_orphaned_watchdog_edits()
             self.prepare_resumed_identities()
             if (existing_revision := self.task.current_task) is not None:
                 await self.apply_saved_task_quotas(existing_revision)
@@ -529,6 +542,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.resume and self.task.current_task is not None:
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
+            if not self.needs_runbook_study():
+                self.experiments.runbook_study_attempted = True
+            if not self.needs_target_profile_study():
+                self.exploration.target_profile.attempted = True
             if self.needs_runbook_study() or self.experiments.has_runnable_team_work():
                 self.experiments.request_team_update(None, self.task.current_task)
 
@@ -548,7 +565,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         stop = self.task.stop_decision
         if stop is not None:
             return stop.is_budget_limit
-        return self.shutting_down
+        return self.shutting_down or self.stop_requested.is_set()
 
     def active_required_roles(self) -> tuple[type[BaseAgent], ...]:
         """Return required team roles (`Explorer`, `Checker`, plus `Experimenter` when configured)."""
@@ -595,30 +612,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     status=target_status,
                     branch_stop_reason=stop.reason,
                 )
-        companion_watchdog_dir = (
-            session_directory
-            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-            / ATTACHED_WATCHDOG_SIDECAR_NAME
-        )
-        rollback_orphaned_watchdog_baseline(companion_watchdog_dir, session_directory)
-        audit_live, marker_sidecar_dir = reconcile_watchdog_audit_marker(session_directory)
-        resolved_companion = companion_watchdog_dir.resolve()
-        if not audit_live:
-            if marker_sidecar_dir is not None and marker_sidecar_dir != resolved_companion:
-                rollback_orphaned_watchdog_baseline(marker_sidecar_dir, session_directory)
-            clear_watchdog_audit_active_marker(session_directory)
-        elif marker_sidecar_dir == resolved_companion:
-            clear_watchdog_audit_active_marker(session_directory)
         updated_ckpt = checkpoint.model_copy(
             update={
                 "reference_profile_needs_refresh": False,
                 "reference_runbook_needs_refresh": False,
                 "watchdog_next_interval_seconds": None,
                 "watchdog_wake_settled_target": None,
-                "watchdog_audit_in_progress": False,
                 "settled_since_watchdog": 0,
                 "explorer_pool_slots": [],
                 "pending_conclusion_items": [],
+                "pending_baseline_publications": [],
                 "pending_implementation_items": [],
                 "pending_implementation_feedback": {},
                 "pending_continuation_parents": [],
@@ -647,8 +650,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.watchdog_last_review_elapsed_seconds
         )
         self.watchdog_foundation_audited = self.checkpoint.watchdog_foundation_audited
-        self.watchdog_resume_interrupted_audit = self.checkpoint.watchdog_audit_in_progress
-        self.watchdog_audit_in_progress = False
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
             self.workgroups.global_workgroup.saved_agent_names[CoordinatorAgent.role_name] = (
@@ -739,9 +740,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.watchdog_last_review_elapsed_seconds
                     ),
                     "watchdog_foundation_audited": self.watchdog_foundation_audited,
-                    "watchdog_audit_in_progress": (
-                        self.watchdog_audit_in_progress or self.watchdog_resume_interrupted_audit
-                    ),
                     "pending_agent_inboxes": pending_inboxes,
                     "retired_records": retired_records,
                 }
@@ -762,18 +760,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             watchdog_wake_settled_target=self.watchdog_wake_settled_target,
             watchdog_last_review_elapsed_seconds=self.watchdog_last_review_elapsed_seconds,
             watchdog_foundation_audited=self.watchdog_foundation_audited,
-            watchdog_audit_in_progress=(
-                self.watchdog_audit_in_progress or self.watchdog_resume_interrupted_audit
-            ),
             settled_since_watchdog=self.exploration.settled_since_watchdog,
             experimenter_pool_agents=self.experiments.snapshot_agent_names(),
             explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
             pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
+            pending_baseline_publications=self.exploration.snapshot_pending_baseline_publications(),
             pending_implementation_items=self.exploration.snapshot_pending_implementations(),
             pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
             pending_continuation_parents=list(self.exploration.pending_continuation_parents),
             requested_directions=list(self.exploration.requested_directions),
             experiment_queue_hints=self.experiments.snapshot_queue_hints(),
+            experiment_calibration_history=self.experiments.snapshot_calibration_history(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             pending_agent_inboxes=pending_inboxes,
             retired_records=retired_records,
@@ -788,32 +785,60 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await asyncio.gather(self.overlay_resync_task, return_exceptions=True)
         self.overlay_resync_task = None
 
-    def request_watchdog_review(self, reason: str) -> None:
-        """Signal `run_watchdog_subflow` to run an early anomaly-driven review once cooldown elapses."""
+    def pulse_watchdog_lifecycle(self) -> None:
+        """Broadcast Watchdog pickup, completion, or sidecar-exit transitions to event-driven waiters."""
+        self.watchdog_lifecycle_changed.set()
+        self.watchdog_lifecycle_changed = asyncio.Event()
+
+    def mark_watchdog_sidecar_running(self, running: bool) -> None:
+        """Record whether the attached `sidecar-watchdog` task is actively running and notify waiters."""
+        if self.watchdog_sidecar_running == running:
+            return
+        self.watchdog_sidecar_running = running
+        self.pulse_watchdog_lifecycle()
+
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Signal `run_watchdog_subflow` to run an anomaly review (`urgent=True` bypasses cooldown)."""
         cleaned = reason.strip()
         if cleaned and cleaned not in self.watchdog_wake_reasons:
             self.watchdog_wake_reasons.append(cleaned)
         self.watchdog_wake.set()
+        if urgent:
+            self.watchdog_urgent_wake.set()
+        self.pulse_watchdog_lifecycle()
 
     def maybe_request_foundation_watchdog_review(self) -> None:
         """Wake Watchdog once initial `target_profile.md`, runbook, and Wave-1 candidates exist."""
-        if self.watchdog_foundation_audited or self.task.should_stop:
+        if (
+            self.watchdog_foundation_audited
+            or self.task.should_stop
+            or self.stop_requested.is_set()
+            or self.shutting_down
+        ):
             return
-        if not self.has_target_profile():
+        if self.needs_target_profile_study():
             return
-        experimenter_enabled = self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
-        if experimenter_enabled and not self.has_experiment_runbook():
+        experimenter_enabled = (
+            ExperimenterAgent in self.active_required_roles()
+            and self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
+        )
+        exp_subflow = getattr(self, "experiments", None)
+        if experimenter_enabled and (
+            self.needs_runbook_study()
+            or (exp_subflow is not None and exp_subflow.runbook_study_in_progress)
+        ):
             return
         if not any(item.exploration_id != BASELINE_ID for item in self.exploration_pool.list()):
             return
         self.watchdog_foundation_audited = True
         self.save_checkpoint()
         self.request_watchdog_review(
-            "Foundation & Wave-1 launch check: verify target_profile.md is backed by fetched "
-            "primary papers and runnable external source baselines (not merely search snippets or "
-            "binary artifacts), verify experiment_runbook.md and shared/ tools enforce locks, "
-            "bounded timeouts, and process-group cleanup, audit Wave-1 directions, and schedule "
-            "your next wakeup."
+            "Foundation & Wave-1 launch check: verify target_profile.md is grounded in primary "
+            "sources scaled proportionally to the session budget (fetching primary papers and "
+            "runnable external baselines on longer runs without wasting tight budgets on ceremonial "
+            "surveys), verify experiment_runbook.md and shared/ tools enforce clean locks, bounded "
+            "timeouts, and process-group cleanup, audit Wave-1 directions, and schedule your next "
+            "wakeup."
         )
 
     def conversation_records(self) -> dict[str, tuple[str, tuple[Path, ...]]]:
@@ -836,10 +861,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return records
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
-        """Drain and return pending anomaly wake reasons while clearing `self.watchdog_wake`."""
+        """Drain pending wake reasons, clear wake flags, and advance monotonic pickup counters."""
         self.watchdog_wake.clear()
+        self.watchdog_urgent_wake.clear()
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
+        if reasons:
+            self.watchdog_wake_pickup_seq += 1
+            self.watchdog_wake_pickup_review_seq = self.watchdog_review_seq
+            self.pulse_watchdog_lifecycle()
         return reasons
 
     def configure_watchdog_wakeup(
@@ -875,6 +905,38 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             scheduled["wake_after_settled_nodes"] = wake_after_settled_nodes
         self.save_checkpoint()
         return scheduled
+
+    def ensure_watchdog_last_review_elapsed(self) -> float:
+        """Initialize and return `watchdog_last_review_elapsed_seconds` for stall tracking."""
+        if self.watchdog_last_review_elapsed_seconds is None:
+            self.watchdog_last_review_elapsed_seconds = self.task.elapsed_seconds
+            self.save_checkpoint()
+        return self.watchdog_last_review_elapsed_seconds
+
+    def record_watchdog_audit_started(self) -> None:
+        """Reset pending Watchdog wakeup counters when a new audit cycle begins."""
+        self.watchdog_next_interval_seconds = None
+        self.watchdog_wake_settled_target = None
+        if hasattr(self, "exploration"):
+            self.exploration.settled_since_watchdog = 0
+        self.save_checkpoint()
+        self.pulse_watchdog_lifecycle()
+
+    def record_watchdog_audit_completed(
+        self,
+        *,
+        next_review_after_seconds: int | None = None,
+        wake_after_settled_nodes: int | None = None,
+    ) -> None:
+        """Record Watchdog completion timestamps, sequence counter, and next wakeup schedule cleanly."""
+        self.watchdog_foundation_audited = True
+        self.watchdog_review_seq += 1
+        self.watchdog_last_review_elapsed_seconds = self.task.elapsed_seconds
+        self.configure_watchdog_wakeup(
+            next_review_after_seconds=next_review_after_seconds,
+            wake_after_settled_nodes=wake_after_settled_nodes,
+        )
+        self.pulse_watchdog_lifecycle()
 
     @staticmethod
     def same_task_requirements(
@@ -964,7 +1026,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ):
                     continue
                 if member in self.agent_scheduler.active_agents:
-                    await self.deliver_agent_notice(member, notice, steer=True)
+                    await self.deliver_agent_notice(member, notice, sender=sender_label, steer=True)
                 elif member.state != AgentState.FAILED:
                     member.add_to_inbox(notice, sender=sender_label)
                     stashed_saved = True
@@ -1299,8 +1361,48 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def pin_node_workflow(self, exploration_id: str) -> None:
         """Pin the workflow version active when `exploration_id` starts so in-flight rules stay consistent."""
+        self.prune_settled_node_overlays()
         if exploration_id and exploration_id != BASELINE_ID:
             self.node_overlays.setdefault(exploration_id, self.active_overlay)
+
+    def evict_overlay_if_unused(self, overlay: WorkflowOverlay | None) -> None:
+        """Evict `overlay`'s synthetic `sys.modules` package once no active/fallback/node pin holds it."""
+        if overlay is None:
+            return
+        referenced_classes: set[type[TaskDefaultWorkflow]] = set()
+        if self.active_overlay is not None:
+            referenced_classes.add(self.active_overlay.workflow_cls)
+        for stacked in self.overlay_fallback_stack:
+            referenced_classes.add(stacked.workflow_cls)
+        for pinned in self.node_overlays.values():
+            if pinned is not None:
+                referenced_classes.add(pinned.workflow_cls)
+        if overlay.workflow_cls not in referenced_classes:
+            evict_dynamic_workflow_package(
+                overlay.workflow_cls,
+                force=False,
+                ignore_referrers=(overlay, overlay.delegate),
+            )
+
+    def prune_settled_node_overlays(self) -> None:
+        """Remove settled or missing node pins from `self.node_overlays` and evict unreferenced overlays."""
+        if not self.node_overlays:
+            return
+        removed_overlays: list[WorkflowOverlay] = []
+        for eid in tuple(self.node_overlays):
+            should_prune = False
+            try:
+                should_prune = (
+                    self.exploration_pool.get(eid).status not in ACTIVE_EXPLORATION_STATUSES
+                )
+            except FileNotFoundError:
+                should_prune = True
+            if should_prune:
+                dropped = self.node_overlays.pop(eid, None)
+                if dropped is not None:
+                    removed_overlays.append(dropped)
+        for dropped in removed_overlays:
+            self.evict_overlay_if_unused(dropped)
 
     def overlay_for_node(self, exploration_id: str | None) -> WorkflowOverlay | None:
         """Return the pinned `WorkflowOverlay` for an in-flight node, or `self.active_overlay` for new work."""
@@ -1341,6 +1443,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if not is_default_family:
             raise TypeError(
                 f"Candidate workflow {candidate_dir} ({loaded_cls.__name__}) must subclass TaskDefaultWorkflow."
+            )
+        incompatible_overrides = find_hot_switch_incompatible_overrides(loaded_cls)
+        if incompatible_overrides:
+            raise TypeError(
+                f"Candidate workflow {candidate_dir} ({loaded_cls.__name__}) overrides "
+                f"{incompatible_overrides} which live hot-switch (`object.__new__` delegation) "
+                "cannot initialize; deploy with `resume_reload` (`forersi stop` + "
+                "`forersi resume --detach --workflow <dir>`) or `clean_relaunch` instead."
             )
         workflow_type = cast("type[TaskDefaultWorkflow]", loaded_cls)
         delegate = object.__new__(workflow_type)
@@ -1398,6 +1508,50 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 (*overlay.prompts_dirs, SIDECAR_WATCHDOG_PROMPTS_DIR),
                 test_ctx,
             )
+        candidate_prompts_root = resolved_dir / "prompts"
+        if candidate_prompts_root.is_dir():
+            compile_env = build_prompt_environment(
+                (*overlay.prompts_dirs, SIDECAR_CHECKER_PROMPTS_DIR, SIDECAR_WATCHDOG_PROMPTS_DIR)
+            )
+            checked_refs: set[str] = set()
+            pending_refs: deque[str] = deque()
+            for tpl_path in sorted(candidate_prompts_root.rglob("*.j2")):
+                if not tpl_path.is_file():
+                    continue
+                rel_name = tpl_path.relative_to(candidate_prompts_root).as_posix()
+                source_text = tpl_path.read_text(encoding="utf-8")
+                parsed_ast = compile_env.parse(source_text)
+                compile_env.get_template(rel_name)
+                checked_refs.add(rel_name)
+                optional_includes = collect_optional_include_templates(parsed_ast)
+                for ref in jinja_meta.find_referenced_templates(parsed_ast):
+                    if (
+                        isinstance(ref, str)
+                        and ref
+                        and ref not in optional_includes
+                        and ref not in checked_refs
+                    ):
+                        pending_refs.append(ref)
+            while pending_refs:
+                ref_name = pending_refs.popleft()
+                if ref_name in checked_refs:
+                    continue
+                checked_refs.add(ref_name)
+                compile_env.get_template(ref_name)
+                loader = compile_env.loader
+                if loader is not None:
+                    with suppress(TemplateError, OSError):
+                        ref_source, _, _ = loader.get_source(compile_env, ref_name)
+                        ref_ast = compile_env.parse(ref_source)
+                        nested_optional = collect_optional_include_templates(ref_ast)
+                        for nested_ref in jinja_meta.find_referenced_templates(ref_ast):
+                            if (
+                                isinstance(nested_ref, str)
+                                and nested_ref
+                                and nested_ref not in nested_optional
+                                and nested_ref not in checked_refs
+                            ):
+                                pending_refs.append(nested_ref)
         return overlay
 
     def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
@@ -1406,12 +1560,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def commit_workflow_overlay(self, overlay: WorkflowOverlay) -> WorkflowOverlay:
         """Activate an already-validated `WorkflowOverlay` onto `self` and persist switch state."""
+        evicted_fallbacks: list[WorkflowOverlay] = []
         if (
             self.active_overlay is not None
             and self.active_overlay.package_dir != overlay.package_dir
         ):
             self.overlay_fallback_stack.append(self.active_overlay)
+            if len(self.overlay_fallback_stack) > MAX_OVERLAY_FALLBACK_STACK:
+                evicted_fallbacks = self.overlay_fallback_stack[:-MAX_OVERLAY_FALLBACK_STACK]
+                self.overlay_fallback_stack = self.overlay_fallback_stack[
+                    -MAX_OVERLAY_FALLBACK_STACK:
+                ]
         self.active_overlay = overlay
+        for dropped in evicted_fallbacks:
+            self.evict_overlay_if_unused(dropped)
         self.apply_active_overlay_assets()
         self.write_workflow_switch_state(
             "active",
@@ -1441,55 +1603,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.sync_live_overlay_team()
         return overlay
 
-    def reclaim_orphaned_watchdog_edits(self) -> None:
-        """Roll back any crash-orphaned companion or dead standalone Watchdog baseline before resume."""
-        companion_watchdog_dir = (
-            self.session_directory
-            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-            / ATTACHED_WATCHDOG_SIDECAR_NAME
-        )
-        rollback_orphaned_watchdog_baseline(companion_watchdog_dir, self.session_directory)
-        audit_live, dead_sidecar_dir = reconcile_watchdog_audit_marker(self.session_directory)
-        if (
-            not audit_live
-            and dead_sidecar_dir is not None
-            and dead_sidecar_dir != companion_watchdog_dir.resolve()
-        ):
-            rollback_orphaned_watchdog_baseline(dead_sidecar_dir, self.session_directory)
-
     async def watch_workflow_switches(self) -> None:
         """Watch `<session>/runtime/.workflow-switch` for live workflow directory switches."""
         request_file = self.workflow_switch_request_path(self.session_directory)
         while not self.shutting_down:
-            if request_file.is_file() and not self.watchdog_audit_in_progress:
-                audit_live, dead_sidecar_dir = reconcile_watchdog_audit_marker(
-                    self.session_directory
-                )
-                if not audit_live and dead_sidecar_dir is not None:
-                    rollback_orphaned_watchdog_baseline(dead_sidecar_dir, self.session_directory)
-                if not audit_live and request_file.is_file():
+            if request_file.is_file():
+                raw_target = ""
+                try:
+                    raw_target = request_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
                     raw_target = ""
+                finally:
+                    request_file.unlink(missing_ok=True)
+                if raw_target:
                     try:
-                        raw_target = request_file.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).strip()
-                    except OSError:
-                        raw_target = ""
-                    finally:
-                        request_file.unlink(missing_ok=True)
-                    if raw_target:
-                        try:
-                            await self.activate_workflow_directory(Path(raw_target))
-                        except Exception as error:
-                            tb = traceback.format_exc()
-                            logger.warning(
-                                "Rejected live workflow switch to {}: {}", raw_target, error
-                            )
-                            self.write_workflow_switch_state(
-                                "rejected",
-                                workflow_dir=Path(raw_target).expanduser(),
-                                error=tb,
-                            )
+                        await self.activate_workflow_directory(Path(raw_target))
+                    except Exception as error:
+                        tb = traceback.format_exc()
+                        logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
+                        self.write_workflow_switch_state(
+                            "rejected",
+                            workflow_dir=Path(raw_target).expanduser(),
+                            error=tb,
+                        )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     def apply_active_overlay_assets(self) -> None:
@@ -1567,8 +1703,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Roll back a faulting `WorkflowOverlay` in `<1ms` to the previous stable version or `#0` root."""
         tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        was_active = self.active_overlay is failed_overlay
         self.rolled_back_overlays.add(failed_overlay.workflow_cls)
-        if self.active_overlay is failed_overlay:
+        self.overlay_fallback_stack = [
+            candidate
+            for candidate in self.overlay_fallback_stack
+            if candidate.workflow_cls is not failed_overlay.workflow_cls
+        ]
+        for node_id in [
+            eid
+            for eid, pinned in self.node_overlays.items()
+            if pinned is not None and pinned.workflow_cls is failed_overlay.workflow_cls
+        ]:
+            self.node_overlays.pop(node_id, None)
+        if was_active:
             next_overlay: WorkflowOverlay | None = None
             while self.overlay_fallback_stack:
                 candidate = self.overlay_fallback_stack.pop()
@@ -1593,15 +1741,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             failed_overlay.package_dir,
             error,
         )
-        self.write_workflow_switch_state(
-            "rolled_back",
-            workflow_dir=failed_overlay.package_dir,
-            class_name=failed_overlay.workflow_cls.__name__,
-            fallback_dir=self.active_overlay.package_dir
-            if self.active_overlay is not None
-            else None,
-            error=tb,
-        )
+        if was_active:
+            self.write_workflow_switch_state(
+                "rolled_back",
+                workflow_dir=failed_overlay.package_dir,
+                class_name=failed_overlay.workflow_cls.__name__,
+                fallback_dir=self.active_overlay.package_dir
+                if self.active_overlay is not None
+                else None,
+                error=tb,
+            )
+        self.evict_overlay_if_unused(failed_overlay)
 
     def write_workflow_switch_state(
         self,
@@ -1857,7 +2007,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 propagate_value_error=False,
             )
             if isinstance(extra, Mapping):
-                base_ctx = {**base_ctx, **extra, "pace_telemetry": base_ctx["pace_telemetry"]}
+                base_ctx = {
+                    **base_ctx,
+                    **extra,
+                    "pace_telemetry": (
+                        base_ctx["pace_telemetry"]
+                        if "pace_telemetry" in base_ctx
+                        else self.pace_telemetry()
+                    ),
+                }
         return base_ctx
 
     def render_role_prompt(
@@ -1900,71 +2058,40 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
         return self.base_prompt_context()
 
-    def pace_telemetry(self) -> dict[str, object] | None:
-        """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
+    def pool_snapshot_token(self) -> object:
+        """Return a fast change token for `self.exploration_pool` without full SQLite table scans."""
+        token_hook = getattr(self.exploration_pool, "snapshot_token", None)
+        if callable(token_hook):
+            return token_hook()
+        return (database_commit_token(self.exploration_pool.database_path), self.report_dirty_seq)
 
-        Surfaced across role prompts strictly to curb process waste (raw log dumps, cold restarts,
-        and unscreened hardware runs) without exposing countdowns or shallow-count scoreboards.
+    def pace_telemetry(self) -> dict[str, object] | None:
+        """Return O(1) factual session budgets, runtime, experiment compute, spend, and cache rate.
+
+        Surfaced across role prompts from Turn 0 so agents scale upfront Wave-0 research, shared
+        infrastructure, and experiment depth to the session budget and eliminate process waste
+        without lowering technical ambition or exposing shallow-count scoreboards.
         """
-        if self.task.current_task is None:
+        current_revision = self.task.current_task
+        if current_revision is None:
             return None
         self.ensure_node_usage_loaded()
         elapsed = self.task.elapsed_seconds
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
-        has_tokens = tot is not None and tot.total_tokens > 0
-        if self.cached_compute_totals[0] != self.report_dirty_seq:
-            wall_secs = 0
-            unit_secs = 0
-            for item in self.exploration_pool.list():
-                secs = item.total_experiment_seconds()
-                if secs > 0:
-                    wall_secs += secs
-                    unit_secs += item.total_experiment_unit_seconds()
-            self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
-        _, pool_wall, pool_unit = self.cached_compute_totals
-        exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
-        exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
-        if elapsed < 1.0 and not has_tokens and exp_wall <= 0:
-            return None
+        effective_total, effective_by_harness, partial_cost = self.task.effective_usage_snapshot(
+            usage
+        )
+        used_tokens = effective_total.total_tokens
+        used_cost_usd = effective_total.cost_usd
+        has_cost = effective_total.has_cost or any(
+            harness_usage.has_cost for harness_usage in effective_by_harness.values()
+        )
+        pool_token = self.pool_snapshot_token()
 
-        telemetry: dict[str, object] = {}
-        if elapsed >= 1.0:
-            telemetry["active_runtime"] = format_seconds(round(elapsed))
-            telemetry["elapsed_seconds"] = round(elapsed)
-        constraints = self.task.current_task.task_submission.constraints
-        if constraints.time_budget is not None:
-            rem_secs = max(0, round(constraints.time_budget - elapsed))
-            telemetry["time_remaining"] = format_seconds(rem_secs)
-            telemetry["time_remaining_seconds"] = rem_secs
-        if has_tokens and tot is not None:
-            telemetry["session_tokens"] = format_token_count(tot.total_tokens)
-            telemetry["session_calls"] = tot.turns
-            if tot.has_cost:
-                telemetry["session_cost_usd"] = format_usd(
-                    tot.cost_usd, partial=bool(usage and usage.unpriced_models)
-                )
-                if constraints.cost_budget is not None:
-                    rem_cost = max(0.0, float(constraints.cost_budget) - tot.cost_usd)
-                    telemetry["cost_remaining_usd"] = format_usd(rem_cost)
-            if tot.cache_hit_rate is not None:
-                telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
-        if exp_wall > 0:
-            telemetry["experiment_compute"] = (
-                f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
-                if exp_unit > exp_wall
-                else format_seconds(exp_wall)
-            )
-            settled_durs = sorted(
-                it.experiment_duration_seconds
-                for it in self.exploration_pool.list()
-                if it.exploration_id != BASELINE_ID
-                and it.status in ("mature", "retired")
-                and it.experiment_duration_seconds
-                and it.experiment_duration_seconds > 0
-            )
-            if settled_durs:
-                telemetry["median_experiment_seconds"] = settled_durs[len(settled_durs) // 2]
+        total_units = 0
+        leased_units = 0
+        queued_count = 0
         if hasattr(self, "experiments"):
             total_units = len(self.experiments.resource_units)
             leased_units = len(
@@ -1973,11 +2100,218 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             queued_count = sum(
                 1 for entry in self.experiments.entries.values() if entry.phase == "queued"
             )
-            if total_units > 0 or queued_count > 0:
-                telemetry["compute_units_total"] = total_units
-                telemetry["compute_units_in_use"] = leased_units
-                telemetry["queued_experiments"] = queued_count
+
+        constraints = current_revision.task_submission.constraints
+        normalized_harnesses = constraints.normalized_harness_budgets()
+        constraints_sig = (
+            constraints.time_budget,
+            constraints.token_budget,
+            constraints.cost_budget,
+            tuple(
+                (harness_key, spec.token_budget, spec.cost_budget)
+                for harness_key, spec in sorted(normalized_harnesses.items())
+            ),
+        )
+        harness_usage_sig = tuple(
+            (
+                harness_key,
+                harness_usage.total_tokens,
+                harness_usage.priced_tokens,
+                harness_usage.unpriced_tokens,
+                round(harness_usage.cost_usd, 6) if harness_usage.has_cost else None,
+            )
+            for harness_key, harness_usage in sorted(effective_by_harness.items())
+        )
+        rem_secs = (
+            max(0, round(constraints.time_budget - elapsed))
+            if constraints.time_budget is not None
+            else None
+        )
+        cache_key: tuple[object, ...] = (
+            pool_token,
+            current_revision.revision_number,
+            constraints_sig,
+            elapsed >= 1.0,
+            round(elapsed),
+            rem_secs,
+            used_tokens,
+            effective_total.priced_tokens,
+            effective_total.unpriced_tokens,
+            round(used_cost_usd, 6) if has_cost else None,
+            partial_cost,
+            harness_usage_sig,
+            tot.turns if tot is not None else 0,
+            tot.total_tokens if tot is not None else 0,
+            round(tot.cache_hit_rate, 3)
+            if tot is not None and tot.cache_hit_rate is not None
+            else None,
+            usage.experiment_seconds if usage is not None else 0,
+            usage.experiment_unit_seconds if usage is not None else 0,
+            total_units,
+            leased_units,
+            queued_count,
+        )
+        if self.cached_pace_telemetry is not None and self.cached_pace_telemetry[0] == cache_key:
+            cached_value = self.cached_pace_telemetry[1]
+            return self.clone_pace_telemetry(cached_value) if cached_value is not None else None
+
+        if self.cached_pool_pace_stats is None or self.cached_pool_pace_stats[0] != pool_token:
+            wall_secs = 0
+            unit_secs = 0
+            settled_durs: list[int] = []
+            for item in self.exploration_pool.list():
+                secs = item.total_experiment_seconds()
+                if secs > 0:
+                    wall_secs += secs
+                    unit_secs += item.total_experiment_unit_seconds()
+                if (
+                    item.exploration_id != BASELINE_ID
+                    and item.status in ("mature", "retired")
+                    and item.experiment_duration_seconds
+                    and item.experiment_duration_seconds > 0
+                ):
+                    settled_durs.append(item.experiment_duration_seconds)
+            settled_durs.sort()
+            median_dur = settled_durs[len(settled_durs) // 2] if settled_durs else None
+            self.cached_pool_pace_stats = (pool_token, wall_secs, unit_secs, median_dur)
+        _, pool_wall, pool_unit, median_dur = self.cached_pool_pace_stats
+        exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
+        exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
+
+        telemetry: dict[str, object] = {}
+        if elapsed >= 1.0:
+            telemetry["active_runtime"] = format_seconds(round(elapsed))
+            telemetry["elapsed_seconds"] = round(elapsed)
+        self.populate_pace_budget_fields(
+            telemetry,
+            constraints=constraints,
+            normalized_harnesses=normalized_harnesses,
+            remaining_seconds=rem_secs,
+            effective_total=effective_total,
+            effective_by_harness=effective_by_harness,
+            has_cost=has_cost,
+            partial_cost=partial_cost,
+        )
+        if used_tokens > 0:
+            telemetry["session_tokens"] = format_token_count(used_tokens)
+        if tot is not None and (tot.turns > 0 or tot.total_tokens > 0):
+            telemetry["session_calls"] = tot.turns
+        if has_cost:
+            telemetry["session_cost_usd"] = format_usd(used_cost_usd, partial=partial_cost)
+        if tot is not None and tot.cache_hit_rate is not None:
+            telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
+        if exp_wall > 0:
+            telemetry["experiment_compute"] = (
+                f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
+                if exp_unit > exp_wall
+                else format_seconds(exp_wall)
+            )
+            if median_dur is not None:
+                telemetry["median_experiment_seconds"] = median_dur
+        if total_units > 0 or queued_count > 0:
+            telemetry["compute_units_total"] = total_units
+            telemetry["compute_units_in_use"] = leased_units
+            telemetry["queued_experiments"] = queued_count
+        self.cached_pace_telemetry = (cache_key, self.clone_pace_telemetry(telemetry))
         return telemetry
+
+    @staticmethod
+    def clone_pace_telemetry(telemetry: Mapping[str, object]) -> dict[str, object]:
+        """Return an isolated copy of cached `pace_telemetry` including nested `harness_budgets`."""
+        copied = dict(telemetry)
+        if isinstance(raw_harnesses := copied.get("harness_budgets"), dict):
+            copied["harness_budgets"] = {
+                harness_key: dict(harness_value)
+                if isinstance(harness_value, dict)
+                else harness_value
+                for harness_key, harness_value in raw_harnesses.items()
+            }
+        return copied
+
+    @staticmethod
+    def populate_pace_budget_fields(
+        telemetry: dict[str, object],
+        *,
+        constraints: Any,
+        normalized_harnesses: Mapping[str, Any],
+        remaining_seconds: int | None,
+        effective_total: TokenUsage,
+        effective_by_harness: Mapping[str, TokenUsage],
+        has_cost: bool,
+        partial_cost: bool,
+    ) -> None:
+        """Populate whole-task and per-harness budget headroom fields on `telemetry`."""
+
+        def record_cost_budget(
+            target: dict[str, object],
+            budget_usd: float,
+            spent_usage: TokenUsage | None,
+            *,
+            cost_recorded: bool,
+            cost_partial: bool,
+        ) -> None:
+            status = compute_cost_budget_remaining(
+                budget_usd,
+                used_tokens=spent_usage.total_tokens if spent_usage is not None else 0,
+                used_cost_usd=spent_usage.cost_usd if spent_usage is not None else 0.0,
+                has_cost=cost_recorded,
+                partial_cost=cost_partial,
+            )
+            target["cost_budget"] = format_usd(status.budget_usd)
+            if status.remaining_usd is not None:
+                remaining_label = format_usd(status.remaining_usd)
+                target["cost_remaining_usd"] = (
+                    f"<={remaining_label}" if status.partial else remaining_label
+                )
+
+        has_budget = False
+        if constraints.time_budget is not None and remaining_seconds is not None:
+            has_budget = True
+            telemetry["time_budget"] = format_seconds(round(constraints.time_budget))
+            telemetry["time_remaining"] = format_seconds(remaining_seconds)
+            telemetry["time_remaining_seconds"] = remaining_seconds
+        if constraints.token_budget is not None:
+            has_budget = True
+            telemetry["token_budget"] = format_token_count(constraints.token_budget)
+            telemetry["tokens_remaining"] = format_token_count(
+                max(0, constraints.token_budget - effective_total.total_tokens)
+            )
+        if constraints.cost_budget is not None:
+            has_budget = True
+            record_cost_budget(
+                telemetry,
+                float(constraints.cost_budget),
+                effective_total,
+                cost_recorded=has_cost,
+                cost_partial=partial_cost,
+            )
+        if normalized_harnesses:
+            harness_telemetry: dict[str, dict[str, object]] = {}
+            for harness_key, spec in normalized_harnesses.items():
+                merged_harness = effective_by_harness.get(harness_key)
+                harness_entry: dict[str, object] = {}
+                if spec.token_budget is not None:
+                    harness_used = merged_harness.total_tokens if merged_harness is not None else 0
+                    harness_entry["token_budget"] = format_token_count(spec.token_budget)
+                    harness_entry["tokens_remaining"] = format_token_count(
+                        max(0, spec.token_budget - harness_used)
+                    )
+                if spec.cost_budget is not None:
+                    record_cost_budget(
+                        harness_entry,
+                        spec.cost_budget,
+                        merged_harness,
+                        cost_recorded=merged_harness is not None and merged_harness.has_cost,
+                        cost_partial=merged_harness is not None
+                        and merged_harness.unpriced_tokens > 0,
+                    )
+                if harness_entry:
+                    harness_telemetry[harness_key] = harness_entry
+            if harness_telemetry:
+                has_budget = True
+                telemetry["harness_budgets"] = harness_telemetry
+        if not has_budget:
+            telemetry["budget"] = "unbounded"
 
     def node_spend_telemetry(self, exploration_id: str | None) -> dict[str, object] | None:
         """Return O(1) accumulated turns, tokens, USD cost, and experiment duration for `exploration_id`."""
@@ -2052,10 +2386,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             f"Task revision {task_revision.revision_number} is available. "
             f"Read {task_revision.revision_file_path.resolve()} for the current requirements."
         )
-        for agent in tuple(self.agent_scheduler.active_agents):
+        seen_ids: set[int] = set()
+        target_agents: list[BaseAgent] = []
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
+            member_id = id(member)
+            if member_id not in seen_ids:
+                seen_ids.add(member_id)
+                target_agents.append(member)
+        for agent in target_agents:
             if self.task.should_stop:
                 return
-            if agent is self.coordinator or agent not in self.agent_scheduler.active_agents:
+            is_active = agent in self.agent_scheduler.active_agents
+            is_dormant = agent in self.agent_scheduler.dormant_agents
+            if agent is self.coordinator or (not is_active and not is_dormant):
                 continue  # Skip Coordinator (who authored the revision) and agents retired mid-loop.
             agent_message = message
             if steer and isinstance(agent, ExperimenterAgent):
@@ -2063,7 +2409,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     " Do not restart a measurement already issued. If its authorization or limits "
                     "changed, stop the affected work and report the actual outcome and cleanup status."
                 )
-            await self.deliver_agent_notice(agent, agent_message, steer=steer)
+            await self.deliver_agent_notice(agent, agent_message, steer=(steer and is_active))
         if steer and hasattr(self, "experiments"):
             now = monotonic()
             woke_any = False
@@ -2140,11 +2486,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def request_report_refresh(self) -> None:
         """Prune settled node workflow pins, mark `<session>/report.md` dirty, and wake report publisher."""
-        if self.node_overlays:
-            for eid in tuple(self.node_overlays):
-                with suppress(FileNotFoundError):
-                    if self.exploration_pool.get(eid).status not in ACTIVE_EXPLORATION_STATUSES:
-                        self.node_overlays.pop(eid, None)
+        self.prune_settled_node_overlays()
         super().request_report_refresh()
 
 
@@ -2157,6 +2499,38 @@ class WorkflowOverlay:
     delegate: TaskDefaultWorkflow
     prompts_dirs: tuple[Path, ...]
     knowledge_base_dirs: tuple[Path, ...]
+
+
+def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:
+    """Return structural class attributes overridden by candidate code that break `hot_switch` parity."""
+    found: list[str] = []
+    for cls in workflow_class.__mro__:
+        if (
+            cls is BaseWorkflow
+            or cls is object
+            or cls.__module__.startswith(("forersi.workflows.", "forersi.workflow_runtimes."))
+        ):
+            break
+        for attr_name in HOT_SWITCH_INCOMPATIBLE_OVERRIDES:
+            if attr_name in cls.__dict__ and attr_name not in found:
+                found.append(attr_name)
+    return found
+
+
+def collect_optional_include_templates(parsed_ast: jinja_nodes.Template) -> set[str]:
+    """Collect static template names marked `ignore missing` across scalar and list `{% include %}` nodes."""
+    optional_names: set[str] = set()
+    for node in parsed_ast.find_all(jinja_nodes.Include):
+        if not getattr(node, "ignore_missing", False):
+            continue
+        target = node.template
+        if isinstance(target, jinja_nodes.Const) and isinstance(target.value, str):
+            optional_names.add(target.value)
+        elif isinstance(target, (jinja_nodes.List, jinja_nodes.Tuple)):
+            for item in target.items:
+                if isinstance(item, jinja_nodes.Const) and isinstance(item.value, str):
+                    optional_names.add(item.value)
+    return optional_names
 
 
 def normalize_team_role_allocations(

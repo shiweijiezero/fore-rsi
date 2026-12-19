@@ -15,7 +15,7 @@ Before starting a session, pick the workflow category matching what you want to 
 
 - Task workflows (solve a concrete engineering or research problem): Coordinate `Coordinator`, `Explorer`, `Experimenter`, and companion `Checker` and `Watchdog` subworkflows to explore branches and run real evaluations on your codebase. Use `--workflow task-default` for general tasks, `--workflow task-inference` for deep LLM inference optimization, or `--workflow <dir>` for any custom or evolved task workflow directory.
 - RSI workflows (build and evolve a task workflow itself): Use `--workflow rsi-default` so `Coordinator`, `Supervisor`, and `Checker` treat a task workflow directory as baseline `#0`, diagnose recurring bottlenecks from real run trajectories, and validate an upgraded reusable workflow directory on real tasks.
-- Repository maintenance workflows (consolidate ForeRSI code or review PRs): Use `--workflow forersi-maintain` (paired 1-to-1 with `.agents/skills/forersi-maintain/SKILL.md`, which activates by default on Turn 1 when working directly inside the `fore-rsi` repository in Antigravity, Codex, Claude Code, or Pi) to consolidate improvements inside an isolated Git worktree with full local gates and four-pass blind review.
+- Repository maintenance workflows (consolidate ForeRSI code or review PRs): Use `--workflow forersi-maintain` (paired 1-to-1 with `.agents/skills/forersi-maintain/SKILL.md`, which activates by default on Turn 1 when working directly inside the `fore-rsi` repository in Antigravity, Codex, Claude Code, or Pi) to consolidate improvements inside an isolated Git worktree with local verification (`scripts/verify_local.py`) and blind review.
 - Companion sidecar workflows (standalone verification, supervision, or knowledge curation): `sidecar-checker` and `sidecar-watchdog` mount automatically inside task workflows and can also run standalone via `--workflow sidecar-checker --reference <session>` or `--workflow sidecar-watchdog --reference <session>`; `--workflow sidecar-knowledge` curates and merges formal `knowledge_base/` trees.
 
 ## Write a task
@@ -110,7 +110,7 @@ Tell the Coordinator in plain language whenever goals, allowed changes, or evalu
 
 Ask the Coordinator to change role quotas, assign specific backends, models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5`; `0` disables subagents), or adjust Watchdog cadence:
 
-- Dynamic multi-model allocations: `Coordinator` assigns `(harness, model, effort, quota, max_subagents)` slices per role based on task complexity and cross-vendor review diversity, while `Watchdog` can rebalance active quotas from live per-model yield.
+- Dynamic multi-model allocations: `Coordinator` assigns `(harness, model, effort, quota, max_subagents)` slices per role based on task complexity, session budget, and cross-vendor review diversity, while `Watchdog` can rebalance active quotas from live per-model yield.
 - Headless background execution: Unviewed background turns across `pi`, `codex`, `claude`, and `agy` execute headlessly and switch in place to the native interactive CLI when focused in the sidebar.
 - Flexible subagent delegation: Within `max_subagents`, agents use native CLI subagents or `delegate_subagent` (with configurable `timeout_seconds`) for cross-backend or model-specific subtasks.
 

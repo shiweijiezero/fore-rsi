@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
@@ -21,6 +21,8 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
+    "BaselineMeasurementEntry",
+    "DeferredPublicationCheckpoint",
     "EvaluationMode",
     "ExperimentQueueHint",
     "ExplorerSlotCheckpoint",
@@ -46,6 +48,22 @@ type ExplorerSlotStage = Literal[
 ]
 type QueuePriority = Literal["high", "normal", "low"]
 type EvaluationMode = Literal["screen", "full"]
+type BaselineMeasurementEntry = tuple[str, str, str, float | None]
+
+
+class DeferredPublicationCheckpoint(BaseModel):
+    """Drafted `#1+` publication parked until `#0` settles through blind Checker review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str
+    conclusion: str
+    publish: bool
+    is_finish: bool = False
+    required_parent_exploration_id: str | None = None
+    baseline_snapshot: list[BaselineMeasurementEntry] | None = None
+    candidate_measurements_snapshot: list[BaselineMeasurementEntry] | None = None
+    candidate_adopted_conditions: list[str] | None = None
 
 
 class ExperimentQueueHint(BaseModel):
@@ -58,6 +76,12 @@ class ExperimentQueueHint(BaseModel):
     assessed_gain_pct: float | None = None
     assessed_rationale: str | None = None
     assessed_by: str | None = None
+    assessed_dedupe_key: str | None = None
+    assessed_frontier_value: float | None = None
+    assessed_condition: str | None = None
+    assessed_metric: str | None = None
+    assessed_frontier_values: dict[str, float] = Field(default_factory=dict)
+    deferred: bool = False
 
     @property
     def is_non_default(self) -> bool:
@@ -66,6 +90,7 @@ class ExperimentQueueHint(BaseModel):
             self.priority != "normal"
             or self.evaluation_mode is not None
             or self.assessed_gain_pct is not None
+            or self.deferred
         )
 
 
@@ -89,6 +114,9 @@ class ExplorerSlotCheckpoint(BaseModel):
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
     continuation_is_finish: bool = False
+    continuation_baseline_snapshot: list[BaselineMeasurementEntry] | None = None
+    continuation_candidate_measurements_snapshot: list[BaselineMeasurementEntry] | None = None
+    continuation_candidate_adopted_conditions: list[str] | None = None
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -113,6 +141,16 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_checkpoint_fields(cls, data: object) -> object:
+        """Ignore retired fields written by earlier `task-default` releases."""
+        if isinstance(data, dict) and "watchdog_audit_in_progress" in data:
+            cleaned = dict(data)
+            cleaned.pop("watchdog_audit_in_progress", None)
+            return cleaned
+        return data
+
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     baseline_settled: bool = False
@@ -123,16 +161,17 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     watchdog_wake_settled_target: int | None = None
     watchdog_last_review_elapsed_seconds: float | None = None
     watchdog_foundation_audited: bool = False
-    watchdog_audit_in_progress: bool = False
     settled_since_watchdog: int = 0
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     pending_conclusion_items: list[str] = Field(default_factory=list)
+    pending_baseline_publications: list[DeferredPublicationCheckpoint] = Field(default_factory=list)
     pending_implementation_items: list[str] = Field(default_factory=list)
     pending_implementation_feedback: dict[str, str] = Field(default_factory=dict)
     pending_continuation_parents: list[str] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
     experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
+    experiment_calibration_history: list[dict[str, object]] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
@@ -142,14 +181,19 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
     """Load `<session>/runtime/workflow/checkpoint.json` and reconcile sequence floors across pools.
 
     Called by `TaskDefaultWorkflow` when resuming or opening an existing session in standby mode.
+    When `checkpoint.json` already exists on disk, harness directory scanning only raises
+    `agent_name_counters` floors (and backfills missing `coordinator_name`) without resurrecting
+    retired historical `explorer-*` or `experimenter-*` slots back into active rosters. When
+    `checkpoint.json` is absent, harness scanning also reconstructs pool rosters.
 
     Recovery flow:
         read `checkpoint.json` (or initialize default)
             --> scan `<session>/runtime/harnesses/<backend>/member-*`
-            --> reconcile `agent_name_counters`, `coordinator_name`, & pool rosters
+            --> raise `agent_name_counters` floors (+ recover rosters only when `checkpoint.json` absent)
     """
     path = checkpoint_file_path(session_directory)
-    if path.is_file():
+    has_checkpoint_file = path.is_file()
+    if has_checkpoint_file:
         checkpoint = TaskDefaultWorkflowCheckpoint.model_validate_json(
             path.read_text(encoding="utf-8")
         )
@@ -182,19 +226,22 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             and checkpoint.coordinator_name is None
         ):
             checkpoint.coordinator_name = agent_name
-        elif (
-            workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
-            and agent_name.startswith("experimenter-")
-            and agent_name not in checkpoint.experimenter_pool_agents
-        ):
-            checkpoint.experimenter_pool_agents.append(agent_name)
-        elif (
-            workgroup_name == EXPLORERS_WORKGROUP_NAME
-            and agent_name.startswith("explorer-")
-            and agent_name not in known_explorers
-        ):
-            known_explorers.add(agent_name)
-            checkpoint.explorer_pool_slots.append(ExplorerSlotCheckpoint(explorer_name=agent_name))
+        elif not has_checkpoint_file:
+            if (
+                workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+                and agent_name.startswith("experimenter-")
+                and agent_name not in checkpoint.experimenter_pool_agents
+            ):
+                checkpoint.experimenter_pool_agents.append(agent_name)
+            elif (
+                workgroup_name == EXPLORERS_WORKGROUP_NAME
+                and agent_name.startswith("explorer-")
+                and agent_name not in known_explorers
+            ):
+                known_explorers.add(agent_name)
+                checkpoint.explorer_pool_slots.append(
+                    ExplorerSlotCheckpoint(explorer_name=agent_name)
+                )
 
     if not checkpoint.watchdog_foundation_audited and has_watchdog_reports(session_directory):
         checkpoint.watchdog_foundation_audited = True

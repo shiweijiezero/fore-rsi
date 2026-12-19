@@ -1,0 +1,30 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Supervision Step 1 (Primary Evidence & Research-Dynamics Review) for task revision {{ revision }} (`{{ task_file }}`).
+- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
+{% if rsi_stage is defined and rsi_stage %}- Advisory inner signals (`{{ rsi_stage.stage | default("unknown") }}`): `{{ rsi_stage | tojson }}`
+{% endif %}- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none" }}`)
+{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger (`exists={{ (operator_intent_exists | default(false)) | tojson }}`): `{{ operator_intent_path }}`
+{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: `{{ coordinator_transcript_paths | tojson }}`
+{% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner session snapshot: `{{ inner_snapshot | tojson }}`
+{% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Full inner session context snapshot on disk (read directly for full node/transcript lists): `{{ resolved_snapshot_path }}`
+{% endif %}{% if inner_context is defined and inner_context %}{% if inner_context.nodes_summary is defined and (inner_context.nodes_summary | length) > 12 %}- Compact inner summary (`O(1)`): `total_nodes={{ inner_context.nodes_summary | length }}`, `database_path={{ inner_context.database_path | default("") }}`, `disk_free_gib={{ inner_context.disk_free_gib | default(none) }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`, `recent_nodes={{ inner_context.nodes_summary[-12:] | tojson }}`, `recent_watchdog_reports={{ (inner_context.watchdog_report_paths | default([]))[-5:] | tojson }}`
+{% else %}- Compact inner summary (`O(1)`): `{{ inner_context | tojson }}`
+{% endif %}{% endif %}{% if feedback is defined and feedback %}
+Operator or `Checker` notice:
+{{ feedback }}
+{% endif %}
+Workflow pool:
+{% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
+{% endfor %}
+
+{% include "principles/core_principles.j2" %}
+
+Step 1 checklist (inspect underlying primary files directly rather than trusting `report.md` or `record.md`):
+1. Read raw inner `all_transcript_paths` (including companion `subworkflows/` transcripts), `coordinator_transcript_paths`, `lineage.sqlite3`, `shared/` scripts, inner candidate checkouts/patches, `disk_free_gib`, and raw evaluation `artifacts/` (`inspected_files`).
+2. Verify `#0` and candidate runs evaluate 100% of the target workload or deliverable criteria accurately under identical rules (`evaluation_complete_and_accurate`, `inaccurate_node_ids`).
+3. Diagnose research dynamics across exploration depth (`exploration_depth_assessment`), multi-parent synthesis and `shared/` screening speed (`synthesis_and_speed_assessment`), and quotas, disk headroom, continuous conversations, code quality, and deliverables (`resource_and_deliverable_assessment`).
+4. Decide honestly whether reusable workflow code, prompts, or built-in `knowledge_base/` should change this turn (`requires_workflow_change` + `target_bottleneck_summary`; leave current-session-only nudges and pool repairs to Layer-1 Watchdog), list every concrete defect in `discovered_issues`, and submit `{{ step_tool }}`.

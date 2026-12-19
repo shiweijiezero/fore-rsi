@@ -3,17 +3,24 @@
 
 """Explorer role driving baseline preparation, direction proposals, implementation, and conclusions.
 
-When `shared/target_profile.md` is not yet on disk, `explorer-1` in `explorers` distills a reusable
-target profile once before registering baseline `#0` (or adopting `--reference` nodes); each
-`Explorer` maintains one continuous auto-compacted conversation across nodes so codebase knowledge,
-external research, and probe findings compound over the session, reading `frontier_brief.md`,
-`shared/`, and `knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
+When `shared/target_profile.md` is not yet on disk on cold start, `explorer-1` registers baseline
+`#0` while a peer Explorer (`explorer-2` when `Explorer` quota >= 2) distills `target_profile.md`
+in parallel (falling back to `explorer-1` after `#0` queues, or concludes if unmeasured, when
+quota == 1, or refreshing adopted `--reference` profiles after adoption); each `Explorer` maintains
+one continuous auto-compacted conversation across nodes so codebase knowledge, external research,
+and probe findings compound over the session, reading `frontier_brief.md`, `shared/`, and
+`knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
 """
 
+import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import anyio
+
+from forersi.agent_runtimes.base_runtime import MessageDeliveryMode
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     register_agent_tool,
@@ -52,9 +59,11 @@ class ExplorerAgent(BaseAgent):
     """Own one Explorer conversation in `explorers`; `ExplorationPool` and `ExplorationSubflow` own items.
 
     Step progression across per-node Explorer sessions:
-        [explorer-1] `study_framework` (when `target_profile.md` absent) --> `prepare_baseline` (`#0`)
-                         --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
-        [explorer-k] `propose_direction` --> `explore_item` --> [async experiment queue] --> `conclude_exploration`
+        [Wave-0 cold start] `explorer-1` `prepare_baseline` (`#0`) || `explorer-2` `study_framework`
+                            (`target_profile.md`, when quota >= 2; else `explorer-1` after `#0` queues or concludes)
+                            --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
+        [explorer-k] `propose_direction` (1-turn register + implement fast path, or fallback `explore_item`)
+                     --> [async experiment queue] --> `conclude_exploration`
     """
 
     role_name = "Explorer"
@@ -72,11 +81,13 @@ class ExplorerAgent(BaseAgent):
         self.workspaces_directory = workflow.workspaces_directory
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
+        self.primary_parent_lock = asyncio.Lock()
         self.required_parent_exploration_id: str | None = None
         self.reported_no_viable_direction = False
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
         self.submitted_evaluation_mode: EvaluationMode | None = None
+        self.turn_submitted_update_id: str | None = None
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         self.unadopted_reflection: dict[str, object] | None = None
@@ -132,42 +143,60 @@ class ExplorerAgent(BaseAgent):
     async def study_framework(self, task_file: Path) -> None:
         """Distill or refresh task invariants, codebase architecture, and hot paths into `shared/target_profile.md`.
 
-        Called once by `ExplorationSubflow.ensure_target_profile` when `target_profile.md` is
-        absent or freshly inherited from an earlier `--reference` session.
+        Called once via `target_profile_lifecycle.run_target_profile_study_once` when
+        `target_profile.md` is absent or freshly inherited from an earlier `--reference` session.
         """
-        refresh_existing = self.workflow.has_target_profile()
-        baseline_workspace: str | None = None
-        with suppress(FileNotFoundError, KeyError):
-            baseline_workspace = self.workflow.exploration_pool.get(BASELINE_ID).code_workspace_path
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/user.j2",
-                    {
-                        "viewer_workgroup": self.workgroup.workgroup_name,
-                        "viewer_member": self.get_full_name(),
-                    },
-                ),
-                self.workflow.render_role_prompt(
-                    "explorer/study_framework.j2",
-                    {
-                        "task_file": task_file,
-                        "shared_cache": self.workflow.shared_cache,
-                        "refresh_existing": refresh_existing,
-                        "baseline_workspace_path": baseline_workspace,
-                    },
-                ),
-            ]
-        )
-        await self.run_unstructured_turn(prompt, step="study_framework")
-        if not self.workflow.has_target_profile() and not self.workflow.task.should_stop:
-            await self.run_unstructured_turn(
-                f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
-                "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",
-                step="study_framework",
+        from ..experimenter import ExperimenterAgent
+
+        previous_item_id = self.current_exploration_item_id
+        self.current_exploration_item_id = None
+        self.refresh_system_prompt()
+        try:
+            refresh_existing = self.workflow.has_target_profile()
+            baseline_registered = False
+            baseline_workspace: str | None = None
+            with suppress(FileNotFoundError, KeyError):
+                baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
+                baseline_registered = True
+                baseline_workspace = baseline_item.code_workspace_path
+            has_experimenter = ExperimenterAgent in self.workflow.active_required_roles()
+            prompt = merge_prompts(
+                [
+                    self.workflow.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": self.workgroup.workgroup_name,
+                            "viewer_member": self.get_full_name(),
+                        },
+                    ),
+                    self.workflow.render_role_prompt(
+                        "explorer/study_framework.j2",
+                        {
+                            "task_file": task_file,
+                            "shared_cache": self.workflow.shared_cache,
+                            "refresh_existing": refresh_existing,
+                            "baseline_registered": baseline_registered,
+                            "baseline_workspace_path": baseline_workspace,
+                            "has_experimenter": has_experimenter,
+                        },
+                    ),
+                ]
             )
-        self.workflow.request_report_refresh()
-        self.workflow.maybe_request_foundation_watchdog_review()
+            await self.run_unstructured_turn(prompt, step="study_framework")
+            if (
+                not self.workflow.has_target_profile()
+                and not self.workflow.task.should_stop
+                and not self.workflow.stop_requested.is_set()
+            ):
+                await self.run_unstructured_turn(
+                    f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
+                    "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",
+                    step="study_framework",
+                )
+            if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+                self.workflow.request_report_refresh()
+        finally:
+            self.current_exploration_item_id = previous_item_id
 
     async def prepare_baseline(
         self,
@@ -203,17 +232,21 @@ class ExplorerAgent(BaseAgent):
         feedback: str | None,
         required_parent_exploration_id: str | None,
     ) -> str | None:
-        """Propose a candidate direction and return its registered item ID, or `None` if none remains.
+        """Select, register, and (in the same turn) implement a candidate node, or return `None`.
 
         Called concurrently across workgroups by `ExplorationSubflow.select_direction`:
             prompt `select_direction.j2`
-                +-- writes `<wg>-<agent>-record.md` & calls `submit_exploration_item` --> item ID
-                +-- calls `report_no_viable_direction`                                --> `None`
-                +-- attempts exhausted without tool call                              --> `None`
+                +-- `submit_exploration_item` (provisions workspace immediately)
+                |     --> edit + local preflight + `submit_exploration_update` (1-turn fast path)
+                |     --> or return after registration for fallback `implement_item`
+                +-- calls `report_no_viable_direction` --> `None`
+                +-- attempts exhausted without tool call --> `None`
         """
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
+        self.submitted_evaluation_mode = None
+        self.turn_submitted_update_id = None
         try:
             prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
             selecting_peers = (
@@ -238,15 +271,22 @@ class ExplorerAgent(BaseAgent):
             if await self.request_step(
                 "select_direction",
                 submit_exploration_item,
+                submit_exploration_update,
                 report_no_viable_direction,
                 record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+                is_step_complete=lambda: (
+                    self.reported_no_viable_direction
+                    or (
+                        self.current_exploration_item_id is not None
+                        and self.turn_submitted_update_id == self.current_exploration_item_id
+                    )
+                ),
                 exploration_item_id=required_parent_exploration_id,
                 feedback=feedback,
                 explorer_name=self.agent_name,
                 explorer_lane=explorer_lane,
                 selecting_peers=selecting_peers,
                 active_items=self.workflow.exploration_pool.active_items_summary(),
-                recent_relations=self.workflow.exploration_pool.recent_optimization_relations(),
                 unmerged_component_leaders=find_unmerged_component_leaders(
                     self.workflow.exploration_pool
                 ),
@@ -256,24 +296,26 @@ class ExplorerAgent(BaseAgent):
             return None
         finally:
             self.required_parent_exploration_id = None
+            await self.drain_primary_parent_switch()
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
         self.submitted_evaluation_mode = None
-        ancestors = sorted(
-            self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
-            key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
-        )
-        return await self.request_step(
-            "exploration",
-            submit_exploration_update,
-            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
-            spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
-            feedback=feedback,
-            exploration_item_id=exploration_item_id,
-            ancestor_ids=ancestors,
-        )
+        self.turn_submitted_update_id = None
+        try:
+            return await self.request_step(
+                "exploration",
+                submit_exploration_update,
+                record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
+                spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
+                feedback=feedback,
+                exploration_item_id=exploration_item_id,
+            )
+        finally:
+            # A tool request may still be provisioning a checkout after its native turn exits.
+            # Disarm it before the subflow can retire, reclaim, or reassign this item.
+            await self.drain_primary_parent_switch()
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
@@ -295,6 +337,41 @@ class ExplorerAgent(BaseAgent):
             return self.next_action
         return None
 
+    async def send_message(
+        self,
+        message: str,
+        mode: MessageDeliveryMode = "queue",
+        *,
+        sender: BaseAgent | str | None = None,
+        expected_tool_calls: ExpectedToolCalls | None = None,
+        completion_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait for any in-flight parent switch to settle before a retry can edit the checkout."""
+        if mode == "queue" and self.primary_parent_lock.locked():
+            await self.drain_primary_parent_switch()
+        return await super().send_message(
+            message,
+            mode,
+            sender=sender,
+            expected_tool_calls=expected_tool_calls,
+            completion_check=completion_check,
+        )
+
+    async def close(self) -> None:
+        """Finish any pending checkout rollback before failover releases this Explorer."""
+        try:
+            await self.drain_primary_parent_switch()
+        finally:
+            await super().close()
+
+    async def drain_primary_parent_switch(self) -> None:
+        """Disarm a late tool call and wait until its workspace has been committed or restored."""
+        if self.active_step_calls is not None:
+            self.step_tool_calls = None
+        with anyio.CancelScope(shield=True):
+            async with self.primary_parent_lock:
+                pass
+
     # ------------------------------------------------------------------
     # Shared Markdown-draft + MCP submission step runner
     # ------------------------------------------------------------------
@@ -307,6 +384,7 @@ class ExplorerAgent(BaseAgent):
         record_draft_path: Path,
         spec_draft_path: Path | None = None,
         exploration_item_id: str | None = None,
+        is_step_complete: Callable[[], bool] | None = None,
         **context: object,
     ) -> bool:
         """Prepare `.md` draft paths under `runtime/workflow/drafts/`, render prompt, and await MCP call.
@@ -314,7 +392,7 @@ class ExplorerAgent(BaseAgent):
         Step execution flow:
             clear stale `.md` draft(s) --> render prompt with task, cache, pool item & `.md` paths
                 --> `request_submission` (keeps `.md` draft files intact across validation retries)
-                --> unlink consumed `.md` draft(s) on success & clear draft pointers on exit
+                --> unlink `.md` draft(s) and clear draft pointers on exit (success, non-submission, or error)
         """
         name = tool.__name__
         self.drafts_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -422,11 +500,30 @@ class ExplorerAgent(BaseAgent):
             if step in ("prepare_baseline", "select_direction", "exploration")
             else step_prompt
         )
+        if self.consume_compaction_notice():
+            reanchor_paths = [
+                f"`{path}`"
+                for path in (
+                    self.workflow.frontier_brief_path,
+                    self.workflow.target_profile_path,
+                    self.workflow.runbook_path,
+                    record_draft_path if record_draft_path.is_file() else None,
+                )
+                if path is not None and path.is_file()
+            ]
+            if reanchor_paths:
+                prompt = merge_prompts(
+                    [
+                        "Context compaction detected in your active conversation. Re-read primary "
+                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
+                        prompt,
+                    ]
+                )
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path
         self.spec_draft_path = spec_draft_path
-        submitted = False
+        retry_note: str
         if not alternatives:
             retry_note = (
                 f"Ensure `{record_draft_path}`"
@@ -435,8 +532,9 @@ class ExplorerAgent(BaseAgent):
             )
         elif step == "select_direction":
             retry_note = (
-                f"Ensure `{record_draft_path}` is written and call `{name}` with valid arguments, "
-                f"or call `{choices[1]}` if no viable direction remains."
+                f"Ensure `{record_draft_path}` is written and call `{name}` (then implement and call "
+                f"`{submit_exploration_update.__name__}` in this same turn), or call "
+                f"`{report_no_viable_direction.__name__}` if no viable direction remains."
             )
         else:
             choice_list = ", ".join(f"`{choice}`" for choice in choices)
@@ -445,16 +543,21 @@ class ExplorerAgent(BaseAgent):
                 f"and call one of: {choice_list}."
             )
         try:
-            submitted = await self.request_submission(
+            return await self.request_submission(
                 prompt,
                 expected,
                 retry_prompt=retry_note,
+                is_step_complete=is_step_complete,
             )
-            return submitted
         finally:
+            active_record_draft = self.record_draft_path
+            active_spec_draft = self.spec_draft_path
             self.record_draft_path = None
             self.spec_draft_path = None
-            if submitted:
-                record_draft_path.unlink(missing_ok=True)
-                if spec_draft_path is not None:
-                    spec_draft_path.unlink(missing_ok=True)
+            record_draft_path.unlink(missing_ok=True)
+            if spec_draft_path is not None:
+                spec_draft_path.unlink(missing_ok=True)
+            if active_record_draft is not None and active_record_draft != record_draft_path:
+                active_record_draft.unlink(missing_ok=True)
+            if active_spec_draft is not None and active_spec_draft != spec_draft_path:
+                active_spec_draft.unlink(missing_ok=True)

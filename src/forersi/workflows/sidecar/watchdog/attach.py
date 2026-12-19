@@ -9,7 +9,9 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
 from .agents.auditor import AuditorAgent
@@ -94,11 +96,21 @@ async def run_attached_watchdog_sidecar(
                 sub_base.prior_state = WorkflowState.STOPPED
             bound_mounted.append(sub_base)
 
+        existing_record = (
+            subworkflows_directory(parent.session_directory)
+            / ATTACHED_WATCHDOG_SIDECAR_NAME
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        mark_running = getattr(parent, "mark_watchdog_sidecar_running", None)
+        if callable(mark_running):
+            mark_running(True)
         run_task = asyncio.create_task(
             parent.run_subworkflow(
                 SidecarWatchdogWorkflow,
                 task=submission,
                 name=ATTACHED_WATCHDOG_SIDECAR_NAME,
+                resume=True if existing_record.is_file() else None,
                 configure_workflow=configure,
             )
         )
@@ -119,6 +131,8 @@ async def run_attached_watchdog_sidecar(
                 await run_task
             elif run_task in done:
                 await run_task
+                if callable(mark_running):
+                    mark_running(False)
                 if not parent.shutting_down and not parent.task.should_stop:
                     quota_event = parent.agent_scheduler.quota_changed
                     await parent.wait_for_first_signal(
@@ -127,6 +141,8 @@ async def run_attached_watchdog_sidecar(
                         parent.task.wait_for_stop(),
                     )
         finally:
+            if callable(mark_running):
+                mark_running(False)
             if not stop_watcher.done():
                 stop_watcher.cancel()
             if not run_task.done():

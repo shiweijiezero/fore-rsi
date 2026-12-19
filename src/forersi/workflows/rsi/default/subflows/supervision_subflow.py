@@ -16,7 +16,9 @@ from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
+from forersi.workflow_runtimes.checker_challenge import format_challenge_injection
 from forersi.workflow_runtimes.session_monitor import SessionSnapshot
+from forersi.workflow_runtimes.task_pool_workflow import append_decision_ledger_entry
 from forersi.workflow_runtimes.workspace_patches import (
     archive_retired_workspace,
     reclaim_retired_workspaces,
@@ -25,7 +27,7 @@ from forersi.workflow_runtimes.workspace_patches import (
 from ..agents.checker import CheckerAgent
 from ..agents.checker.tools import WorkflowCheckDecision
 from ..agents.supervisor import SupervisionTurnDecision, SupervisorAgent
-from ..agents.supervisor.tools import resolve_parent_workspace_path
+from ..agents.supervisor.tools import WorkflowDesignPlan, resolve_parent_workspace_path
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
@@ -33,8 +35,10 @@ if TYPE_CHECKING:
     from ..workflow import RsiDefaultWorkflow
 
 __all__ = [
+    "advance_stagnant_observe_state",
     "evaluate_rsi_stage_machine",
     "execute_supervision_decision",
+    "maybe_run_rsi_lifecycle_challenge",
     "resolve_rsi_finish_candidate_id",
     "resolve_supervision_wait_bounds",
     "run_resilient_checker_audit",
@@ -53,18 +57,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     Supervision loop:
         `ensure_supervisor_member` + snapshot inner session + drain queued wake reasons
             --> `supervisor.run_supervision_turn`:
-                  bootstrap `supervise.j2`, then multi-step state machine:
-                  `inspect_evidence.j2` -> `diagnose_bottlenecks.j2`
-                  -> [any issue spotted -> `excavate_deeper_issues.j2`]
+                  bootstrap `supervise.j2`, then streamlined state machine:
+                  `inspect_and_diagnose.j2` -> [any issue -> `excavate_deeper_issues.j2`]
                   -> [change required -> `plan_workflow_design.j2` -> `evolve_workflow.j2`]
                   -> `decide_turn.j2`
             --> `execute_supervision_decision`:
                   +-- `observe`           --> sleep at 0 tokens on `SessionMonitor`
                   +-- `retire_candidate`  --> archive snapshot + mark `retired` + reclaim workspace
-                  +-- `promote_candidate` --> independent `Checker.review_workflow_submission`:
-                  |                             +-- `approved=True`  --> settle `mature` (+ optional stop)
+                  +-- `promote_candidate` --> independent 2-pass `Checker`:
+                  |                             +-- `approved=True`  --> settle `mature` (+ optional `finalize_session`)
                   |                             +-- `approved=False` --> immediate `Supervisor` rework
-                  +-- `finish`            --> independent `Checker.review_workflow_submission`:
+                  +-- `finish`            --> independent 2-pass `Checker`:
                                                 +-- `approved=True`  --> `COMPLETED`
                                                 +-- `approved=False` --> immediate `Supervisor` rework
     """
@@ -73,6 +76,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     )
     transient_failures = 0
     pre_deadline_woken = False
+    consecutive_stagnant_observes = 0
+    last_observe_session: str | None = None
+    last_observe_settled_items: int | None = None
+    last_observe_mature_items: int | None = None
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -104,12 +111,38 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.operator_interrupt.clear()
         cycle_completed = False
 
+        async def run_pre_edit_design_challenge(
+            design_plan: WorkflowDesignPlan,
+            plan_artifact_path: Path,
+            *,
+            current_supervisor=supervisor,
+            current_revision=revision,
+        ) -> str | None:
+            _ = design_plan
+            transcripts = tuple(current_supervisor.agent_runtime.conversation_files())
+            active_checker, challenge = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                lambda checker_agent: checker_agent.challenge_design(
+                    current_revision,
+                    target_member=current_supervisor.get_full_name(),
+                    trigger_reason="Pre-edit RSI workflow design check before modifying candidate files",
+                    transcript_paths=transcripts,
+                    artifact_paths=(plan_artifact_path,),
+                ),
+                retry_delay_seconds=20.0,
+            )
+            return format_challenge_injection(
+                challenge,
+                challenger_label=active_checker.agent_name,
+            )
+
         try:
             decision = await supervisor.run_supervision_turn(
                 revision,
                 wake_reasons=wake_reasons,
                 inner_snapshot=inner_snapshot,
                 feedback=feedback,
+                pre_edit_challenge=run_pre_edit_design_challenge,
             )
             transient_failures = 0
             workflow.checkpoint.supervisor_review_number = supervisor.review_number
@@ -132,6 +165,90 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 supervisor=supervisor,
             )
             cycle_completed = True
+            workflow.save_checkpoint()
+            post_snapshot = workflow.inner_monitor.snapshot(
+                workflow.checkpoint.active_inner_session
+            )
+            evolved_this_turn = bool(
+                getattr(supervisor, "last_turn_evolved", False)
+                or getattr(supervisor, "current_evolution", None) is not None
+            )
+            (
+                consecutive_stagnant_observes,
+                last_observe_session,
+                last_observe_settled_items,
+                last_observe_mature_items,
+            ) = advance_stagnant_observe_state(
+                action=decision.action,
+                evolved_this_turn=evolved_this_turn,
+                active_inner_session=workflow.checkpoint.active_inner_session,
+                post_snapshot=post_snapshot,
+                consecutive_stagnant_observes=consecutive_stagnant_observes,
+                last_observe_session=last_observe_session,
+                last_observe_settled_items=last_observe_settled_items,
+                last_observe_mature_items=last_observe_mature_items,
+            )
+            post_settled = post_snapshot.settled_items if post_snapshot is not None else 0
+            post_mature = post_snapshot.mature_items if post_snapshot is not None else 0
+
+            stagnant_triggered = consecutive_stagnant_observes >= 2
+            if not finished and (decision.action == "retire_candidate" or stagnant_triggered):
+                challenge_reason = (
+                    f"Post-retirement premise check after retiring candidate #{decision.candidate_id}"
+                    if decision.action == "retire_candidate"
+                    else (
+                        "Two consecutive stagnant observe cycles without inner frontier progress "
+                        f"(settled_items={post_settled}, mature_items={post_mature})"
+                    )
+                )
+                challenge_artifacts: list[Path] = []
+                if decision.action == "retire_candidate" and decision.candidate_id:
+                    with suppress(FileNotFoundError):
+                        retired_item = workflow.exploration_pool.get(decision.candidate_id)
+                        item_dir = workflow.exploration_pool.item_directory(
+                            decision.candidate_id, retired_item.name
+                        )
+                        for rel_file in (retired_item.exploration_record_path, "workspace.patch"):
+                            candidate_artifact = item_dir / rel_file
+                            if candidate_artifact.is_file():
+                                challenge_artifacts.append(candidate_artifact)
+                state_card_file = (
+                    workflow.session_directory
+                    / workflow.config.RUNTIME_DIR_NAME
+                    / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
+                    / "cycle_state_card.md"
+                )
+                if state_card_file.is_file():
+                    challenge_artifacts.append(state_card_file)
+                if stagnant_triggered:
+                    # Reset unconditionally so a 0-question Checker approval does not re-trigger
+                    # on every subsequent observe cycle.
+                    consecutive_stagnant_observes = 0
+                challenge_note: str | None = None
+                try:
+                    challenge_note = await maybe_run_rsi_lifecycle_challenge(
+                        workflow,
+                        latest_revision,
+                        supervisor=supervisor,
+                        workspace_id=workspace_id,
+                        trigger_reason=challenge_reason,
+                        artifact_paths=tuple(challenge_artifacts),
+                    )
+                except (AgentTransientTurnError, AgentQuotaExhaustedError) as challenge_error:
+                    logger.warning(
+                        "Skipping optional post-settlement RSI lifecycle challenge after {}: {}",
+                        type(challenge_error).__name__,
+                        challenge_error,
+                    )
+                if challenge_note:
+                    existing_feedback = str(
+                        getattr(workflow.checkpoint, "pending_feedback", "") or ""
+                    ).strip()
+                    workflow.checkpoint.pending_feedback = (
+                        f"{existing_feedback}\n\n{challenge_note}"
+                        if existing_feedback
+                        else challenge_note
+                    )
         except AgentTransientTurnError as transient_error:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
@@ -217,8 +334,8 @@ async def execute_supervision_decision(
         `decision.action`:
           +-- `observe` -------------> return `(False, ())` (sleep on `SessionMonitor`)
           +-- `retire_candidate` ----> archive diff & reclaim directory -> mark `retired`
-          +-- `promote_candidate` ---> `pending_confirmation` -> 3-pass `Checker` -> `mature` or rework
-          +-- `finish` --------------> 3-pass `Checker` on settled workflow -> record stop or rework
+          +-- `promote_candidate` ---> `pending_confirmation` -> 2-pass `Checker` -> `mature` (+ optional finalize) or rework
+          +-- `finish` --------------> 2-pass `Checker` on settled workflow -> record stop or rework
     """
     if decision.action == "observe":
         return False, ()
@@ -244,6 +361,13 @@ async def execute_supervision_decision(
             analysis_summary=decision.analysis_summary,
             measurements=settled_measurements,
             record_entry=f"\n## Retired by Supervisor\n\n{decision.analysis_summary}\n",
+        )
+        append_decision_ledger_entry(
+            workflow.session_directory,
+            candidate_id=decision.candidate_id,
+            title=candidate.name,
+            outcome="retired",
+            rationale=decision.analysis_summary or "Retired falsified workflow candidate.",
         )
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
@@ -328,6 +452,11 @@ async def execute_supervision_decision(
                 if measurement.status == "valid"
             )
         )
+        followup_block = ""
+        if verdict.followup_notes:
+            notes = "\n".join(f"- {note}" for note in verdict.followup_notes if note.strip())
+            if notes:
+                followup_block = f"\n\n### Non-Blocking Follow-up Notes\n\n{notes}"
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="mature",
@@ -344,19 +473,30 @@ async def execute_supervision_decision(
             adopted_conditions=adopted_conditions,
             record_entry=(
                 f"\n## Independent Checker Audit (APPROVED — MATURE)\n\n"
-                f"{verdict.reason}\n\n"
+                f"{verdict.reason}{followup_block}\n\n"
                 f"### Supervisor Settlement Summary\n\n"
                 f"{decision.analysis_summary}\n"
             ),
         )
+        append_decision_ledger_entry(
+            workflow.session_directory,
+            candidate_id=decision.candidate_id,
+            title=candidate.name,
+            outcome="promoted",
+            rationale=decision.analysis_summary or "Promoted verified workflow candidate.",
+            invariant_note=verdict.reason,
+        )
+        workflow.write_upstream_graduation_handoff()
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
-        if verdict.confirmed_stop_condition:
-            workflow.task.confirm_stop_condition(
-                revision,
-                verdict.confirmed_stop_condition,
-                verdict.reason,
-            )
+        if verdict.confirmed_stop_condition or decision.finalize_session:
+            stop_condition = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
+            if stop_condition:
+                workflow.task.confirm_stop_condition(
+                    revision,
+                    stop_condition,
+                    verdict.reason,
+                )
             return True, ()
         if decision.continue_immediately:
             return False, ("candidate_promoted_continue",)
@@ -380,6 +520,7 @@ async def execute_supervision_decision(
         )
         return False, ("checker_finish_rejected",)
 
+    workflow.write_upstream_graduation_handoff()
     stop_condition = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
     if stop_condition:
         workflow.task.confirm_stop_condition(
@@ -410,6 +551,36 @@ def resolve_rsi_finish_candidate_id(
     if mature_derived:
         return mature_derived[-1].exploration_id
     return mature_items[-1].exploration_id if mature_items else None
+
+
+async def maybe_run_rsi_lifecycle_challenge(
+    workflow: RsiDefaultWorkflow,
+    revision: TaskRevision,
+    *,
+    supervisor: SupervisorAgent,
+    workspace_id: str,
+    trigger_reason: str,
+    artifact_paths: tuple[Path, ...] = (),
+    checker: CheckerAgent | None = None,
+) -> str | None:
+    """Run a brief Mode-A Socratic `Checker` challenge on retirement or stagnant observe streaks."""
+    transcripts = tuple(supervisor.agent_runtime.conversation_files())
+    active_checker, challenge = await workflow.run_resilient_checker_turn(
+        workspace_id,
+        lambda checker_agent: checker_agent.challenge_design(
+            revision,
+            target_member=supervisor.get_full_name(),
+            trigger_reason=trigger_reason,
+            transcript_paths=transcripts,
+            artifact_paths=artifact_paths,
+        ),
+        explicit_checker=checker,
+        retry_delay_seconds=20.0,
+    )
+    return format_challenge_injection(
+        challenge,
+        challenger_label=active_checker.agent_name,
+    )
 
 
 async def run_resilient_checker_audit(
@@ -455,7 +626,7 @@ def evaluate_rsi_stage_machine(
     *,
     pre_deadline_woken: bool = False,
 ) -> dict[str, object]:
-    """Deterministically detect inner health signals and select one focused step-by-step RSI stage.
+    """Compute advisory factual inner-session health signals for `Supervisor`.
 
     Stage transitions (works uniformly across scalar-metric tasks like inference/Kaggle and
     qualitative/interactive deliverable tasks like UI/product design):
@@ -682,3 +853,60 @@ def resolve_supervision_wait_bounds(
             min_routine_seconds = min(min_routine_seconds, max(10.0, remaining * 0.1))
 
     return timeout_seconds, min(min_routine_seconds, timeout_seconds)
+
+
+def advance_stagnant_observe_state(
+    *,
+    action: str,
+    evolved_this_turn: bool,
+    active_inner_session: str | None,
+    post_snapshot: SessionSnapshot | None,
+    consecutive_stagnant_observes: int,
+    last_observe_session: str | None,
+    last_observe_settled_items: int | None,
+    last_observe_mature_items: int | None,
+) -> tuple[int, str | None, int | None, int | None]:
+    """Advance pure-observe stagnation counter after `execute_supervision_decision` using `post_snapshot`."""
+    if (
+        action != "observe"
+        or evolved_this_turn
+        or post_snapshot is None
+        or not post_snapshot.baseline_settled
+    ):
+        if post_snapshot is not None and post_snapshot.baseline_settled:
+            return (
+                0,
+                active_inner_session,
+                post_snapshot.settled_items,
+                post_snapshot.mature_items,
+            )
+        return 0, active_inner_session, None, None
+
+    if (
+        active_inner_session != last_observe_session
+        or last_observe_settled_items is None
+        or last_observe_mature_items is None
+    ):
+        return (
+            0,
+            active_inner_session,
+            post_snapshot.settled_items,
+            post_snapshot.mature_items,
+        )
+
+    if (
+        post_snapshot.settled_items <= last_observe_settled_items
+        and post_snapshot.mature_items <= last_observe_mature_items
+    ):
+        return (
+            consecutive_stagnant_observes + 1,
+            active_inner_session,
+            post_snapshot.settled_items,
+            post_snapshot.mature_items,
+        )
+    return (
+        0,
+        active_inner_session,
+        post_snapshot.settled_items,
+        post_snapshot.mature_items,
+    )

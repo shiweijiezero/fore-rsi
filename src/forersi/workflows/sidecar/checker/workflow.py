@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-checker` workflow for adversarial candidate verification and blind audit sign-off.
+"""Built-in `sidecar-checker` workflow for isolated blind candidate verification and audit sign-off.
 
 `SidecarCheckerWorkflow` (`--workflow sidecar-checker`) runs on `LeadCheckerPoolWorkflow` with a
-3-role verification team (`Coordinator`, `Verifier`, `Checker`) and serves as both:
+2-role verification team (`Coordinator`, `Checker`) and serves as both:
 1. Companion verification sidecar attached to `TaskDefaultWorkflow` / `TaskInferenceWorkflow` under
    `<session>/subworkflows/sidecar-checker/` (`AttachedCheckerSidecar`):
-   - `--reference` adoption and `#0` baseline verify in 1 fast blind `Checker` step.
-   - Candidate `#1+` (`publish=True` or `is_finish=True`) runs Step 1 (`Verifier`, warm continuous
-     conversation in isolated `<sidecar>/workspaces/<n>-verify-node-<id>/`) to execute adversarial,
-     holdout, and workload-parity probes—bouncing defects immediately in 1 turn (`approved=False`)
-     and escalating probe-verified candidates to Step 2 (blind cross-family `Checker` batch sign-off).
+   - `--reference` adoption, `#0` baseline, and pre-edit Socratic challenges run in 1 blind
+     cross-family `Checker` turn.
+   - Candidate `#1+` (`publish=True` or `is_finish=True`) runs in 1 dedicated independent
+     cold-start cross-family blind `Checker` turn with an isolated
+     `<sidecar>/workspaces/<n>-verify-node-<id>/` checkout provisioned directly for adversarial,
+     holdout, and workload-parity probes (cleaned up on turn exit).
 2. Standalone verification session (`forersi --workflow sidecar-checker --reference <session>`):
    independently re-verifies candidate checkouts and measurements of a saved or active session.
 """
@@ -21,7 +22,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from jinja2 import TemplateError
+from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
@@ -36,11 +40,10 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 
 from . import PROMPTS_DIR
-from .agents import CheckerAgent, CoordinatorAgent, VerifierAgent
+from .agents import CheckerAgent, CoordinatorAgent
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
-    VERIFIERS_WORKGROUP_NAME,
     SidecarCheckerCheckpoint,
     checker_checkpoint_path,
     load_checker_checkpoint,
@@ -54,7 +57,6 @@ if TYPE_CHECKING:
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
-    "VERIFIERS_WORKGROUP_NAME",
     "SidecarCheckerCheckpoint",
     "SidecarCheckerWorkflow",
     "checker_checkpoint_path",
@@ -64,22 +66,21 @@ __all__ = [
 
 
 class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
-    """Orchestrate continuous `Verifier` adversarial probing and blind cross-family `Checker` sign-off."""
+    """Orchestrate isolated blind cross-family `Checker` verification and audit sign-off."""
 
     workflow_name = "sidecar-checker"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
-        VerifierAgent.role_name: VerifierAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
     checkpoint_cls = SidecarCheckerCheckpoint
     coordinator_role_cls = CoordinatorAgent
-    lead_role_cls = VerifierAgent
+    lead_role_cls = CheckerAgent
     checker_role_cls = CheckerAgent
-    lead_workgroup_name = VERIFIERS_WORKGROUP_NAME
+    lead_workgroup_name = CHECKERS_WORKGROUP_NAME
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
-    lead_checkpoint_field = "verifier_name"
+    lead_checkpoint_field = "checker_name"
     session_concluded_reason = "Checker sidecar session concluded."
 
     def __init__(
@@ -177,7 +178,7 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
     ) -> str:
         """Render `template`, propagating parent/overlay prompt directories and context when attached."""
         if (self.attached_parent is not None or self.parent_prompts_dirs) and template.startswith(
-            ("common/", "checker/", "verifier/")
+            ("common/", "checker/")
         ):
             merged: dict[str, Any] = {
                 "session_directory": self.session_directory,
@@ -203,10 +204,43 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
                         merged["shared_docs"] = self.target_shared_docs()
             if context:
                 merged.update(context)
-            search_dirs = tuple(dict.fromkeys((*self.parent_prompts_dirs, *self.prompts_dirs)))
-            return render_prompt_from_dirs(template, search_dirs, merged)
+            target_overlay = None
+            effective_parent_dirs = self.parent_prompts_dirs
+            if parent is not None:
+                overlay_hook = getattr(parent, "overlay_for_node", None)
+                if callable(overlay_hook):
+                    target_overlay = overlay_hook(exploration_id)
+                    if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
+                        effective_parent_dirs = tuple(
+                            Path(prompt_dir).resolve() for prompt_dir in target_overlay.prompts_dirs
+                        )
+                    else:
+                        effective_parent_dirs = tuple(
+                            Path(prompt_dir).resolve() for prompt_dir in parent.prompts_dirs
+                        )
+                else:
+                    target_overlay = getattr(parent, "active_overlay", None)
+            search_dirs = tuple(dict.fromkeys((*effective_parent_dirs, *self.prompts_dirs)))
+            try:
+                return render_prompt_from_dirs(template, search_dirs, merged)
+            except TemplateError as error:
+                if parent is not None and target_overlay is not None:
+                    rollback_hook = getattr(parent, "rollback_overlay", None)
+                    if callable(rollback_hook):
+                        rollback_hook(
+                            target_overlay,
+                            f"sidecar_checker.render_role_prompt({template})",
+                            error,
+                        )
+                        active_prompts_hook = getattr(parent, "active_prompts_dirs", None)
+                        if callable(active_prompts_hook):
+                            self.parent_prompts_dirs = tuple(
+                                Path(prompt_dir).resolve() for prompt_dir in active_prompts_hook()
+                            )
+                logger.warning(
+                    "Falling back to built-in sidecar-checker prompt after TemplateError in {}: {}",
+                    template,
+                    error,
+                )
+                return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)
-
-    async def ensure_verifier_member(self, workspace_id: str) -> VerifierAgent:
-        """Ensure one live quota-eligible `VerifierAgent` in `verifiers`."""
-        return cast("VerifierAgent", await self.ensure_lead_member(workspace_id))

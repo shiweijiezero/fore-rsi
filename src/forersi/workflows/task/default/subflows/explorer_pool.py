@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal
@@ -29,6 +29,8 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 from ..agents.explorer import ExplorerAgent
 from ..checkpoint import (
     EXPLORERS_WORKGROUP_NAME,
+    BaselineMeasurementEntry,
+    DeferredPublicationCheckpoint,
     ExplorerSlotCheckpoint,
     ExplorerSlotStage,
     TaskDefaultWorkflowCheckpoint,
@@ -48,6 +50,7 @@ __all__ = [
     "ReadyToConclude",
     "RoundDecision",
     "SearchState",
+    "TargetProfileBarrier",
     "TaskStopped",
     "explorer_sort_key",
 ]
@@ -99,11 +102,11 @@ class ExplorerSlot:
     lifetime so codebase understanding, external research, and probe findings compound across nodes.
 
     Stage transitions:
-        [Priority 1: `ready_to_conclude`] --> author-preferred warm slot --> `conclude`
+        [Priority 1: `pending_baseline_publications` / `ready_to_conclude`] --> author-preferred warm slot
             +-- `InNodeContinuation` (`retry_experiment` / `advance_experiment`) --> `implement`
             +-- `publish=False` (`start_new_round` / `continue_exploration`)     --> self-retire
-            +-- `publish=True` or `finish` --> `review_publication` (`AttachedCheckerSidecar`)
-        [Priority 2: new node] --> continuous warm session --> `select_direction` --> `implement`
+            +-- `publish=True` or `finish` --> `review_publication` (`AttachedCheckerSidecar`, or deferred until `#0` settles)
+        [Priority 2: new node] --> continuous warm session --> `select_direction` (inline `submit_exploration_update`, or `implement`)
             +-- `has_experiment=True`  --> detach async experiment & continue next round
             +-- `has_experiment=False` --> `conclude` immediately in same session
     """
@@ -118,17 +121,22 @@ class ExplorerSlot:
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
     continuation_is_finish: bool = False
+    continuation_baseline_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None
+    continuation_candidate_measurements_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None
+    continuation_candidate_adopted_conditions: tuple[str, ...] | None = None
 
     dormant: bool = False
     awaiting_experiment_id: str | None = None
     idle_search_state: SearchState | None = None
     waiting_on_backpressure: bool = False
+    studying_target_profile: bool = False
     proposing_direction: bool = False
-    concluding_item: bool = False
     active_llm_step: bool = False
     working_focus: str | None = None
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
+    last_stagnation_challenge_streak: int = 0
+    last_retry_challenge_key: tuple[str, int] | None = None
     consecutive_aborted_rounds: int = 0
     transient_recoveries: int = 0
     paused_error: AgentTransientTurnError | None = None
@@ -154,7 +162,11 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
+        self.continuation_baseline_snapshot = None
+        self.continuation_candidate_measurements_snapshot = None
+        self.continuation_candidate_adopted_conditions = None
         self.working_focus = None
+        self.last_retry_challenge_key = None
 
     def enter_implement(
         self,
@@ -169,6 +181,9 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
+        self.continuation_baseline_snapshot = None
+        self.continuation_candidate_measurements_snapshot = None
+        self.continuation_candidate_adopted_conditions = None
 
     def enter_conclude(
         self,
@@ -180,6 +195,9 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
+        self.continuation_baseline_snapshot = None
+        self.continuation_candidate_measurements_snapshot = None
+        self.continuation_candidate_adopted_conditions = None
 
     def enter_publication_review(
         self,
@@ -189,6 +207,9 @@ class ExplorerSlot:
         conclusion: str,
         publish: bool,
         is_finish: bool,
+        baseline_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None,
+        candidate_measurements_snapshot: tuple[BaselineMeasurementEntry, ...] | None = None,
+        candidate_adopted_conditions: tuple[str, ...] | None = None,
     ) -> None:
         """Record a pending `AttachedCheckerSidecar.review_publication` request for resumability."""
         self.stage = "review_publication"
@@ -197,12 +218,16 @@ class ExplorerSlot:
         self.continuation_conclusion = conclusion
         self.continuation_publish = publish
         self.continuation_is_finish = is_finish
+        self.continuation_baseline_snapshot = baseline_snapshot
+        self.continuation_candidate_measurements_snapshot = candidate_measurements_snapshot
+        self.continuation_candidate_adopted_conditions = candidate_adopted_conditions
 
     def reset_round_counters(self) -> None:
         """Clear per-node review and abort counters without erasing cross-node unadopted streaks."""
         self.finish_review_attempts = 0
         self.consecutive_aborted_rounds = 0
         self.round_started_at = None
+        self.last_retry_challenge_key = None
 
     def clear_pause(self) -> None:
         """Clear transient pause error state on this slot."""
@@ -228,6 +253,21 @@ class ExplorerSlot:
         self.continuation_conclusion = cp.continuation_conclusion
         self.continuation_publish = cp.continuation_publish
         self.continuation_is_finish = cp.continuation_is_finish
+        self.continuation_baseline_snapshot = (
+            tuple(cp.continuation_baseline_snapshot)
+            if cp.continuation_baseline_snapshot is not None
+            else None
+        )
+        self.continuation_candidate_measurements_snapshot = (
+            tuple(cp.continuation_candidate_measurements_snapshot)
+            if cp.continuation_candidate_measurements_snapshot is not None
+            else None
+        )
+        self.continuation_candidate_adopted_conditions = (
+            tuple(cp.continuation_candidate_adopted_conditions)
+            if cp.continuation_candidate_adopted_conditions is not None
+            else None
+        )
         self.finish_review_attempts = cp.finish_review_attempts
         self.rounds_without_progress = cp.rounds_without_progress
 
@@ -253,7 +293,43 @@ class ExplorerSlot:
             continuation_conclusion=self.continuation_conclusion,
             continuation_publish=self.continuation_publish,
             continuation_is_finish=self.continuation_is_finish,
+            continuation_baseline_snapshot=(
+                list(self.continuation_baseline_snapshot)
+                if self.continuation_baseline_snapshot is not None
+                else None
+            ),
+            continuation_candidate_measurements_snapshot=(
+                list(self.continuation_candidate_measurements_snapshot)
+                if self.continuation_candidate_measurements_snapshot is not None
+                else None
+            ),
+            continuation_candidate_adopted_conditions=(
+                list(self.continuation_candidate_adopted_conditions)
+                if self.continuation_candidate_adopted_conditions is not None
+                else None
+            ),
         )
+
+
+class TargetProfileBarrier:
+    """Single-owner coordination barrier for session-wide `shared/target_profile.md` authoring."""
+
+    def __init__(self) -> None:
+        self.attempted: bool = False
+        self.done: asyncio.Event = asyncio.Event()
+        self.done.set()
+
+    def claim(self, *, has_profile: bool) -> None:
+        """Claim single-writer ownership, clearing `done` when `target_profile.md` is not yet on disk."""
+        self.attempted = True
+        if not has_profile:
+            self.done.clear()
+
+    def release(self, *, study_completed: bool, needs_study: bool) -> None:
+        """Release the barrier, reopening `attempted` only when study exited before satisfying `needs_study`."""
+        if not study_completed and needs_study:
+            self.attempted = False
+        self.done.set()
 
 
 class ExplorerPoolBase:
@@ -268,6 +344,7 @@ class ExplorerPoolBase:
     slots: dict[str, ExplorerSlot]
     in_flight_experiments: dict[str, asyncio.Task[None]]
     ready_to_conclude: deque[str]
+    pending_baseline_publications: dict[str, DeferredPublicationCheckpoint]
     pending_implementation_items: deque[str]
     pending_implementation_feedback: dict[str, str]
     pending_continuation_parents: deque[str]
@@ -276,9 +353,7 @@ class ExplorerPoolBase:
     baseline_initialized: bool
     baseline_settled: bool
     baseline_attempts: int
-    target_profile_attempted: bool
-    target_profile_in_progress: bool
-    target_profile_done: asyncio.Event
+    target_profile: TargetProfileBarrier
     settled_candidates_total: int
     startup_audit_requested: bool
 
@@ -356,11 +431,21 @@ class ExplorerPoolBase:
             self.slots[explorer_name] = existing
         return existing
 
+    def needs_unclaimed_target_profile_study(self) -> bool:
+        """Return True when baseline `#0` is ready and no Explorer has claimed `target_profile.md` yet."""
+        return (
+            self.baseline_initialized
+            and self.workflow.needs_target_profile_study()
+            and not self.target_profile.attempted
+        )
+
     def can_start_new_direction(self) -> bool:
-        """Apply async queue backpressure once a full replacement wave of unstarted items waits."""
+        """Gate Wave-1 until Wave-0 runbook study settles, then apply async queue backpressure."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
+        if exp_subflow.is_wave0_runbook_blocking:
+            return False
         waiting = len(exp_subflow.unassigned_waiting_ids)
         if waiting == 0:
             return True
@@ -432,7 +517,11 @@ class ExplorerPoolBase:
                 ):
                     continue
                 if (
-                    self.next_claimable_conclusion_id(slot.explorer_name, excluded_ids=set())
+                    self.next_claimable_baseline_publication_id(
+                        slot.explorer_name, excluded_ids=set()
+                    )
+                    is not None
+                    or self.next_claimable_conclusion_id(slot.explorer_name, excluded_ids=set())
                     is not None
                     or self.next_claimable_implementation_id(
                         slot.explorer_name, excluded_ids=set(), fast_fix_only=True
@@ -456,7 +545,7 @@ class ExplorerPoolBase:
             ),
         )
         for slot in ready_existing:
-            if self.workflow.task.should_stop or quota == 0:
+            if self.is_stopping() or quota == 0:
                 break
             slot.driver_task = tasks.create_task(self.run_slot(slot))
             slot.driver_task.add_done_callback(lambda done_task: self.wake_dispatcher())
@@ -464,7 +553,7 @@ class ExplorerPoolBase:
         # Stage 3: Wake free dormant slots first, then spawn new `explorer-k` members (`explorer-5`,
         # `explorer-6`, ...) whenever earlier Explorers are waiting on queued/running experiments so
         # concurrently working Explorers stay at `quota`.
-        claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
+        claimed_pub_ids, claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
         can_open = self.can_start_new_direction()
         self.has_fast_fix_implementations()
         self.has_pending_implementations()
@@ -480,7 +569,11 @@ class ExplorerPoolBase:
             ),
         )
         has_dormant_claimable = any(
-            self.next_claimable_conclusion_id(s.explorer_name, excluded_ids=claimed_conclude_ids)
+            self.next_claimable_baseline_publication_id(
+                s.explorer_name, excluded_ids=claimed_pub_ids
+            )
+            is not None
+            or self.next_claimable_conclusion_id(s.explorer_name, excluded_ids=claimed_conclude_ids)
             is not None
             or self.next_claimable_implementation_id(
                 s.explorer_name,
@@ -491,7 +584,10 @@ class ExplorerPoolBase:
             for s in dormant_candidates
         )
         has_new_slot_claimable = (
-            self.next_claimable_conclusion_id(None, excluded_ids=claimed_conclude_ids) is not None
+            self.next_claimable_baseline_publication_id(None, excluded_ids=claimed_pub_ids)
+            is not None
+            or self.next_claimable_conclusion_id(None, excluded_ids=claimed_conclude_ids)
+            is not None
             or self.next_claimable_implementation_id(
                 None,
                 excluded_ids=claimed_impl_ids,
@@ -499,17 +595,45 @@ class ExplorerPoolBase:
             )
             is not None
         )
+        needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
+            s.stage == "select_direction"
+            and s.item_id is None
+            and s.paused_error is None
+            and not s.proposing_direction
+            for s in working_slots
+        )
         search_open = (
             has_dormant_claimable
             or has_new_slot_claimable
+            or needs_profile_slot
             or (can_open and self.needs_search_slot())
         )
-        if not search_open or self.workflow.task.should_stop or quota == 0:
+        if not search_open or self.is_stopping() or quota == 0:
             if changed:
                 self.workflow.save_checkpoint()
             return
 
-        unclaimed_conclude_total = sum(
+        baseline_pubs_ready = self.baseline_settled or not self.has_active_baseline()
+        unclaimed_pub_total = (
+            sum(
+                1
+                for cid in self.pending_baseline_publications
+                if cid not in claimed_pub_ids
+                and (
+                    not self.is_item_reserved_for_other_live_author(cid, None)
+                    or any(
+                        self.next_claimable_baseline_publication_id(
+                            s.explorer_name, excluded_ids=claimed_pub_ids
+                        )
+                        == cid
+                        for s in dormant_candidates
+                    )
+                )
+            )
+            if baseline_pubs_ready
+            else 0
+        )
+        unclaimed_conclude_total = unclaimed_pub_total + sum(
             1
             for cid in self.ready_to_conclude
             if cid not in claimed_conclude_ids
@@ -554,19 +678,26 @@ class ExplorerPoolBase:
         target_count = (
             max(
                 1,
-                len(working_slots) + unclaimed_conclude_total + priority2_demand,
+                len(working_slots)
+                + unclaimed_conclude_total
+                + priority2_demand
+                + (1 if needs_profile_slot else 0),
             )
             if quota == "unlimited"
             else max(quota, len(working_slots) + unclaimed_conclude_total)
         )
-        while len(working_slots) < target_count and not self.workflow.task.should_stop:
+        while len(working_slots) < target_count and not self.is_stopping():
             over_quota = quota != "unlimited" and len(working_slots) >= quota
             if over_quota:
                 dormant_match_idx = next(
                     (
                         idx
                         for idx, cand in enumerate(dormant_candidates)
-                        if self.next_claimable_conclusion_id(
+                        if self.next_claimable_baseline_publication_id(
+                            cand.explorer_name, excluded_ids=claimed_pub_ids
+                        )
+                        is not None
+                        or self.next_claimable_conclusion_id(
                             cand.explorer_name, excluded_ids=claimed_conclude_ids
                         )
                         is not None
@@ -579,36 +710,43 @@ class ExplorerPoolBase:
             else:
                 dormant_match_idx = 0 if dormant_candidates else None
                 cand_name = dormant_candidates[0].explorer_name if dormant_candidates else None
+            claim_pub = self.next_claimable_baseline_publication_id(
+                cand_name, excluded_ids=claimed_pub_ids
+            )
             claim_conclude = self.next_claimable_conclusion_id(
                 cand_name, excluded_ids=claimed_conclude_ids
             )
-            if over_quota and claim_conclude is None:
+            for_conclude = claim_pub is not None or claim_conclude is not None
+            if over_quota and not for_conclude:
                 break
-            for_conclude = claim_conclude is not None
-            if (
-                not for_conclude
-                and max_total_slots is not None
-                and (
-                    occupied_slots >= max_total_slots
-                    or (dormant_match_idx is None and len(self.slots) >= max_total_slots)
-                )
-            ):
+            at_slot_cap = max_total_slots is not None and (
+                occupied_slots >= max_total_slots
+                or (dormant_match_idx is None and len(self.slots) >= max_total_slots)
+            )
+            can_wake_dormant_for_pub = claim_pub is not None and dormant_match_idx is not None
+            if at_slot_cap and claim_conclude is None and not can_wake_dormant_for_pub:
                 break
             claim_impl = (
                 None
-                if claim_conclude is not None or over_quota
+                if for_conclude or over_quota
                 else self.next_claimable_implementation_id(
                     cand_name,
                     excluded_ids=claimed_impl_ids,
                     fast_fix_only=not can_open,
                 )
             )
+            for_target_profile = (
+                not for_conclude and claim_impl is None and not over_quota and needs_profile_slot
+            )
             if (
-                claim_conclude is None
+                not for_conclude
                 and claim_impl is None
+                and not for_target_profile
                 and (not can_open or not self.needs_search_slot())
             ):
                 break
+            if for_target_profile:
+                needs_profile_slot = False
             if dormant_match_idx is not None:
                 slot = dormant_candidates.pop(dormant_match_idx)
                 slot.dormant = False
@@ -621,7 +759,10 @@ class ExplorerPoolBase:
                 if slot is None:
                     break
             occupied_slots += 1
-            if claim_conclude is not None:
+            if claim_pub is not None:
+                claimed_pub_ids.add(claim_pub)
+                assignment = NewExplorationRound()
+            elif claim_conclude is not None:
                 claimed_conclude_ids.add(claim_conclude)
                 assignment = NewExplorationRound()
             elif claim_impl is not None:
@@ -646,24 +787,25 @@ class ExplorerPoolBase:
     async def ensure_initial_slot(self) -> ExplorerSlot | None:
         """Return or spawn the initial `explorer-1` slot in `explorers` for baseline setup."""
         ordered = sorted(self.slots.values(), key=lambda s: explorer_sort_key(s.explorer_name))
-        if ordered:
-            slot = ordered[0]
-            if await self.ensure_slot_explorer(slot) is None:
-                return None
-            return slot
-        return await self.allocate_new_slot()
-
-    async def allocate_new_slot(
-        self,
-        *,
-        allow_over_quota: bool = False,
-    ) -> ExplorerSlot | None:
-        """Spawn a new `ExplorerAgent` inside `explorers` and bind its `ExplorerSlot`."""
-        if self.workflow.task.should_stop:
+        slot = ordered[0] if ordered else self.reserve_new_slot()
+        if self.explorer_pool_quota() == 0:
             return None
+        await self.replace_reconfigured_slot_member(slot)
+        if await self.await_slot_explorer_start(slot, allow_over_quota=True, min_quota=1) is None:
+            return None
+        return slot
+
+    def is_stopping(self) -> bool:
+        """Return True when the task stopped or a resumable stop/pause signal was raised."""
+        return self.workflow.task.should_stop or self.workflow.stop_requested.is_set()
+
+    def sync_explorer_slot_counters(self) -> Workgroup:
+        """Prune already-active saved member names and advance the `explorer-k` counter past known slots."""
         group = self.ensure_workgroup()
         group.saved_member_names = [
-            name for name in group.saved_member_names if name not in self.slots
+            name
+            for name in group.saved_member_names
+            if name not in self.slots and name not in group.agents
         ]
         for existing_name in self.slots:
             suffix = existing_name.removeprefix("explorer-")
@@ -672,6 +814,17 @@ class ExplorerPoolBase:
                     self.workflow.agent_scheduler.agent_name_counters["explorer"],
                     int(suffix),
                 )
+        return group
+
+    async def allocate_new_slot(
+        self,
+        *,
+        allow_over_quota: bool = False,
+    ) -> ExplorerSlot | None:
+        """Spawn a new `ExplorerAgent` inside `explorers` and bind its `ExplorerSlot`."""
+        if self.is_stopping():
+            return None
+        group = self.sync_explorer_slot_counters()
         explorer = await self.workflow.agent_scheduler.create_agent(
             agent_class=ExplorerAgent,
             workgroup=group,
@@ -692,10 +845,11 @@ class ExplorerPoolBase:
         allow_over_quota: bool = False,
     ) -> ExplorerAgent | None:
         """Reactivate or spawn `slot.explorer_name` inside `explorers`."""
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             return None
         group = self.ensure_workgroup()
         existing = slot.explorer or group.agents.get(slot.explorer_name)
+        resolved: ExplorerAgent | None = None
         if isinstance(existing, ExplorerAgent):
             slot.explorer = existing
             if existing.state == AgentState.FAILED:
@@ -709,70 +863,145 @@ class ExplorerPoolBase:
                 ):
                     await self.discard_slot_member(slot)
                 else:
-                    if self.baseline_initialized and self.workflow.needs_target_profile_study():
-                        await self.ensure_target_profile(existing)
-                    return existing
+                    resolved = existing
             else:
-                if self.baseline_initialized and self.workflow.needs_target_profile_study():
-                    await self.ensure_target_profile(existing)
-                return existing
+                resolved = existing
 
-        spawned = await self.workflow.agent_scheduler.create_agent(
-            agent_class=ExplorerAgent,
-            workgroup=group,
-            workflow=self.workflow,
-            workspace_id=self.workspace_id,
-            is_entry_agent=False,
-            saved_agent_name=slot.explorer_name,
-            allow_over_quota=allow_over_quota,
-        )
-        slot.explorer = spawned
-        slot.explorer_name = spawned.agent_name
-        self.slots[spawned.agent_name] = slot
-        self.workflow.save_checkpoint()
-        if self.baseline_initialized and self.workflow.needs_target_profile_study():
-            await self.ensure_target_profile(spawned)
-        return None if self.workflow.task.should_stop else spawned
-
-    async def ensure_target_profile(
-        self,
-        explorer: ExplorerAgent,
-    ) -> None:
-        """Generate or refresh `shared/target_profile.md` once, holding cold-start peers until written."""
-        if self.workflow.task.should_stop or not self.workflow.needs_target_profile_study():
-            if self.target_profile_in_progress and not self.workflow.has_target_profile():
-                await self.workflow.wait_for_first_signal(
-                    self.target_profile_done.wait(),
-                    self.workflow.stop_requested.wait(),
-                )
-            return
-        if self.target_profile_attempted:
-            if self.target_profile_in_progress and not self.workflow.has_target_profile():
-                await self.workflow.wait_for_first_signal(
-                    self.target_profile_done.wait(),
-                    self.workflow.stop_requested.wait(),
-                )
-            return
-        refresh_existing = self.workflow.reference_profile_needs_refresh
-        cold_missing = not self.workflow.has_target_profile()
-        self.target_profile_attempted = True
-        self.target_profile_in_progress = True
-        if cold_missing:
-            self.target_profile_done.clear()
-        self.workflow.reference_profile_needs_refresh = False
-        try:
-            await explorer.study_framework(self.workflow.task.current_revision_file)
+        if resolved is None:
+            spawned = await self.workflow.agent_scheduler.create_agent(
+                agent_class=ExplorerAgent,
+                workgroup=group,
+                workflow=self.workflow,
+                workspace_id=self.workspace_id,
+                is_entry_agent=False,
+                saved_agent_name=slot.explorer_name,
+                allow_over_quota=allow_over_quota,
+            )
+            slot.explorer = spawned
+            slot.explorer_name = spawned.agent_name
+            self.slots[spawned.agent_name] = slot
             self.workflow.save_checkpoint()
+            resolved = spawned
+
+        return None if self.is_stopping() else resolved
+
+    async def abort_slot_explorer_start_if_needed(
+        self,
+        slot: ExplorerSlot,
+        *,
+        min_quota: int = 1,
+        abort_if_surplus: bool = False,
+        release_newly_started: bool = False,
+        pending_start: asyncio.Task[ExplorerAgent | None] | None = None,
+    ) -> Literal["aborted", "stopped"] | None:
+        """Cancel any `pending_start` and park/release `slot` if stop, quota, or surplus aborts startup."""
+        current_quota = self.explorer_pool_quota()
+        if self.is_stopping():
+            action: Literal["stop", "dormant", "waiting", "surplus"] = "stop"
+        elif min_quota >= 2 and current_quota != "unlimited" and current_quota < min_quota:
+            action = "dormant"
+        elif current_quota == 0:
+            action = "surplus" if abort_if_surplus else "waiting"
+        elif abort_if_surplus and self.should_park_surplus(slot):
+            action = "surplus"
+        else:
+            return None
+        if pending_start is not None and not pending_start.done():
+            pending_start.cancel()
+            try:
+                await pending_start
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if not pending_start.cancelled() or (current is not None and current.cancelling()):
+                    raise
+        if action == "stop":
+            return "stopped"
+        if action == "dormant":
+            await self.park_slot_dormant(slot)
+        elif action == "waiting" or (action == "surplus" and release_newly_started):
+            await self.park_slot_waiting(slot)
+        return "aborted"
+
+    async def await_slot_explorer_start(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool = False,
+        min_quota: int = 1,
+        abort_if_surplus: bool = False,
+    ) -> ExplorerAgent | None:
+        """Start or reactivate `slot`'s Explorer while waking on stop, quota shrink, surplus, or overlay cap."""
+        ensure_task = asyncio.create_task(
+            self.ensure_slot_explorer(
+                slot,
+                allow_over_quota=allow_over_quota,
+            )
+        )
+        try:
+            while not ensure_task.done():
+                # Subscribe to pulse events BEFORE inspecting state so no quota/overlay transition is lost.
+                quota_changed = self.workflow.agent_scheduler.quota_changed
+                state_changed = self.state_changed
+                if (
+                    await self.abort_slot_explorer_start_if_needed(
+                        slot,
+                        min_quota=min_quota,
+                        abort_if_surplus=abort_if_surplus,
+                        pending_start=ensure_task,
+                    )
+                    is not None
+                ):
+                    return None
+                signal_waiter = asyncio.create_task(
+                    self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
+                )
+                try:
+                    await asyncio.wait(
+                        (ensure_task, signal_waiter),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not signal_waiter.done():
+                        signal_waiter.cancel()
+                    await asyncio.gather(signal_waiter, return_exceptions=True)
+            explorer = ensure_task.result()
         except BaseException:
-            if not self.workflow.has_target_profile():
-                self.target_profile_attempted = False
-            elif refresh_existing:
-                self.workflow.reference_profile_needs_refresh = True
-                self.target_profile_attempted = False
+            if not ensure_task.done():
+                ensure_task.cancel()
+                with suppress(BaseException):
+                    await ensure_task
             raise
-        finally:
-            self.target_profile_in_progress = False
-            self.target_profile_done.set()
+        if (
+            await self.abort_slot_explorer_start_if_needed(
+                slot,
+                min_quota=min_quota,
+                abort_if_surplus=abort_if_surplus,
+                release_newly_started=True,
+            )
+            is not None
+        ):
+            return None
+        return explorer
+
+    def reserve_new_slot(self) -> ExplorerSlot:
+        """Reserve the next free `explorer-k` slot synchronously without blocking on agent startup."""
+        group = self.sync_explorer_slot_counters()
+        reserved_name = group.pop_saved_member_name("explorer")
+        if reserved_name is None:
+            counters = self.workflow.agent_scheduler.agent_name_counters
+            counters["explorer"] += 1
+            reserved_name = f"explorer-{counters['explorer']}"
+            while reserved_name in self.slots or reserved_name in group.agents:
+                counters["explorer"] += 1
+                reserved_name = f"explorer-{counters['explorer']}"
+        else:
+            suffix = reserved_name.removeprefix("explorer-")
+            if suffix.isdecimal():
+                self.workflow.agent_scheduler.agent_name_counters["explorer"] = max(
+                    self.workflow.agent_scheduler.agent_name_counters["explorer"],
+                    int(suffix),
+                )
+        return self.slot(reserved_name)
 
     def can_reuse_slot(
         self,
@@ -817,20 +1046,38 @@ class ExplorerPoolBase:
             await self.discard_slot_member(slot)
 
     @asynccontextmanager
-    async def llm_step_gate(self, slot: ExplorerSlot) -> AsyncGenerator[None]:
+    async def llm_step_gate(
+        self,
+        slot: ExplorerSlot,
+        *,
+        exempt_quota: bool = False,
+        abort_if: Callable[[], bool] | None = None,
+    ) -> AsyncGenerator[None]:
         """Bound concurrent Explorer LLM turns to `explorer_pool_quota()`, exempting `conclude` and `#0`."""
         scheduler = self.workflow.agent_scheduler
-        while not self.workflow.task.should_stop:
+        aborted = False
+        while not self.is_stopping():
             state_changed = self.state_changed
             quota_changed = scheduler.quota_changed
+            if abort_if is not None and abort_if():
+                aborted = True
+                break
             quota = self.explorer_pool_quota()
             active_llm = sum(1 for s in self.slots.values() if s.active_llm_step)
             if quota == "unlimited" or (
                 quota > 0
-                and (active_llm < quota or slot.item_id == BASELINE_ID or slot.stage == "conclude")
+                and (
+                    exempt_quota
+                    or active_llm < quota
+                    or slot.item_id == BASELINE_ID
+                    or slot.stage in ("conclude", "review_publication")
+                )
             ):
                 break
-            await self.wait_for_signal(state_changed, quota_changed)
+            await self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
+        if aborted or self.is_stopping():
+            yield
+            return
         slot.active_llm_step = True
         try:
             yield
@@ -895,12 +1142,14 @@ class ExplorerPoolBase:
                 slot.explorer_name,
                 error,
             )
-            while not self.workflow.task.should_stop:
+            while not self.is_stopping():
                 state_changed = self.state_changed
                 quota_changed = self.workflow.agent_scheduler.quota_changed
                 if not self.has_unpaused_live_progress(exclude=slot):
                     break
-                await self.wait_for_signal(state_changed, quota_changed)
+                await self.wait_for_signal(
+                    state_changed, quota_changed, self.workflow.stop_requested
+                )
             return False
 
         slot.transient_recoveries += 1
@@ -913,14 +1162,16 @@ class ExplorerPoolBase:
             self.PAUSED_SLOT_COOLDOWN_SECONDS,
             error,
         )
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
             state_changed = self.state_changed
             quota_changed = self.workflow.agent_scheduler.quota_changed
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 slot.clear_pause()
                 return True
-            await self.wait_for_signal(state_changed, quota_changed, timeout=remaining)
+            await self.wait_for_signal(
+                state_changed, quota_changed, self.workflow.stop_requested, timeout=remaining
+            )
         return False
 
     async def try_recover_quota_fault(
@@ -946,16 +1197,13 @@ class ExplorerPoolBase:
 
     async def wait_for_signal(
         self,
-        state_changed: asyncio.Event,
-        extra_event: asyncio.Event,
-        *,
+        *events: asyncio.Event,
         timeout: float | None = None,
     ) -> None:
-        """Wait until `state_changed`, `extra_event`, or optional `timeout` fires."""
-        waiters = (
-            asyncio.create_task(state_changed.wait()),
-            asyncio.create_task(extra_event.wait()),
-        )
+        """Wait until any event in `events` fires or optional `timeout` elapses."""
+        if not events:
+            return
+        waiters = tuple(asyncio.create_task(event.wait()) for event in events)
         try:
             await asyncio.wait(
                 waiters,
@@ -983,10 +1231,15 @@ class ExplorerPoolBase:
         self.wake_dispatcher()
 
     def conclude_author_names(self) -> set[str]:
-        """Return `explorer_name`s whose own settled items are waiting in `ready_to_conclude`."""
+        """Return `explorer_name`s whose own settled conclusions or ready deferred publications wait."""
         authors: set[str] = set()
         pool = self.workflow.exploration_pool
-        for cid in self.ready_to_conclude:
+        ready_pubs = (
+            tuple(self.pending_baseline_publications)
+            if (self.baseline_settled or not self.has_active_baseline())
+            else ()
+        )
+        for cid in (*ready_pubs, *self.ready_to_conclude):
             with suppress(FileNotFoundError, KeyError):
                 owner = pool.get(cid).explorer_name
                 if owner:
@@ -1009,9 +1262,40 @@ class ExplorerPoolBase:
                     author_slot is not None
                     and not author_slot.dormant
                     and author_slot.paused_error is None
+                    and (
+                        author_slot.awaiting_experiment_id is None
+                        or author_slot.awaiting_experiment_id == item_id
+                    )
                 ):
                     return True
         return False
+
+    def next_claimable_baseline_publication_id(
+        self,
+        claimer_explorer_name: str | None,
+        *,
+        excluded_ids: set[str],
+    ) -> str | None:
+        """Return the next deferred `#1+` publication ready to enter blind Checker review."""
+        if not self.pending_baseline_publications:
+            return None
+        if not self.baseline_settled and self.has_active_baseline():
+            return None
+        pool = self.workflow.exploration_pool
+        if claimer_explorer_name:
+            for cand_id in self.pending_baseline_publications:
+                if cand_id in excluded_ids:
+                    continue
+                with suppress(FileNotFoundError, KeyError):
+                    if pool.get(cand_id).explorer_name == claimer_explorer_name:
+                        return cand_id
+        for alt_id in self.pending_baseline_publications:
+            if alt_id in excluded_ids:
+                continue
+            if self.is_item_reserved_for_other_live_author(alt_id, claimer_explorer_name):
+                continue
+            return alt_id
+        return None
 
     def next_claimable_conclusion_id(
         self,
@@ -1080,8 +1364,9 @@ class ExplorerPoolBase:
             return alt_id
         return None
 
-    def preclaim_poised_slot_queues(self) -> tuple[set[str], set[str]]:
-        """Reserve conclusion and pending-implementation items already poised on free active slots."""
+    def preclaim_poised_slot_queues(self) -> tuple[set[str], set[str], set[str]]:
+        """Reserve ready deferred publications, conclusions, and implementations poised on active slots."""
+        claimed_pub_ids: set[str] = set()
         claimed_conclude_ids: set[str] = set()
         claimed_impl_ids: set[str] = set()
         can_open = self.can_start_new_direction()
@@ -1093,12 +1378,19 @@ class ExplorerPoolBase:
                 and s.stage == "select_direction"
                 and s.item_id is None
                 and s.direction_feedback is None
+                and not s.studying_target_profile
                 and not s.proposing_direction
                 and s.paused_error is None
             ),
             key=lambda s: explorer_sort_key(s.explorer_name),
         )
         for slot in poised_slots:
+            pid = self.next_claimable_baseline_publication_id(
+                slot.explorer_name, excluded_ids=claimed_pub_ids
+            )
+            if pid is not None:
+                claimed_pub_ids.add(pid)
+                continue
             cid = self.next_claimable_conclusion_id(
                 slot.explorer_name, excluded_ids=claimed_conclude_ids
             )
@@ -1112,15 +1404,15 @@ class ExplorerPoolBase:
             )
             if iid is not None:
                 claimed_impl_ids.add(iid)
-        return claimed_conclude_ids, claimed_impl_ids
+        return claimed_pub_ids, claimed_conclude_ids, claimed_impl_ids
 
     def wake_idle_search_slots(self) -> bool:
-        """Wake parked slots when claimable `ready_to_conclude`, fast-fixes, frontier, or backpressure change."""
+        """Wake parked slots when deferred publications, conclusions, fast-fixes, frontier, or backpressure change."""
         woke_any = False
         can_open = self.can_start_new_direction()
         self.has_fast_fix_implementations()
         self.has_pending_implementations()
-        claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
+        claimed_pub_ids, claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
         current = self.current_search_state()
         conclude_authors = self.conclude_author_names()
         waiting_authors = self.waiting_author_names()
@@ -1134,6 +1426,14 @@ class ExplorerPoolBase:
             ),
         )
 
+        needs_profile_slot = self.needs_unclaimed_target_profile_study() and not any(
+            s.is_working_slot()
+            and s.stage == "select_direction"
+            and s.item_id is None
+            and s.paused_error is None
+            and not s.proposing_direction
+            for s in self.slots.values()
+        )
         for slot in ordered_slots:
             if slot.awaiting_experiment_id is not None:
                 aid = slot.awaiting_experiment_id
@@ -1171,17 +1471,27 @@ class ExplorerPoolBase:
                 continue
             if not slot.waiting_on_backpressure and slot.idle_search_state is None:
                 continue
-            claim_conclude = self.next_claimable_conclusion_id(
-                slot.explorer_name, excluded_ids=claimed_conclude_ids
+            claim_pub = self.next_claimable_baseline_publication_id(
+                slot.explorer_name, excluded_ids=claimed_pub_ids
+            )
+            claim_conclude = (
+                self.next_claimable_conclusion_id(
+                    slot.explorer_name, excluded_ids=claimed_conclude_ids
+                )
+                if claim_pub is None
+                else None
             )
             claim_impl = (
                 self.next_claimable_implementation_id(
                     slot.explorer_name, excluded_ids=claimed_impl_ids, fast_fix_only=not can_open
                 )
-                if claim_conclude is None
+                if claim_pub is None and claim_conclude is None
                 else None
             )
-            if claim_conclude is not None:
+            if claim_pub is not None:
+                claimed_pub_ids.add(claim_pub)
+                slot.begin_round()
+            elif claim_conclude is not None:
                 claimed_conclude_ids.add(claim_conclude)
                 slot.begin_round()
             elif claim_impl is not None:
@@ -1195,11 +1505,34 @@ class ExplorerPoolBase:
                 slot.begin_round(
                     self.claim_next_round_assignment(ignore_pending_implementations=True)
                 )
+            elif needs_profile_slot and slot.waiting_on_backpressure:
+                needs_profile_slot = False
+                slot.begin_round(NewExplorationRound())
             else:
                 continue
             slot.waiting_on_backpressure = False
             slot.idle_search_state = None
             woke_any = True
+
+        # If every Explorer slot is parked on `awaiting_experiment_id` (`working_slots == []` and
+        # no free dormant slot exists), wake one parked slot (preferring the deferred item's author)
+        # so ready `pending_baseline_publications` never starve under `elastic_slots=False`.
+        if not any(s.is_working_slot() for s in self.slots.values()) and not any(
+            s.dormant and s.awaiting_experiment_id is None for s in self.slots.values()
+        ):
+            for slot in ordered_slots:
+                if slot.awaiting_experiment_id is None:
+                    continue
+                claim_pub = self.next_claimable_baseline_publication_id(
+                    slot.explorer_name, excluded_ids=claimed_pub_ids
+                )
+                if claim_pub is not None:
+                    slot.awaiting_experiment_id = None
+                    slot.dormant = False
+                    claimed_pub_ids.add(claim_pub)
+                    slot.begin_round(NewExplorationRound())
+                    woke_any = True
+                    break
         return woke_any
 
     def clear_idle_search_states(self) -> None:
@@ -1232,18 +1565,74 @@ class ExplorerPoolBase:
         self.wake_dispatcher()
 
     async def wait_until_can_conclude(self, exploration_item_id: str) -> None:
-        """Hold candidate conclusions with `adoptable_conditions` until `#0` settles."""
+        """Hold candidate conclusions with `adoptable_conditions` until `#0` has measurements or settles."""
         scheduler = self.workflow.agent_scheduler
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
             state_changed = self.state_changed
             quota_changed = scheduler.quota_changed
             if self.can_conclude_item(exploration_item_id):
                 break
-            await self.wait_for_signal(state_changed, quota_changed)
+            await self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
+
+    def needs_settled_baseline_for_publication(
+        self,
+        item_id: str,
+        *,
+        publish: bool,
+        is_finish: bool,
+    ) -> bool:
+        """Return True when publishing `item_id` depends on `#0`'s settled baseline measurements."""
+        if item_id == BASELINE_ID:
+            return False
+        if is_finish:
+            return True
+        if not publish:
+            return False
+        try:
+            item = self.workflow.exploration_pool.get(item_id)
+        except (FileNotFoundError, KeyError):
+            return False
+        return bool(item.adopted_conditions)
+
+    def has_baseline_measurements(self) -> bool:
+        """Return True once `#0` has settled, needs no experiment, or has usable measurements on disk."""
+        if self.baseline_settled:
+            return True
+        try:
+            baseline = self.workflow.exploration_pool.get(BASELINE_ID)
+        except (FileNotFoundError, KeyError):
+            return True
+        if baseline.status in ("mature", "retired"):
+            return True
+        if not baseline.experiment_spec:
+            return True
+        return (
+            baseline.experiment_result is not None
+            and not baseline.cleanup_pending
+            and any(m.status != "failed" for m in baseline.measurements)
+        )
+
+    def item_measurements_snapshot(
+        self, item_id: str
+    ) -> tuple[tuple[str, str, str, float | None], ...]:
+        """Return `item_id`'s current measurement signature to detect re-measurement or invalidation."""
+        try:
+            item = self.workflow.exploration_pool.get(item_id)
+        except (FileNotFoundError, KeyError):
+            return ()
+        return tuple((m.condition, m.metric, m.status, m.value) for m in item.measurements)
+
+    def baseline_measurements_snapshot(self) -> tuple[tuple[str, str, str, float | None], ...]:
+        """Return `#0`'s current measurement signature to detect re-measurement during parallel conclusions."""
+        return self.item_measurements_snapshot(BASELINE_ID)
 
     def can_conclude_item(self, exploration_item_id: str) -> bool:
-        """Return False only when a candidate with valid metrics reaches conclusion before `#0` settles."""
-        if self.baseline_settled or exploration_item_id == BASELINE_ID:
+        """Return False only when a candidate with valid metrics waits for `#0`'s measurements."""
+        if (
+            self.baseline_settled
+            or exploration_item_id == BASELINE_ID
+            or self.has_baseline_measurements()
+        ):
             return True
         if not self.has_active_baseline():
             self.mark_baseline_settled()
@@ -1259,13 +1648,10 @@ class ExplorerPoolBase:
             for slot in self.slots.values()
         )
 
-    def has_active_concluders(self) -> bool:
-        """Return True while any active Explorer slot is executing `conclude_exploration`."""
-        return any(not slot.dormant and slot.concluding_item for slot in self.slots.values())
-
     def restore_from_checkpoint(self, checkpoint: TaskDefaultWorkflowCheckpoint) -> None:
         """Restore `explorers` pool slots, async experiments, and `ready_to_conclude` on resume."""
         self.slots.clear()
+        self.pending_baseline_publications = {}
         self.pending_implementation_items = deque(
             dict.fromkeys(checkpoint.pending_implementation_items)
         )
@@ -1358,14 +1744,27 @@ class ExplorerPoolBase:
                                 cp.continuation_conclusion = None
                                 cp.continuation_publish = False
                                 cp.continuation_is_finish = False
+                                cp.continuation_baseline_snapshot = None
+                                cp.continuation_candidate_measurements_snapshot = None
+                                cp.continuation_candidate_adopted_conditions = None
                     cp.completed_stages = len(item.prior_stage_durations)
             reconciled_slots.append(cp)
 
+        self.pending_baseline_publications = {
+            dp.item_id: dp.model_copy(deep=True)
+            for dp in checkpoint.pending_baseline_publications
+            if dp.item_id != BASELINE_ID
+            and dp.item_id in items_by_id
+            and dp.item_id not in claimed_items
+            and dp.item_id not in self.in_flight_experiments
+            and items_by_id[dp.item_id].status in ("exploring", "approved")
+        }
         self.ready_to_conclude = deque(
             cid
             for cid in self.ready_to_conclude
             if cid in items_by_id
             and cid not in claimed_items
+            and cid not in self.pending_baseline_publications
             and items_by_id[cid].status in ("exploring", "approved")
         )
         self.pending_implementation_items = deque(
@@ -1376,6 +1775,7 @@ class ExplorerPoolBase:
             and cid not in claimed_items
             and cid not in self.in_flight_experiments
             and cid not in self.ready_to_conclude
+            and cid not in self.pending_baseline_publications
             and items_by_id[cid].status in ("exploring", "approved", "pending_confirmation")
             and items_by_id[cid].experiment_result is None
         )
@@ -1385,6 +1785,7 @@ class ExplorerPoolBase:
                 item_id in claimed_items
                 or item_id in self.in_flight_experiments
                 or item_id in self.ready_to_conclude
+                or item_id in self.pending_baseline_publications
                 or item_id in self.pending_implementation_items
                 or item.status not in ("exploring", "approved", "pending_confirmation")
             ):
@@ -1476,6 +1877,10 @@ class ExplorerPoolBase:
         """Return `ready_to_conclude` item IDs for `checkpoint.json`."""
         return list(self.ready_to_conclude)
 
+    def snapshot_pending_baseline_publications(self) -> list[DeferredPublicationCheckpoint]:
+        """Return deferred `#1+` publication payloads awaiting `#0` settlement for `checkpoint.json`."""
+        return [dp.model_copy(deep=True) for dp in self.pending_baseline_publications.values()]
+
     def snapshot_pending_implementations(self) -> list[str]:
         """Return deferred `pending_implementation_items` IDs for `checkpoint.json`."""
         return [
@@ -1493,6 +1898,7 @@ class ExplorerPoolBase:
         """Clear persistent slot and conclusion queues when the session finalizes completely."""
         self.slots.clear()
         self.ready_to_conclude.clear()
+        self.pending_baseline_publications.clear()
         self.pending_implementation_items.clear()
         self.pending_implementation_feedback.clear()
         self.pending_continuation_parents.clear()
@@ -1504,6 +1910,7 @@ class ExplorerPoolBase:
         for slot in sorted(self.slots.values(), key=lambda s: explorer_sort_key(s.explorer_name)):
             if (
                 not slot.is_working_slot()
+                or slot.studying_target_profile
                 or slot.stage != "select_direction"
                 or not slot.working_focus
             ):
@@ -1518,6 +1925,7 @@ class ExplorerPoolBase:
             if (
                 slot.explorer is exclude
                 or not slot.is_working_slot()
+                or slot.studying_target_profile
                 or slot.stage != "select_direction"
             ):
                 continue
@@ -1539,12 +1947,19 @@ class ExplorerPoolBase:
 
     def has_unpaused_live_progress(self, *, exclude: ExplorerSlot | None = None) -> bool:
         """Return True while in-flight experiments, conclusions, directions, or sibling slots can advance."""
+        exp_subflow = getattr(self.workflow, "experiments", None)
         if (
             self.in_flight_experiments
             or self.ready_to_conclude
+            or self.pending_baseline_publications
             or self.has_pending_implementations()
             or self.has_continuation_parents()
             or self.requested_directions
+            or (exp_subflow is not None and exp_subflow.is_wave0_runbook_blocking)
+            or any(
+                s.waiting_on_backpressure or s.awaiting_experiment_id is not None
+                for s in self.slots.values()
+            )
         ):
             return True
         return any(
@@ -1577,6 +1992,11 @@ class ExplorerPoolBase:
             if slot.is_working_slot() and slot.required_parent_exploration_id is not None
         }
         active.update(self.pending_continuation_parents)
+        active.update(
+            dp.required_parent_exploration_id
+            for dp in self.pending_baseline_publications.values()
+            if dp.required_parent_exploration_id is not None
+        )
         return active
 
     def explorer_pool_quota(self) -> Quota:
@@ -1593,10 +2013,12 @@ class ExplorerPoolBase:
     async def wait_for_team_quota(self) -> None:
         """Block until `AgentScheduler` permits at least one Explorer and one Checker."""
         scheduler = self.workflow.agent_scheduler
-        while (
-            self.explorer_pool_quota() == 0 or scheduler.companion_role_quota("Checker") == 0
-        ) and not self.workflow.task.should_stop:
-            await scheduler.quota_changed.wait()
+        while not self.is_stopping():
+            quota_changed = scheduler.quota_changed
+            state_changed = self.state_changed
+            if self.explorer_pool_quota() != 0 and scheduler.companion_role_quota("Checker") != 0:
+                return
+            await self.wait_for_signal(state_changed, quota_changed, self.workflow.stop_requested)
 
     def publish_explorer_slots(self) -> None:
         """Write active `Explorer` pool occupancy and quota into `ExplorationPool.session_progress`."""
@@ -1608,7 +2030,9 @@ class ExplorerPoolBase:
             len(explorers), self.explorer_pool_quota()
         )
         self.wake_dispatcher()
-        if scheduler.exhausted_models and hasattr(self.workflow, "experiments"):
+        if (scheduler.exhausted_models or scheduler.exhausted_harnesses) and hasattr(
+            self.workflow, "experiments"
+        ):
             self.workflow.experiments.schedule_team_recovery()
             self.workflow.experiments.dispatch_requested.set()
 

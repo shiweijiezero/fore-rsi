@@ -30,15 +30,18 @@ from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
+    normalize_harness_usage_map,
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.loader import collect_workflow_files
 from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -51,6 +54,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .agents import CheckerAgent, CoordinatorAgent, SupervisorAgent
@@ -89,16 +93,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     - no initial workflow (cold start): `create_workflow_candidate(parent_exploration_ids=[])`
                       + author `workspaces/0-<name>/` directly on disk
                   reactive loop (0 idle tokens via `SessionMonitor`):
-                    - Step 1 `PrimaryEvidenceCheck` + Step 2 `ResearchDynamicsDiagnosis`
+                    - Step 1 `EvidenceAndDynamicsReview` (raw transcripts, evaluation parity, dynamics)
                     - any issue spotted --> `DeepIssueExcavation` (sweep untouched sibling roles & earlier nodes)
-                    - workflow change required --> `WorkflowDesignPlan` -> `WorkflowChangeExecution`
-                    - `retire_candidate` (archives & reclaims falsified drafts directly)
+                    - workflow change required --> `WorkflowDesignPlan` (with pre-edit challenge on structural edits)
+                                               --> `WorkflowChangeExecution`
+                    - `SupervisionTurnDecision` (post-edit subtraction check + `observe` / `retire` / `promote` / `finish`)
                     - `promote_candidate` / `finish` ----------------------------------+
                                                                                        v
-            <-- [Three-Pass Blind Audit (`Checker`, fresh context, cross-family)] <----+
-                  - Pass 1 `WorkflowCodeAndCraftAudit` (full `.py`/`.j2` reads, Bash load/lint, task-agnostic craft)
-                  - Pass 2 `InnerEvidenceAndDynamicsAudit` (raw inner transcripts/`artifacts/`, 100% workload parity, velocity)
-                  - Pass 3 `WorkflowCheckDecision` (`submit_workflow_check`, zero-defect cross-pass gate):
+            <-- [Two-Pass Blind Audit (`Checker`, fresh context, cross-family)] <------+
+                  - Pass 1 `WorkflowCodeAndCraftAudit` (full `.py`/`.j2` reads, Bash load/lint, hygiene)
+                  - Pass 2 `WorkflowCheckDecision` (raw inner transcripts/`artifacts/`, parity, velocity & verdict):
                       +-- `approved=True`  --> settle `mature` / confirm stop (`COMPLETED`)
                       +-- `approved=False` --> wake `Supervisor` immediately (`0s`) with rework findings
     """
@@ -182,7 +186,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         )
 
     def after_checkpoint_restored(self) -> None:
-        """Re-bind managed inner sessions and enforce combined outer+inner usage budgets on resume."""
+        """Re-bind managed inner sessions and enforce combined budgets after restore."""
         self.sync_inner_session_candidate_bindings()
         self.refresh_combined_budget_usage()
 
@@ -231,11 +235,151 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         """Record a detached inner session started or switched by this outer evolution session."""
         if (normalized := self.normalize_inner_session_ref(session_ref)) is None:
             return
-        cleaned, _ = normalized
+        cleaned, _resolved_name = normalized
         if cleaned not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(cleaned)
         if make_active:
             self.checkpoint.active_inner_session = cleaned
+
+    def write_upstream_graduation_handoff(self) -> Path:
+        """Publish structured `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
+        handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
+        handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pool_items = self.exploration_pool.list()
+        mature_candidates = [
+            item
+            for item in pool_items
+            if item.status == "mature"
+            and (item.exploration_id != BASELINE_ID or self.checkpoint.cold_start_baseline)
+        ]
+        retired_candidates = [
+            item
+            for item in pool_items
+            if item.exploration_id != BASELINE_ID and item.status == "retired"
+        ]
+        ledger_path = decision_ledger_file_path(self.session_directory)
+        baseline_dir = self.baseline_workspace_path()
+        baseline_files = (
+            collect_workflow_files(baseline_dir)
+            if baseline_dir is not None and baseline_dir.is_dir()
+            else {}
+        )
+
+        runtime_fixes: list[str] = []
+        workflow_prompt_upgrades: list[str] = []
+        kb_promotions: list[str] = []
+        for item in mature_candidates:
+            if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
+                continue
+            cand_dir = Path(item.code_workspace_path).resolve()
+            cand_files = collect_workflow_files(cand_dir)
+            for rel_path, content in sorted(cand_files.items()):
+                if baseline_files.get(rel_path) == content:
+                    continue
+                entry_label = f"`#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
+                if rel_path.startswith(f"{KNOWLEDGE_BASE_DIR_NAME}/"):
+                    kb_promotions.append(entry_label)
+                elif rel_path.endswith(".j2"):
+                    workflow_prompt_upgrades.append(entry_label)
+                elif rel_path.endswith(".py"):
+                    runtime_fixes.append(entry_label)
+
+        session_kb_dir = self.session_directory / KNOWLEDGE_BASE_DIR_NAME
+        if session_kb_dir.is_dir():
+            for md_file in sorted(session_kb_dir.rglob("*.md")):
+                if md_file.is_file() and md_file.name != "index.md":
+                    rel_kb = md_file.relative_to(self.session_directory).as_posix()
+                    kb_promotions.append(f"session `{rel_kb}` (`{md_file.resolve()}`)")
+
+        spend = self.combined_spend_telemetry()
+        inner_snap = self.inner_monitor.snapshot(self.checkpoint.active_inner_session)
+        lines = [
+            "# Upstream Graduation Handoff",
+            "",
+            f"- Outer RSI session: `{self.session_directory.resolve()}`",
+            f"- Decision rationale ledger: `{ledger_path}`",
+            f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
+        ]
+        if baseline_dir is not None:
+            lines.append(f"- Baseline workflow (`#0`): `{baseline_dir.resolve()}`")
+        if self.checkpoint.managed_inner_sessions:
+            inner_list = ", ".join(f"`{ref}`" for ref in self.checkpoint.managed_inner_sessions)
+            lines.append(f"- Managed inner sessions: {inner_list}")
+        lines.extend(
+            [
+                "",
+                "## Measured Velocity Summary",
+                "",
+                f"- Mature workflow candidates: {len(mature_candidates)} (retired: {len(retired_candidates)})",
+                f"- Outer active runtime: {spend['outer_active_seconds']}s | combined tokens: {spend['combined_tokens']} | combined cost: ${spend['combined_cost_usd']}",
+            ]
+        )
+        if inner_snap is not None and inner_snap.exists:
+            lines.append(
+                f"- Inner session `{inner_snap.session_name}` (`{inner_snap.state}`): "
+                f"settled={inner_snap.settled_items}, mature={inner_snap.mature_items}, failed={inner_snap.failed_attempts}"
+            )
+
+        lines.extend(["", "## Runtime Fixes", ""])
+        lines.extend(
+            [f"- {entry}" for entry in runtime_fixes[:20]]
+            if runtime_fixes
+            else ["- None recorded in mature candidates yet."]
+        )
+
+        lines.extend(["", "## Workflow Prompt Upgrades", ""])
+        lines.extend(
+            [f"- {entry}" for entry in workflow_prompt_upgrades[:20]]
+            if workflow_prompt_upgrades
+            else ["- None recorded in mature candidates yet."]
+        )
+
+        lines.extend(["", "## Knowledge Base Promotions", ""])
+        lines.extend(
+            [f"- {entry}" for entry in kb_promotions[:20]]
+            if kb_promotions
+            else ["- None recorded yet."]
+        )
+
+        lines.extend(["", "## Verified Mature Workflow Candidates", ""])
+        if not mature_candidates:
+            lines.append("- None promoted yet.")
+        else:
+            for item in mature_candidates:
+                item_id = item.exploration_id or ""
+                item_dir = self.exploration_pool.item_directory(item_id, item.name)
+                patch_path = item_dir / "workspace.patch"
+                kb_dir = (
+                    Path(item.code_workspace_path) / KNOWLEDGE_BASE_DIR_NAME
+                    if item.code_workspace_path
+                    else None
+                )
+                details = [f"dir=`{item.code_workspace_path}`"]
+                if patch_path.is_file():
+                    details.append(f"patch=`{patch_path}`")
+                if kb_dir is not None and kb_dir.is_dir():
+                    details.append(f"knowledge_base=`{kb_dir.resolve()}`")
+                lines.append(f"- `#{item_id}` {item.name}: {', '.join(details)}")
+                if item.measurements:
+                    metrics = ", ".join(
+                        f"{m.condition}/{m.metric}={m.value}{m.unit or ''} ({m.status})"
+                        for m in item.measurements[:8]
+                    )
+                    lines.append(f"  - Measurements: {metrics}")
+                if item.analysis_summary:
+                    lines.append(f"  - Summary: {' '.join(item.analysis_summary.split())[:320]}")
+        if retired_candidates:
+            lines.extend(["", "## Retired Candidates (Falsified or Superseded)", ""])
+            for item in retired_candidates:
+                reason_text = " ".join(
+                    (item.analysis_summary or item.experiment_summary or "").split()
+                )[:240]
+                lines.append(
+                    f"- `#{item.exploration_id}` {item.name}"
+                    + (f": {reason_text}" if reason_text else "")
+                )
+        write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")
+        return handoff_path
 
     def record_candidate_inner_session(
         self,
@@ -280,7 +424,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         return None
 
     def sync_inner_session_candidate_bindings(self) -> None:
-        """Bind active, managed, or sibling inner sessions running `<session>/workspaces/<id>-*` to `#ID`."""
+        """Bind explicitly tracked active or managed inner sessions running `<session>/workspaces/<id>-*` to `#ID`."""
         session_refs: list[str] = []
         if self.checkpoint.active_inner_session:
             session_refs.append(self.checkpoint.active_inner_session)
@@ -288,15 +432,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             if managed_ref not in session_refs:
                 session_refs.append(managed_ref)
         output_root = self.session_directory.parent.resolve()
-        self_resolved = self.session_directory.resolve()
-        with suppress(OSError):
-            for child in sorted(output_root.iterdir()):
-                if not child.is_dir() or child.resolve() == self_resolved:
-                    continue
-                if (
-                    child / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-                ).is_file() and child.name not in session_refs:
-                    session_refs.append(child.name)
         for session_ref in session_refs:
             snapshot = self.inner_monitor.snapshot(session_ref)
             if snapshot is None or not snapshot.exists:
@@ -321,17 +456,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             if matched_candidate_id is not None and not self.checkpoint.active_inner_session:
                 self.checkpoint.active_inner_session = canonical_ref
 
-    def managed_inner_usage_totals(self) -> tuple[int, float, dict[str, TokenUsage]]:
-        """Sum token, USD spend, and per-harness usage across detached inner sessions."""
+    def managed_inner_usage_totals(self) -> tuple[TokenUsage, dict[str, TokenUsage]]:
+        """Sum total and per-harness `TokenUsage` across detached inner sessions."""
         if not self.checkpoint.managed_inner_sessions:
-            return 0, 0.0, {}
+            return TokenUsage(), {}
         subworkflow_directories = {
             binding.directory.resolve()
             for binding in discover_session_subworkflows(self.session_directory)
         }
         seen_directories: set[Path] = set()
-        extra_tokens = 0
-        extra_cost = 0.0
+        extra_total = TokenUsage()
         extra_by_harness: dict[str, TokenUsage] = {}
         output_root = self.session_directory.parent.resolve()
         for session_ref in self.checkpoint.managed_inner_sessions:
@@ -353,42 +487,45 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     and saved_usage.total.total_tokens > live_usage.total.total_tokens
                     else live_usage
                 )
-                extra_tokens += chosen_usage.total.total_tokens
-                extra_cost += chosen_usage.total.cost_usd
-                for harness_key, harness_usage in chosen_usage.by_harness.items():
+                extra_total = extra_total.add(chosen_usage.total)
+                for harness_key, harness_usage in normalize_harness_usage_map(
+                    chosen_usage.by_harness
+                ).items():
                     extra_by_harness[harness_key] = extra_by_harness.get(
                         harness_key, TokenUsage()
                     ).add(harness_usage)
-        return extra_tokens, extra_cost, extra_by_harness
+        return extra_total, extra_by_harness
 
     def combined_spend_telemetry(self) -> dict[str, object]:
         """Return outer, managed-inner, and combined token/cost/turn telemetry for prompts."""
         outer_usage = self.cached_usage_summary or self.collect_usage()
-        inner_tokens, inner_cost, _ = self.managed_inner_usage_totals()
+        inner_total, _ = self.managed_inner_usage_totals()
         return {
             "outer_active_seconds": round(self.task.elapsed_seconds, 1),
             "outer_turns": outer_usage.total.turns,
             "outer_tokens": outer_usage.total.total_tokens,
             "outer_cost_usd": round(outer_usage.total.cost_usd, 4),
-            "managed_inner_tokens": inner_tokens,
-            "managed_inner_cost_usd": round(inner_cost, 4),
-            "combined_tokens": outer_usage.total.total_tokens + inner_tokens,
-            "combined_cost_usd": round(outer_usage.total.cost_usd + inner_cost, 4),
+            "managed_inner_tokens": inner_total.total_tokens,
+            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
+            "combined_tokens": outer_usage.total.total_tokens + inner_total.total_tokens,
+            "combined_cost_usd": round(outer_usage.total.cost_usd + inner_total.cost_usd, 4),
         }
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce outer `token_budget` and `cost_budget` against outer plus managed inner spend."""
         if not self.shutting_down:
-            inner_tokens, inner_cost, inner_by_harness = self.managed_inner_usage_totals()
-            merged_by_harness = dict(summary.by_harness)
+            inner_total, inner_by_harness = self.managed_inner_usage_totals()
+            merged_by_harness = normalize_harness_usage_map(summary.by_harness)
             for harness_key, harness_usage in inner_by_harness.items():
                 merged_by_harness[harness_key] = merged_by_harness.get(
                     harness_key, TokenUsage()
                 ).add(harness_usage)
             self.task.record_usage(
-                total_tokens=summary.total.total_tokens + inner_tokens,
-                cost_usd=summary.total.cost_usd + inner_cost,
+                total_tokens=summary.total.total_tokens + inner_total.total_tokens,
+                cost_usd=summary.total.cost_usd + inner_total.cost_usd,
                 by_harness=merged_by_harness,
+                priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
+                unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
             )
             for harness_key, reason in self.task.exhausted_harness_budgets().items():
                 if harness_key not in self.agent_scheduler.exhausted_harnesses:

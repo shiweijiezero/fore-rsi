@@ -44,8 +44,8 @@ async def assess_queued_experiment(
     """Record or update your independent pre-experiment expected frontier gain (`%`) for a queued candidate.
 
     Inspect the candidate's actual workspace code/diff, `record.md` offline probe outputs, and
-    `target_profile.md` bottleneck shares—never trusting an Explorer's unverified `author_claim`
-    blindly—then record your estimated percentage improvement (`> 0` when expected either to
+    `target_profile.md` bottleneck shares (never trusting an Explorer's unverified self-claim
+    blindly), then record your estimated percentage improvement (`> 0` when expected either to
     advance the measured frontier directly OR to land a verified higher-ceiling architectural,
     component, or turnaround stepping stone that unlocks larger compounding gains via in-node
     refinement or sibling synthesis; `<= 0` when trapped in a low-ceiling tweak or dominated with
@@ -82,8 +82,10 @@ async def claim_experiment(
     concurrently see your physical reservation immediately in `peer_active_runs`. If a peer
     Experimenter claimed the same item or resource unit moments earlier, this tool returns an error
     listing the remaining unclaimed queue items and currently free units so you can pick another
-    item immediately in the same turn. Settle every claimed item before ending your turn via
-    `track_experiment`, `submit_experiment_report`, or `return_queued_experiment`.
+    item immediately in the same turn. Settle every claimed item before ending your turn: run fast
+    evaluations (`<= ~2-3 min`, when not delaying parallel launches on other free units) inline and
+    settle directly via `submit_experiment_report` in the same turn, or detach multi-minute /
+    multi-unit runs via `track_experiment`, or return duplicates/faults via `return_queued_experiment`.
     """
     try:
         return experimenter.workflow.experiments.claim_member_experiment(
@@ -101,39 +103,58 @@ async def return_queued_experiment(
     reason: RequiredText,
     retire: bool = True,
     resources_released: bool = True,
+    disposition: Literal["retire", "bounce", "defer", "supersede"] | None = None,
     *,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
-    """Return or retire a candidate before valid benchmark measurement completes.
+    """Return, defer, supersede, or retire a queued or pre-measurement crashed candidate cleanly.
 
-    Use `retire=True` (default) when an unstarted queued candidate is a duplicate twin of an active
-    or settled run, repeats a mechanism already falsified by recent measurements, or has a pre-run
-    expected ceiling strictly below the current strongest node with no orthogonal synthesis value.
-    Use `retire=False` to fast-bounce a candidate straight back to its author Explorer's warm
-    coding conversation (skipping full report/conclusion ceremony and zeroing progress-streak
-    penalties) whenever pre-launch inspection OR a pre-measurement build/import/startup smoke fails
-    before producing benchmark metrics (`resources_released=True` required once processes/locks are
-    stopped). Cannot be used on baseline `#0`.
+    Use `disposition='supersede'` (or `retire=True`) when a stronger frontier has overtaken a queued
+    candidate or it duplicates/repeats a falsified idea; use `disposition='defer'` to park a lower-
+    priority queued item at the back of the menu without killing it; use `disposition='bounce'` (or
+    `retire=False`) to fast-bounce a fixable pre-measurement build/startup fault back to its author
+    Explorer (`resources_released=True` required once processes/locks are stopped). Cannot be used on `#0`.
     """
     in_step = experimenter.active_step_calls is not None
     if in_step:
         experimenter.require_tool_submission(return_queued_experiment.__name__, allow_multiple=True)
     try:
+        challenge_note = (
+            await experimenter.workflow.experiments.maybe_challenge_unilateral_retirement(
+                experimenter,
+                exploration_id,
+                reason,
+                retire=retire,
+                resources_released=resources_released,
+                disposition=disposition,
+            )
+        )
+        if challenge_note:
+            clean_id = exploration_id.strip().lstrip("#")
+            effective_disposition = disposition or ("retire" if retire else "bounce")
+            raise ToolError(
+                f"{challenge_note}\n\n"
+                f"Verify these premise questions against primary code and artifacts before closing #{clean_id}. "
+                f"If the branch should still be {effective_disposition}d after verification, call "
+                f"`return_queued_experiment` again; otherwise claim or assess it."
+            )
         result = experimenter.workflow.experiments.return_member_queued_experiment(
             experimenter,
             exploration_id,
             reason,
             retire=retire,
             resources_released=resources_released,
+            disposition=disposition,
         )
     except ValueError as error:
         raise ToolError(str(error)) from error
     if not in_step:
         logger.info(
-            "{} returned queued experiment {} out of step (retire={})",
+            "{} returned queued experiment {} out of step (retire={}, disposition={})",
             experimenter.get_full_name(),
             exploration_id,
             retire,
+            disposition,
         )
     return result
 
@@ -150,7 +171,7 @@ async def set_experiment_resources(
     Units in the shared free pool (`free_resources`) can be claimed directly in a single call
     without messaging teammates; units leased by another Experimenter or awaiting cleanup cannot
     be claimed until released. Pass `exploration_id` explicitly whenever multiple unsettled
-    experiments are active on your session. `resource_ids` cannot be empty—to defer an unstarted
+    experiments are active on your session. `resource_ids` cannot be empty; to defer an unstarted
     item and return its leased units to the shared pool, call
     `track_experiment(..., state="waiting_for_capacity")`.
     """
@@ -178,7 +199,7 @@ async def set_experiment_capacity(
     backpressure immediately reflect actual hardware capacity.
 
     Dedicated free units in `free_resources` wake idle Experimenters automatically once your
-    foreground turn settles—you do NOT need to call this tool to claim queued work onto free pool
+    foreground turn settles; you do NOT need to call this tool to claim queued work onto free pool
     units, and `accept_additional=False` (with `pause_member=False`) never blocks free-unit waves.
     Call `set_experiment_capacity(accept_additional=True, reason=...)` when an active background run
     leaves sufficient headroom on your already-leased unit(s) to multiplex 1 concurrent 1-unit item
@@ -229,14 +250,16 @@ async def track_experiment(
 
     Claim your chosen menu item via `claim_experiment` first (or pass `resource_ids=[...]` here to
     claim and track in a single call). Before starting commands, estimate the run's wall-clock
-    duration (`estimated_seconds`). For any non-trivial background run, detach a local wrapper
-    process immediately and call `state="running"` with `experiment_commands`, `estimated_seconds`,
-    and `pid` (the local wrapper PID) so the runtime wakes you within 2 seconds on PID exit while
-    also scheduling periodic trajectory checks on multi-minute runs. Pass `check_after_seconds`
-    (`5-1800s`) whenever you want the next check aligned to a concrete stage boundary (such as right
-    after startup/canary warmup or between conditions); if a streaming trajectory is clearly broken
-    or hopeless in steady state, stop the run early and submit its diagnostic report rather than
-    burning the full window.
+    duration (`estimated_seconds`). For fast runs (`<= ~2-3 min`) that will not leave other free
+    units idle, prefer running synchronously in the foreground and calling `submit_experiment_report`
+    in the same turn instead of detaching. For multi-minute runs or parallel multi-unit waves, detach
+    a local wrapper process immediately and call `state="running"` with `experiment_commands`,
+    `estimated_seconds`, and `pid` (the local wrapper PID) so the runtime wakes you within 2 seconds
+    on PID exit while also scheduling periodic trajectory checks on multi-minute runs. Pass
+    `check_after_seconds` (`5-1800s`) whenever you want the next check aligned to a concrete stage
+    boundary (such as right after startup/canary warmup or between conditions); if a streaming
+    trajectory is clearly broken or hopeless in steady state, stop the run early and submit its
+    diagnostic report rather than burning the full window.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
     team (or external cluster jobs) occupy the units or co-located host capacity an item requires;
@@ -245,7 +268,7 @@ async def track_experiment(
     to coalesce enough capacity without starvation.
 
     Keep `note` a concise single-line summary of host, assigned devices/slots, ports, and log
-    identifiers so peer Experimenters see your live physical placement at a glance. May also be
+    identifiers so peer Experimenters see your live physical placement at a glance. May also
     be called during reactive background-task wakeups between scheduled check turns.
     """
     in_step = experimenter.active_step_calls is not None

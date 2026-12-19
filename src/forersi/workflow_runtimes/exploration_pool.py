@@ -23,9 +23,10 @@ from os.path import samestat
 from pathlib import Path
 from stat import S_ISREG
 from textwrap import indent
-from typing import Annotated, Literal, Self
+from typing import Literal
 from urllib.parse import quote
 
+from loguru import logger
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -34,7 +35,6 @@ from pydantic import (
     PositiveInt,
     ValidationError,
     field_validator,
-    model_validator,
 )
 from rich.cells import cell_len
 
@@ -68,9 +68,8 @@ __all__ = [
     "ExplorationItemStatus",
     "ExplorationPool",
     "ExplorationSubmission",
-    "OptimizationRelation",
-    "OptimizationRelations",
     "SessionProgress",
+    "database_commit_token",
     "format_compact_duration",
     "format_seconds",
     "read_submission",
@@ -113,7 +112,6 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "required_units",
         "target_metrics",
         "experiment_summary",
-        "optimization_relations",
         "measurements",
         "analysis_summary",
         "adopted_conditions",
@@ -128,7 +126,6 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
     }
 )
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
-    "optimization_relations": "TEXT NOT NULL DEFAULT '[]'",
     "required_parent_exploration_id": "TEXT",
     "provisioned_from_parent_id": "TEXT",
     "explorer_model": "TEXT",
@@ -155,7 +152,7 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     code_workspace_path=:code_workspace_path,
     submitted_workspace_fingerprint=:submitted_workspace_fingerprint,
     verified_workspace_fingerprint=:verified_workspace_fingerprint,
-    experiment_spec=:experiment_spec, optimization_relations=:optimization_relations,
+    experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
     prior_stage_unit_durations=:prior_stage_unit_durations,
@@ -260,43 +257,9 @@ class ExplorationSubmission(BaseModel):
     )
 
 
-class OptimizationRelation(BaseModel):
-    """A scoped, advisory claim about two mechanisms, independent of code ancestry."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    source: SingleLineText = Field(max_length=80, description="Source mechanism and node if known.")
-    target: SingleLineText = Field(max_length=80, description="Affected mechanism or conclusion.")
-    kind: Literal[
-        "prerequisite", "influence", "overlap", "complement", "conflict", "independent", "unknown"
-    ]
-    scope: SingleLineText = Field(max_length=120, description="Version and workload.")
-    state: Literal["unknown", "hypothesis", "supported", "confirmed", "refuted"] = "unknown"
-    evidence: SingleLineText = Field(max_length=160, description="Evidence location or gap.")
-    follow_up: SingleLineText = Field(max_length=120, description="Next check or resume condition.")
-    condition: SingleLineText | None = Field(
-        default=None, description="Measured condition for a confirmed claim."
-    )
-    control: SingleLineText | None = Field(
-        default=None, max_length=120, description="Matched control for a confirmed claim."
-    )
-
-    @property
-    def summary(self) -> str:
-        """Render one concise line for the node record, menu and future direction choices."""
-        control = f" ({self.condition} vs {self.control})" if self.state == "confirmed" else ""
-        return (
-            f"{self.source} -> {self.target} | {self.kind} | {self.scope} | "
-            f"{self.state}: {self.evidence}{control} | {self.follow_up}"
-        )
-
-
-OptimizationRelations = Annotated[list[OptimizationRelation], Field(max_length=2)]
-
-
 class ExplorationItem(ExplorationSubmission):
     """Registered exploration graph node enriched with workflow status, measurements, and conclusions."""
 
-    optimization_relations: OptimizationRelations = Field(default_factory=list)
     exploration_id: RequiredText | None = Field(
         default=None,
         description="Assigned by the exploration pool on registration, starting at '0'.",
@@ -400,24 +363,6 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
     )
-
-    @model_validator(mode="after")
-    def check_optimization_relations(self) -> Self:
-        """Validate against the current measurements inside the pool's write transaction."""
-        relations = self.optimization_relations
-        if len({(r.source, r.target, r.scope) for r in relations}) != len(relations):
-            raise ValueError("Provide only one judgement per source, target and scope.")
-        for relation in relations:
-            if relation.state == "confirmed" and (
-                not self.analysis_summary
-                or not relation.control
-                or relation.condition not in self.adoptable_conditions
-                or self.drifted_during_measurement()
-            ):
-                raise ValueError(
-                    "Confirm only at conclusion with a matched control and a valid measured condition."
-                )
-        return self
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -551,6 +496,10 @@ class ExplorationPool:
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
+        self.last_explorer_slots: tuple[int, int | Literal["unlimited"]] | None = None
+        self.last_explorer_slots_token: tuple[object, ...] | None = None
+        self.last_experiment_blocker: tuple[str | None, str] | None = None
+        self.last_experiment_blocker_token: tuple[object, ...] | None = None
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -677,7 +626,7 @@ class ExplorationPool:
                     parent_exploration_ids, required_parent_exploration_id,
                     provisioned_from_parent_id, code_workspace_path,
                     submitted_workspace_fingerprint, verified_workspace_fingerprint,
-                    experiment_spec, optimization_relations,
+                    experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     prior_stage_unit_durations, experiment_duration_seconds,
                     experiment_unit_seconds, required_units, target_metrics, experiment_result,
@@ -690,7 +639,7 @@ class ExplorationPool:
                            :parent_exploration_ids, :required_parent_exploration_id,
                            :provisioned_from_parent_id, :code_workspace_path,
                            :submitted_workspace_fingerprint, :verified_workspace_fingerprint,
-                           :experiment_spec, :optimization_relations,
+                           :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :prior_stage_unit_durations, :experiment_duration_seconds,
                            :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
@@ -842,9 +791,9 @@ class ExplorationPool:
 
         Called by `ExplorationSubflow`, `ExperimentSubflow`, and `CheckerAgent` to log
         review verdicts, resource grants, and stop-condition evaluations in place without
-        triggering `report.md` rebuilds.
+        triggering `report.md` rebuilds or invalidating in-memory item caches.
         """
-        with self.write_transaction(notify=False) as (database, undo):
+        with self.write_transaction(notify=False, invalidate_items=False) as (database, undo):
             item = self.fetch_item(database, exploration_id)
             path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
             self.append_record_file(path, record_entry, undo)
@@ -910,7 +859,7 @@ class ExplorationPool:
     def is_empty(self) -> bool:
         """Return True when no exploration items (including baseline `#0`) have been registered yet."""
         with self.cache_lock:
-            items = self.refresh_snapshot_cache(require_db=self.read_only)
+            items = self.refresh_snapshot_cache(require_db=False)
             return len(items) == 0
 
     def archived_attempt_count(
@@ -934,7 +883,6 @@ class ExplorationPool:
         record_entry: str,
         required_units: int | None = None,
         target_metrics: builtins.list[MetricTarget] | None = None,
-        optimization_relations: OptimizationRelations | None = None,
         parent_exploration_ids: builtins.list[str] | None = None,
         submitted_workspace_fingerprint: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
@@ -963,7 +911,6 @@ class ExplorationPool:
             changes: dict[str, object] = {
                 "status": "exploring",
                 "experiment_spec": experiment_spec,
-                "optimization_relations": optimization_relations or [],
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
@@ -1105,7 +1052,6 @@ class ExplorationPool:
             changes: dict[str, object] = {
                 "status": "exploring",
                 "experiment_spec": None,
-                "optimization_relations": [],
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
@@ -1298,9 +1244,6 @@ class ExplorationPool:
                     "status": new_status,
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
-                    # Controls can reference other conditions or stages in free text. Keep
-                    # the history, but require a fresh review after any evidence is invalidated.
-                    "optimization_relations": [],
                     "prior_stage_evaluations": new_prior_evals,
                     "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
@@ -1445,7 +1388,6 @@ class ExplorationPool:
                     "status": "retired",
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
-                    "optimization_relations": [],
                     "prior_stage_evaluations": updated_prior_evaluations,
                     "adopted_conditions": [],
                 }
@@ -1500,38 +1442,6 @@ class ExplorationPool:
                 write_private_text(progress, after_progress)
                 undo.callback(write_private_text, progress, before_progress)
         return True
-
-    def recent_optimization_relations(self) -> builtins.list[str]:
-        """Return at most four scoped findings from settled nodes, newest first."""
-        with self.cache_lock:
-            try:
-                items = self.refresh_snapshot_cache(require_db=False)
-            except FileNotFoundError:
-                return []
-            settled = sorted(
-                (
-                    item
-                    for item in reversed(items)
-                    if item.optimization_relations
-                    and item.analysis_summary
-                    and not item.branch_stop_reason
-                    and item.status in ("mature", "retired")
-                    and not item.reused_from
-                    and not item.cleanup_pending
-                ),
-                key=lambda item: item.completed_at_seconds or 0,
-                reverse=True,
-            )
-            findings: dict[tuple[str, str, str], str] = {}
-            for item in settled:
-                for relation in item.optimization_relations:
-                    key = (relation.source, relation.target, relation.scope)
-                    findings.setdefault(
-                        key, f"#{item.exploration_id} ({item.status}) {relation.summary}"
-                    )
-                    if len(findings) == 4:
-                        return list(findings.values())
-            return list(findings.values())
 
     def active_items_summary(
         self, *, exclude_id: str | None = None
@@ -1605,6 +1515,9 @@ class ExplorationPool:
                 if item.exploration_id != BASELINE_ID
                 and item.reused_from is None
                 and item.status in ("mature", "retired")
+            ]
+            mature_session_non_base_indices = [
+                idx for idx in settled_session_non_base_indices if items[idx].status == "mature"
             ]
             status_by_id = {
                 item.exploration_id: item.status
@@ -1700,16 +1613,23 @@ class ExplorationPool:
                     )
                 if best_obs is None:
                     settled_since_best = 0
+                    mature_since_best = 0
                 elif (
                     best_obs.exploration_id == BASELINE_ID
                     or items[best_obs.index].reused_from is not None
                 ):
                     settled_since_best = len(settled_session_non_base_indices)
+                    mature_since_best = len(mature_session_non_base_indices)
                 else:
                     best_key = completion_order_key(best_obs.index)
                     settled_since_best = sum(
                         1
                         for idx in settled_session_non_base_indices
+                        if idx != best_obs.index and completion_order_key(idx) > best_key
+                    )
+                    mature_since_best = sum(
+                        1
+                        for idx in mature_session_non_base_indices
                         if idx != best_obs.index and completion_order_key(idx) > best_key
                     )
                 row: dict[str, object] = {
@@ -1732,6 +1652,7 @@ class ExplorationPool:
                     "best_source": best_source,
                     "best_vs_baseline": best_vs_baseline,
                     "settled_since_best": settled_since_best,
+                    "mature_since_best": mature_since_best,
                     "best_reference_value": best_ref_value,
                     "best_reference_source": best_ref_source,
                     "best_reference_vs_baseline": best_ref_vs_baseline,
@@ -1770,11 +1691,25 @@ class ExplorationPool:
             return [], SessionProgress()
 
     def set_explorer_slots(self, active: int, quota: int | Literal["unlimited"]) -> None:
-        """Publish active Explorer/Checker workgroup occupancy and quota without triggering `report.md` rebuilds.
+        """Publish active Explorer/Checker workgroup occupancy and quota without invalidating item caches.
 
         Invoked via `AgentScheduler.on_capacity_change` (`ExplorationSubflow.publish_explorer_slots`).
+        Skips no-op writes when unchanged and preserves `cached_token`/`cached_catalog`.
         """
-        with self.write_transaction(notify=False) as (database, _):
+        next_slots = (active, quota)
+        with self.cache_lock:
+            if (
+                self.last_explorer_slots == next_slots
+                and self.last_explorer_slots_token is not None
+                and database_commit_token(self.database_path) == self.last_explorer_slots_token
+            ):
+                return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="explorer_slots",
+            progress_value=next_slots,
+        ) as (database, _):
             database.execute(
                 """UPDATE session_progress SET active_explorers = ?, explorer_quota = ?
                    WHERE active_explorers IS NOT ? OR explorer_quota IS NOT ?""",
@@ -1782,12 +1717,26 @@ class ExplorationPool:
             )
 
     def set_experiment_blocker(self, reason: str | None, queued_items: set[str]) -> None:
-        """Publish an experiment-team coordination blocker and waiting item IDs for live viewers.
+        """Publish an experiment-team coordination blocker and waiting item IDs without invalidating item caches.
 
         Called by `ExperimentSubflow.run` on each dispatch cycle and cleared on subflow exit.
+        Skips no-op writes when unchanged and preserves `cached_token`/`cached_catalog`.
         """
         blocked = json.dumps(sorted(queued_items) if reason is not None else [])
-        with self.write_transaction(notify=False) as (database, _):
+        next_blocker = (reason, blocked)
+        with self.cache_lock:
+            if (
+                self.last_experiment_blocker == next_blocker
+                and self.last_experiment_blocker_token is not None
+                and database_commit_token(self.database_path) == self.last_experiment_blocker_token
+            ):
+                return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="experiment_blocker",
+            progress_value=next_blocker,
+        ) as (database, _):
             database.execute(
                 """UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ?
                    WHERE experiment_blocker IS NOT ? OR blocked_experiments != ?""",
@@ -1877,24 +1826,93 @@ class ExplorationPool:
         self,
         *,
         notify: bool = True,
+        invalidate_items: bool = True,
+        progress_field: Literal["explorer_slots", "experiment_blocker"] | None = None,
+        progress_value: object = None,
     ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
         Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed
-        unless `notify=False` (used for live slot/blocker badges and working-note appends).
+        unless `notify=False`. Passing `invalidate_items=False` (used by `session_progress` and
+        `append_record` writes that never modify the `explorations` table) advances `cached_token`
+        across the WAL commit when no external writer intervened so `cached_all_items` and
+        `cached_catalog` remain warm.
         """
         if self.read_only:
             raise PermissionError("Cannot modify a read-only exploration pool.")
+        pre_token: tuple[object, ...] | None = None
+        post_token: tuple[object, ...] | None = None
+        external_write_seen = False
         with self.connection() as database, ExitStack() as undo:
             database.execute("BEGIN IMMEDIATE")
+            pre_data_version: int | None = None
+            if not invalidate_items:
+                pre_token = database_commit_token(self.database_path)
+                pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
             yield database, undo
             database.commit()
             undo.pop_all()
+            if not invalidate_items:
+                # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
+                # post-close disk state when idle without ever blocking on concurrent readers.
+                try:
+                    database.execute("PRAGMA busy_timeout = 0")
+                    with suppress(sqlite3.OperationalError):
+                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    with suppress(sqlite3.OperationalError):
+                        database.execute(
+                            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
+                        )
+                post_token = database_commit_token(self.database_path)
+                post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
+                external_write_seen = (
+                    pre_data_version is None or post_data_version != pre_data_version
+                )
         with self.cache_lock:
-            self.cached_token = None
-            self.cached_catalog = None
+            if invalidate_items or external_write_seen:
+                self.cached_token = None
+                self.cached_catalog = None
+                self.last_explorer_slots_token = None
+                self.last_experiment_blocker_token = None
+            else:
+                if (
+                    self.cached_token is not None
+                    and pre_token is not None
+                    and self.cached_token == pre_token
+                    and post_token is not None
+                ):
+                    self.cached_token = post_token
+                if progress_field == "explorer_slots":
+                    if isinstance(progress_value, tuple) and len(progress_value) == 2:
+                        self.last_explorer_slots = progress_value
+                    self.last_explorer_slots_token = post_token
+                elif (
+                    self.last_explorer_slots_token is not None
+                    and pre_token is not None
+                    and self.last_explorer_slots_token == pre_token
+                    and post_token is not None
+                ):
+                    self.last_explorer_slots_token = post_token
+                else:
+                    self.last_explorer_slots_token = None
+                if progress_field == "experiment_blocker":
+                    if isinstance(progress_value, tuple) and len(progress_value) == 2:
+                        self.last_experiment_blocker = progress_value
+                    self.last_experiment_blocker_token = post_token
+                elif (
+                    self.last_experiment_blocker_token is not None
+                    and pre_token is not None
+                    and self.last_experiment_blocker_token == pre_token
+                    and post_token is not None
+                ):
+                    self.last_experiment_blocker_token = post_token
+                else:
+                    self.last_experiment_blocker_token = None
         if notify and self.on_update is not None:
-            self.on_update()
+            # A report hook runs after COMMIT. Its failure must never trigger a caller's rollback.
+            with logger.catch(message="Exploration committed but update notification failed"):
+                self.on_update()
 
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""
@@ -2007,7 +2025,6 @@ class ExplorationPool:
                 experiment_unit_seconds INTEGER,
                 required_units INTEGER NOT NULL DEFAULT 1,
                 target_metrics TEXT NOT NULL DEFAULT '[]',
-                optimization_relations TEXT NOT NULL DEFAULT '[]',
                 experiment_summary TEXT,
                 measurements TEXT NOT NULL DEFAULT '[]',
                 analysis_summary TEXT,
@@ -2213,9 +2230,6 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
-    if item.optimization_relations:
-        sections.append("\n## Optimization relations\n\n")
-        sections.extend(f"- {relation.summary}\n" for relation in item.optimization_relations)
     if item.branch_stop_reason:
         sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
     if item.cleanup_pending:
@@ -2280,10 +2294,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
         "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
-        "optimization_relations": json.dumps(
-            [relation.model_dump(mode="json") for relation in item.optimization_relations],
-            ensure_ascii=False,
-        ),
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
         "estimated_seconds": item.estimated_seconds,
         "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
@@ -2329,7 +2339,6 @@ def item_from_row(
         "prior_stage_durations",
         "prior_stage_unit_durations",
         "prior_stage_evaluations",
-        "optimization_relations",
         "target_metrics",
         "measurements",
         "adopted_conditions",
@@ -2402,10 +2411,13 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
     try:
         wal_stat = wal_path.stat()
         wal_size = wal_stat.st_size
-        wal_mtime = wal_stat.st_mtime_ns
-        if wal_size >= 24:
-            with wal_path.open("rb") as wal_stream:
-                wal_header = wal_stream.read(24)[12:24]
+        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its mtime to 0 so
+        # merely opening a read connection never perturbs the commit token.
+        if wal_size > 0:
+            wal_mtime = wal_stat.st_mtime_ns
+            if wal_size >= 24:
+                with wal_path.open("rb") as wal_stream:
+                    wal_header = wal_stream.read(24)[12:24]
     except OSError:
         pass
     return (
