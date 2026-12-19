@@ -256,29 +256,6 @@ class ExplorerAgent(BaseAgent):
                 if hasattr(self.workflow, "exploration")
                 else []
             )
-            counts_by_parent: dict[str, dict[str, int]] = {}
-            for item in self.workflow.exploration_pool.list():
-                if item.status == "rejected":
-                    continue
-                for parent_id in dict.fromkeys(item.parent_exploration_ids):
-                    row = counts_by_parent.setdefault(
-                        parent_id, {"children": 0, "mature": 0, "retired": 0}
-                    )
-                    row["children"] += 1
-                    if item.status in ("mature", "retired"):
-                        row[item.status] += 1
-            parent_branch_counts = [
-                {"parent": f"#{parent_id}", **row}
-                for parent_id, row in sorted(
-                    counts_by_parent.items(),
-                    key=lambda entry: (
-                        -entry[1]["children"],
-                        -entry[1]["retired"],
-                        int(entry[0]) if entry[0].isdecimal() else -1,
-                        entry[0],
-                    ),
-                )[:6]
-            ]
             if await self.request_step(
                 "select_direction",
                 submit_exploration_item,
@@ -296,7 +273,6 @@ class ExplorerAgent(BaseAgent):
                 feedback=feedback,
                 explorer_name=self.agent_name,
                 selecting_peers=selecting_peers,
-                parent_branch_counts=parent_branch_counts,
                 active_items=self.workflow.exploration_pool.active_items_summary(),
                 unmerged_component_leaders=find_unmerged_component_leaders(
                     self.workflow.exploration_pool

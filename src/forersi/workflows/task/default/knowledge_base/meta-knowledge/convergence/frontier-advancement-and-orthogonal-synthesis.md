@@ -21,7 +21,7 @@ Parallel workgroups should orthogonalize by hypothesis, operating regime, or coh
 
 - Multiple workgroups may attack the same dominant bottleneck (`f >= 20%`) simultaneously when testing genuinely distinct mechanisms, algorithmic trade-offs, or cross-stage designs; retreating to a `<2-3%` peripheral module just to avoid file overlap wastes compute and fragments the codebase.
 - Default to the strongest compatible `mature` branch when optimizing a complementary stage or merging proven component gains; you may also branch from any reconstructible `retired` plateau/stepping-stone branch or immutable `--reference` snapshot as `parent_exploration_ids[0]`.
-- Bank verified component or architectural stepping stones (`adopted_conditions=[]`) into `mature` when a branch builds a clean higher-ceiling subsystem, distinct representation prototype, or fast-evaluation foundation before surpassing the composite global score.
+- Bank verified component or architectural stepping stones (`adopted_conditions=[]`) into `mature` when a branch builds a clean higher-ceiling subsystem, component solver, or fast-evaluation foundation before surpassing the composite global score.
 - Consolidate compatible diverged `mature` branches (metric leaders and `adopted_conditions=[]` stepping stones) promptly via multi-parent synthesis (`parent_exploration_ids` listing all merged parents).
 - Branch directly from `#0`, an earlier clean ancestor, or an under-explored `mature`/`retired` node whenever testing an alternative representation, algorithm, or architecture (especially when the leading trunk is already crowded with attempts that did not move primary metrics); never treat single-trunk merging as a blanket ban on alternative-representation forks.
 

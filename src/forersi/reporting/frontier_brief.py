@@ -654,7 +654,7 @@ def write_frontier_brief(
                 )
                 lines.append("")
 
-        kb_lines = render_knowledge_digest_lines(
+        kb_lines = render_knowledge_index_lines(
             resolved_kb,
             session_directory=directory,
             is_zh=is_zh,
@@ -1636,7 +1636,7 @@ def render_shared_infrastructure_lines(
     return out
 
 
-def render_knowledge_digest_lines(
+def render_knowledge_index_lines(
     knowledge_base: KnowledgeBase,
     *,
     session_directory: Path,
@@ -1664,7 +1664,7 @@ def render_knowledge_digest_lines(
         ]
 
     out: list[str] = [
-        "## 知识库索引" if is_zh else "## Knowledge Base Digest",
+        "## 知识库索引" if is_zh else "## Knowledge Base Index",
         "",
     ]
     for kind, entries, tag_en, tag_zh in (
