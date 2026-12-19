@@ -434,11 +434,23 @@ class ExperimenterPoolBase:
             if err := cancelled_error or fatal_error:
                 raise err
             if quota_exhausted:
-                recovered = [
-                    await scheduler.report_quota_exhausted(item.agent, reason=str(item))
-                    for item in quota_exhausted
-                    if item.agent is not None
-                ]
+                recovered: list[bool] = []
+                for item in quota_exhausted:
+                    if item.agent is None:
+                        continue
+                    slot_recovered = await scheduler.report_quota_exhausted(
+                        item.agent, reason=str(item)
+                    )
+                    recovered.append(slot_recovered)
+                    agent_config = item.agent.agent_runtime.agent_config
+                    if (
+                        slot_recovered
+                        and not scheduler.is_pair_exhausted(
+                            canonical_harness_name(agent_config.harness), agent_config.model
+                        )
+                        and item.agent.agent_name not in self.saved_experimenter_names
+                    ):
+                        self.saved_experimenter_names.appendleft(item.agent.agent_name)
                 if recovered and all(recovered):
                     updated_quota = scheduler.max_concurrent_workgroups((ExperimenterAgent,))
                     team_size = (
