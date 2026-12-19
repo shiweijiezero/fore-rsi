@@ -212,7 +212,7 @@ def build_pause_bar_spec(
     is_ready = diagnostic.kind == "quota" and diagnostic.quota_reset_due
     accent_color = COLOR_ROSE if is_fault else (COLOR_GREEN if is_ready else COLOR_AMBER)
     glyph = "●" if is_ready else ("■" if diagnostic.kind in ("budget", "deadline") else "!")
-    detail_color = "#881337" if is_fault else ("#065f46" if is_ready else "#78350f")
+    detail_color = "dim"
 
     headline = diagnostic.short_masthead or diagnostic.title
     if target.is_delegated:

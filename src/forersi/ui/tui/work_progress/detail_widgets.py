@@ -56,6 +56,7 @@ __all__ = [
     "clean_inline_latex",
     "display_cell_len",
     "divide_cjk_line",
+    "format_action_button",
     "format_inline_code_title",
     "format_metric_column_header",
     "format_overview_number",
@@ -75,6 +76,21 @@ __all__ = [
 
 PROSE_MAX_WIDTH = 108
 TABLE_MAX_WIDTH = 116
+
+
+def format_action_button(
+    label: str,
+    *,
+    action: str,
+    color: str = COLOR_BLUE,
+) -> Text:
+    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
+    meta = {"@click": action}
+    pill = Text(no_wrap=True)
+    pill.append("[", style=Style(color=color, dim=True, meta=meta))
+    pill.append(label, style=Style(color=color, bold=True, meta=meta))
+    pill.append("]", style=Style(color=color, dim=True, meta=meta))
+    return pill
 
 
 class SelectableBody(Static):
