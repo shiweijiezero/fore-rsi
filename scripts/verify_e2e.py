@@ -32044,9 +32044,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 f"Expected cross-machine move+rename to preserve and rebase in-session workspace workflow/overlay: record={in_sess_c_record!r}, active_exists={in_sess_c_active_path.is_file()}"
                             )
 
-                        # Re-relocating an already-bound `--reference` session or calling
-                        # `resolve_saved_config` with explicit `cache_dir` must preserve that
-                        # explicit `cache_dir` instead of overwriting it with `output_root.parent/cache`.
+                        # A reference is read-only even after relocation. The explicit cache
+                        # belongs to the consuming workflow, not the bound source.
                         explicit_ref_cache = (port_root / "explicit-ref-cache").resolve()
                         explicit_ref_cache.mkdir(parents=True, exist_ok=True)
                         bound_ref_parent = port_root / "tmp-ref-root"
@@ -32065,20 +32064,31 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                         bind_session_storage("bound-ref-cache-sess", bound_ref_parent)
                         try:
-                            WorkflowRunner.resolve_reference_sessions(
-                                ("bound-ref-cache-sess",),
+                            ref_record = bound_ref_dir / "runtime" / "workflow.json"
+                            before_ref = ref_record.read_bytes(), ref_record.stat().st_mtime_ns
+                            consumer = WorkflowRunner(
+                                load_workflow_class("task-default"),
+                                WorkflowConfig(
+                                    workflow_name="task-default", references=(bound_ref_dir.name,)
+                                ),
+                                "bound-ref-consumer",
                                 machine_c_outputs,
                                 cache_dir=explicit_ref_cache,
                             )
-                            rebased_ref_record = json.loads(
-                                (bound_ref_dir / "runtime" / "workflow.json").read_text(
-                                    encoding="utf-8"
-                                )
-                            )
-                            if rebased_ref_record.get("cache_dir") != str(explicit_ref_cache):
-                                raise AssertionError(
-                                    f"Expected re-relocated bound `--reference` session to adopt explicit cache_dir {explicit_ref_cache}, got {rebased_ref_record.get('cache_dir')!r}"
-                                )
+                            (bound_ref,) = consumer.workflow.reference_sessions
+                            if (
+                                bound_ref.directory != bound_ref_dir.resolve()
+                                or consumer.workflow.cache_directory != explicit_ref_cache
+                                or read_session_bindings().get(bound_ref_dir.name) != bound_ref_parent
+                            ):
+                                raise AssertionError("Lost bound reference or explicit consumer cache")
+                            if (
+                                (ref_record.read_bytes(), ref_record.stat().st_mtime_ns) != before_ref
+                                or (ref_record.parent / ".host-location.json").exists()
+                            ):
+                                raise AssertionError("Read-only reference rebased the source session")
+
+                            # Explicitly opening the relocated session still rebases its own cache.
                             explicit_saved_cache = (port_root / "explicit-saved-cache").resolve()
                             explicit_saved_cache.mkdir(parents=True, exist_ok=True)
                             write_private_text(
@@ -32096,7 +32106,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             (bound_ref_dir / "runtime" / ".host-location.json").unlink(
                                 missing_ok=True
                             )
-                            WorkflowRunner.resolve_saved_config(
+                            _, _, _, resolved_saved_cache = WorkflowRunner.resolve_saved_config(
                                 bound_ref_dir / "runtime" / "workflow.json",
                                 WorkflowConfig(workflow_name="task-default"),
                                 default_cache_dir=explicit_saved_cache,
@@ -32106,9 +32116,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     encoding="utf-8"
                                 )
                             )
-                            if rebased_saved_record.get("cache_dir") != str(explicit_saved_cache):
+                            if (
+                                resolved_saved_cache != explicit_saved_cache
+                                or rebased_saved_record.get("cache_dir") != str(explicit_saved_cache)
+                            ):
                                 raise AssertionError(
-                                    f"Expected `resolve_saved_config` to forward `default_cache_dir` into relocation rebase: got {rebased_saved_record.get('cache_dir')!r}"
+                                    f"Expected relocated cache {explicit_saved_cache}, got "
+                                    f"{resolved_saved_cache} and {rebased_saved_record.get('cache_dir')!r}"
                                 )
                         finally:
                             unbind_session_storage("bound-ref-cache-sess", bound_ref_parent)
