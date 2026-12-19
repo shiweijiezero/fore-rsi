@@ -57,6 +57,7 @@ __all__ = [
     "inspect_cli_session_target",
     "materialize_cli_session_target",
     "rebase_relocated_session_directory",
+    "rebase_subworkflow_index",
     "resolve_cli_session_target",
 ]
 
@@ -1409,13 +1410,8 @@ def resolve_relocated_active_overlay_dir(
     return resolve_local_workflow_spec_dir(rebased)
 
 
-def rebase_subworkflow_records(
-    session_root: Path,
-    *,
-    cache_dir: Path,
-    force: bool = False,
-) -> None:
-    """Rebase `<session>/runtime/subworkflows.json` and nested `<session>/subworkflows/*` directories."""
+def rebase_subworkflow_index(session_root: Path) -> None:
+    """Localize public child paths without descending into any child session."""
     subworkflows_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     subworkflows_record = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
@@ -1454,6 +1450,17 @@ def rebase_subworkflow_records(
                         subworkflows_record,
                         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                     )
+
+
+def rebase_subworkflow_records(
+    session_root: Path,
+    *,
+    cache_dir: Path,
+    force: bool = False,
+) -> None:
+    """Rebase `<session>/runtime/subworkflows.json` and nested `<session>/subworkflows/*` directories."""
+    subworkflows_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    rebase_subworkflow_index(session_root)
     if subworkflows_root.is_dir():
         from forersi.workflow_runtimes.session_access import inspect_session
 

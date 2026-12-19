@@ -47,7 +47,10 @@ from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
 from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+from forersi.workflow_runtimes.session_portability import (
+    rebase_relocated_session_directory,
+    rebase_subworkflow_index,
+)
 from forersi.workflow_runtimes.task_pool_workflow import COORDINATOR_PROMPTS_FILENAME
 from forersi.workflow_runtimes.task_state import TASK_DIR_NAME
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -278,13 +281,18 @@ class RemoteSessionMirror:
         if needs_rebase:
             from forersi.workflow_runtimes.session_access import inspect_session
 
-            if inspect_session(self.mirror_directory, remote_view=True).resume_error:
-                return changed_paths
-            rebase_relocated_session_directory(
-                self.mirror_directory,
-                output_dir=self.mirror_output_dir,
-                force=True,
-            )
+            access = inspect_session(self.mirror_directory, remote_view=True)
+            if access.resume_error or access.custom:
+                # The local mirror still needs public child paths and a preferences baseline.
+                # Never migrate an unsupported checkpoint or descend into archived children.
+                if access.format not in {"unsupported", "unreadable"}:
+                    rebase_subworkflow_index(self.mirror_directory)
+            else:
+                rebase_relocated_session_directory(
+                    self.mirror_directory,
+                    output_dir=self.mirror_output_dir,
+                    force=True,
+                )
         for subworkflow_name, target_root in iter_mirror_workflow_roots(self.mirror_directory):
             prefix = f"subworkflows/{subworkflow_name}/" if subworkflow_name else ""
             if (
