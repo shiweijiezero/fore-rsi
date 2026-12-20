@@ -5,16 +5,24 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     ExpectedToolCalls,
+)
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationPool,
 )
 from forersi.workflow_runtimes.session_monitor import (
     build_monitored_session_context,
@@ -36,6 +44,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
+from .checkpoint import FirstLapHypothesis
 from .tools import (
     CheckerAgent,
     SupervisionTurnDecision,
@@ -49,8 +58,65 @@ if TYPE_CHECKING:
 __all__ = [
     "RSI_STATE_GRAPH",
     "RsiStep",
+    "compute_first_lap_slot_summary",
     "run_supervision_subflow",
 ]
+
+
+def compute_first_lap_slot_summary(
+    inner_dir: Path | None,
+    hypothesis: FirstLapHypothesis | None,
+) -> dict[str, object] | None:
+    """Summarize active vs legacy workflow slot transition counts for an active `FirstLapHypothesis`."""
+    if hypothesis is None:
+        return None
+    active_dir = hypothesis.switched_workflow_dir.strip()
+    on_active = 0
+    on_legacy = 0
+    if inner_dir is not None and inner_dir.is_dir():
+        active_wf_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
+        if active_wf_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
+                if isinstance(raw_aw, dict) and raw_aw.get("workflow_dir"):
+                    active_dir = str(raw_aw["workflow_dir"]).strip() or active_dir
+        items_by_id = {}
+        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(Exception):
+                items_by_id = {
+                    it.exploration_id: it
+                    for it in ExplorationPool(inner_dir, read_only=True).list()
+                    if it.exploration_id
+                }
+        states_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        if states_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
+                members = raw_states.get("members") if isinstance(raw_states, dict) else None
+                if isinstance(members, list):
+                    for entry in members:
+                        if not isinstance(entry, dict) or entry.get("role") != "Explorer":
+                            continue
+                        item_ids = entry.get("item_ids") or []
+                        if not item_ids:
+                            on_active += 1
+                            continue
+                        item = items_by_id.get(str(item_ids[0]))
+                        if item is not None and active_dir and item.workflow_source == active_dir:
+                            on_active += 1
+                        else:
+                            on_legacy += 1
+    return {
+        "switched_workflow_dir": active_dir,
+        "target_mechanism": hypothesis.target_mechanism,
+        "expected_observable_delta": hypothesis.expected_observable_delta,
+        "falsification_signal": hypothesis.falsification_signal,
+        "verification_horizon_sec": hypothesis.verification_horizon_sec,
+        "switched_at_elapsed": hypothesis.switched_at_elapsed,
+        "slots_on_active_workflow": on_active,
+        "slots_pinned_to_legacy_workflow": on_legacy,
+    }
 
 
 class RsiStep(StrEnum):
@@ -291,11 +357,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             if workflow.checkpoint.active_inner_session
             else ()
         )
+        first_lap_summary = compute_first_lap_slot_summary(
+            inner_dir, workflow.checkpoint.first_lap_hypothesis
+        )
+        rsi_principle_paths = [
+            operator_intent_file_path(workflow.session_directory),
+            *resolve_principle_paths(("oversight", "eval", "code_style")),
+        ]
         inner_header = (
             build_zero_prose_telemetry_header(
                 inner_dir,
                 pulses=pulses,
                 wake_reasons=wake_reasons,
+                first_lap_summary=first_lap_summary,
+                principle_reanchor_paths=[str(p) for p in rsi_principle_paths],
             )
             if inner_dir is not None
             else "## Zero-Prose Physical Telemetry Header\n- No active inner session bound yet."
@@ -321,6 +396,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "active_inner_session": workflow.checkpoint.active_inner_session,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
+            "first_lap_hypothesis": first_lap_summary,
+            "principle_reanchor_due": (
+                supervisor.observed_compaction_events > 0
+                or workflow.checkpoint.supervisor_review_number >= 2
+            ),
+            "principle_reanchor_paths": rsi_principle_paths,
             "wake_reasons": wake_reasons,
             "feedback": feedback,
             "pool_items": workflow.exploration_pool.list(),
@@ -432,6 +513,19 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
         workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
+        if decision.first_lap_hypothesis is not None:
+            workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
+        active_hyp = workflow.checkpoint.first_lap_hypothesis
+        if active_hyp is not None and decision.action == "observe":
+            workflow.checkpoint.next_check_after_seconds = min(
+                workflow.checkpoint.next_check_after_seconds,
+                active_hyp.verification_horizon_sec,
+            )
+            workflow.checkpoint.wake_after_inner_events = min(
+                workflow.checkpoint.wake_after_inner_events, 1
+            )
+        elif decision.action in ("retire_candidate", "promote_candidate", "finish"):
+            workflow.checkpoint.first_lap_hypothesis = None
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
 

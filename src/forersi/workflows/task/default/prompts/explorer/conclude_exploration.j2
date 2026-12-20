@@ -16,7 +16,8 @@ Primary node files (read directly on disk):
 {% else %}No experiment ran for this item.
 {% endif %}
 {% include "principles/core_principles.j2" %}
-
+{% if principle_reanchor_due | default(false) %}- [PRINCIPLE RE-ANCHOR DUE]: before submitting `publish=true` or concluding after compaction/iteration, re-read full primary standards ({% for p in principle_reanchor_paths | default([]) %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}) and audit your checkout's `git diff` against them for local patches, special-case flags, or append-only bloat.
+{% endif %}
 Conclusion rules:
 - {% block conclusion_integrity_checks %}{% endblock %}Prediction-error & working-mode reconciliation first: compare pre-run expectations ({{ exploration_item.model_dump(mode="json")["target_metrics"] | tojson }} and predicted intermediate observables in `{{ exploration_record_path }}`) directly against raw `artifacts/`, `#0`, parents, the frontier, and `{{ target_profile_path }}`, and reflect candidly on your working mode—did this round attack the real ceiling cleanly and fast, or expose a missing primary-source insight / slow probe / representation dead end that warrants pivoting instead of patching in place? State explicitly in `{{ record_draft_path }}` which assumption held or broke (messaging teammates via `send_team_message` if an experiment disproves a shared premise or shifts hotspot shares; `{{ target_profile_path }}` edits stay single-owner).
 - Separate physical/problem limits from wrapper/flag bugs; if code never triggered in logs/counters, distinguish missing workload coverage from a wiring bug, verify held-out / out-of-distribution generalization, and keep `{{ exploration_item.code_workspace_path }}` unmodified during conclusion.

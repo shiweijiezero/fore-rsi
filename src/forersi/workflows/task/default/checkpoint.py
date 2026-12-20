@@ -45,6 +45,7 @@ type EvaluationMode = Literal["screen", "full"]
 type TargetProfileStudyMode = Literal[
     "cold_start",
     "calibrate_baseline",
+    "refresh_reference_ceiling",
     "restudy_impasse",
     "self_requested",
 ]
@@ -90,7 +91,10 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     coordinator_name: str | None = None
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
+    reference_profile_needs_refresh: bool = False
     impasse_restudy_pending: bool = False
+    study_rounds: int = 0
+    network_reachability: str = ""
     last_impasse_restudy_settled_count: int = 0
     suggested_orthogonal_tracks: int = 0
     requested_directions: list[str] = Field(default_factory=list)

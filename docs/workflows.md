@@ -181,9 +181,9 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 - `self.session_directory`: User-facing deliverables and reports under `<output-dir>/<session>/`.
 - `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
-- `self.shared_cache`: Cloned repositories, weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
+- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
 
-When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. In multi-hour loops, call `await author.rotate_conversation_if_needed()` after a unit of work settles so degraded conversations rotate cleanly from on-disk state.
+When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. For workflows doing external research (`task-default`, `task-inference`, `sidecar-checker`, `sidecar-knowledge`), ForeRSI exposes built-in zero-key loopback tools `research_search` and `research_fetch_fulltext` (`forersi.utils.research_fetch`) alongside multi-round `complete_primary_study(..., continue_study=True)` persistence into `shared/research_corpus.md`. In multi-hour loops, combine mid-run `[PRINCIPLE RE-ANCHOR DUE]` self-checks after compaction with `await author.rotate_conversation_if_needed()` after a unit of work settles.
 
 ## Extend `TaskDefaultWorkflow`
 
@@ -215,7 +215,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
+Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in telemetry also exposes cumulative workspace/shared footprint (`[WORKSPACE CODE FOOTPRINT]`) so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
 
 ## Run a subworkflow
 

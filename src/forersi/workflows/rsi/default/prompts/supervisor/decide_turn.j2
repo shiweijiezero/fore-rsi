@@ -15,13 +15,13 @@ Pre-edit independent `Checker` premise challenge (resolve before editing candida
 {% endif %}
 {% if review is defined and review and review.requires_workflow_change %}
 Delta workflow evolution & deployment rules:
-1. Branch from a `'mature'` parent via `{{ create_tool | default("create_workflow_candidate") }}` (or refine an active `'exploring'` draft in place) under `{{ workspaces_directory }}`. Keep only modified delta files in the overlay (zero unchanged copies of inherited `.py`, `.j2`, or `knowledge_base/` files) and subtract superseded rules or redundant prose whenever clarifying workflow contracts (no arbitrary `.j2` byte ceiling, zero append-only patch walls).
-2. Delete every item in `superseded_rules_or_shims_to_delete`, verify standalone load, `.j2` rendering, and lints in Bash (`verification_commands`), re-read every modified `.py`/`.j2` end to end for subtraction (`inspected_candidate_modules`), deploy (`deployment_mode`: `'hot_switch'` via `<inner>/runtime/.workflow-switch`, `'resume_reload'`, `'clean_relaunch'` with `deployed_inner_session`, or `'ready_for_promotion'`), and confirm `<inner>/runtime/active_workflow.json` on disk.
+1. Branch from a `'mature'` parent via `{{ create_tool | default("create_workflow_candidate") }}` (or refine an active `'exploring'` draft) under `{{ workspaces_directory }}`. Keep only modified delta files, inspect cumulative inner `[WORKSPACE CODE FOOTPRINT]` / `shared/` bloat, and delete superseded parent rules or overlay shims in the same edit instead of appending new walls of text.
+2. Delete every item in `superseded_rules_or_shims_to_delete`, verify standalone load, `.j2` rendering, and lints in Bash (`verification_commands`), re-read modified files (`inspected_candidate_modules`), and deploy (`switch_inner_workflow` with `target_mechanism`, `expected_observable_delta`, `falsification_signal`, `verification_horizon_sec` for live `.workflow-switch`, or `deployment_mode`: `'resume_reload'`, `'clean_relaunch'`, `'ready_for_promotion'`). Confirm `<inner>/runtime/active_workflow.json` on disk.
 {% else %}
 Confirm `<inner>/runtime/active_workflow.json` and `workflow.json` on disk without modifying candidate workflow files.
 {% endif %}
 Settle the turn via `{{ tool }}`:
-- `'observe'`: sleep at 0 tokens on `SessionMonitor` (`next_check_after_seconds`, `wake_after_inner_events`);
+- `'observe'`: sleep at 0 tokens on `SessionMonitor` (`next_check_after_seconds`, `wake_after_inner_events`, optional `first_lap_hypothesis`); when a `FirstLapHypothesis` is active and slots on the new workflow fail to show `expected_observable_delta` or hit `falsification_signal`, diagnose and patch or retire immediately instead of waiting blindly;
 - `'retire_candidate'`: retire a falsified or superseded `candidate_id` (`continue_immediately=true` to branch next right away);
 - `'promote_candidate'`: audit `candidate_id` into `'mature'` via fresh 2-pass blind `Checker` (`continue_immediately=true` to branch next, or `finalize_session=true` to conclude in the same audit);
 - `'finish'`: request blind `Checker` completion sign-off once a `'mature'` workflow resolves the core goals.

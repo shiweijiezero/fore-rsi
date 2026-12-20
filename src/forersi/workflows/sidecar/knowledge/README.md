@@ -19,6 +19,6 @@ forersi --session inference-kb \
 
 ## How curation works
 
-Node `#0` snapshots an existing workflow `knowledge_base/` (or initializes clean `knowledge/index.md` and `meta-knowledge/index.md` indices). Each subsequent node tackles one focused topic in an isolated workspace: `Curator` reads primary code, papers, and `--reference` artifacts, records baseline assumptions and applicability boundaries, and prunes overlapping or outdated notes.
+Node `#0` snapshots an existing workflow `knowledge_base/` (or initializes clean `knowledge/index.md` and `meta-knowledge/index.md` indices). Each subsequent node tackles one focused topic in an isolated workspace: `Curator` uses `research_search` / `research_fetch_fulltext` alongside primary code and `--reference` artifacts, records baseline assumptions and applicability boundaries, and prunes overlapping or outdated notes.
 
 Every batch goes through a fresh blind `Checker` before approved articles sync into `<session>/knowledge_base/`.

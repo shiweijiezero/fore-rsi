@@ -369,6 +369,53 @@ def render_turn1_briefing_markdown(
     return utf8_clip("\n\n".join([*blocks, footer]), max_bytes)
 
 
+def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
+    """Extract existing fast probe commands and shared cache anchors from `shared/` docs."""
+    base = agent.base_workflow
+    shared_dir = getattr(base, "shared_directory", None)
+    if not isinstance(shared_dir, Path):
+        return ()
+    anchors: list[str] = []
+    cache = getattr(base, "shared_cache", None)
+    if cache is not None:
+        lit = getattr(cache, "literature_dir", None)
+        repos = getattr(cache, "repos_dir", None)
+        if lit is not None or repos is not None:
+            anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
+
+    cmd_re = re.compile(
+        r"`([^`\n]{6,160})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,140})",
+        re.IGNORECASE,
+    )
+    seen_cmds: set[str] = set()
+    for fname in ("target_profile.md", "experiment_runbook.md"):
+        doc = shared_dir / fname
+        if not doc.is_file():
+            continue
+        text = ""
+        with suppress(OSError, UnicodeError):
+            text = doc.read_text(encoding="utf-8", errors="replace")[:6000]
+        if not text:
+            continue
+        cmds: list[str] = []
+        for match in cmd_re.finditer(text):
+            raw_cmd = (match.group(1) or match.group(2) or "").strip()
+            if not raw_cmd or (" " not in raw_cmd and "/" not in raw_cmd):
+                continue
+            low = raw_cmd.lower()
+            if any(
+                k in low
+                for k in ("pytest", "python", "uv ", "bench", "eval", "probe", "cargo", "./", "bash")
+            ) and raw_cmd not in seen_cmds:
+                seen_cmds.add(raw_cmd)
+                cmds.append(f"`{raw_cmd}`")
+            if len(cmds) >= 4:
+                break
+        if cmds:
+            anchors.append(f"- `{fname}` anchors: " + ", ".join(cmds))
+    return tuple(anchors)
+
+
 def build_agent_turn1_briefing(
     agent: BaseAgent,
     *,
@@ -382,6 +429,8 @@ def build_agent_turn1_briefing(
     sections: list[HandoffSection] = list(agent.base_workflow.handoff_sections(agent))
     if role_lines := agent.handoff_state_lines():
         sections.append(("Live Role State", role_lines))
+    if probe_anchors := extract_probe_and_cache_anchors(agent):
+        sections.append(("Shared Probe & Cache Anchors", probe_anchors))
     return render_turn1_briefing_markdown(
         full_headline,
         sections,

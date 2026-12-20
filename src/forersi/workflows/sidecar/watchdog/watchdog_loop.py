@@ -1,26 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Zero-idle-token Priority-0 `AuditorAgent` loop, `<1s` decentralized kick-and-respawn, and causal rotation.
+"""Expectation-driven `AuditorAgent` loop, adaptive breathing horizons, `<1s` kicks, and thin resets.
 
 Design invariants:
-  1. Zero formalistic periodic wakeups: `Watchdog` never wakes on a fixed timer when a run is
-     healthy just to say `observe`. It sleeps at 0 LLM tokens until `InFlightPulseMonitor` fires a
-     hard physical anomaly (unprobed edit bloat, repeated tool error streaks, intra-turn compaction,
-     or high-token zero-probe drift), consecutive settled candidates stall the frontier, or an
-     urgent integrity alert arrives.
-  2. Decentralized `<1s` circuit-breaking: when a worker violates Priority-0 work logic (skipping
-     primary study, piling wrapper/regex glue, breaking `#0` parity), `Watchdog` calls
-     `kick_and_respawn` directly without blocking on `Coordinator`, merging its `Turn1Briefing`
-     with the on-disk `shared/operator_intent.md` charter.
-  3. Purely causal `Watchdog` self-rotation: zero magic round-count caps; rotated strictly on
-     missed-interception joint accountability, outer `rsi-default` replacement, or physical context
-     degradation high-water mark.
+  1. Adaptive dual-race wakeup (`wait_for_watchdog_anomaly`): wakes cleanly after initial cold-start
+     grounding (phase-1 completion or `cold_start_checkin_seconds`), then races `next_check_at_epoch`
+     (persisted in `checkpoint.json` across restarts) against hard `InFlightPulseMonitor` anomalies,
+     primary-advance stalls, phase transitions, and stop/RSI triggers.
+  2. Decentralized `<1s` circuit-breaking: enforces Priority-0 work logic (deep open-network study,
+     `<5-15s` discriminating probes, clean single-owner code, visual asset inspection) via direct
+     `kick_and_respawn` or `preempt_and_steer` without blocking on `Coordinator`.
+  3. Expectation reconciliation + thin sessions: after each persisted verdict and expectation delta,
+     `AuditorAgent` resets to a thin fresh conversation anchored next wake by the side-by-side
+     `[CHECK-IN RECONCILIATION]` ledger, eliminating stale observation numbness at 80%+ token savings.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -44,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
+    compute_settled_since_primary_advance,
 )
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     submit_lead_checker_task,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -58,7 +59,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+from forersi.workflow_runtimes.telemetry_header import (
+    build_zero_prose_telemetry_header,
+    collect_session_telemetry_metrics,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     DeadEndAutopsy,
     Turn1Briefing,
@@ -126,6 +130,19 @@ class WatchdogDecision(BaseModel):
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
     demote_mature_node_ids: list[SingleLineText] = Field(default_factory=list)
     role_quotas: dict[SingleLineText, int | Literal["unlimited"]] = Field(default_factory=dict)
+    next_check_after_seconds: int = Field(
+        default=600,
+        ge=30,
+        description="Breathing check-in horizon in seconds (tighten to 180-360s near cold start, kicks, or high compaction; relax toward 1800-3600s when trajectory is healthy and slow evals dominate).",
+    )
+    expected_delta_evidence: str = Field(
+        default="",
+        description="Concrete observable physical progress expected before the next check-in (e.g. cached papers >= 2, #0 settled, or probe latency reduced).",
+    )
+    horizon_mode: str = Field(
+        default="normal",
+        description="Adaptive horizon posture: `tight`, `normal`, or `relaxed`.",
+    )
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -234,8 +251,11 @@ class AuditorAgent(BaseAgent):
         invalidate_node_ids: list[str] | None = None,
         demote_mature_node_ids: list[str] | None = None,
         role_quotas: dict[str, int | Literal["unlimited"]] | None = None,
+        next_check_after_seconds: int = 600,
+        expected_delta_evidence: str = "",
+        horizon_mode: str = "normal",
     ) -> dict[str, object]:
-        """Submit the single-step Priority-0 Watchdog verdict."""
+        """Submit the single-step Priority-0 Watchdog verdict and adaptive next check-in schedule."""
         self.require_tool_submission("submit_watchdog_audit")
         try:
             decision = WatchdogDecision(
@@ -250,6 +270,9 @@ class AuditorAgent(BaseAgent):
                 invalidate_node_ids=invalidate_node_ids or [],
                 demote_mature_node_ids=demote_mature_node_ids or [],
                 role_quotas=role_quotas or {},
+                next_check_after_seconds=max(30, int(next_check_after_seconds)),
+                expected_delta_evidence=expected_delta_evidence,
+                horizon_mode=horizon_mode,
             )
         except Exception as error:
             raise ToolError(str(error)) from error
@@ -296,13 +319,14 @@ async def wait_for_watchdog_anomaly(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
 ) -> tuple[list[str], tuple[MemberInFlightPulse, ...]]:
-    """Sleep at 0 LLM tokens until a genuine physical anomaly pulse, stall streak, or urgent signal fires."""
+    """Sleep at 0 LLM tokens until an adaptive expectation horizon OR hard anomaly/stall/signal fires."""
     parent = workflow.attached_parent
     pulse_monitor = workflow.target_monitor.pulse_monitor
     session_key = str(target_dir.resolve())
     initial_pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
     pulse_monitor.seed_baseline(session_key, initial_pulses)
     zero_probe_alerted: set[tuple[str, str]] = set()
+    wait_started_mono = time.monotonic()
 
     while (
         not workflow.shutting_down
@@ -343,11 +367,15 @@ async def wait_for_watchdog_anomaly(
                     f"inflight_zero_probe_high_spend({pulse.member},tokens={pulse.active_tokens},writes={pulse.write_calls})"
                 )
 
+        items: list[ExplorationItem] = []
         db_path = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if db_path.is_file():
             with suppress(Exception):
                 items = ExplorationPool(target_dir, read_only=True).list()
-                streak = trailing_non_mature_streak(items)
+                streak = max(
+                    trailing_non_mature_streak(items),
+                    compute_settled_since_primary_advance(items),
+                )
                 if streak == 0:
                     workflow.checkpoint.seen_retired_streak_watermark = 0
                 elif (
@@ -356,7 +384,35 @@ async def wait_for_watchdog_anomaly(
                     >= workflow.checkpoint.seen_retired_streak_watermark + FRONTIER_STALL_THRESHOLD
                 ):
                     workflow.checkpoint.seen_retired_streak_watermark = streak
-                    reasons.append(f"frontier_stall_streak(consecutive_retired={streak})")
+                    reasons.append(f"frontier_stall_streak(non_advancing={streak})")
+
+        if not workflow.checkpoint.initial_checkin_done:
+            profile_file = target_dir / SHARED_DIR_NAME / "target_profile.md"
+            baseline_settled = any(
+                it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
+                for it in items
+            )
+            has_settled = any(it.status in ("mature", "retired") for it in items)
+            elapsed_target = int(
+                collect_session_telemetry_metrics(target_dir, pulses=pulses).get("elapsed_seconds", 0)
+            )
+            cold_cap = max(30, int(workflow.checkpoint.cold_start_checkin_seconds))
+            if (
+                profile_file.is_file()
+                or baseline_settled
+                or has_settled
+                or elapsed_target >= cold_cap
+                or (time.monotonic() - wait_started_mono) >= cold_cap
+            ):
+                workflow.checkpoint.initial_checkin_done = True
+                reasons.append("initial_cold_start_checkin")
+
+        if (
+            workflow.checkpoint.next_check_at_epoch is not None
+            and time.time() >= workflow.checkpoint.next_check_at_epoch
+        ):
+            workflow.checkpoint.next_check_at_epoch = None
+            reasons.append("scheduled_adaptive_checkin")
 
         if reasons:
             return reasons, pulses
@@ -583,10 +639,25 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
         workflow.checkpoint.review_number += 1
         rev_num = workflow.checkpoint.review_number
+        prior_expectation = (
+            {
+                "expected_delta_evidence": workflow.checkpoint.expected_delta_evidence,
+                "prior_due_reason": workflow.checkpoint.prior_due_reason,
+                "last_checkin_metrics": workflow.checkpoint.last_checkin_metrics,
+            }
+            if workflow.checkpoint.initial_checkin_done and workflow.checkpoint.last_checkin_metrics
+            else None
+        )
+        reanchor_paths = [
+            str(operator_intent_file_path(target_dir)),
+            *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
+        ]
         header = build_zero_prose_telemetry_header(
             target_dir,
             pulses=pulses,
             wake_reasons=wake_reasons,
+            prior_expectation=prior_expectation,
+            principle_reanchor_paths=reanchor_paths,
         )
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
@@ -598,6 +669,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 "target_session_directory": target_dir,
                 "operator_intent_path": operator_intent_file_path(target_dir),
                 "wake_reasons": wake_reasons,
+                "prior_expectation": prior_expectation,
                 "principle_paths": standards,
                 "telemetry_header": header,
             },
@@ -630,20 +702,34 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 continue
             raise
         if ok and auditor.pending_decision is not None:
+            decision = auditor.pending_decision
             await apply_watchdog_decision(
                 workflow,
                 auditor,
-                auditor.pending_decision,
+                decision,
                 target_dir=target_dir,
                 pulses=pulses,
                 review_number=rev_num,
             )
+            workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
+            workflow.checkpoint.next_check_at_epoch = (
+                time.time() + float(decision.next_check_after_seconds)
+            )
+            workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
+            workflow.checkpoint.horizon_mode = decision.horizon_mode
+            workflow.checkpoint.last_checkin_metrics = collect_session_telemetry_metrics(
+                target_dir, pulses=pulses
+            )
+            workflow.checkpoint.initial_checkin_done = True
+            workflow.checkpoint.prior_due_reason = ", ".join(wake_reasons)
 
         if workflow.attached_parent is not None:
             record_done = getattr(workflow.attached_parent, "record_watchdog_audit_completed", None)
             if callable(record_done):
                 record_done()
         workflow.save_checkpoint()
+        if ok and auditor.pending_decision is not None:
+            await auditor.reset_conversation()
 
         if standalone_one_shot:
             rec = WorkflowRunner.read_workflow_session(target_dir)

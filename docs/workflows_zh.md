@@ -181,9 +181,9 @@ super().__init__(
 
 - `self.session_directory`：面向用户的报告和最终产物，位于 `<output-dir>/<session>/`。
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
-- `self.shared_cache`：跨会话复用的代码库、权重与编译缓存。运行 `forersi delete` 只删除会话目录，保留 `self.shared_cache`。
+- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话目录，保留 `self.shared_cache`。
 
-跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把一个角色的整段聊天记录塞进另一个角色的上下文。多小时长跑循环可在每个工作单元结清后调用 `await author.rotate_conversation_if_needed()`，让多次压缩后的对话基于磁盘最新状态平滑轮换。
+跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。支持外部研究的工作流（`task-default`、`task-inference`、`sidecar-checker`、`sidecar-knowledge`）内置零密钥检索与全文工具 `research_search` 与 `research_fetch_fulltext`（`forersi.utils.research_fetch`），配合多轮 `complete_primary_study(..., continue_study=True)` 持续更新 `shared/research_corpus.md`。长跑循环中可通过上下文压缩后的 `[PRINCIPLE RE-ANCHOR DUE]` 自检一手原则，并在工作单元结清后调用 `await author.rotate_conversation_if_needed()` 平滑轮换会话。
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
@@ -215,7 +215,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。更多可覆盖的校验与上下文方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置遥测还会汇总主干与 `shared/` 的累积代码体量（`[WORKSPACE CODE FOOTPRINT]`），支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 
 ## 调用子工作流
 

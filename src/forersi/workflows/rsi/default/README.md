@@ -10,6 +10,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## Package layout
 
 - `workflow.py`: `RsiDefaultWorkflow`, managed inner-session tracking, combined outer+inner budget enforcement, and `upstream_graduation.md` publication.
-- `supervision_loop.py`: declarative `RSI_STATE_GRAPH` reactive evolution loop (`Zero-Prose Telemetry Header` + `SessionMonitor` / `InFlightPulseMonitor` wakeups with zero `settled == 0` deadlock) and 2-pass cross-family blind `Checker` verification.
-- `tools.py`: `CoordinatorAgent`, `SupervisorAgent`, `CheckerAgent`, delta-only overlay scaffolding, `.workflow-switch` staging, and causal inner `Watchdog` replacement (`replace_inner_watchdog`).
+- `supervision_loop.py`: declarative `RSI_STATE_GRAPH` loop (`Zero-Prose Telemetry Header` with `FirstLapHypothesis` active/legacy slot tracking and `SessionMonitor` / `InFlightPulseMonitor` wakeups) plus 2-pass cross-family blind `Checker` verification.
+- `tools.py`: `CoordinatorAgent`, `SupervisorAgent`, `CheckerAgent`, delta-only overlay scaffolding, `.workflow-switch` staging with `FirstLapHypothesis`, and causal inner `Watchdog` replacement (`replace_inner_watchdog`).
 - `checkpoint.py`, `prompts/`, and `knowledge_base/`: durable `RsiCheckpoint` (`RSI_CHECKPOINT_KEYS`), Jinja2 templates, and Workflow-layer SDK knowledge articles.

@@ -70,6 +70,8 @@ __all__ = [
     "ExplorationPool",
     "ExplorationSubmission",
     "SessionProgress",
+    "collect_workspace_code_footprint",
+    "compute_settled_since_primary_advance",
     "database_commit_token",
     "format_compact_duration",
     "format_seconds",
@@ -126,6 +128,8 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "experimenter_name",
         "experimenter_model",
         "workflow_source",
+        "mechanism_family",
+        "external_refs",
     }
 )
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
@@ -141,6 +145,8 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "verified_workspace_fingerprint": "TEXT",
     "active_work_seconds": "REAL",
     "active_work_started_at_seconds": "REAL",
+    "mechanism_family": "TEXT NOT NULL DEFAULT ''",
+    "external_refs": "TEXT NOT NULL DEFAULT '[]'",
 }
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
@@ -172,7 +178,8 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     workgroup_name=:workgroup_name, explorer_name=:explorer_name, explorer_model=:explorer_model,
     checker_name=:checker_name, checker_model=:checker_model,
     experimenter_name=:experimenter_name, experimenter_model=:experimenter_model,
-    workflow_source=:workflow_source
+    workflow_source=:workflow_source,
+    mechanism_family=:mechanism_family, external_refs=:external_refs
     WHERE exploration_id=:exploration_id"""
 
 ExplorationItemStatus = Literal[
@@ -262,6 +269,27 @@ class ExplorationSubmission(BaseModel):
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
     )
+    mechanism_family: str = Field(
+        default="",
+        max_length=120,
+        description=(
+            "Optional concise underlying mathematical representation or algorithmic family label "
+            "illuminating mechanism diversity across the exploration frontier."
+        ),
+    )
+    external_refs: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional external paper IDs, URLs, or cached repository/literature paths grounding "
+            "this node's mechanism."
+        ),
+    )
+
+    @field_validator("mechanism_family")
+    @classmethod
+    def normalize_mechanism_family(cls, value: str) -> str:
+        """Collapse whitespace so mechanism-family labels group cleanly across nodes."""
+        return " ".join(value.split())
 
 
 class ExplorationItem(ExplorationSubmission):
@@ -692,7 +720,8 @@ class ExplorationPool:
                     experiment_unit_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, explorer_model, checker_name, checker_model,
-                    experimenter_name, experimenter_model, workflow_source)
+                    experimenter_name, experimenter_model, workflow_source,
+                    mechanism_family, external_refs)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :active_work_seconds, :active_work_started_at_seconds,
@@ -706,7 +735,8 @@ class ExplorationPool:
                            :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
                            :workgroup_name, :explorer_name, :explorer_model, :checker_name, :checker_model,
-                           :experimenter_name, :experimenter_model, :workflow_source)""",
+                           :experimenter_name, :experimenter_model, :workflow_source,
+                           :mechanism_family, :external_refs)""",
                 row_values(item),
             )
 
@@ -2571,7 +2601,9 @@ class ExplorationPool:
                 checker_model TEXT,
                 experimenter_name TEXT,
                 experimenter_model TEXT,
-                workflow_source TEXT
+                workflow_source TEXT,
+                mechanism_family TEXT NOT NULL DEFAULT '',
+                external_refs TEXT NOT NULL DEFAULT '[]'
             )""")
             existing_cols = {
                 row["name"]
@@ -2873,6 +2905,8 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experimenter_name": item.experimenter_name,
         "experimenter_model": item.experimenter_model,
         "workflow_source": item.workflow_source,
+        "mechanism_family": item.mechanism_family,
+        "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
     }
 
 
@@ -2892,9 +2926,14 @@ def item_from_row(
         "target_metrics",
         "measurements",
         "adopted_conditions",
+        "external_refs",
     ):
         if fields.get(key) is not None:
             fields[key] = json.loads(fields[key])
+    if fields.get("mechanism_family") is None:
+        fields["mechanism_family"] = ""
+    if fields.get("external_refs") is None:
+        fields["external_refs"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
@@ -3067,3 +3106,188 @@ def latest_closed_overlap_end(
         if interval_end > start and (upper_bound is None or interval_start < upper_bound)
     ]
     return max(matched) if matched else None
+
+
+def compute_settled_since_primary_advance(items: Sequence[ExplorationItem]) -> int:
+    """Count settled session candidates since the primary frontier last genuinely advanced.
+
+    Excludes `adopted_conditions=[]` stepping-stone/foundation nodes and non-advancing secondary
+    commits from resetting the stagnation counter so prolonged primary-metric plateaus trigger
+    fresh cross-disciplinary `STUDY_PRIMARY` restudy reliably.
+    """
+    item_list = list(items)
+    settled_session = [
+        (idx, item)
+        for idx, item in enumerate(item_list)
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "retired")
+    ]
+    if not settled_session:
+        return 0
+
+    def order_key(entry: tuple[int, ExplorationItem]) -> tuple[int, float, int]:
+        idx, it = entry
+        if it.completed_at_seconds is not None:
+            return (0, float(it.completed_at_seconds), idx)
+        if it.measured_at_seconds is not None:
+            return (0, float(it.measured_at_seconds), idx)
+        if it.evaluation_step is not None:
+            return (1, float(it.evaluation_step), idx)
+        return (2, float(idx), idx)
+
+    ordered_settled = sorted(settled_session, key=order_key)
+    baseline_index, grouped = group_measurements(item_list, include_stage_history=False)
+    comparable = comparable_groups(item_list, grouped)
+
+    running_best: dict[ComparisonKey, float] = {}
+    for key, observations in comparable.items():
+        direction = key[3]
+        base = comparison_baseline(observations, baseline_index)
+        if base is not None:
+            running_best[key] = base.value if direction == "higher" else -base.value
+        for obs in observations:
+            src_item = item_list[obs.index]
+            if (
+                (obs.exploration_id == BASELINE_ID or src_item.reused_from is not None)
+                and obs.measurement.status == "valid"
+                and obs.measurement.value is not None
+            ):
+                oriented = (
+                    obs.measurement.value if direction == "higher" else -obs.measurement.value
+                )
+                prev = running_best.get(key)
+                if prev is None or oriented > prev:
+                    running_best[key] = oriented
+
+    has_any_comparable_metrics = bool(comparable)
+    stagnant = 0
+    for _, candidate in ordered_settled:
+        advanced = False
+        if has_any_comparable_metrics:
+            for meas in candidate.measurements:
+                if meas.status != "valid" or meas.value is None:
+                    continue
+                mkey: ComparisonKey = (meas.condition, meas.metric, meas.unit, meas.direction)
+                if mkey not in comparable:
+                    continue
+                oriented_val = meas.value if meas.direction == "higher" else -meas.value
+                prior_best = running_best.get(mkey)
+                if prior_best is None or oriented_val > prior_best + 1e-12:
+                    running_best[mkey] = oriented_val
+                    if candidate.status == "mature" and candidate.adopted_conditions:
+                        advanced = True
+        elif candidate.status == "mature" and candidate.adopted_conditions:
+            advanced = True
+
+        if advanced:
+            stagnant = 0
+        else:
+            stagnant += 1
+    return stagnant
+
+
+FOOTPRINT_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+FOOTPRINT_SOURCE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".cu",
+        ".cuh",
+        ".rs",
+        ".go",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".j2",
+        ".sh",
+        ".sql",
+        ".jl",
+        ".toml",
+    }
+)
+
+
+def collect_workspace_code_footprint(
+    workspace_path: Path | None,
+    *,
+    shared_directory: Path | None = None,
+    baseline_total_lines: int | None = None,
+) -> dict[str, object]:
+    """Measure source file count, total lines, top-3 largest files, and `shared/` clutter O(files)."""
+
+    def scan_tree(root: Path, *, max_files: int = 800) -> tuple[int, int, list[tuple[str, int]]]:
+        if not root.is_dir():
+            return 0, 0, []
+        files_n = 0
+        total_lines = 0
+        ranked: list[tuple[str, int]] = []
+        stack = [root]
+        while stack and files_n < max_files:
+            cur = stack.pop()
+            try:
+                entries = sorted(cur.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith(".") and entry.name not in (".", ".."):
+                    continue
+                if entry.is_dir():
+                    if entry.name not in FOOTPRINT_SKIP_DIRS:
+                        stack.append(entry)
+                elif entry.is_file() and entry.suffix.lower() in FOOTPRINT_SOURCE_SUFFIXES:
+                    files_n += 1
+                    with suppress(OSError):
+                        if entry.stat().st_size <= 2 * 1024 * 1024:
+                            line_count = entry.read_bytes().count(b"\n")
+                            total_lines += line_count
+                            rel = str(entry.relative_to(root)).replace("\\", "/")
+                            ranked.append((rel, line_count))
+        ranked.sort(key=lambda pair: (-pair[1], pair[0]))
+        return files_n, total_lines, ranked[:3]
+
+    ws_files, ws_lines, ws_top = (
+        scan_tree(workspace_path.expanduser().resolve())
+        if workspace_path is not None
+        else (0, 0, [])
+    )
+    sh_files, sh_lines, sh_top = (
+        scan_tree(shared_directory.expanduser().resolve())
+        if shared_directory is not None
+        else (0, 0, [])
+    )
+    delta_vs_baseline = (
+        ws_lines - baseline_total_lines
+        if (baseline_total_lines is not None and workspace_path is not None and ws_files > 0)
+        else None
+    )
+    return {
+        "source_files": ws_files,
+        "total_lines": ws_lines,
+        "delta_vs_baseline_lines": delta_vs_baseline,
+        "top_largest_files": ws_top,
+        "shared_files": sh_files,
+        "shared_total_lines": sh_lines,
+        "shared_top_files": sh_top,
+    }

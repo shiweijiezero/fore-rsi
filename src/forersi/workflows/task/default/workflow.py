@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import traceback
 import weakref
 from collections import deque
@@ -41,6 +42,7 @@ from forersi.utils.prompt_renderer import (
     build_prompt_environment,
     render_prompt_from_dirs,
 )
+from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
@@ -56,6 +58,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     ExplorationSubmission,
+    compute_settled_since_primary_advance,
 )
 from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,
@@ -216,6 +219,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     workflow_name = "task-default"
     TARGET_PROFILE_FILENAME: ClassVar[str] = "target_profile.md"
+    RESEARCH_CORPUS_FILENAME: ClassVar[str] = "research_corpus.md"
     RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
@@ -240,6 +244,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.node_overlays: dict[str, WorkflowOverlay | None] = {}
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
+        self.research_corpus_path = (
+            self.shared_directory / self.RESEARCH_CORPUS_FILENAME
+        ).resolve()
         self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
         self.reference_profile_needs_refresh = False
         self.reference_runbook_needs_refresh = False
@@ -779,10 +786,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.wake_explorers()
 
     def should_route_slot_to_impasse_study(self, slot: ExplorerSlot) -> bool:
-        """Return `True` when consecutive settled candidates stalled and single-writer restudy is due."""
+        """Return `True` when candidates stalled without primary-frontier advance and restudy is due."""
+        items = self.exploration_pool.list()
         settled = [
             it
-            for it in self.exploration_pool.list()
+            for it in items
             if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
         ]
         if (
@@ -790,8 +798,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             < IMPASSE_RESTUDY_STREAK
         ):
             return False
+        stagnant_streak = compute_settled_since_primary_advance(items)
         tail = settled[-IMPASSE_RESTUDY_STREAK:]
-        if len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail):
+        if stagnant_streak >= IMPASSE_RESTUDY_STREAK or (
+            len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail)
+        ):
             self.checkpoint.last_impasse_restudy_settled_count = len(settled)
             self.checkpoint.impasse_restudy_pending = True
             slot.study_mode = "restudy_impasse"
@@ -844,6 +855,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     ),
                 )
             )
+        facts.append(
+            VerifiedFact(
+                source=str(self.shared_cache.root.resolve()),
+                fact=(
+                    f"Shared literature cache: `{self.shared_cache.literature_dir.resolve()}` | "
+                    f"Shared external repos cache: `{self.shared_cache.repos_dir.resolve()}`"
+                ),
+            )
+        )
         for doc_path, label, limit in (
             (
                 operator_intent_file_path(self.session_directory),
@@ -854,6 +874,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.target_profile_path,
                 "Calibrated bottleneck model & fast probes (`target_profile.md`)",
                 2800,
+            ),
+            (
+                self.research_corpus_path,
+                "Cross-disciplinary literature & repo corpus (`research_corpus.md`)",
+                2000,
             ),
             (
                 self.runbook_path,
@@ -1647,6 +1672,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     operator_intent_file_path(self.session_directory),
                     decision_ledger_file_path(self.session_directory),
                     self.target_profile_path,
+                    self.research_corpus_path,
                     self.runbook_path,
                     self.frontier_brief_path,
                 )
@@ -1898,7 +1924,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
             "target_profile_path": self.target_profile_path,
+            "research_corpus_path": self.research_corpus_path,
             "runbook_path": self.runbook_path,
+            "network_reachability": (
+                self.checkpoint.network_reachability
+                or os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+                or "unknown"
+            ),
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
             "pace_telemetry": self.pace_telemetry(),

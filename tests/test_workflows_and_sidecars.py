@@ -749,3 +749,410 @@ async def test_live_workflow_overlay_hot_switch_sub_ms_rollback_and_turn1_briefi
         )
     finally:
         await wf.close_workflow()
+
+
+def test_exploration_pool_migration_stagnation_and_code_footprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify idempotent SQLite migration for `mechanism_family`/`external_refs`, stagnation counting, and footprint telemetry."""
+    import sqlite3
+
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.exploration_pool import (
+        EXPLORATION_DB_FILENAME,
+        EXPLORATIONS_DIR_NAME,
+        ExplorationItem,
+        ExplorationPool,
+        collect_workspace_code_footprint,
+        compute_settled_since_primary_advance,
+    )
+    from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+
+    monkeypatch.setenv(NETWORK_REACHABILITY_ENV_VAR, "offline")
+    sess = tmp_path / "legacy-sess"
+    seed_pool = ExplorationPool(sess)
+    seed_pool.add(
+        ExplorationItem(name="Baseline", description="Base desc", status="mature"),
+        task_revision_number=1,
+    )
+    db_file = sess / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("ALTER TABLE explorations DROP COLUMN mechanism_family")
+        conn.execute("ALTER TABLE explorations DROP COLUMN external_refs")
+        conn.commit()
+
+    pool = ExplorationPool(sess)
+    migrated = pool.list()
+    assert migrated[0].mechanism_family == ""
+    assert migrated[0].external_refs == []
+
+    ws_base = sess / "workspaces" / "0-base"
+    ws_base.mkdir(parents=True)
+    (ws_base / "core.py").write_text("x = 1\n" * 20, encoding="utf-8")
+    (sess / "shared").mkdir(parents=True)
+    (sess / "shared" / "research_corpus.md").write_text(
+        "- Lead https://arxiv.org/abs/2501.01234\n",
+        encoding="utf-8",
+    )
+    pool.update("0", code_workspace_path=str(ws_base))
+
+    ws_cand = sess / "workspaces" / "1-cand"
+    ws_cand.mkdir(parents=True)
+    (ws_cand / "big_module.py").write_text("y = 2\n" * 80, encoding="utf-8")
+
+    # Stepping-stone `mature` node with `adopted_conditions=[]` must NOT reset primary stagnation.
+    id1 = pool.add(
+        ExplorationItem(
+            name="Probe Foundation",
+            description="Built fast probe stepping stone.",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(ws_cand),
+            status="mature",
+            adopted_conditions=[],
+            mechanism_family="fast-probe",
+            external_refs=["https://arxiv.org/abs/2501.01234"],
+        ),
+        task_revision_number=1,
+    )
+    id2 = pool.add(
+        ExplorationItem(
+            name="Stalled Try",
+            description="No gain.",
+            parent_exploration_ids=[id1],
+            status="retired",
+            adopted_conditions=[],
+            mechanism_family="kernel-fuse",
+            measurements=[
+                ExperimentMetricResult(
+                    condition="eval",
+                    metric="tok/s",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=10.0,
+                    evidence="artifacts/m2.json",
+                )
+            ],
+        ),
+        task_revision_number=1,
+    )
+    assert compute_settled_since_primary_advance(pool.list()) == 2
+    assert id2 != id1
+
+    fp = collect_workspace_code_footprint(
+        ws_cand, shared_directory=sess / "shared", baseline_total_lines=20
+    )
+    assert fp["total_lines"] == 80
+    assert fp["delta_vs_baseline_lines"] == 60
+    raw_top = fp["top_largest_files"]
+    assert isinstance(raw_top, list)
+    assert raw_top[0][0] == "big_module.py"
+
+    header = build_zero_prose_telemetry_header(
+        sess,
+        prior_expectation={
+            "expected_delta_evidence": "#1 settles",
+            "prior_due_reason": "initial_cold_start_checkin",
+            "last_checkin_metrics": {"elapsed_seconds": 10, "nodes_total": 1},
+        },
+    )
+    assert "[CHECK-IN RECONCILIATION]" in header
+    assert "[WORKSPACE CODE FOOTPRINT]" in header
+    assert "big_module.py:80L" in header
+
+    brief_path = write_frontier_brief(pool, goal="Optimize kernel")
+    brief = brief_path.read_text(encoding="utf-8")
+    assert "fast-probe" in brief
+    assert "big_module.py" in brief
+
+
+@pytest.mark.asyncio
+async def test_watchdog_adaptive_horizon_dual_race_and_thin_reset(
+    isolated_forersi_sandbox: ForersiSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `SidecarWatchdog` cold-start trigger, epoch horizon wakeup, and thin conversation reset."""
+    import time
+
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflows.sidecar.watchdog.checkpoint import load_watchdog_checkpoint
+    from forersi.workflows.sidecar.watchdog.watchdog_loop import (
+        WatchdogDecision,
+        run_watchdog_loop,
+        wait_for_watchdog_anomaly,
+    )
+    from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+
+    target = isolated_forersi_sandbox.output_dir / "target-run"
+    (target / "shared").mkdir(parents=True)
+    (target / "shared" / "target_profile.md").write_text("# Profile\n", encoding="utf-8")
+    write_private_text(
+        target / "runtime" / "workflow.json",
+        json.dumps(
+            {
+                "session_name": target.name,
+                "workflow_name": "task-default",
+                "state": WorkflowState.RUNNING.value,
+            }
+        ),
+    )
+
+    wd_dir = isolated_forersi_sandbox.output_dir / "wd-run"
+    wd_wf = SidecarWatchdogWorkflow(
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        wd_dir,
+        cache_directory=isolated_forersi_sandbox.cache_dir,
+    )
+    wd_wf.checkpoint.target_session = str(target)
+    reasons, _ = await wait_for_watchdog_anomaly(wd_wf, target)
+    assert "initial_cold_start_checkin" in reasons
+
+    # Expired adaptive epoch wakes cleanly without hitting network or timer sleeps.
+    wd_wf.checkpoint.initial_checkin_done = True
+    wd_wf.checkpoint.next_check_at_epoch = time.time() - 5.0
+    reasons_due, _ = await wait_for_watchdog_anomaly(wd_wf, target)
+    assert "scheduled_adaptive_checkin" in reasons_due
+
+    # Verify full loop updates persisted horizon & calls `reset_conversation()` for thin session.
+    wd_wf.checkpoint.next_check_at_epoch = time.time() - 5.0
+    reset_calls: list[str] = []
+
+    class FakeAuditor:
+        agent_name = "watchdog-1"
+        role_name = "Watchdog"
+        workgroup = type("WG", (), {"workgroup_name": "watchdogs"})()
+        audit_tools = None
+        pending_decision: WatchdogDecision | None = None
+
+        def get_full_name(self) -> str:
+            return "watchdogs/watchdog-1"
+
+        async def rotate_conversation_if_needed(self) -> None:
+            return None
+
+        async def reset_conversation(self) -> None:
+            reset_calls.append("reset")
+
+        async def request_submission(self, *_a: object, **_kw: object) -> bool:
+            self.pending_decision = WatchdogDecision(
+                action="observe",
+                inspected_paths=[str(target / "shared" / "target_profile.md")],
+                summary="Cold start profile looks healthy.",
+                next_check_after_seconds=900,
+                expected_delta_evidence="#0 settles cleanly.",
+                horizon_mode="normal",
+            )
+            return True
+
+    # Force standalone_one_shot stop after 1 round by marking target non-running right after 1st submission.
+    write_private_text(
+        target / "runtime" / "workflow.json",
+        json.dumps(
+            {
+                "session_name": target.name,
+                "workflow_name": "task-default",
+                "state": WorkflowState.STOPPED.value,
+            }
+        ),
+    )
+
+    async def fake_ensure_auditor(_ws_id: str) -> FakeAuditor:
+        return FakeAuditor()
+
+    monkeypatch.setattr(wd_wf, "ensure_auditor_member", fake_ensure_auditor)
+    await run_watchdog_loop(wd_wf, "ws-1")
+    reloaded = load_watchdog_checkpoint(wd_dir)
+    assert reloaded.next_check_after_seconds == 900
+    assert reloaded.next_check_at_epoch is not None
+    assert reloaded.expected_delta_evidence == "#0 settles cleanly."
+    assert reloaded.initial_checkin_done is True
+    assert reset_calls == ["reset"]
+    await wd_wf.close_workflow()
+
+
+def test_rsi_first_lap_hypothesis_and_active_vs_legacy_slot_counts(tmp_path: Path) -> None:
+    """Verify `FirstLapHypothesis` serialization and active-vs-legacy slot counting."""
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+    from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
+    from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
+
+    inner = tmp_path / "inner"
+    (inner / "runtime").mkdir(parents=True)
+    new_wf_dir = "/tmp/cand-wf-2"
+    old_wf_dir = "/tmp/cand-wf-1"
+
+    pool = ExplorationPool(inner)
+    pool.add(ExplorationItem(name="Legacy Node", description="old", status="exploring", workflow_source=old_wf_dir), task_revision_number=1)
+    pool.add(ExplorationItem(name="New Node", description="new", status="exploring", workflow_source=new_wf_dir), task_revision_number=1)
+    (inner / "runtime" / "active_workflow.json").write_text(
+        json.dumps({"workflow_dir": new_wf_dir}), encoding="utf-8"
+    )
+    (inner / "runtime" / "agent_states.json").write_text(
+        json.dumps(
+            {
+                "members": [
+                    {"workgroup": "explorers", "agent": "explorer-1", "role": "Explorer", "state": "running", "item_ids": ["0"]},
+                    {"workgroup": "explorers", "agent": "explorer-2", "role": "Explorer", "state": "running", "item_ids": ["1"]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hyp = FirstLapHypothesis(
+        switched_workflow_dir=new_wf_dir,
+        target_mechanism="multi-round study",
+        expected_observable_delta="study_rounds >= 2",
+        falsification_signal="stays at 0 external calls",
+        verification_horizon_sec=360,
+        switched_at_elapsed=120.0,
+    )
+    summary = compute_first_lap_slot_summary(inner, hyp)
+    assert summary is not None
+    assert summary["slots_pinned_to_legacy_workflow"] == 1
+    assert summary["slots_on_active_workflow"] == 1
+
+    header = build_zero_prose_telemetry_header(inner, first_lap_summary=summary)
+    assert "[FIRST-LAP HYPOTHESIS]" in header
+    assert "slots_on_active_workflow=1" in header
+    assert "slots_pinned_to_legacy_workflow=1" in header
+
+
+@pytest.mark.asyncio
+async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
+    isolated_forersi_sandbox: ForersiSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-round `STUDY_PRIMARY`, single-writer lock contention, `refresh_reference_ceiling`, and separated-cache telemetry."""
+    from forersi.config import AgentConfig
+    from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
+    from forersi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from forersi.workflow_runtimes.telemetry_header import (
+        build_zero_prose_telemetry_header,
+        collect_session_telemetry_metrics,
+    )
+    from forersi.workflows.task.default.state_machine import ExplorerSlot, ExplorerStep
+    from forersi.workflows.task.default.tools import ExplorerAgent
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+
+    monkeypatch.setenv(NETWORK_REACHABILITY_ENV_VAR, "open")
+    custom_cache = isolated_forersi_sandbox.root / "separated-cache"
+    (custom_cache / "literature" / "2502_00001").mkdir(parents=True)
+    (custom_cache / "literature" / "2502_00001" / "main.tex").write_text("paper\n", encoding="utf-8")
+    (custom_cache / "literature" / "2502_00002").mkdir(parents=True)
+    (custom_cache / "literature" / "2502_00002" / "main.tex").write_text("paper2\n", encoding="utf-8")
+    (custom_cache / "repos" / "sgl-project__sglang" / ".git").mkdir(parents=True)
+
+    sess_dir = isolated_forersi_sandbox.output_dir / "study-sess"
+    wf = TaskDefaultWorkflow(
+        WorkflowConfig(workflow_name="task-default"),
+        sess_dir,
+        cache_directory=custom_cache,
+    )
+    write_private_text(
+        sess_dir / "runtime" / "workflow.json",
+        json.dumps(
+            {
+                "session_name": sess_dir.name,
+                "workflow_name": "task-default",
+                "state": "running",
+                "cache_dir": str(custom_cache),
+            }
+        ),
+    )
+    wf.task.publish_task(build_sample_submission("Verify multi-round primary study."))
+    wf.exploration_pool.add(
+        ExplorationItem(name="Baseline", description="Base", status="mature"),
+        task_revision_number=1,
+    )
+    wf.checkpoint.baseline_settled = True
+    wf.checkpoint.target_profile_baseline_calibrated = False
+    wf.shared_directory.mkdir(parents=True, exist_ok=True)
+    wf.target_profile_path.write_text("# Adopted Reference Profile\n", encoding="utf-8")
+    wf.reference_profile_needs_refresh = True
+
+    slot0 = ExplorerSlot(slot_index=0)
+    slot1 = ExplorerSlot(slot_index=1)
+    assert wf.explorers.claim_foundation_state_if_needed(slot0) is True
+    assert slot0.state == ExplorerStep.STUDY_PRIMARY
+    assert slot0.study_mode == "refresh_reference_ceiling"
+    assert wf.explorers.claim_foundation_state_if_needed(slot1) is False
+
+    # Contention on `request_primary_study` keeps second slot cleanly in `SELECT_DIRECTION`.
+    wg = wf.workgroups.ensure("explorers")
+    agent1 = ExplorerAgent("explorer-2", wg, AgentConfig(harness="pi"), workflow=wf)
+    agent1.bound_slot = slot1
+    agent1.step_tool_calls = StepToolCalls(
+        expected=ExpectedToolCalls(step="select_direction", tools=frozenset({"request_primary_study"})),
+        attempt_number=1,
+    )
+    try:
+        res_contend = await agent1.request_primary_study("Need extra papers")
+        assert res_contend["acquired"] is False
+        assert agent1.step_next_state == ExplorerStep.SELECT_DIRECTION
+
+        # Slot 0 runs multi-round study then closes after writing `target_profile.md`.
+        agent0 = ExplorerAgent("explorer-1", wg, AgentConfig(harness="pi"), workflow=wf)
+        agent0.bound_slot = slot0
+        agent0.step_tool_calls = StepToolCalls(
+            expected=ExpectedToolCalls(step="study_primary", tools=frozenset({"complete_primary_study"})),
+            attempt_number=1,
+        )
+        res_r1 = await agent0.complete_primary_study(
+            study_mode="refresh_reference_ceiling",
+            summary="Round 1 findings https://arxiv.org/abs/2502.00001",
+            continue_study=True,
+        )
+        assert res_r1["continue_study"] is True
+        assert res_r1["study_rounds"] == 1
+        assert agent0.step_next_state == ExplorerStep.STUDY_PRIMARY
+        assert wf.research_corpus_path.is_file()
+
+        # Clear env override so telemetry MUST read `study_rounds` and `network_reachability` from `runtime/workflow/checkpoint.json`
+        # and `cached_fulltext_papers` / `cached_external_repos` from `runtime/workflow.json` `cache_dir`.
+        monkeypatch.delenv(NETWORK_REACHABILITY_ENV_VAR, raising=False)
+        mid_metrics = collect_session_telemetry_metrics(sess_dir)
+        assert mid_metrics["study_rounds"] == 1
+        assert mid_metrics["network_reachability"] == "open"
+        assert mid_metrics["cached_fulltext_papers"] == 2
+        assert mid_metrics["cached_external_repos"] == 1
+
+        wf.target_profile_path.write_text(
+            "# Target Profile\n- Calibrated against https://arxiv.org/abs/2502.00001\n",
+            encoding="utf-8",
+        )
+        agent0.step_tool_calls = StepToolCalls(
+            expected=ExpectedToolCalls(step="study_primary", tools=frozenset({"complete_primary_study"})),
+            attempt_number=2,
+        )
+        res_r2 = await agent0.complete_primary_study(
+            study_mode="refresh_reference_ceiling",
+            orthogonal_parallel_tracks=2,
+            summary="Final synthesis",
+            continue_study=False,
+        )
+        assert res_r2["continue_study"] is False
+        assert res_r2["study_rounds"] == 2
+        assert wf.reference_profile_needs_refresh is False
+        assert wf.checkpoint.target_profile_baseline_calibrated is True
+
+        final_metrics = collect_session_telemetry_metrics(sess_dir)
+        assert final_metrics["study_rounds"] == 2
+        assert final_metrics["network_reachability"] == "open"
+        assert final_metrics["cached_fulltext_papers"] == 2
+        assert final_metrics["cached_external_repos"] == 1
+        header = build_zero_prose_telemetry_header(sess_dir)
+        assert "network=`open` | study_rounds=2 | cached_fulltext_papers=2 | cached_repos=1" in header
+
+        # Verify project-sibling `<root>/cache` fallback when `runtime/workflow.json` is absent.
+        (sess_dir / "runtime" / "workflow.json").unlink()
+        (isolated_forersi_sandbox.cache_dir / "literature" / "fallback_paper").mkdir(parents=True)
+        fallback_metrics = collect_session_telemetry_metrics(sess_dir)
+        assert fallback_metrics["cached_fulltext_papers"] == 1
+    finally:
+        await wf.close_workflow()

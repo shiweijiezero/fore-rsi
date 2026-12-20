@@ -1285,3 +1285,201 @@ def test_agy_checkpoint_billing_compaction_tracking_and_call_count_rotation() ->
         )
         == f"calls={ROTATION_CALL_COUNT_LIMIT}"
     )
+
+
+@pytest.mark.asyncio
+async def test_research_fetch_offline_tarball_safety_and_shallow_clone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `research_fetch` offline reporting, safe `__`-flattened tar extraction, and shallow clone."""
+    import io
+    import subprocess
+    import tarfile
+
+    from forersi.utils.research_fetch import (
+        NETWORK_REACHABILITY_ENV_VAR,
+        build_research_mcp_tools,
+        clone_github_repositories,
+        probe_network_reachability,
+        unpack_arxiv_eprint_blob,
+    )
+
+    monkeypatch.setenv(NETWORK_REACHABILITY_ENV_VAR, "offline")
+    assert probe_network_reachability(force_refresh=True) == "offline"
+
+    lit_dir = tmp_path / "cache" / "literature"
+    repos_dir = tmp_path / "cache" / "repos"
+    search_tool, fetch_tool = build_research_mcp_tools(
+        literature_dir=lit_dir, repos_dir=repos_dir
+    )
+    offline_search = await search_tool(source="openalex", query_or_id="flash attention", limit=5)
+    assert offline_search["status"] == "offline"
+    assert offline_search["results"] == []
+    offline_fetch = await fetch_tool(kind="arxiv_fulltext", identifiers=["2401.00001"])
+    assert offline_fetch["status"] == "offline"
+
+    # Tar extraction rejects `..` traversal and flattens subdirs with `__`.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        bad = tarfile.TarInfo(name="../evil.tex")
+        bad_data = b"malicious"
+        bad.size = len(bad_data)
+        tf.addfile(bad, io.BytesIO(bad_data))
+
+        good = tarfile.TarInfo(name="sections/method.tex")
+        good_data = b"\\section{Method}"
+        good.size = len(good_data)
+        tf.addfile(good, io.BytesIO(good_data))
+
+    dest_dir = lit_dir / "2401.00001"
+    dest_dir.mkdir(parents=True)
+    extracted = unpack_arxiv_eprint_blob(buf.getvalue(), dest_dir, slug="2401.00001")
+    assert extracted == ["sections__method.tex"]
+    assert not (lit_dir / "evil.tex").exists()
+
+    # Atomic `--depth 1` shallow clone handling via `owner/repo` and repeat-call cache hit.
+    def fake_git_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "clone" in cmd:
+            target = Path(cmd[-1])
+            (target / ".git").mkdir(parents=True)
+            (target / "README.md").write_text("hello\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "abc1234\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("forersi.utils.research_fetch.subprocess.run", fake_git_run)
+    cloned = clone_github_repositories(["sgl-project/sglang"], repos_dir=repos_dir)
+    cloned_items = cloned["items"]
+    assert isinstance(cloned_items, list)
+    assert isinstance(cloned_items[0], dict)
+    assert cloned_items[0]["status"] == "cloned"
+    assert cloned_items[0]["commit"] == "abc1234"
+    cloned_again = clone_github_repositories(["sgl-project/sglang"], repos_dir=repos_dir)
+    again_items = cloned_again["items"]
+    assert isinstance(again_items, list)
+    assert isinstance(again_items[0], dict)
+    assert again_items[0]["status"] == "cached"
+
+
+@pytest.mark.asyncio
+async def test_codex_sandbox_workspace_write_preserves_native_network_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `CodexAppServer.open_member` merges native `sandbox_workspace_write` instead of overwriting it."""
+    from typing import Any
+
+    from forersi.agent_runtimes.codex.app_server import CodexAppServer
+
+    client = CodexAppServer.__new__(CodexAppServer)
+    client.writable_roots = (str(tmp_path),)
+    client.codex_home = tmp_path
+    client.thread_id = None
+    client.last_auto_compact_tokens = None
+    client.on_model_selection = None
+    recorded_calls: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_request(
+        method: str,
+        parameters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        recorded_calls.append((method, dict(parameters or {})))
+        if method == "config/read":
+            return {
+                "config": {
+                    "model_context_window": 200_000,
+                    "model_auto_compact_token_limit": None,
+                    "sandbox_workspace_write": {"network_access": True},
+                }
+            }
+        if method == "configRequirements/read":
+            return {"requirements": {"allowedWebSearchModes": ["live"]}}
+        return {"thread": {"id": "th-1"}, "model": "gpt-5.4", "reasoningEffort": "high"}
+
+    async def fake_resolve_model(native: dict[str, object], **_kw: object) -> str:
+        return "gpt-5.4"
+
+    monkeypatch.setattr(client, "request", fake_request)
+    monkeypatch.setattr(client, "resolve_active_model", fake_resolve_model)
+
+    await client.open_member(thread_id=None, model="gpt-5.4", effort=None)
+    start_params = next(p for m, p in recorded_calls if m == "thread/start")
+    cfg = start_params["config"]
+    assert isinstance(cfg, dict)
+    assert cfg["sandbox_workspace_write"] == {
+        "network_access": True,
+        "writable_roots": [str(tmp_path)],
+    }
+    assert cfg["web_search"] == "live"
+
+
+def test_inflight_pulse_splits_research_micro_slice_visual_and_principle_recency(
+    tmp_path: Path,
+) -> None:
+    """Verify `InFlightPulseMonitor` separates external research, micro-slices, visuals, and principle recency."""
+    from forersi.workflow_runtimes.inflight_pulse import InFlightPulseMonitor
+
+    sess = tmp_path / "sess"
+    (sess / "runtime").mkdir(parents=True)
+    tx_file = sess / "runtime" / "explorer.jsonl"
+    records = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "1", "name": "WebSearch", "input": {"query": "arxiv"}},
+                    {"type": "tool_use", "id": "2", "name": "mcp__forersi__research_search", "input": {"source": "openalex", "query_or_id": "x"}},
+                    {"type": "tool_use", "id": "3", "name": "Bash", "input": {"command": "git clone --depth 1 https://github.com/a/b"}},
+                    {"type": "tool_use", "id": "4", "name": "read_file", "input": {"Path": "/repo/main.py", "StartLine": 1, "EndLine": 50}},
+                    {"type": "tool_use", "id": "5", "name": "read_file", "input": {"Path": "/repo/full.py", "StartLine": 1, "EndLine": 400}},
+                    {"type": "tool_use", "id": "6", "name": "write_file", "input": {"Path": "/repo/artifacts/curve.png"}},
+                    {"type": "tool_use", "id": "7", "name": "read_file", "input": {"Path": "/repo/artifacts/curve.png"}},
+                ],
+            },
+        }
+    ]
+    tx_file.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    monitor = InFlightPulseMonitor()
+    pulses = monitor.sample_session(
+        sess,
+        live_agents=[{"member": "explorers/explorer-1", "state": "running", "transcript_path": str(tx_file), "item_ids": []}],
+        items=[],
+    )
+    assert len(pulses) == 1
+    p = pulses[0]
+    assert p.external_research_calls == 2
+    assert p.external_fetch_commands == 1
+    assert p.read_calls == 3
+    assert p.file_slice_reads == 2
+    assert p.micro_slice_reads == 1
+    assert p.micro_slice_ratio == 0.5
+    assert p.visual_assets_generated == 1
+    assert p.visual_asset_reads == 1
+
+    # Now append a principle file read and verify principle recency counters update.
+    with tx_file.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "8", "name": "read_file", "input": {"Path": "/repo/workflows/principles/eval_and_velocity.md"}}
+                        ],
+                    },
+                }
+            )
+            + "\n"
+        )
+    pulses_after = monitor.sample_session(
+        sess,
+        live_agents=[{"member": "explorers/explorer-1", "state": "running", "transcript_path": str(tx_file), "item_ids": []}],
+        items=[],
+    )
+    assert pulses_after[0].principle_read_count == 1
+    assert pulses_after[0].calls_since_principle_read == 0

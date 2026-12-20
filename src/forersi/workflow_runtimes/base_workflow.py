@@ -115,7 +115,8 @@ class SharedCache:
     caches are reused across branches and future sessions instead of duplicated per run.
 
     Directory namespaces (created lazily by their consumers):
-        `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees
+        `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees & external baselines
+        `<root>/literature/`         — shared unpacked full-text papers (LaTeX/HTML/PDF) and primary specs
         `<root>/build/`              — compiler, kernel, JIT, and package caches
         `<root>/envs/`               — reusable native virtual environments and toolchains
         `<root>/workflows/<name>/`   — isolated cross-session cache owned by workflow `<name>`
@@ -127,6 +128,11 @@ class SharedCache:
     def repos_dir(self) -> Path:
         """Return `<cache-dir>/repos` for shared Git repositories and worktree bases."""
         return self.root / "repos"
+
+    @property
+    def literature_dir(self) -> Path:
+        """Return `<cache-dir>/literature` for reusable unpacked full-text papers and specs."""
+        return self.root / "literature"
 
     @property
     def build_dir(self) -> Path:
