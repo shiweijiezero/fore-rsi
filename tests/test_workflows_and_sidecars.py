@@ -75,7 +75,18 @@ __all__ = [
 def test_all_builtin_workflows_instantiate_and_render_common_prompt(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Instantiate all 7 built-in workflows and render `common/system.j2` cleanly."""
+    """Instantiate all 7 built-in workflows, verify `Coordinator` MCP tools/signatures, and audit `sidecar-watchdog` prompts."""
+    import inspect
+
+    from forersi.config import AgentConfig
+
+    expected_steer_tools: dict[str, str] = {
+        "rsi-default": "steer_supervisor",
+        "forersi-maintain": "steer_maintainer",
+        "sidecar-watchdog": "steer_watchdog",
+        "sidecar-checker": "steer_checker",
+        "sidecar-knowledge": "steer_curator",
+    }
     for wf_name, decl in discover_builtin_workflows().items():
         wf_cls = getattr(forersi, decl.class_name)
         sess_dir = isolated_forersi_sandbox.output_dir / f"init-{wf_name}"
@@ -84,8 +95,45 @@ def test_all_builtin_workflows_instantiate_and_render_common_prompt(
             sess_dir,
             cache_directory=isolated_forersi_sandbox.cache_dir,
         )
-        rendered = wf.render_role_prompt("common/system.j2")
-        assert rendered.strip()
+        rendered_common = wf.render_role_prompt("common/system.j2")
+        assert rendered_common.strip()
+
+        coord_cls = wf.agent_roles["Coordinator"]
+        coord = coord_cls(
+            "coordinator",
+            wf.workgroups.global_workgroup,
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=wf,
+        )
+        tool_map = {t.__name__: t for t in coord.core_tools}
+        assert {"submit_task", "resume_workflow", "stop_workflow"}.issubset(tool_map)
+        if expected_steer := expected_steer_tools.get(wf_name):
+            assert expected_steer in tool_map
+            steer_params = set(inspect.signature(tool_map[expected_steer]).parameters)
+            assert {"note", "interpreted_intent", "expanded_checks"}.issubset(steer_params)
+
+        if wf_name == "sidecar-watchdog":
+            assert set(wf.agent_roles) == {"Coordinator", "Watchdog"}
+            wd_cls = wf.agent_roles["Watchdog"]
+            wd = wd_cls(
+                "watchdog-1",
+                wf.workgroups.ensure("auditors"),
+                AgentConfig(harness="pi", model="gpt-5.4"),
+                workflow=wf,
+            )
+            assert "submit_watchdog_audit" in wd.system_prompt
+            for retired_term in ("sole knowledge writer", "nudges", "action='intervene'"):
+                assert retired_term not in wd.system_prompt
+            coord_sys = wf.render_role_prompt("coordinator/system.j2", {"role_name": "Coordinator"})
+            coord_parse = wf.render_role_prompt(
+                "coordinator/parse_task.j2",
+                {"startup_task_file": "/tmp/task.md"},
+            )
+            assert "steer_watchdog" in coord_sys
+            assert "steer_auditor" not in coord_sys
+            assert "Watchdog" in coord_parse
+            assert "Auditor" not in coord_parse
+            assert "Checker" not in coord_parse
 
 
 def test_reference_frontier_adoption_and_reclaimed_root_continuation(

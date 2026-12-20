@@ -208,9 +208,20 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 role_guidance="Allocate `Checker` quota >= 1.",
             )
 
-        async def steer_checker(note: str, *, workflow: SidecarCheckerWorkflow) -> dict[str, str]:
+        async def steer_checker(
+            note: RequiredText,
+            interpreted_intent: str | None = None,
+            expanded_checks: list[str] | None = None,
+            *,
+            workflow: SidecarCheckerWorkflow,
+        ) -> dict[str, str]:
             """Deliver an operator verification focus note to `Checker`."""
-            return await steer_lead_member_tool(note, workflow=workflow)
+            return await steer_lead_member_tool(
+                note,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+                workflow=workflow,
+            )
 
         async def resume_workflow(*, workflow: SidecarCheckerWorkflow) -> dict[str, int]:
             """Resume a paused `sidecar-checker` session."""

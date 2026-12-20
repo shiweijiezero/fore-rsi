@@ -141,12 +141,23 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             return await submit_lead_checker_task(
                 task_submission,
                 workflow=workflow,
-                role_guidance="Allocate `Watchdog` (`Auditor`) quota >= 1.",
+                role_guidance="Allocate `Watchdog` quota >= 1.",
             )
 
-        async def steer_watchdog(note: str, *, workflow: SidecarWatchdogWorkflow) -> dict[str, str]:
-            """Deliver an operator oversight focus note to `Auditor`."""
-            return await steer_lead_member_tool(note, workflow=workflow)
+        async def steer_watchdog(
+            note: RequiredText,
+            interpreted_intent: str | None = None,
+            expanded_checks: list[str] | None = None,
+            *,
+            workflow: SidecarWatchdogWorkflow,
+        ) -> dict[str, str]:
+            """Deliver an operator oversight focus note to `Watchdog`."""
+            return await steer_lead_member_tool(
+                note,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+                workflow=workflow,
+            )
 
         async def resume_workflow(*, workflow: SidecarWatchdogWorkflow) -> dict[str, int]:
             """Resume a paused `sidecar-watchdog` session."""

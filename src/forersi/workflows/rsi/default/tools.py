@@ -211,9 +211,20 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
             )
 
-        async def steer_supervisor(note: str, *, workflow: RsiDefaultWorkflow) -> dict[str, str]:
-            """Deliver an operator directive to `Supervisor`."""
-            return await steer_lead_member_tool(note, workflow=workflow)
+        async def steer_supervisor(
+            note: RequiredText,
+            interpreted_intent: str | None = None,
+            expanded_checks: list[str] | None = None,
+            *,
+            workflow: RsiDefaultWorkflow,
+        ) -> dict[str, str]:
+            """Deliver an operator directive and expanded intent checks to `Supervisor`."""
+            return await steer_lead_member_tool(
+                note,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+                workflow=workflow,
+            )
 
         async def resume_workflow(*, workflow: RsiDefaultWorkflow) -> dict[str, int]:
             """Resume a paused `rsi-default` session."""
