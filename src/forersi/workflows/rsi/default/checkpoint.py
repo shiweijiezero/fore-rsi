@@ -10,17 +10,12 @@ and `resource_status.py`).
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
-    load_pool_checkpoint,
-    pool_checkpoint_path,
-    save_pool_checkpoint,
 )
 
 __all__ = [
@@ -29,9 +24,6 @@ __all__ = [
     "SUPERVISORS_WORKGROUP_NAME",
     "FirstLapHypothesis",
     "RsiCheckpoint",
-    "load_rsi_checkpoint",
-    "rsi_checkpoint_path",
-    "save_rsi_checkpoint",
 ]
 
 SUPERVISORS_WORKGROUP_NAME = "supervisors"
@@ -68,18 +60,3 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     wake_after_inner_events: int = 4
     first_lap_hypothesis: FirstLapHypothesis | None = None
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
-
-
-def rsi_checkpoint_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/checkpoint.json`."""
-    return pool_checkpoint_path(session_directory)
-
-
-def load_rsi_checkpoint(session_directory: Path) -> RsiCheckpoint:
-    """Read `RsiCheckpoint` from disk, returning an empty checkpoint if absent."""
-    return load_pool_checkpoint(session_directory, RsiCheckpoint)
-
-
-def save_rsi_checkpoint(session_directory: Path, checkpoint: RsiCheckpoint) -> None:
-    """Atomically write `RsiCheckpoint` to `<session>/runtime/workflow/checkpoint.json`."""
-    save_pool_checkpoint(session_directory, checkpoint)

@@ -115,17 +115,6 @@ def checkpoint_file_path(session_directory: Path) -> Path:
     )
 
 
-def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
-    """Decode `(workgroup_name, agent_name)` pairs from `member-<group_hex>-<agent_hex>*` entries."""
-    if not harness_directory.is_dir():
-        return set()
-    members: set[tuple[str, str]] = set()
-    for entry in harness_directory.iterdir():
-        if (parsed := decode_member_entry(entry.name)) is not None:
-            members.add((parsed[0], parsed[1]))
-    return members
-
-
 def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
     """Load `<session>/runtime/workflow/checkpoint.json` and reconcile agent sequence floors."""
     path = checkpoint_file_path(session_directory)
@@ -187,3 +176,14 @@ def save_checkpoint(session_directory: Path, checkpoint: TaskDefaultWorkflowChec
         checkpoint_file_path(session_directory),
         checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
     )
+
+
+def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
+    """Decode `(workgroup_name, agent_name)` pairs from `member-<group_hex>-<agent_hex>*` entries."""
+    if not harness_directory.is_dir():
+        return set()
+    members: set[tuple[str, str]] = set()
+    for entry in harness_directory.iterdir():
+        if (parsed := decode_member_entry(entry.name)) is not None:
+            members.add((parsed[0], parsed[1]))
+    return members

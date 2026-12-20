@@ -81,6 +81,11 @@ __all__ = [
 ]
 
 
+# ------------------------------------------------------------------
+# Structured supervision and 2-pass blind-review Pydantic schemas
+# ------------------------------------------------------------------
+
+
 class UpstreamHostGap(BaseModel):
     """Verified host read-only layer limitation recorded into `shared/upstream_graduation.md`."""
 
@@ -164,38 +169,9 @@ class WorkflowCheckDecision(BaseModel):
     confirmed_stop_condition: str | None = None
 
 
-def scaffold_overlay_workflow_directory(
-    target_dir: Path,
-    *,
-    builtin_name: str,
-    builtin_target: str,
-) -> None:
-    """Create a minimal delta-only overlay skeleton subclassing `builtin_target`."""
-    module_path, _, cls_name = builtin_target.partition(":")
-    derived_name = f"Evolved{cls_name}"
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        target_dir / "README.md",
-        f"# `{derived_name}`\n\nDelta-only workflow overlay derived from `{builtin_name}`.\n",
-    )
-    write_private_text(
-        target_dir / "workflow.py",
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
-        f'"""Delta-only workflow overlay derived from `{builtin_name}`."""\n\n'
-        "from pathlib import Path\n"
-        "from typing import ClassVar\n\n"
-        f"from {module_path} import {cls_name}\n\n"
-        f'__all__ = ["{derived_name}"]\n\n'
-        "WORKFLOW_DIR = Path(__file__).resolve().parent\n\n\n"
-        f"class {derived_name}({cls_name}):\n"
-        f'    """Delta-only `{builtin_name}` overlay."""\n\n'
-        f'    workflow_name = "{builtin_name}"\n'
-        "    prompts_dirs: ClassVar[tuple[Path, ...]] = (\n"
-        '        WORKFLOW_DIR / "prompts",\n'
-        f"        *{cls_name}.prompts_dirs,\n"
-        "    )\n",
-    )
+# ------------------------------------------------------------------
+# Role agents (`CoordinatorAgent`, `SupervisorAgent`, `CheckerAgent`)
+# ------------------------------------------------------------------
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -209,50 +185,63 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         workflow: RsiDefaultWorkflow,
     ) -> None:
-        async def submit_task(
-            task_submission: TaskSubmission, *, workflow: RsiDefaultWorkflow
-        ) -> dict[str, int]:
-            """Submit or revise the outer Workflow-layer evolution task."""
-            return await submit_lead_checker_task(
-                task_submission,
-                workflow=workflow,
-                role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
-            )
-
-        async def steer_supervisor(
-            note: RequiredText,
-            interpreted_intent: str | None = None,
-            expanded_checks: list[str] | None = None,
-            *,
-            workflow: RsiDefaultWorkflow,
-        ) -> dict[str, str]:
-            """Deliver an operator directive and expanded intent checks to `Supervisor`."""
-            return await steer_lead_member_tool(
-                note,
-                interpreted_intent=interpreted_intent,
-                expanded_checks=expanded_checks,
-                workflow=workflow,
-            )
-
-        async def resume_workflow(*, workflow: RsiDefaultWorkflow) -> dict[str, int]:
-            """Resume a paused `rsi-default` session."""
-            rev = await resume_pool_workflow(workflow)
-            await workflow.activate_from_coordinator()
-            return {"resumed_revision_number": rev.revision_number}
-
-        async def stop_workflow(
-            reason: str, finish_task: bool = False, *, workflow: RsiDefaultWorkflow
-        ) -> dict[str, object]:
-            """Pause or conclude `rsi-default`."""
-            return stop_pool_workflow(workflow, reason, finish_task=finish_task)
-
         super().__init__(
             agent_name,
             workgroup,
             agent_config,
             workflow=workflow,
-            coordinator_tools=(submit_task, steer_supervisor, resume_workflow, stop_workflow),
+            coordinator_tools=(
+                self.submit_task,
+                self.steer_supervisor,
+                self.resume_workflow,
+                self.stop_workflow,
+            ),
         )
+
+    async def submit_task(
+        self,
+        task_submission: TaskSubmission,
+        *,
+        workflow: RsiDefaultWorkflow,
+    ) -> dict[str, int]:
+        """Submit or revise the outer Workflow-layer evolution task."""
+        return await submit_lead_checker_task(
+            task_submission,
+            workflow=workflow,
+            role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
+        )
+
+    async def steer_supervisor(
+        self,
+        note: RequiredText,
+        interpreted_intent: str | None = None,
+        expanded_checks: list[str] | None = None,
+        *,
+        workflow: RsiDefaultWorkflow,
+    ) -> dict[str, str]:
+        """Deliver an operator directive and expanded intent checks to `Supervisor`."""
+        return await steer_lead_member_tool(
+            note,
+            interpreted_intent=interpreted_intent,
+            expanded_checks=expanded_checks,
+            workflow=workflow,
+        )
+
+    async def resume_workflow(self, *, workflow: RsiDefaultWorkflow) -> dict[str, int]:
+        """Resume a paused `rsi-default` session."""
+        rev = await resume_pool_workflow(workflow)
+        await workflow.activate_from_coordinator()
+        return {"resumed_revision_number": rev.revision_number}
+
+    async def stop_workflow(
+        self,
+        reason: str,
+        *,
+        finish_task: bool = False,
+        workflow: RsiDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Pause or conclude `rsi-default`."""
+        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class SupervisorAgent(BaseAgent):
@@ -298,6 +287,7 @@ class SupervisorAgent(BaseAgent):
     async def submit_evidence_and_dynamics_review(
         self,
         prior_workflow_effect: str,
+        *,
         requires_workflow_change: bool,
         inspected_files: list[str] | None = None,
         evaluation_complete_and_accurate: bool = True,
@@ -572,6 +562,7 @@ class SupervisorAgent(BaseAgent):
     async def submit_supervision_turn(
         self,
         action: SupervisionAction,
+        *,
         candidate_id: str | None = None,
         deployment_mode: WorkflowDeploymentMode | None = None,
         active_inner_session: str | None = None,
@@ -696,6 +687,7 @@ class CheckerAgent(BaseAgent):
         self,
         inspected_candidate_files: list[str],
         verification_commands_run: list[str],
+        *,
         blank_slate_and_three_way_split_clean: bool,
         optimization_task_agnostic_and_craft_clean: bool,
         code_and_prompt_findings: str,
@@ -731,6 +723,7 @@ class CheckerAgent(BaseAgent):
 
     async def submit_workflow_check(
         self,
+        *,
         approved: bool,
         reason: str,
         inspected_inner_records: list[str] | None = None,
@@ -779,3 +772,42 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(f"`confirmed_stop_condition` must be in {allowed!r}.")
         self.pending_pass2 = decision
         return {"recorded": True, "approved": decision.approved}
+
+
+# ------------------------------------------------------------------
+# Delta-only workflow overlay skeleton generator
+# ------------------------------------------------------------------
+
+
+def scaffold_overlay_workflow_directory(
+    target_dir: Path,
+    *,
+    builtin_name: str,
+    builtin_target: str,
+) -> None:
+    """Create a minimal delta-only overlay skeleton subclassing `builtin_target`."""
+    module_path, _, cls_name = builtin_target.partition(":")
+    derived_name = f"Evolved{cls_name}"
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(
+        target_dir / "README.md",
+        f"# `{derived_name}`\n\nDelta-only workflow overlay derived from `{builtin_name}`.\n",
+    )
+    write_private_text(
+        target_dir / "workflow.py",
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+        f'"""Delta-only workflow overlay derived from `{builtin_name}`."""\n\n'
+        "from pathlib import Path\n"
+        "from typing import ClassVar\n\n"
+        f"from {module_path} import {cls_name}\n\n"
+        f'__all__ = ["{derived_name}"]\n\n'
+        "WORKFLOW_DIR = Path(__file__).resolve().parent\n\n\n"
+        f"class {derived_name}({cls_name}):\n"
+        f'    """Delta-only `{builtin_name}` overlay."""\n\n'
+        f'    workflow_name = "{builtin_name}"\n'
+        "    prompts_dirs: ClassVar[tuple[Path, ...]] = (\n"
+        '        WORKFLOW_DIR / "prompts",\n'
+        f"        *{cls_name}.prompts_dirs,\n"
+        "    )\n",
+    )

@@ -188,7 +188,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
             state=ExperimenterStep.STUDY_ENVIRONMENT,
             purpose="Survey execution hosts/units, verify locks and caches, and write shared/experiment_runbook.md.",
             template="experimenter/study_framework.j2",
-            exit_tools=frozenset({"complete_environment_study", "set_experiment_capacity"}),
+            exit_tools=frozenset({"complete_environment_study"}),
             allowed_next=frozenset({ExperimenterStep.AWAIT_QUEUE}),
         ),
         StepSpec(

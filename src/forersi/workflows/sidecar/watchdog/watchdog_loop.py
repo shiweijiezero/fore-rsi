@@ -1,24 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Expectation-driven `AuditorAgent` loop, adaptive breathing horizons, `<1s` kicks, and thin resets.
-
-Design invariants:
-  1. Adaptive dual-race wakeup (`wait_for_watchdog_anomaly`): wakes cleanly after initial cold-start
-     grounding (phase-1 completion or `cold_start_checkin_seconds`), then races `next_check_at_epoch`
-     (persisted in `checkpoint.json` across restarts) against hard `InFlightPulseMonitor` anomalies,
-     primary-advance stalls, phase transitions, and stop/RSI triggers.
-  2. Decentralized `<1s` circuit-breaking: enforces Priority-0 work logic (deep open-network study,
-     `<5-15s` discriminating probes, clean single-owner code, visual asset inspection) via direct
-     `kick_and_respawn` or `preempt_and_steer` without blocking on `Coordinator`.
-  3. Expectation reconciliation + thin sessions: after each persisted verdict and expectation delta,
-     `AuditorAgent` resets to a thin fresh conversation anchored next wake by the side-by-side
-     `[CHECK-IN RECONCILIATION]` ledger, eliminating stale observation numbness at 80%+ token savings.
-"""
+"""Expectation-driven `AuditorAgent` loop, adaptive breathing horizons, `<1s` kicks, and thin resets."""
 
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -26,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
@@ -156,50 +144,63 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         workflow: SidecarWatchdogWorkflow,
     ) -> None:
-        async def submit_task(
-            task_submission: TaskSubmission, *, workflow: SidecarWatchdogWorkflow
-        ) -> dict[str, int]:
-            """Submit or update the standalone Watchdog oversight task."""
-            return await submit_lead_checker_task(
-                task_submission,
-                workflow=workflow,
-                role_guidance="Allocate `Watchdog` quota >= 1.",
-            )
-
-        async def steer_watchdog(
-            note: RequiredText,
-            interpreted_intent: str | None = None,
-            expanded_checks: list[str] | None = None,
-            *,
-            workflow: SidecarWatchdogWorkflow,
-        ) -> dict[str, str]:
-            """Deliver an operator oversight focus note to `Watchdog`."""
-            return await steer_lead_member_tool(
-                note,
-                interpreted_intent=interpreted_intent,
-                expanded_checks=expanded_checks,
-                workflow=workflow,
-            )
-
-        async def resume_workflow(*, workflow: SidecarWatchdogWorkflow) -> dict[str, int]:
-            """Resume a paused `sidecar-watchdog` session."""
-            rev = await resume_pool_workflow(workflow)
-            await workflow.activate_from_coordinator()
-            return {"resumed_revision_number": rev.revision_number}
-
-        async def stop_workflow(
-            reason: str, finish_task: bool = False, *, workflow: SidecarWatchdogWorkflow
-        ) -> dict[str, object]:
-            """Pause or stop `sidecar-watchdog`."""
-            return stop_pool_workflow(workflow, reason, finish_task=finish_task)
-
         super().__init__(
             agent_name,
             workgroup,
             agent_config,
             workflow=workflow,
-            coordinator_tools=(submit_task, steer_watchdog, resume_workflow, stop_workflow),
+            coordinator_tools=(
+                self.submit_task,
+                self.steer_watchdog,
+                self.resume_workflow,
+                self.stop_workflow,
+            ),
         )
+
+    async def submit_task(
+        self,
+        task_submission: TaskSubmission,
+        *,
+        workflow: SidecarWatchdogWorkflow,
+    ) -> dict[str, int]:
+        """Submit or update the standalone Watchdog oversight task."""
+        return await submit_lead_checker_task(
+            task_submission,
+            workflow=workflow,
+            role_guidance="Allocate `Watchdog` quota >= 1.",
+        )
+
+    async def steer_watchdog(
+        self,
+        note: RequiredText,
+        interpreted_intent: str | None = None,
+        expanded_checks: list[str] | None = None,
+        *,
+        workflow: SidecarWatchdogWorkflow,
+    ) -> dict[str, str]:
+        """Deliver an operator oversight focus note to `Watchdog`."""
+        return await steer_lead_member_tool(
+            note,
+            interpreted_intent=interpreted_intent,
+            expanded_checks=expanded_checks,
+            workflow=workflow,
+        )
+
+    async def resume_workflow(self, *, workflow: SidecarWatchdogWorkflow) -> dict[str, int]:
+        """Resume a paused `sidecar-watchdog` session."""
+        rev = await resume_pool_workflow(workflow)
+        await workflow.activate_from_coordinator()
+        return {"resumed_revision_number": rev.revision_number}
+
+    async def stop_workflow(
+        self,
+        reason: str,
+        *,
+        finish_task: bool = False,
+        workflow: SidecarWatchdogWorkflow,
+    ) -> dict[str, object]:
+        """Pause or stop `sidecar-watchdog`."""
+        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class AuditorAgent(BaseAgent):
@@ -243,6 +244,7 @@ class AuditorAgent(BaseAgent):
         action: WatchdogActionKind,
         inspected_paths: list[str],
         summary: str,
+        *,
         steers: dict[str, str] | None = None,
         kick_target_member: str | None = None,
         kick_requires_restudy: bool = False,
@@ -274,7 +276,7 @@ class AuditorAgent(BaseAgent):
                 expected_delta_evidence=expected_delta_evidence,
                 horizon_mode=horizon_mode,
             )
-        except Exception as error:
+        except ValidationError as error:
             raise ToolError(str(error)) from error
 
         for raw_path in decision.inspected_paths:
@@ -299,20 +301,150 @@ class AuditorAgent(BaseAgent):
         return {"recorded": True, "action": decision.action}
 
 
-def trailing_non_mature_streak(items: Sequence[ExplorationItem]) -> int:
-    """Count consecutive settled non-baseline candidate nodes at the tail that failed to reach `mature`."""
-    settled = [
-        it
-        for it in items
-        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
-    ]
-    streak = 0
-    for item in reversed(settled):
-        if item.status == "retired":
-            streak += 1
+# ------------------------------------------------------------------
+# Primary anomaly-triggered Watchdog loop and intervention stages
+# ------------------------------------------------------------------
+
+
+async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str) -> None:
+    """Drive the zero-idle-token anomaly-triggered `AuditorAgent` supervision loop.
+
+    Called by `SidecarWatchdogWorkflow.run_lead_subflow`. Persists expectation horizons across
+    restarts, preserves pending wake reasons across kicks or quota failovers, and resets
+    `AuditorAgent` to a thin fresh conversation after every settled check-in:
+
+        sync_from_attached_parent() --> wait_for_watchdog_anomaly() (0-token dual-race sleep)
+            --> ensure_auditor_member() + maybe_rotate_watchdog_causally()
+            --> render Zero-Prose Telemetry Header + [CHECK-IN RECONCILIATION] (`auditor/review.j2`)
+            --> request_submission(submit_watchdog_audit)
+                --> apply_watchdog_decision (observe | preempt_steer | kick_respawn | repair_pool)
+                --> persist next_check_at_epoch & expected_delta_evidence --> thin reset_conversation()
+    """
+    standalone_one_shot = workflow.attached_parent is None
+    while (
+        not workflow.shutting_down
+        and not workflow.stop_requested.is_set()
+        and not workflow.task.should_stop
+    ):
+        await workflow.sync_from_attached_parent()
+        target_dir = workflow.resolve_target_session_dir()
+        if target_dir is None or not target_dir.is_dir():
+            return
+
+        if standalone_one_shot:
+            rec = WorkflowRunner.read_workflow_session(target_dir)
+            target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
+            if not target_live:
+                pulses = await asyncio.to_thread(
+                    workflow.target_monitor.pulse_monitor.sample_session,
+                    target_dir,
+                )
+                wake_reasons = ["standalone_forensic_audit"]
+            else:
+                wake_reasons, pulses = await wait_for_watchdog_anomaly(workflow, target_dir)
         else:
-            break
-    return streak
+            wake_reasons, pulses = await wait_for_watchdog_anomaly(workflow, target_dir)
+
+        if not wake_reasons or workflow.shutting_down:
+            return
+
+        auditor = await workflow.ensure_auditor_member(workspace_id)
+        await maybe_rotate_watchdog_causally(workflow, auditor, target_dir)
+
+        workflow.checkpoint.review_number += 1
+        rev_num = workflow.checkpoint.review_number
+        prior_expectation = (
+            {
+                "expected_delta_evidence": workflow.checkpoint.expected_delta_evidence,
+                "prior_due_reason": workflow.checkpoint.prior_due_reason,
+                "last_checkin_metrics": workflow.checkpoint.last_checkin_metrics,
+            }
+            if workflow.checkpoint.initial_checkin_done and workflow.checkpoint.last_checkin_metrics
+            else None
+        )
+        reanchor_paths = [
+            str(operator_intent_file_path(target_dir)),
+            *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
+        ]
+        header = build_zero_prose_telemetry_header(
+            target_dir,
+            pulses=pulses,
+            wake_reasons=wake_reasons,
+            prior_expectation=prior_expectation,
+            principle_reanchor_paths=reanchor_paths,
+        )
+        standards = ", ".join(
+            f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
+        )
+        review_body = workflow.render_role_prompt(
+            "auditor/review.j2",
+            {
+                "review_number": rev_num,
+                "target_session_directory": target_dir,
+                "operator_intent_path": operator_intent_file_path(target_dir),
+                "wake_reasons": wake_reasons,
+                "prior_expectation": prior_expectation,
+                "principle_paths": standards,
+                "telemetry_header": header,
+            },
+        )
+        user_hdr = workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": auditor.workgroup.workgroup_name,
+                "viewer_member": auditor.get_full_name(),
+            },
+        )
+        auditor.pending_decision = None
+        try:
+            ok = await auditor.request_submission(
+                merge_prompts([user_hdr, review_body]),
+                auditor.audit_tools,
+                retry_prompt="Call `submit_watchdog_audit(action=..., inspected_paths=[...], summary=...)` now.",
+            )
+        except AgentKickedTurnError:
+            workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
+            workflow.save_checkpoint()
+            continue
+        except AgentQuotaExhaustedError as quota_error:
+            workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
+            if await workflow.failover_exhausted_agent(
+                quota_error,
+                required_roles=(AuditorAgent,),
+            ):
+                workflow.save_checkpoint()
+                continue
+            raise
+        if ok and auditor.pending_decision is not None:
+            decision = auditor.pending_decision
+            await apply_watchdog_decision(
+                workflow,
+                auditor,
+                decision,
+                target_dir=target_dir,
+                pulses=pulses,
+                review_number=rev_num,
+            )
+            workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
+            workflow.checkpoint.next_check_at_epoch = time.time() + float(
+                decision.next_check_after_seconds
+            )
+            workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
+            workflow.checkpoint.horizon_mode = decision.horizon_mode
+            workflow.checkpoint.last_checkin_metrics = collect_session_telemetry_metrics(
+                target_dir, pulses=pulses
+            )
+            workflow.checkpoint.initial_checkin_done = True
+            workflow.checkpoint.prior_due_reason = ", ".join(wake_reasons)
+
+        workflow.save_checkpoint()
+        if ok and auditor.pending_decision is not None:
+            await auditor.reset_conversation()
+
+        if standalone_one_shot:
+            rec = WorkflowRunner.read_workflow_session(target_dir)
+            if not isinstance(rec, dict) or rec.get("state") != WorkflowState.RUNNING.value:
+                return
 
 
 async def wait_for_watchdog_anomaly(
@@ -370,7 +502,7 @@ async def wait_for_watchdog_anomaly(
         items: list[ExplorationItem] = []
         db_path = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if db_path.is_file():
-            with suppress(Exception):
+            with suppress(OSError, ValueError, sqlite3.Error):
                 items = ExplorationPool(target_dir, read_only=True).list()
                 streak = max(
                     trailing_non_mature_streak(items),
@@ -601,139 +733,17 @@ async def apply_watchdog_decision(
     return applied_meta
 
 
-async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str) -> None:
-    """Drive the zero-idle-token anomaly-triggered `AuditorAgent` supervision loop."""
-    standalone_one_shot = workflow.attached_parent is None
-    while (
-        not workflow.shutting_down
-        and not workflow.stop_requested.is_set()
-        and not workflow.task.should_stop
-    ):
-        await workflow.sync_from_attached_parent()
-        target_dir = workflow.resolve_target_session_dir()
-        if target_dir is None or not target_dir.is_dir():
-            return
-
-        if standalone_one_shot:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
-            target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
-            if not target_live:
-                pulses = await asyncio.to_thread(
-                    workflow.target_monitor.pulse_monitor.sample_session,
-                    target_dir,
-                )
-                wake_reasons = ["standalone_forensic_audit"]
-            else:
-                wake_reasons, pulses = await wait_for_watchdog_anomaly(workflow, target_dir)
+def trailing_non_mature_streak(items: Sequence[ExplorationItem]) -> int:
+    """Count consecutive settled non-baseline candidate nodes at the tail that failed to reach `mature`."""
+    settled = [
+        it
+        for it in items
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    ]
+    streak = 0
+    for item in reversed(settled):
+        if item.status == "retired":
+            streak += 1
         else:
-            wake_reasons, pulses = await wait_for_watchdog_anomaly(workflow, target_dir)
-
-        if not wake_reasons or workflow.shutting_down:
-            return
-
-        if workflow.attached_parent is not None:
-            record_start = getattr(workflow.attached_parent, "record_watchdog_audit_started", None)
-            if callable(record_start):
-                record_start()
-
-        auditor = await workflow.ensure_auditor_member(workspace_id)
-        await maybe_rotate_watchdog_causally(workflow, auditor, target_dir)
-
-        workflow.checkpoint.review_number += 1
-        rev_num = workflow.checkpoint.review_number
-        prior_expectation = (
-            {
-                "expected_delta_evidence": workflow.checkpoint.expected_delta_evidence,
-                "prior_due_reason": workflow.checkpoint.prior_due_reason,
-                "last_checkin_metrics": workflow.checkpoint.last_checkin_metrics,
-            }
-            if workflow.checkpoint.initial_checkin_done and workflow.checkpoint.last_checkin_metrics
-            else None
-        )
-        reanchor_paths = [
-            str(operator_intent_file_path(target_dir)),
-            *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
-        ]
-        header = build_zero_prose_telemetry_header(
-            target_dir,
-            pulses=pulses,
-            wake_reasons=wake_reasons,
-            prior_expectation=prior_expectation,
-            principle_reanchor_paths=reanchor_paths,
-        )
-        standards = ", ".join(
-            f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
-        )
-        review_body = workflow.render_role_prompt(
-            "auditor/review.j2",
-            {
-                "review_number": rev_num,
-                "target_session_directory": target_dir,
-                "operator_intent_path": operator_intent_file_path(target_dir),
-                "wake_reasons": wake_reasons,
-                "prior_expectation": prior_expectation,
-                "principle_paths": standards,
-                "telemetry_header": header,
-            },
-        )
-        user_hdr = workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": auditor.workgroup.workgroup_name,
-                "viewer_member": auditor.get_full_name(),
-            },
-        )
-        auditor.pending_decision = None
-        try:
-            ok = await auditor.request_submission(
-                merge_prompts([user_hdr, review_body]),
-                auditor.audit_tools,
-                retry_prompt="Call `submit_watchdog_audit(action=..., inspected_paths=[...], summary=...)` now.",
-            )
-        except AgentKickedTurnError:
-            workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
-            workflow.save_checkpoint()
-            continue
-        except AgentQuotaExhaustedError as quota_error:
-            workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
-            if await workflow.failover_exhausted_agent(
-                quota_error,
-                required_roles=(AuditorAgent,),
-            ):
-                workflow.save_checkpoint()
-                continue
-            raise
-        if ok and auditor.pending_decision is not None:
-            decision = auditor.pending_decision
-            await apply_watchdog_decision(
-                workflow,
-                auditor,
-                decision,
-                target_dir=target_dir,
-                pulses=pulses,
-                review_number=rev_num,
-            )
-            workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
-            workflow.checkpoint.next_check_at_epoch = time.time() + float(
-                decision.next_check_after_seconds
-            )
-            workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
-            workflow.checkpoint.horizon_mode = decision.horizon_mode
-            workflow.checkpoint.last_checkin_metrics = collect_session_telemetry_metrics(
-                target_dir, pulses=pulses
-            )
-            workflow.checkpoint.initial_checkin_done = True
-            workflow.checkpoint.prior_due_reason = ", ".join(wake_reasons)
-
-        if workflow.attached_parent is not None:
-            record_done = getattr(workflow.attached_parent, "record_watchdog_audit_completed", None)
-            if callable(record_done):
-                record_done()
-        workflow.save_checkpoint()
-        if ok and auditor.pending_decision is not None:
-            await auditor.reset_conversation()
-
-        if standalone_one_shot:
-            rec = WorkflowRunner.read_workflow_session(target_dir)
-            if not isinstance(rec, dict) or rec.get("state") != WorkflowState.RUNNING.value:
-                return
+            break
+    return streak

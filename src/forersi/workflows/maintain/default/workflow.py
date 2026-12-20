@@ -23,9 +23,6 @@ from .checkpoint import (
     CHECKPOINT_FILENAME,
     MAINTAINERS_WORKGROUP_NAME,
     ForersiMaintainCheckpoint,
-    forersi_maintain_checkpoint_path,
-    load_forersi_maintain_checkpoint,
-    save_forersi_maintain_checkpoint,
 )
 from .maintenance_loop import run_maintenance_subflow
 from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent
@@ -36,9 +33,6 @@ __all__ = [
     "MAINTAINERS_WORKGROUP_NAME",
     "ForersiMaintainCheckpoint",
     "ForersiMaintainWorkflow",
-    "forersi_maintain_checkpoint_path",
-    "load_forersi_maintain_checkpoint",
-    "save_forersi_maintain_checkpoint",
 ]
 
 
@@ -63,14 +57,9 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
     lead_checkpoint_field = "maintainer_name"
     session_concluded_reason = "ForeRSI repository maintenance and review session concluded."
 
-    @classmethod
-    def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `active_candidate_id` when a paused maintenance session is finalized offline."""
-        return {"active_candidate_id": None}
-
-    def extra_retire_cleanup(self) -> None:
-        """Clear `active_candidate_id` when retiring unfinished maintenance worktree candidates."""
-        self.checkpoint.active_candidate_id = None
+    # ------------------------------------------------------------------
+    # Primary lifecycle entry
+    # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive `MAINTAIN_STATE_GRAPH` concurrently with optional attached `sidecar-watchdog`."""
@@ -82,6 +71,15 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
                 watchdog_task.cancel()
             with suppress(asyncio.CancelledError):
                 await watchdog_task
+
+    # ------------------------------------------------------------------
+    # Read-only directory, compaction, and checkpoint-reset queries
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
+        """Clear `active_candidate_id` when a paused maintenance session is finalized offline."""
+        return {"active_candidate_id": None}
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Include `checkpoint.repository_root` when maintaining an external checkout."""
@@ -104,6 +102,18 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
         if plan_file.is_file() and plan_file not in priority:
             priority.insert(0, plan_file)
         return tuple(priority)
+
+    # ------------------------------------------------------------------
+    # State mutations, member provisioning, and Watchdog interventions
+    # ------------------------------------------------------------------
+
+    def extra_retire_cleanup(self) -> None:
+        """Clear `active_candidate_id` when retiring unfinished maintenance worktree candidates."""
+        self.checkpoint.active_candidate_id = None
+
+    async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:
+        """Ensure one live quota-eligible `MaintainerAgent` in `maintainers`."""
+        return cast("MaintainerAgent", await self.ensure_lead_member(workspace_id))
 
     async def execute_watchdog_steers(
         self,
@@ -170,7 +180,3 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
                 f"[Watchdog intent ambiguity notice from {source}] {note}",
                 sender=source,
             )
-
-    async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:
-        """Ensure one live quota-eligible `MaintainerAgent` in `maintainers`."""
-        return cast("MaintainerAgent", await self.ensure_lead_member(workspace_id))

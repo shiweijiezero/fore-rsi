@@ -26,10 +26,11 @@ from forersi.workflow_runtimes.workspace_patches import (
     reclaim_retired_workspaces,
 )
 
-from ..agents.checker import CheckerAgent
-from ..agents.checker.tools import KnowledgeCheckDecision
-from ..agents.curator import CurationTurnDecision, CuratorAgent
-from ..agents.curator.tools import (
+from .tools import (
+    CheckerAgent,
+    CurationTurnDecision,
+    CuratorAgent,
+    KnowledgeCheckDecision,
     effective_sync_target_dir,
     resolve_parent_knowledge_dir,
 )
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.task import TaskRevision
 
-    from ..workflow import SidecarKnowledgeWorkflow
+    from .workflow import SidecarKnowledgeWorkflow
 
 __all__ = [
     "execute_curation_decision",
@@ -50,18 +51,18 @@ __all__ = [
 async def run_curation_subflow(workflow: SidecarKnowledgeWorkflow, workspace_id: str) -> None:
     """Drive continuous `Curator` turns, blind `Checker` audits, and formal knowledge mirroring.
 
-    Curation loop:
-        `ensure_curator_member` + drain queued steering/wake reasons
-            --> `curator.run_curation_turn` (`curator/curate.j2`)
-            --> `execute_curation_decision`:
-                  +-- `continue_curation` --> continue immediately in warm `Curator` session
-                  +-- `retire_batch`      --> archive workspace + mark `retired` + reclaim checkout
-                  +-- `promote_batch`     --> blind `Checker.review_curation_submission`:
-                  |                             +-- `approved=True`  --> settle `mature` + mirror `<session>/knowledge_base/`
-                  |                             +-- `approved=False` --> immediate `Curator` rework
-                  +-- `finish`            --> blind `Checker.review_curation_submission`:
-                                                +-- `approved=True`  --> mirror formal `sync_target_dir` + `COMPLETED`
-                                                +-- `approved=False` --> immediate `Curator` rework
+    Called by `SidecarKnowledgeWorkflow.run_lead_subflow`. Preserves pending feedback across
+    transient errors or quota failovers, pausing resumably if all configured models exhaust:
+
+        ensure_curator_member() + drain queued steering/wake reasons
+            --> curator.run_curation_turn() (`curator/curate.j2`)
+            --> execute_curation_decision():
+                +-- continue_curation --> continue in warm Curator session (or clean boundary relay)
+                +-- retire_batch      --> archive patch + mark retired + reclaim checkout
+                +-- promote_batch     --> blind Checker.review_curation_submission():
+                |                             +-- approved --> mature + mirror <session>/knowledge_base/
+                |                             +-> rejected --> rework feedback
+                +-> finish            --> holistic Checker audit --> mirror sync_target_dir + stop
     """
     wake_reasons: tuple[str, ...] = (
         ("session_resumed",) if workflow.resume else ("initial_bootstrap",)
@@ -152,14 +153,7 @@ async def execute_curation_decision(
     workspace_id: str,
     curator: CuratorAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Dispatch `decision` across batch continuation, retirement, promotion, or final completion.
-
-    Decision routing:
-        `continue_curation` --> keep warm `Curator` session active (`False`, `('continue_curation',)`)
-        `retire_batch`      --> `retire_curation_batch` -> archive patch + reclaim workspace
-        `promote_batch`     --> `promote_curation_batch` -> blind `Checker` -> mirror session/target KB
-        `finish`            --> `finish_curation_session` -> holistic `Checker` -> mirror target KB + stop
-    """
+    """Dispatch `decision` across batch continuation, retirement, promotion, or final completion."""
     if decision.action == "continue_curation":
         return False, ("continue_curation",)
     if decision.action == "retire_batch":
@@ -174,43 +168,6 @@ async def execute_curation_decision(
             curator=curator,
         )
     return await finish_curation_session(workflow, revision, decision, workspace_id=workspace_id)
-
-
-def retire_curation_batch(
-    workflow: SidecarKnowledgeWorkflow,
-    decision: CurationTurnDecision,
-    *,
-    curator: CuratorAgent | None = None,
-) -> tuple[bool, tuple[str, ...]]:
-    """Archive `decision.candidate_id`'s workspace diff, mark it `'retired'`, and reclaim disk."""
-    assert decision.candidate_id is not None
-    pool = workflow.exploration_pool
-    cand = pool.get(decision.candidate_id)
-    parent_kb = resolve_parent_knowledge_dir(workflow, cand)
-    parent_ws = parent_kb.parent if parent_kb is not None else None
-    if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
-        cand_dir = pool.item_directory(decision.candidate_id, cand.name)
-        archive_retired_workspace(
-            Path(cand.code_workspace_path),
-            cand_dir / "workspace.patch",
-            base_checkout=parent_ws,
-        )
-    pool.append_record(
-        decision.candidate_id,
-        f"## Batch Retired\n\n{decision.analysis_summary}",
-    )
-    pool.update(
-        decision.candidate_id,
-        status="retired",
-        analysis_summary=decision.analysis_summary,
-        branch_stop_reason=decision.analysis_summary,
-    )
-    if workflow.checkpoint.active_candidate_id == decision.candidate_id:
-        workflow.checkpoint.active_candidate_id = None
-    if curator is not None and curator.active_candidate_id == decision.candidate_id:
-        curator.active_candidate_id = None
-    reclaim_retired_workspaces(pool, workflow.workspaces_directory)
-    return False, (f"batch_{decision.candidate_id}_retired",)
 
 
 async def promote_curation_batch(
@@ -363,6 +320,43 @@ async def finish_curation_session(
     return True, ()
 
 
+def retire_curation_batch(
+    workflow: SidecarKnowledgeWorkflow,
+    decision: CurationTurnDecision,
+    *,
+    curator: CuratorAgent | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Archive `decision.candidate_id`'s workspace diff, mark it `'retired'`, and reclaim disk."""
+    assert decision.candidate_id is not None
+    pool = workflow.exploration_pool
+    cand = pool.get(decision.candidate_id)
+    parent_kb = resolve_parent_knowledge_dir(workflow, cand)
+    parent_ws = parent_kb.parent if parent_kb is not None else None
+    if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+        cand_dir = pool.item_directory(decision.candidate_id, cand.name)
+        archive_retired_workspace(
+            Path(cand.code_workspace_path),
+            cand_dir / "workspace.patch",
+            base_checkout=parent_ws,
+        )
+    pool.append_record(
+        decision.candidate_id,
+        f"## Batch Retired\n\n{decision.analysis_summary}",
+    )
+    pool.update(
+        decision.candidate_id,
+        status="retired",
+        analysis_summary=decision.analysis_summary,
+        branch_stop_reason=decision.analysis_summary,
+    )
+    if workflow.checkpoint.active_candidate_id == decision.candidate_id:
+        workflow.checkpoint.active_candidate_id = None
+    if curator is not None and curator.active_candidate_id == decision.candidate_id:
+        curator.active_candidate_id = None
+    reclaim_retired_workspaces(pool, workflow.workspaces_directory)
+    return False, (f"batch_{decision.candidate_id}_retired",)
+
+
 async def run_resilient_checker_audit(
     workflow: SidecarKnowledgeWorkflow,
     revision: TaskRevision,
@@ -373,18 +367,14 @@ async def run_resilient_checker_audit(
     workspace_id: str,
 ) -> tuple[KnowledgeCheckDecision, str, str | None]:
     """Execute blind `Checker` verification via `LeadCheckerPoolWorkflow.run_resilient_checker_turn`."""
-
-    async def invoke(active_checker: CheckerAgent) -> KnowledgeCheckDecision:
-        return await active_checker.review_curation_submission(
+    checker, verdict = await workflow.run_resilient_checker_turn(
+        workspace_id,
+        lambda active_checker: active_checker.review_curation_submission(
             revision,
             decision=decision,
             candidate=candidate,
             tree_diff=tree_diff,
-        )
-
-    checker, verdict = await workflow.run_resilient_checker_turn(
-        workspace_id,
-        invoke,
+        ),
         retry_delay_seconds=15.0,
     )
     checker_model, _ = checker.agent_runtime.model_selection()

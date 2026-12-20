@@ -19,7 +19,8 @@ forersi --session house-prices \
 
 | Path | Responsibility |
 | --- | --- |
-| `workflow.py` | Public `TaskDefaultWorkflow` class, custom workflow SDK hooks, TUI topology metadata, and live workflow overlay hot-switching with automatic fault rollback |
+| `workflow.py` | Public `TaskDefaultWorkflow` class, custom workflow SDK hooks, TUI topology metadata, and Watchdog/overlay coordination |
+| `overlay.py` | Dynamic workflow directory overlay compiler, Jinja2 inheritance link validator, and `<1ms` switch state writer |
 | `state_machine.py` | Declarative small-step state graphs for `Explorer` and `Experimenter`, per-slot state containers, and dynamic active-slot scaling |
 | `explorer_driver.py` | Per-slot `Explorer` loop driving primary research, baseline bring-up, local probe checks, branch conclusions, and dead-end autopsies |
 | `experimenter_driver.py` | Hardware unit lease table and `Experimenter` execution loop for foreground and detached background benchmarks |

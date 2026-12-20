@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Clean-slate `RsiDefaultWorkflow` supervising and live-evolving inner task workflows."""
+"""Workflow-layer `RsiDefaultWorkflow` supervising and live-evolving inner task workflows."""
 
 from __future__ import annotations
 
@@ -46,9 +46,6 @@ from .checkpoint import (
     CHECKPOINT_FILENAME,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
-    load_rsi_checkpoint,
-    rsi_checkpoint_path,
-    save_rsi_checkpoint,
 )
 from .supervision_loop import run_supervision_subflow
 from .tools import CheckerAgent, CoordinatorAgent, SupervisorAgent
@@ -59,9 +56,6 @@ __all__ = [
     "SUPERVISORS_WORKGROUP_NAME",
     "RsiCheckpoint",
     "RsiDefaultWorkflow",
-    "load_rsi_checkpoint",
-    "rsi_checkpoint_path",
-    "save_rsi_checkpoint",
 ]
 
 
@@ -99,6 +93,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.last_combined_budget_refresh_at = 0.0
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
 
+    # ------------------------------------------------------------------
+    # Primary lifecycle entry and teardown
+    # ------------------------------------------------------------------
+
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the declarative `RSI_STATE_GRAPH` supervision and blind verification loop."""
         self.lead_subflow_concluded = False
@@ -110,6 +108,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             await self.stop_managed_inner_sessions()
         if not self.storage_abandoned and not self.exploration_pool.is_empty():
             self.write_upstream_graduation_handoff()
+
+    # ------------------------------------------------------------------
+    # Read-only session, inner-target, directory, and spend queries
+    # ------------------------------------------------------------------
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -123,14 +125,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             if self.checkpoint.observing_candidate_id == item.exploration_id
             else "exploring"
         )
-
-    def after_checkpoint_restored(self) -> None:
-        """Refresh combined outer + inner budget accounting after checkpoint restore."""
-        self.refresh_combined_budget_usage()
-
-    def extra_retire_cleanup(self) -> None:
-        """Clear `observing_candidate_id` when retiring active candidates."""
-        self.checkpoint.observing_candidate_id = None
 
     def active_workflow_source(self) -> str:
         """Return canonical workflow spec governing this RSI session."""
@@ -177,6 +171,71 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 return None
             return str(resolved) if resolved.parent != output_root else name
         return cleaned
+
+    def collect_managed_inner_usages(
+        self,
+    ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
+        """Collect `TokenUsage` totals across detached managed inner sessions."""
+        if not self.checkpoint.managed_inner_sessions:
+            return TokenUsage(), {}, {}
+        subworkflow_dirs = {
+            b.directory.resolve() for b in discover_session_subworkflows(self.session_directory)
+        }
+        seen: set[Path] = set()
+        usage_by_dir: dict[Path, SessionUsageSummary] = {}
+        extra_total = TokenUsage()
+        extra_by_harness: dict[str, TokenUsage] = {}
+        output_root = self.session_directory.parent.resolve()
+        for ref in self.checkpoint.managed_inner_sessions:
+            with suppress(OSError, ValueError):
+                _, _, target_dir = resolve_monitored_session_target(output_root, ref)
+                resolved = target_dir.resolve()
+                if (
+                    resolved == self.session_directory.resolve()
+                    or resolved in subworkflow_dirs
+                    or resolved in seen
+                ):
+                    continue
+                seen.add(resolved)
+                live = collect_session_usage(resolved)
+                saved = read_saved_session_usage(resolved)
+                chosen = (
+                    saved
+                    if saved is not None and saved.total.total_tokens > live.total.total_tokens
+                    else live
+                )
+                usage_by_dir[resolved] = chosen
+                extra_total = extra_total.add(chosen.total)
+                for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
+                    extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
+        return extra_total, extra_by_harness, usage_by_dir
+
+    def combined_spend_telemetry(self) -> dict[str, object]:
+        """Return outer, managed-inner, and combined token/cost telemetry."""
+        outer = self.cached_usage_summary or self.collect_usage()
+        inner_total, _, _ = self.collect_managed_inner_usages()
+        return {
+            "outer_active_seconds": round(self.task.elapsed_seconds, 1),
+            "outer_turns": outer.total.turns,
+            "outer_tokens": outer.total.total_tokens,
+            "outer_cost_usd": round(outer.total.cost_usd, 4),
+            "managed_inner_tokens": inner_total.total_tokens,
+            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
+            "combined_tokens": outer.total.total_tokens + inner_total.total_tokens,
+            "combined_cost_usd": round(outer.total.cost_usd + inner_total.cost_usd, 4),
+        }
+
+    # ------------------------------------------------------------------
+    # State mutations, inner-session bindings, graduation handoff, and budget polling
+    # ------------------------------------------------------------------
+
+    def after_checkpoint_restored(self) -> None:
+        """Refresh combined outer + inner budget accounting after checkpoint restore."""
+        self.refresh_combined_budget_usage()
+
+    def extra_retire_cleanup(self) -> None:
+        """Clear `observing_candidate_id` when retiring active candidates."""
+        self.checkpoint.observing_candidate_id = None
 
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `checkpoint.active_inner_session`."""
@@ -282,59 +341,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")
         return handoff_path
 
-    def collect_managed_inner_usages(
-        self,
-    ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
-        """Collect `TokenUsage` totals across detached managed inner sessions."""
-        if not self.checkpoint.managed_inner_sessions:
-            return TokenUsage(), {}, {}
-        subworkflow_dirs = {
-            b.directory.resolve() for b in discover_session_subworkflows(self.session_directory)
-        }
-        seen: set[Path] = set()
-        usage_by_dir: dict[Path, SessionUsageSummary] = {}
-        extra_total = TokenUsage()
-        extra_by_harness: dict[str, TokenUsage] = {}
-        output_root = self.session_directory.parent.resolve()
-        for ref in self.checkpoint.managed_inner_sessions:
-            with suppress(OSError, ValueError):
-                _, _, target_dir = resolve_monitored_session_target(output_root, ref)
-                resolved = target_dir.resolve()
-                if (
-                    resolved == self.session_directory.resolve()
-                    or resolved in subworkflow_dirs
-                    or resolved in seen
-                ):
-                    continue
-                seen.add(resolved)
-                live = collect_session_usage(resolved)
-                saved = read_saved_session_usage(resolved)
-                chosen = (
-                    saved
-                    if saved is not None and saved.total.total_tokens > live.total.total_tokens
-                    else live
-                )
-                usage_by_dir[resolved] = chosen
-                extra_total = extra_total.add(chosen.total)
-                for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
-                    extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
-        return extra_total, extra_by_harness, usage_by_dir
-
-    def combined_spend_telemetry(self) -> dict[str, object]:
-        """Return outer, managed-inner, and combined token/cost telemetry."""
-        outer = self.cached_usage_summary or self.collect_usage()
-        inner_total, _, _ = self.collect_managed_inner_usages()
-        return {
-            "outer_active_seconds": round(self.task.elapsed_seconds, 1),
-            "outer_turns": outer.total.turns,
-            "outer_tokens": outer.total.total_tokens,
-            "outer_cost_usd": round(outer.total.cost_usd, 4),
-            "managed_inner_tokens": inner_total.total_tokens,
-            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
-            "combined_tokens": outer.total.total_tokens + inner_total.total_tokens,
-            "combined_cost_usd": round(outer.total.cost_usd + inner_total.cost_usd, 4),
-        }
-
     def on_usage_updated(
         self,
         summary: SessionUsageSummary,
@@ -383,14 +389,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             or is_quota_auto_resume_enabled(self.session_directory)
         )
         for ref in tuple(self.checkpoint.managed_inner_sessions):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
                 if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
                     return
         for ref in (
             (self.checkpoint.active_inner_session,) if self.checkpoint.active_inner_session else ()
         ):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
                 if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
                     continue
@@ -408,7 +414,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     async def stop_managed_inner_sessions(self) -> None:
         """Stop still-running detached inner sessions when outer RSI concludes or stops."""
         for ref in tuple(self.checkpoint.managed_inner_sessions):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
                 if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
                     await stop_session(

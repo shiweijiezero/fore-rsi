@@ -12,6 +12,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
+
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
@@ -108,16 +110,6 @@ MAINTAIN_STATE_GRAPH: StateGraph[MaintainStep] = StateGraph(
 )
 
 
-def load_planned_slices(workflow: ForersiMaintainWorkflow) -> list[PlannedMaintenanceSlice]:
-    """Parse frozen `PlannedMaintenanceSlice` records stored in `workflow.checkpoint.planned_slices`."""
-    slices: list[PlannedMaintenanceSlice] = []
-    for raw in workflow.checkpoint.planned_slices:
-        if isinstance(raw, dict):
-            with suppress(Exception):
-                slices.append(PlannedMaintenanceSlice.model_validate(raw))
-    return slices
-
-
 def scan_orphan_new_files(worktree_base: Path, *, git_base: str | None = None) -> list[str]:
     """Return newly added Python modules under `worktree_base` with zero external callers or imports."""
     resolved = worktree_base.expanduser().resolve()
@@ -177,25 +169,6 @@ def scan_orphan_new_files(worktree_base: Path, *, git_base: str | None = None) -
         if not has_caller:
             orphans.append(rel_path)
     return orphans
-
-
-def is_symbol_imported_or_referenced(source_text: str, module_stem: str) -> bool:
-    """Confirm `module_stem` is referenced by AST import/attribute/name in `source_text`."""
-    with suppress(SyntaxError):
-        tree = ast.parse(source_text)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                in_module = bool(node.module and module_stem in node.module.split("."))
-                in_aliases = any(alias.name == module_stem for alias in node.names)
-                if in_module or in_aliases:
-                    return True
-            elif isinstance(node, ast.Import):
-                if any(module_stem in alias.name.split(".") for alias in node.names):
-                    return True
-            elif isinstance(node, ast.Name) and node.id == module_stem:
-                return True
-        return False
-    return module_stem in source_text
 
 
 def build_maintain_blind_check_header(
@@ -339,3 +312,32 @@ def build_slice_relay_turn1_briefing(
         verified_code_and_env_facts=tuple(facts),
         invariants_and_acceptance=tuple(invariants),
     )
+
+
+def load_planned_slices(workflow: ForersiMaintainWorkflow) -> list[PlannedMaintenanceSlice]:
+    """Parse frozen `PlannedMaintenanceSlice` records stored in `workflow.checkpoint.planned_slices`."""
+    slices: list[PlannedMaintenanceSlice] = []
+    for raw in workflow.checkpoint.planned_slices:
+        if isinstance(raw, dict):
+            with suppress(ValidationError, ValueError, TypeError):
+                slices.append(PlannedMaintenanceSlice.model_validate(raw))
+    return slices
+
+
+def is_symbol_imported_or_referenced(source_text: str, module_stem: str) -> bool:
+    """Confirm `module_stem` is referenced by AST import/attribute/name in `source_text`."""
+    with suppress(SyntaxError):
+        tree = ast.parse(source_text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                in_module = bool(node.module and module_stem in node.module.split("."))
+                in_aliases = any(alias.name == module_stem for alias in node.names)
+                if in_module or in_aliases:
+                    return True
+            elif isinstance(node, ast.Import):
+                if any(module_stem in alias.name.split(".") for alias in node.names):
+                    return True
+            elif isinstance(node, ast.Name) and node.id == module_stem:
+                return True
+        return False
+    return module_stem in source_text
