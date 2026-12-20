@@ -321,13 +321,27 @@ class ExplorerAgent(BaseAgent):
         self.update_system_prompt(prompt)
 
     def handoff_state_lines(self) -> tuple[str, ...]:
-        """Surface active slot step and node assignment on Turn-1 boundary rotation cards."""
+        """Surface active slot step, node checkout, record, and artifacts on Turn-1 boundary rotation cards."""
         slot = self.bound_slot
         if slot is None:
             return ()
-        return (
-            f"- Slot #{slot.slot_index}: step=`{slot.state}`, active_item=`{slot.active_item_id or 'none'}`",
-        )
+        lines = [
+            f"- Slot #{slot.slot_index}: next_step=`{slot.state}`, active_item=`{slot.active_item_id or 'none'}`"
+        ]
+        if slot.active_item_id:
+            with suppress(FileNotFoundError):
+                item = self.workflow.exploration_pool.get(slot.active_item_id)
+                item_dir = self.workflow.exploration_pool.item_directory(
+                    slot.active_item_id, item.name
+                )
+                lines.append(
+                    f"- Active node `#{slot.active_item_id}` (`{item.name}`, status=`{item.status}`, "
+                    f"parents={list(item.parent_exploration_ids)}): workspace=`{item.code_workspace_path}`, "
+                    f"record=`{item_dir / item.exploration_record_path}`, artifacts=`{item_dir / 'artifacts'}`"
+                )
+        if slot.feedback:
+            lines.append(f"- Pending step feedback: {slot.feedback[:400]}")
+        return tuple(lines)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active node ID bound to this Explorer for `agent_states.json`, usage, and `InFlightPulseMonitor`."""
@@ -464,6 +478,10 @@ class ExplorerAgent(BaseAgent):
             checker_reason=checker_reason,
             checker_model=checker_model,
         )
+        self.workflow.experiments.reference_adoption_resolved = True
+        if self.workflow.runbook_path.is_file():
+            self.workflow.experiments.runbook_ready = True
+        self.workflow.experiments.notify_queue()
         if committed_ids:
             self.workflow.checkpoint.baseline_settled = True
             if self.workflow.target_profile_path.is_file():
@@ -561,10 +579,12 @@ class ExplorerAgent(BaseAgent):
             slot.active_item_id = eid
             slot.prose_fix_used = False
             slot.live_focus = None
+            self.workflow.experiments.reference_adoption_resolved = True
             if initial_status == "queued_for_experiment":
                 self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
                 self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             else:
+                self.workflow.experiments.notify_queue()
                 self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
             return {"exploration_id": eid, "status": initial_status}
 
@@ -674,11 +694,22 @@ class ExplorerAgent(BaseAgent):
         disproof_summary: str | None = None,
     ) -> dict[str, object]:
         """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, checkpointing, or retiring on local probe disproof."""
-        _ = parent_notes
         self.require_tool_submission("submit_exploration_update")
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         record_md = self.read_draft_text(self.record_draft_path)
+        if parent_notes:
+            formatted_notes = "\n".join(
+                f"- Parent `#{pid.strip().lstrip('#')}`: {note.strip()}"
+                for pid, note in parent_notes.items()
+                if str(pid).strip() and str(note).strip()
+            )
+            if formatted_notes:
+                record_md = (
+                    f"{record_md}\n\n### Parent Comparison Notes\n{formatted_notes}"
+                    if record_md
+                    else f"### Parent Comparison Notes\n{formatted_notes}"
+                )
         spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
 
         if supersede_queued_ids:
@@ -712,17 +743,33 @@ class ExplorerAgent(BaseAgent):
             return {"exploration_id": eid, "status": "exploring", "checkpointed": True}
 
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
-            updates["status"] = "retired"
-            updates["branch_stop_reason"] = disproof_summary.strip()
+            reason_text = disproof_summary.strip()
             self.workflow.exploration_pool.update(
                 eid,
                 updates,
                 record_entry=record_md or None,
             )
+            updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
-                self.bound_slot.active_item_id = None
-            self.step_next_state = ExplorerStep.SELECT_DIRECTION
-            self.workflow.wake_explorers()
+                self.workflow.settle_retired_candidate(
+                    self.bound_slot,
+                    updated_item,
+                    reason=reason_text,
+                )
+                self.step_next_state = (
+                    ExplorerStep.STUDY_PRIMARY
+                    if self.workflow.should_route_slot_to_impasse_study(self.bound_slot)
+                    else ExplorerStep.SELECT_DIRECTION
+                )
+            else:
+                self.workflow.exploration_pool.update(
+                    eid,
+                    status="retired",
+                    branch_stop_reason=reason_text,
+                    analysis_summary=reason_text,
+                )
+                self.step_next_state = ExplorerStep.SELECT_DIRECTION
+                self.workflow.wake_explorers()
             return {"exploration_id": eid, "status": "retired"}
 
         try:
@@ -1002,8 +1049,11 @@ class ExperimenterAgent(BaseAgent):
         resources_released: bool = True,
     ) -> dict[str, object]:
         """Bounce a pre-launch build fault back to `Explorer`, or retire/defer a redundant queued item."""
-        _ = resources_released
         self.require_tool_submission("return_queued_experiment", allow_multiple=True)
+        if not resources_released:
+            raise ToolError(
+                "Terminate item processes and set `resources_released=True` before returning an experiment."
+            )
         eid = exploration_id.strip()
         if eid == BASELINE_ID and (retire or disposition in ("retire", "supersede")):
             raise ToolError("Baseline `#0` cannot be retired by `return_queued_experiment`.")

@@ -598,6 +598,41 @@ async def test_live_workflow_overlay_hot_switch_sub_ms_rollback_and_turn1_briefi
     meta = wf.team_graph_metadata()
     assert {"explorer_slots", "queued_experiment_ids", "control_pools"}.issubset(meta)
 
+    # 1b. Verify `StrictUndefined` rendering of `check_experiments.j2` and Watchdog `role_quotas` repair.
+    eid = wf.exploration_pool.add(
+        ExplorationItem(name="Base", description="Baseline node.", status="experimenting"),
+        task_revision_number=1,
+        record_entry="# Base\n",
+        workspace_root=wf.workspaces_directory,
+    )
+    entry = wf.experiments.build_item_prompt_entry(eid)
+    checked_prompt = wf.render_role_prompt(
+        "experimenter/check_experiments.j2",
+        {
+            "task_file": sess_dir / "runtime" / "task" / "revision_1.json",
+            "your_resources": {"default": "Shared execution slot"},
+            "free_units": [],
+            "allocations": {eid: {"owner": "experimenter-1", "units": ["default"]}},
+            "due_runs": [entry],
+            "other_active_runs": [],
+            "peer_active_experiments": [],
+            "queued_experiments": [],
+            "comparison_catalog": wf.comparison_catalog_summary(),
+            "tool": "submit_experiment_report",
+            "track_tool": "track_experiment",
+            "return_tool": "return_queued_experiment",
+        },
+    )
+    assert "Shared execution slot" in checked_prompt
+    repaired = await wf.execute_watchdog_pool_repair(
+        invalidate_node_ids=[],
+        demote_mature_node_ids=[],
+        role_quotas={"Explorer": 2},
+        reason="Rebalance Explorer quota",
+    )
+    assert repaired["updated_role_quotas"] == {"Explorer": 2}
+    assert wf.explorer_quota_cap == 2
+
     # 2. Verify 4-section de-poisoned `Turn1Briefing` synthesis from Stigmergy disk truth.
     slot = ExplorerSlot(slot_index=0)
     autopsy = DeadEndAutopsy(
@@ -682,5 +717,35 @@ async def test_live_workflow_overlay_hot_switch_sub_ms_rollback_and_turn1_briefi
         )
         assert active_state.get("status") == "rolled_back"
         assert elapsed_ms < 50.0
+
+        # Also verify `<1ms` rollback when an overlay `.j2` template feeds an undefined var to `| tojson`.
+        bad_tpl_overlay = isolated_forersi_sandbox.root / "bad_tpl_overlay"
+        (bad_tpl_overlay / "prompts" / "explorer").mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(bad_tpl_overlay / "README.md", "# Bad Template Overlay\n")
+        write_private_text(
+            bad_tpl_overlay / "prompts" / "explorer" / "study_framework.j2",
+            "Bad json filter: {{ missing_overlay_variable | tojson }}\n",
+        )
+        write_private_text(
+            bad_tpl_overlay / "workflow.py",
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
+            "__all__ = ['BadTemplateOverlayWorkflow']\n"
+            "WORKFLOW_DIR = Path(__file__).resolve().parent\n"
+            "class BadTemplateOverlayWorkflow(TaskDefaultWorkflow):\n"
+            "    workflow_name = 'task-default'\n"
+            "    prompts_dirs: ClassVar[tuple[Path, ...]] = (WORKFLOW_DIR / 'prompts', *TaskDefaultWorkflow.prompts_dirs)\n",
+        )
+        await wf.activate_workflow_directory(bad_tpl_overlay)
+        fallback_rendered = wf.render_role_prompt(
+            "explorer/study_framework.j2",
+            {"task_file": sess_dir / "runtime" / "task" / "revision_1.json", "feedback": None},
+        )
+        assert "STUDY_PRIMARY" in fallback_rendered
+        assert (
+            wf.active_overlay is not None
+            and wf.active_overlay.workflow_cls.__name__ == "EvolvedTaskDefaultWorkflow"
+        )
     finally:
         await wf.close_workflow()

@@ -806,59 +806,132 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reason: str,
         latest_autopsy: DeadEndAutopsy | None = None,
     ) -> Turn1Briefing:
-        """Synthesize a rich four-section `Turn1Briefing` grounded in Stigmergy disk truth."""
+        """Synthesize a rich four-section `Turn1Briefing` grounded in Stigmergy disk excerpts."""
+
+        def read_bounded_excerpt(path: Path, *, max_chars: int) -> str:
+            if not path.is_file():
+                return ""
+            with suppress(OSError):
+                lines = [
+                    line.rstrip()
+                    for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if line.strip()
+                ]
+                if not lines:
+                    return ""
+                collected: list[str] = []
+                used = 0
+                for line in lines:
+                    if used + len(line) + 1 > max_chars:
+                        break
+                    collected.append(line)
+                    used += len(line) + 1
+                return "\n".join(collected)
+            return ""
+
         facts: list[VerifiedFact] = []
-        intent_path = operator_intent_file_path(self.session_directory)
-        if intent_path.is_file():
+        rev = self.task.current_task
+        if rev is not None:
+            sub = rev.task_submission
             facts.append(
                 VerifiedFact(
-                    source=str(intent_path),
-                    fact="Authoritative expanded operator task charter and quality invariants.",
+                    source=str(rev.revision_file_path.resolve()),
+                    fact=(
+                        f"Task goal: {sub.goal.strip()[:900]}\n"
+                        f"Workspaces root: `{self.workspaces_directory.resolve()}` | "
+                        f"Shared directory: `{self.shared_directory.resolve()}` | "
+                        f"Shared cache: `{self.shared_cache.root.resolve()}`"
+                    ),
                 )
             )
-        if self.target_profile_path.is_file():
+        for doc_path, label, limit in (
+            (
+                operator_intent_file_path(self.session_directory),
+                "Operator task charter (`operator_intent.md`)",
+                2600,
+            ),
+            (
+                self.target_profile_path,
+                "Calibrated bottleneck model & fast probes (`target_profile.md`)",
+                2800,
+            ),
+            (
+                self.runbook_path,
+                "Verified hardware units, locks & canonical commands (`experiment_runbook.md`)",
+                2400,
+            ),
+            (
+                self.frontier_brief_path,
+                "Live `#0` vs `mature` frontier scoreboard (`frontier_brief.md`)",
+                2200,
+            ),
+            (
+                decision_ledger_file_path(self.session_directory),
+                "Session decision & falsification ledger (`decision_ledger.md`)",
+                1600,
+            ),
+        ):
+            if excerpt := read_bounded_excerpt(doc_path, max_chars=limit):
+                facts.append(
+                    VerifiedFact(
+                        source=str(doc_path.resolve()),
+                        fact=f"{label}:\n{excerpt}",
+                    )
+                )
+        if catalog := self.comparison_catalog_summary():
             facts.append(
                 VerifiedFact(
-                    source=str(self.target_profile_path),
-                    fact="Calibrated bottleneck breakdown, theoretical ceiling bounds, and fast probe guide.",
+                    source=str(self.exploration_pool.database_path.resolve()),
+                    fact=f"Verified `#0` vs strongest frontier measurements: {json.dumps(catalog, ensure_ascii=False)[:1800]}",
                 )
             )
-        if self.runbook_path.is_file():
-            facts.append(
-                VerifiedFact(
-                    source=str(self.runbook_path),
-                    fact="Verified execution-host hardware units, lock protocol, and canonical evaluation commands.",
-                )
-            )
-        if self.frontier_brief_path.is_file():
-            facts.append(
-                VerifiedFact(
-                    source=str(self.frontier_brief_path),
-                    fact="Live `#0` baseline vs `mature` frontier scoreboard and active branch map.",
-                )
-            )
-        dead_ends = list(slot.dead_ends[-4:])
+        dead_ends = list(slot.dead_ends[-6:])
         if latest_autopsy is not None and latest_autopsy not in dead_ends:
             dead_ends.append(latest_autopsy)
-        rev = self.task.current_task
+        for settled_item in reversed(self.exploration_pool.list()):
+            if len(dead_ends) >= 6:
+                break
+            if (
+                settled_item.exploration_id
+                and settled_item.exploration_id != BASELINE_ID
+                and settled_item.status == "retired"
+                and settled_item.branch_stop_reason
+            ):
+                route = f"#{settled_item.exploration_id} ({settled_item.name})"
+                if not any(d.attempted_route == route for d in dead_ends):
+                    patch_file = self.exploration_pool.item_file(
+                        settled_item.exploration_id,
+                        "workspace.patch",
+                        name=settled_item.name,
+                    )
+                    dead_ends.append(
+                        DeadEndAutopsy(
+                            attempted_route=route,
+                            physical_falsification=settled_item.branch_stop_reason[:400],
+                            archived_patch_path=str(patch_file) if patch_file.is_file() else None,
+                        )
+                    )
         stops = list(rev.task_submission.constraints.stop_conditions) if rev is not None else []
         return Turn1Briefing(
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
                 "Select and validate a distinct single-variable mechanism from a clean `mature` parent "
-                "after verifying primary sources and a `<5-15s` discriminating local probe."
+                "after verifying primary upstream sources, bottleneck headroom in `target_profile.md`, "
+                "and a `<5-15s` discriminating local probe aligned with `#0`."
             ),
             applicable_principles=(
-                "Read primary upstream source code/papers and `target_profile.md` before writing code.",
-                "Verify every hypothesis with a `<5-15s` discriminating local probe before queueing full runs.",
-                "Keep changes single-owner and clean; never stack wrapper glue or repeat falsified dead ends.",
+                "Read primary upstream source code/papers and `target_profile.md` before writing code; distrust pretraining guesses.",
+                "Verify every hypothesis with a `<5-15s` discriminating local probe before queueing full runs, retiring disproved premises immediately via `has_experiment=false, disproof_summary=...`.",
+                "Keep changes single-owner and clean; never stack wrapper glue, regex bans, multi-fallback stacks, or repeat falsified dead ends.",
+                "Reconcile pre-run metric/observable predictions candidly against raw `artifacts/` and deliver 100% of the operator charter scope without silent scope shrinkage.",
             ),
-            observed_defect_phenomena=(reason[:400],),
+            observed_defect_phenomena=(reason[:600],),
             verified_code_and_env_facts=tuple(facts),
             falsified_dead_ends=tuple(dead_ends),
             invariants_and_acceptance=(
-                "Preserve 100% `#0` workload, dataset, and invariant parity on all `valid` runs.",
+                "Preserve 100% `#0` workload, dataset, precision, and invariant parity on all `valid` runs.",
+                "Keep candidate checkouts free of scratch clutter and leave shared host dependencies/harnesses to `Experimenter`.",
                 f"Whole-task stop conditions: {stops}",
             ),
         )
@@ -997,9 +1070,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reason: str,
     ) -> dict[str, object]:
         """Apply verified measurement invalidation, `mature` node demotion, or quota repair."""
-        _ = role_quotas
         invalidated: list[str] = []
         demoted: list[str] = []
+        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
         for raw_id in invalidate_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -1018,8 +1091,60 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)
+        rev = self.task.current_task
+        if role_quotas and rev is not None:
+            allowed_roles = (
+                {*self.agent_roles, *self.companion_role_names}
+                - {CoordinatorAgent.role_name}
+            )
+            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
+            for raw_role, raw_quota in role_quotas.items():
+                role_name = str(raw_role).strip()
+                if role_name not in allowed_roles:
+                    continue
+                norm_quota: int | Literal["unlimited"] = (
+                    "unlimited"
+                    if raw_quota == "unlimited"
+                    else max(
+                        1 if role_name == ExplorerAgent.role_name else 0,
+                        int(raw_quota),
+                    )
+                )
+                if role_name == ExplorerAgent.role_name:
+                    self.explorer_quota_cap = (
+                        None if norm_quota == "unlimited" else int(norm_quota)
+                    )
+                existing = roles_map.get(role_name, [])
+                if existing:
+                    roles_map[role_name] = [
+                        existing[0].model_copy(update={"quota": norm_quota}),
+                        *existing[1:],
+                    ]
+                else:
+                    roles_map[role_name] = [
+                        AgentAllocation.model_validate({"quota": norm_quota})
+                    ]
+                updated_quotas[role_name] = norm_quota
+            if updated_quotas:
+                team = rev.task_submission.agent_team
+                effective = await self.with_standby_harness_allocations(
+                    roles_map,
+                    constraints=rev.task_submission.constraints,
+                )
+                async with self.agent_scheduler.role_quota_update(
+                    effective,
+                    context_window_tokens=team.effective_context_window_tokens,
+                    auto_compact_percent=team.effective_auto_compact_percent,
+                    elastic_slots=team.elastic_slots,
+                ):
+                    pass
+                self.experiments.notify_queue()
         self.wake_explorers()
-        return {"invalidated": invalidated, "demoted": demoted}
+        return {
+            "invalidated": invalidated,
+            "demoted": demoted,
+            "updated_role_quotas": updated_quotas,
+        }
 
     def comparison_catalog_summary(self) -> list[dict[str, object]]:
         """Build compact `#0` baseline vs strongest frontier summary rows for role prompts."""
@@ -1817,7 +1942,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if overlay is not None:
             try:
                 return render_prompt_from_dirs(template, overlay.prompts_dirs, merged)
-            except TemplateError as error:
+            except (TemplateError, TypeError, ValueError) as error:
                 self.rollback_overlay(overlay, f"render_role_prompt({template})", error)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
 

@@ -264,9 +264,14 @@ def build_zero_prose_telemetry_header(
             "### Live In-Flight Member Pulses (Incremental JSONL & Unprobed Diff Telemetry)"
         )
         for pulse in pulses:
+            degraded_tag = (
+                " [DEGRADED: multi-compaction context rot]"
+                if pulse.compaction_events >= 2
+                else ""
+            )
             lines.append(
-                f"- `{pulse.member}` (`state={pulse.state}`, `step={pulse.step}`, `items={list(pulse.item_ids)}`): "
-                f"tokens={format_token_count(pulse.active_tokens)}, "
+                f"- `{pulse.member}` (`state={pulse.state}`, `step={pulse.step}`, `items={list(pulse.item_ids)}`){degraded_tag}: "
+                f"tokens={format_token_count(pulse.active_tokens)}, calls={pulse.call_count}, compactions={pulse.compaction_events}, "
                 f"tools(read={pulse.read_calls}, write={pulse.write_calls}, exec={pulse.exec_calls}, mcp={pulse.mcp_calls}), "
                 f"unprobed_writes={pulse.writes_since_last_exec}, error_streak={pulse.consecutive_tool_error_streak}, "
                 f"diff=+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} across {pulse.workspace_files_changed} file(s) "

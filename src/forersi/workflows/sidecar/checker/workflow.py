@@ -298,7 +298,7 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
             search_dirs = tuple(dict.fromkeys((*effective_parent_dirs, *self.prompts_dirs)))
             try:
                 return render_prompt_from_dirs(template, search_dirs, merged)
-            except TemplateError as error:
+            except (TemplateError, TypeError, ValueError) as error:
                 if parent is not None and target_overlay is not None:
                     rollback_hook = getattr(parent, "rollback_overlay", None)
                     if callable(rollback_hook):

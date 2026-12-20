@@ -33,7 +33,12 @@ from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from forersi.workflow_runtimes.base_agent import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    BaseAgent,
+    ExpectedToolCalls,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -460,7 +465,8 @@ async def apply_watchdog_decision(
 ) -> dict[str, object]:
     """Execute `WatchdogDecision` directly against the target session and publish `WatchdogReports`."""
     parent = workflow.attached_parent
-    reports = WatchdogReports(target_dir)
+    report_root = target_dir if parent is not None else workflow.session_directory
+    reports = WatchdogReports(report_root)
     draft_path = reports.start_review(auditor.agent_name, review_number)
     report_lines = [
         f"# Watchdog Priority-0 Review #{review_number} (`{decision.action}`)",
@@ -604,11 +610,25 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             },
         )
         auditor.pending_decision = None
-        ok = await auditor.request_submission(
-            merge_prompts([user_hdr, review_body]),
-            auditor.audit_tools,
-            retry_prompt="Call `submit_watchdog_audit(action=..., inspected_paths=[...], summary=...)` now.",
-        )
+        try:
+            ok = await auditor.request_submission(
+                merge_prompts([user_hdr, review_body]),
+                auditor.audit_tools,
+                retry_prompt="Call `submit_watchdog_audit(action=..., inspected_paths=[...], summary=...)` now.",
+            )
+        except AgentKickedTurnError:
+            workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
+            workflow.save_checkpoint()
+            continue
+        except AgentQuotaExhaustedError as quota_error:
+            workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
+            if await workflow.failover_exhausted_agent(
+                quota_error,
+                required_roles=(AuditorAgent,),
+            ):
+                workflow.save_checkpoint()
+                continue
+            raise
         if ok and auditor.pending_decision is not None:
             await apply_watchdog_decision(
                 workflow,

@@ -449,10 +449,16 @@ class CheckerAgent(BaseAgent):
             target_dir,
             candidate_ids=[s.exploration_id for s in specs],
         )
+        task_file_line = (
+            f"- Task revision file: `{rev.revision_file_path.resolve()}`"
+            if rev is not None
+            else "- Task revision file: `(none)`"
+        )
         blocks = [
             header,
             "## Blind Publication & Stop-Condition Verification",
             f"- Target session root: `{target_dir}`",
+            task_file_line,
             f"- Operator task charter: `{operator_intent_file_path(target_dir)}`",
             f"- Declared whole-task `stop_conditions`: {stop_conditions}",
             f"- Verification standards (read on demand): {standards}",

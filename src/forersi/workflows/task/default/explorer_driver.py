@@ -359,6 +359,8 @@ class ExplorerPoolDriver:
                 EXPLORER_STATE_GRAPH.validate_transition(slot.state, next_step)
                 slot.state = next_step
                 self.workflow.save_checkpoint()
+                if slot.agent is not None:
+                    await slot.agent.rotate_conversation_if_needed()
                 continue
 
             agent = await self.ensure_slot_agent(slot, workspace_id)
@@ -372,8 +374,7 @@ class ExplorerPoolDriver:
             if slot.state == ExplorerStep.BLIND_CHECK:
                 await self.execute_blind_check_step(slot, agent)
                 self.workflow.save_checkpoint()
-                if slot.active_item_id is None:
-                    await agent.rotate_conversation_if_needed()
+                await agent.rotate_conversation_if_needed()
                 continue
 
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
@@ -420,7 +421,7 @@ class ExplorerPoolDriver:
                     self.primary_study_owner_slot = None
                     self.wake_all()
                 self.workflow.save_checkpoint()
-                if slot.active_item_id is None:
+                if next_state != ExplorerStep.BLIND_CHECK:
                     await agent.rotate_conversation_if_needed()
 
             except AgentKickedTurnError as kick:

@@ -127,6 +127,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"submit_exploration_update"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
                     ExplorerStep.IMPLEMENT_AND_PROBE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,

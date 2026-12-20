@@ -11,8 +11,15 @@ from typing import TYPE_CHECKING, Any
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import ExpectedToolCalls
-from forersi.workflow_runtimes.session_monitor import resolve_monitored_session_target
+from forersi.workflow_runtimes.base_agent import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    ExpectedToolCalls,
+)
+from forersi.workflow_runtimes.session_monitor import (
+    build_monitored_session_context,
+    resolve_monitored_session_target,
+)
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
@@ -29,7 +36,12 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
-from .tools import CheckerAgent, SupervisionTurnDecision, WorkflowCheckDecision
+from .tools import (
+    CheckerAgent,
+    SupervisionTurnDecision,
+    SupervisorAgent,
+    WorkflowCheckDecision,
+)
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
@@ -151,7 +163,13 @@ async def run_blind_rsi_checker(
         if inner_dir is not None
         else "## Zero-Prose Physical Telemetry Header\n- No active inner session on disk."
     )
-    inner_db = (inner_dir / "explorations" / "lineage.sqlite3") if inner_dir else None
+    output_root = workflow.session_directory.parent.resolve()
+    inner_ctx = (
+        build_monitored_session_context(output_root, str(inner_dir))
+        or {"session_directory": str(inner_dir)}
+        if inner_dir is not None
+        else {}
+    )
 
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
         await checker.reset_conversation()
@@ -199,11 +217,7 @@ async def run_blind_rsi_checker(
                         "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
                         "candidate_inner_sessions": workflow.checkpoint.candidate_inner_sessions,
                         "spend_telemetry": workflow.combined_spend_telemetry(),
-                        "inner_context": (
-                            {"database_path": str(inner_db)}
-                            if (inner_db is not None and inner_db.is_file())
-                            else {}
-                        ),
+                        "inner_context": inner_ctx,
                         "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
                         "confirmed_stop_condition": decision.confirmed_stop_condition,
                         "step_tool": "submit_workflow_check",
@@ -293,10 +307,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 "viewer_member": supervisor.get_full_name(),
             },
         )
+        output_root = workflow.session_directory.parent.resolve()
+        inner_ctx = (
+            build_monitored_session_context(output_root, str(inner_dir))
+            or {"session_directory": str(inner_dir)}
+            if inner_dir is not None
+            else {}
+        )
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "task_file": rev.revision_file_path.resolve(),
-            "output_directory": workflow.session_directory.parent.resolve(),
+            "output_directory": output_root,
             "active_inner_session": workflow.checkpoint.active_inner_session,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
@@ -307,75 +328,107 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "budget_status": workflow.combined_spend_telemetry(),
             "workspaces_directory": workflow.workspaces_directory.resolve(),
             "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
-            "inner_context": (
-                {"session_directory": str(inner_dir)} if inner_dir is not None else {}
+            "inner_context": inner_ctx,
+            "coordinator_transcript_paths": (
+                list(raw_coord_tx)
+                if isinstance(
+                    raw_coord_tx := inner_ctx.get("coordinator_transcript_paths"),
+                    list,
+                )
+                else []
             ),
             "operator_intent_path": operator_intent_file_path(workflow.session_directory),
             "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
         }
 
-        if state == RsiStep.BOOTSTRAP_BASELINE:
-            supervisor.pending_turn_decision = None
-            body = workflow.render_role_prompt(
-                "supervisor/supervise.j2",
-                {
-                    **common_ctx,
-                    "create_tool": "create_workflow_candidate",
-                    "tool": "submit_supervision_turn",
-                },
-            )
-            await supervisor.request_submission(
-                merge_prompts([user_hdr, inner_header, body]),
-                RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
-                retry_prompt="Register `#0` via `create_workflow_candidate` and call `submit_supervision_turn`.",
-            )
-            decision = supervisor.pending_turn_decision
-            assert decision is not None
-        else:
-            # Step 1: DIAGNOSE_INNER
-            supervisor.current_review = None
-            s1_body = workflow.render_role_prompt(
-                "supervisor/inspect_and_diagnose.j2",
-                {
-                    **common_ctx,
-                    "step_tool": "submit_evidence_and_dynamics_review",
-                },
-            )
-            await supervisor.request_submission(
-                merge_prompts([user_hdr, inner_header, s1_body]),
-                RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
-                retry_prompt="Call `submit_evidence_and_dynamics_review` now.",
-            )
-            RSI_STATE_GRAPH.validate_transition(RsiStep.DIAGNOSE_INNER, RsiStep.EVOLVE_OR_OBSERVE)
-            state = RsiStep.EVOLVE_OR_OBSERVE
+        try:
+            if state == RsiStep.BOOTSTRAP_BASELINE:
+                supervisor.pending_turn_decision = None
+                body = workflow.render_role_prompt(
+                    "supervisor/supervise.j2",
+                    {
+                        **common_ctx,
+                        "create_tool": "create_workflow_candidate",
+                        "tool": "submit_supervision_turn",
+                    },
+                )
+                await supervisor.request_submission(
+                    merge_prompts([user_hdr, inner_header, body]),
+                    RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
+                    retry_prompt="Register `#0` via `create_workflow_candidate` and call `submit_supervision_turn`.",
+                )
+                decision = supervisor.pending_turn_decision
+                assert decision is not None
+            else:
+                # Step 1: DIAGNOSE_INNER
+                supervisor.current_review = None
+                s1_body = workflow.render_role_prompt(
+                    "supervisor/inspect_and_diagnose.j2",
+                    {
+                        **common_ctx,
+                        "step_tool": "submit_evidence_and_dynamics_review",
+                    },
+                )
+                await supervisor.request_submission(
+                    merge_prompts([user_hdr, inner_header, s1_body]),
+                    RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
+                    retry_prompt="Call `submit_evidence_and_dynamics_review` now.",
+                )
+                RSI_STATE_GRAPH.validate_transition(
+                    RsiStep.DIAGNOSE_INNER, RsiStep.EVOLVE_OR_OBSERVE
+                )
+                state = RsiStep.EVOLVE_OR_OBSERVE
 
-            # Step 2: EVOLVE_OR_OBSERVE
-            supervisor.pending_turn_decision = None
-            s2_body = workflow.render_role_prompt(
-                "supervisor/decide_turn.j2",
-                {
-                    **common_ctx,
-                    "review": supervisor.current_review,
-                    "step1_review": supervisor.current_review,
-                    "review_path": workflow.shared_directory / "latest_rsi_review.md",
-                    "requires_workflow_change": bool(
-                        supervisor.current_review
-                        and supervisor.current_review.requires_workflow_change
+                # Step 2: EVOLVE_OR_OBSERVE
+                supervisor.pending_turn_decision = None
+                s2_body = workflow.render_role_prompt(
+                    "supervisor/decide_turn.j2",
+                    {
+                        **common_ctx,
+                        "review": supervisor.current_review,
+                        "step1_review": supervisor.current_review,
+                        "review_path": workflow.shared_directory / "latest_rsi_review.md",
+                        "requires_workflow_change": bool(
+                            supervisor.current_review
+                            and supervisor.current_review.requires_workflow_change
+                        ),
+                        "create_tool": "create_workflow_candidate",
+                        "tool": "submit_supervision_turn",
+                    },
+                )
+                await supervisor.request_submission(
+                    s2_body,
+                    ExpectedToolCalls(
+                        step="evolve_or_observe",
+                        tools=frozenset({"submit_supervision_turn"}),
                     ),
-                    "create_tool": "create_workflow_candidate",
-                    "tool": "submit_supervision_turn",
-                },
+                    retry_prompt="Call `submit_supervision_turn` now.",
+                )
+                decision = supervisor.pending_turn_decision
+                assert decision is not None
+        except AgentKickedTurnError:
+            state = (
+                RsiStep.BOOTSTRAP_BASELINE
+                if workflow.exploration_pool.is_empty()
+                else RsiStep.DIAGNOSE_INNER
             )
-            await supervisor.request_submission(
-                s2_body,
-                ExpectedToolCalls(
-                    step="evolve_or_observe",
-                    tools=frozenset({"submit_supervision_turn"}),
-                ),
-                retry_prompt="Call `submit_supervision_turn` now.",
-            )
-            decision = supervisor.pending_turn_decision
-            assert decision is not None
+            wake_reasons = ["supervisor_kicked_respawn"]
+            workflow.save_checkpoint()
+            continue
+        except AgentQuotaExhaustedError as quota_error:
+            if await workflow.failover_exhausted_agent(
+                quota_error,
+                required_roles=(SupervisorAgent,),
+            ):
+                state = (
+                    RsiStep.BOOTSTRAP_BASELINE
+                    if workflow.exploration_pool.is_empty()
+                    else RsiStep.DIAGNOSE_INNER
+                )
+                wake_reasons = ["quota_failover_retry"]
+                workflow.save_checkpoint()
+                continue
+            raise
 
         workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
