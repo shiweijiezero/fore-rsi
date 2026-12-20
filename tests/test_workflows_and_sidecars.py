@@ -910,6 +910,8 @@ def test_exploration_pool_migration_stagnation_and_code_footprint(
     assert "[CHECK-IN RECONCILIATION]" in header
     assert "[WORKSPACE CODE FOOTPRINT]" in header
     assert "big_module.py:80L" in header
+    assert "recent_mechanisms=[#1:fast-probe, #2:kernel-fuse]" in header
+    assert "recent_shared=[research_corpus.md]" in header
 
     brief_path = write_frontier_brief(pool, goal="Optimize kernel")
     brief = brief_path.read_text(encoding="utf-8")
