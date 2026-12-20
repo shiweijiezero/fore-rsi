@@ -498,22 +498,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
         if effective_disposition == "defer":
             entry.hint.deferred = True
             entry.hint.priority = "low"
-            other_active = any(
-                other_id != clean_id
-                and other.mode == "team"
-                and (
-                    other.phase in ("launching", "running", "cleanup_pending")
-                    or other.resume_pin is not None
-                )
-                for other_id, other in self.entries.items()
-            )
-            healthy_peers = [
-                m for m in self.members if m.state not in (AgentState.RETIRED, AgentState.FAILED)
-            ]
-            backoff_until = 0.0 if other_active else monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
-            entry.defer_to_queue(member, peers=healthy_peers, backoff_until=backoff_until)
-            if backoff_until > 0.0:
-                self.tracking_changed.set()
+            entry.deferred_by.clear()
+            entry.retry_not_before = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+            self.tracking_changed.set()
             if (
                 clean_id not in member.turn_claimed_ids
                 and clean_id not in member.turn_initial_target_ids

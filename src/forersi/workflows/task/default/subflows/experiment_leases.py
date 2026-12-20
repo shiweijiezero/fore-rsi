@@ -394,7 +394,10 @@ def unblock_satisfied_deferrals(
         return
     total_units = max(1, len(subflow.resource_units))
     for item_id, entry in subflow.entries.items():
-        if item_id == exclude_item_id or not entry.deferred_by:
+        if item_id == exclude_item_id or not (
+            entry.deferred_by
+            or (entry.is_team_waiting and entry.hint.deferred and entry.retry_not_before > 0.0)
+        ):
             continue
         raw_need = max(1, subflow.exploration_pool.get(item_id).required_units)
         needed = 1 if raw_need > total_units else raw_need

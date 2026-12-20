@@ -559,6 +559,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Arm one non-blocking single-owner `study_framework('restudy_impasse')` pass after a plateau."""
         if (
             not self.has_target_profile()
+            or (
+                hasattr(self, "exploration")
+                and (
+                    not self.exploration.baseline_settled
+                    or any(s.studying_target_profile for s in self.exploration.slots.values())
+                )
+            )
             or self.needs_target_profile_study()
             or self.task.should_stop
             or self.stop_requested.is_set()

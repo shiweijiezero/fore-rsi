@@ -1304,6 +1304,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                         self.target_profile.release(
                             study_completed=True,
                             needs_study=self.workflow.needs_target_profile_study(),
+                            next_mode_ready=self.workflow.needs_target_profile_study(),
                         )
 
             if decision is None:
@@ -1551,6 +1552,8 @@ class ExplorationSubflow(ExplorerPoolBase):
 
         reason = review["reason"]
         if not review["approved"]:
+            if is_baseline:
+                self.workflow.target_profile_baseline_calibrated = False
             if review.get("invalidate_measurements"):
                 prior_status = pool.get(exploration_item_id).status
                 affected = pool.invalidate_measurements(exploration_item_id, reason)

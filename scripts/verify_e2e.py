@@ -39742,7 +39742,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
 
 
 async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
-    """Verify Layer-1 Socratic challenges, Experimenter resilience/calibration, family-pooled Checker, and hygiene."""
+    """Verify Socratic primary-path checks, direct self-retirement without Layer-1 Socratic gates, Experimenter resilience, family-pooled Checker, and hygiene."""
     from mcp.server.mcpserver.exceptions import ToolError as McpToolError
 
     from forersi import TaskDefaultWorkflow, WorkflowConfig
@@ -39920,9 +39920,8 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         )
         assert frontier_id == "1"
 
-        # 3. High-spend (>=1200s) zero-measurement AND failed-measurement self-retirement triggers
-        #    Mode-A Socratic challenge using durable `item.started_at_seconds` even when
-        #    `slot.round_started_at` was cleared, passing real primary paths.
+        # 3. High-spend (>=1200s) zero-measurement and failed-measurement self-retirement settles
+        #    directly without firing retired Layer-1 Socratic interruptions.
         exp_wg = wf.exploration.ensure_workgroup()
         ex_claude = ExplorerAgent(
             "explorer-1",
