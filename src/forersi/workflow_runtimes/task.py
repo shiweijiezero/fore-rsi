@@ -656,13 +656,6 @@ class Task:
         return self.task_revisions[-1] if self.task_revisions else None
 
     @property
-    def current_revision_file(self) -> Path:
-        """Return the resolved path of the latest `runtime/task/revision_<N>.json` for agent prompts."""
-        revision = self.current_task
-        assert revision is not None  # Team prompts are rendered only after revision 1 is published.
-        return revision.revision_file_path.resolve()
-
-    @property
     def deadline(self) -> float | None:
         """Return the monotonic deadline for the active revision's remaining `time_budget`, or `None`."""
         revision = self.current_task

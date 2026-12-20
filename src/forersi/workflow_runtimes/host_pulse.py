@@ -49,14 +49,8 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.working_register import match_sensitive_principle_paths
 
 __all__ = [
-    "HostTranscriptBinding",
     "compute_touched_file_line_deltas",
-    "evaluate_host_transcript_watermark",
-    "extract_planned_register_paths",
-    "resolve_host_cli_transcript",
-    "resolve_worktree_git_dir",
     "run_host_fast_pulse",
-    "write_deterministic_slice_handoff_bundle",
 ]
 
 REGISTER_PATH_TOKEN_RE = re.compile(

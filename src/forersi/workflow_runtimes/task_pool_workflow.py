@@ -39,7 +39,6 @@ from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage import (
     MemberUsage,
     SessionUsageSummary,
-    TokenUsage,
     build_session_usage_summary,
     collect_session_usage,
     format_token_count,
@@ -65,7 +64,7 @@ from forersi.workflow_runtimes.base_agent import (
     extract_quota_errors,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -123,7 +122,6 @@ LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
 )
 
 __all__ = [
-    "DECISION_LEDGER_FILENAME",
     "BaseCoordinatorAgent",
     "TaskPoolWorkflow",
     "append_decision_ledger_entry",
@@ -132,7 +130,6 @@ __all__ = [
     "decision_ledger_file_path",
     "operator_intent_digest",
     "operator_intent_file_path",
-    "read_operator_intent_revision",
     "record_operator_intent",
     "resume_pool_workflow",
     "stop_pool_workflow",
@@ -285,7 +282,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         in the sidebar reliably emits `pane.focused` and wakes its interactive CLI into `READY`.
         """
         session_name = self.terminal_session_name
-        with suppress(Exception):
+        with suppress(OSError, ValueError, RuntimeError):
             snapshot = await terminal_session_snapshot(session_name)
             if snapshot is None:
                 return
@@ -416,7 +413,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     )
                 if lead_ok and pool_ok:
                     return candidate
-            except Exception:
+            except (TimeoutError, OSError, ValueError, RuntimeError):
                 return None
             return None
 
@@ -1057,27 +1054,15 @@ class TaskPoolWorkflow(BaseWorkflow):
                         merged_members[mkey] = member
                 self.cached_member_usages = merged_members
 
-                def monotonic_max_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
-                    return TokenUsage(
-                        turns=max(left.turns, right.turns),
-                        input_tokens=max(left.input_tokens, right.input_tokens),
-                        cache_read_tokens=max(left.cache_read_tokens, right.cache_read_tokens),
-                        cache_write_tokens=max(left.cache_write_tokens, right.cache_write_tokens),
-                        output_tokens=max(left.output_tokens, right.output_tokens),
-                        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
-                        priced_tokens=max(left.priced_tokens, right.priced_tokens),
-                        unpriced_tokens=max(left.unpriced_tokens, right.unpriced_tokens),
-                    )
-
                 for nid, nusage in usage_snapshot.by_node.items():
                     prev_n = self.by_node_usage.get(nid)
                     self.by_node_usage[nid] = (
-                        nusage if prev_n is None else monotonic_max_usage(prev_n, nusage)
+                        nusage if prev_n is None else monotonic_max_token_usage(prev_n, nusage)
                     )
                 for wkey, wusage in usage_snapshot.member_watermarks.items():
                     prev_w = self.member_usage_watermarks.get(wkey)
                     self.member_usage_watermarks[wkey] = (
-                        wusage if prev_w is None else monotonic_max_usage(prev_w, wusage)
+                        wusage if prev_w is None else monotonic_max_token_usage(prev_w, wusage)
                     )
                 merged_summary = build_session_usage_summary(
                     tuple(self.cached_member_usages.values()),
@@ -1329,7 +1314,7 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_in_flight = True
         self.operator_rotation_requested = False
         try:
-            with suppress(Exception):
+            with suppress(OSError, ValueError, sqlite3.Error):
                 self.workflow.record_member_turn_usage(self)
             briefing = self.build_coordinator_handoff_briefing()
             reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
@@ -1631,7 +1616,7 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
     )
 
     paths: list[str] = []
-    with suppress(Exception):
+    with suppress(OSError, ValueError):
         for workgroup_name, agent_name in sorted(discover_saved_members(session_directory)):
             if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME and agent_name.startswith(
                 "coordinator"

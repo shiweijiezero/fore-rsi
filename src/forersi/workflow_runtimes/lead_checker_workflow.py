@@ -34,6 +34,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
     infer_model_family,
 )
 from forersi.workflow_runtimes.base_agent import (
+    TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
@@ -758,7 +759,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
                 return await agent.rotate_conversation_if_needed()
 
         reset_ok = False
-        with suppress(Exception):
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
             reset_ok = await agent.reset_conversation()
         if not reset_ok and (force_relay and not agent.agent_runtime.has_saved_conversation()):
             reset_ok = True

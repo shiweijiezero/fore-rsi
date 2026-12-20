@@ -17,14 +17,12 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.transcript_heritage import normalize_path_key
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.research_fetch import (
     count_cached_corpus_entries,
@@ -40,6 +38,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 __all__ = [
@@ -47,7 +46,6 @@ __all__ = [
     "WORKING_REGISTER_NOTE_FILENAME",
     "append_working_register_reminder",
     "build_and_persist_working_register",
-    "filter_unread_principle_paths",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
     "read_working_register_text",
@@ -122,27 +120,6 @@ def match_sensitive_principle_paths(
             add_topic("code_review")
 
     return resolve_principle_paths(topics, repository_root=repository_root)
-
-
-def filter_unread_principle_paths(
-    candidate_paths: Sequence[Path],
-    read_keys_since_compaction: AbstractSet[str],
-) -> tuple[Path, ...]:
-    """Return `candidate_paths` that have not yet been `read_file`d since the latest compaction."""
-    if not candidate_paths:
-        return ()
-    if not read_keys_since_compaction:
-        return tuple(candidate_paths)
-    unread: list[Path] = []
-    for path in candidate_paths:
-        norm = normalize_path_key(path)
-        basename = path.name.lower()
-        already_read = norm in read_keys_since_compaction or any(
-            entry.endswith(f"/{basename}") for entry in read_keys_since_compaction
-        )
-        if not already_read:
-            unread.append(path)
-    return tuple(unread)
 
 
 def extract_live_probe_commands(shared_dir: Path) -> list[str]:
@@ -379,7 +356,7 @@ def build_and_persist_working_register(
     db_path = resolved_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     items: list[ExplorationItem] = []
     if db_path.is_file():
-        with suppress(Exception):
+        with suppress(OSError, sqlite3.Error, ValueError):
             items = ExplorationPool(resolved_session, read_only=True).list()
 
     goal, task_constraint_lines = read_task_goal_and_constraints(resolved_session)

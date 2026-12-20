@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 from collections import OrderedDict
@@ -25,13 +26,13 @@ from pathlib import Path
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.agent_runtimes.usage_store import MemberUsage, stat_sig
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 __all__ = [
     "InFlightPulseMonitor",
@@ -586,15 +587,7 @@ class InFlightPulseMonitor:
         deleted_lines = 0
         untracked_files = 0
         with suppress(OSError, subprocess.TimeoutExpired):
-            numstat = subprocess.run(
-                ["git", "-C", str(resolved), "diff", "--numstat", "HEAD"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            numstat = run_git(resolved, ["diff", "--numstat", "HEAD"], timeout=2.0)
             if numstat.returncode == 0:
                 for line in numstat.stdout.splitlines():
                     parts = line.split("\t")
@@ -604,13 +597,11 @@ class InFlightPulseMonitor:
                             added_lines += int(parts[0])
                         if parts[1].isdigit():
                             deleted_lines += int(parts[1])
-            untracked = subprocess.run(
-                ["git", "-C", str(resolved), "ls-files", "--others", "--exclude-standard", "-z"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            untracked = run_git(
+                resolved,
+                ["ls-files", "--others", "--exclude-standard", "-z"],
                 timeout=2.0,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
+                binary=True,
             )
             if untracked.returncode == 0 and untracked.stdout:
                 entries = [item for item in untracked.stdout.split(b"\0") if item]
@@ -977,7 +968,7 @@ def read_pool_items_safe(session_dir: Path) -> list[ExplorationItem]:
     db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     if not db_path.is_file():
         return []
-    with suppress(Exception):
+    with suppress(OSError, sqlite3.Error, ValueError):
         return ExplorationPool(session_dir, read_only=True).list()
     return []
 

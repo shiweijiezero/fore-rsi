@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
+from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 
 from loguru import logger
@@ -64,9 +65,24 @@ __all__ = [
     "BaseWorkflow",
     "ReferenceSession",
     "SharedCache",
+    "monotonic_max_token_usage",
 ]
 
 AgentT = TypeVar("AgentT", bound="BaseAgent")
+
+
+def monotonic_max_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
+    """Return element-wise monotonic maximum across two `TokenUsage` snapshots."""
+    return TokenUsage(
+        turns=max(left.turns, right.turns),
+        input_tokens=max(left.input_tokens, right.input_tokens),
+        cache_read_tokens=max(left.cache_read_tokens, right.cache_read_tokens),
+        cache_write_tokens=max(left.cache_write_tokens, right.cache_write_tokens),
+        output_tokens=max(left.output_tokens, right.output_tokens),
+        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
+        priced_tokens=max(left.priced_tokens, right.priced_tokens),
+        unpriced_tokens=max(left.unpriced_tokens, right.unpriced_tokens),
+    )
 
 
 @dataclass(frozen=True)
@@ -275,6 +291,131 @@ class BaseWorkflow(ABC):
         self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
+
+    @abstractmethod
+    async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
+        """Run workflow orchestration in `workspace_id`.
+
+        Return `WorkflowState.STOPPED` when halted by a deadline, stop condition, or
+        exhausted step budget, or `None` when the workflow finishes normally.
+        """
+        ...
+
+    async def close_workflow(self) -> None:
+        """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
+
+    async def run(self, workspace_id: str) -> WorkflowState:
+        """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
+
+        Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
+        """
+        outcome: WorkflowState | None = None
+        failed = False
+        self.active_workspace_id = workspace_id
+        if not self.standby:
+            with suppress(OSError):
+                self.cache_directory.mkdir(parents=True, exist_ok=True)
+        if self.resume:
+            self.ensure_node_usage_loaded()
+        try:
+            async with self.subflow_tasks:
+                try:
+                    outcome = await self.run_workflow(workspace_id)
+                except BaseException as error:
+                    failed = True
+                    self.shutting_down = True
+                    if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+                        self.stop_reason = self.describe_unhandled_failure(error)
+                    raise
+                finally:
+                    self.shutting_down = True
+                    if failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason):
+                        self.publish_agent_states(paused_all=True)
+                    await self.close_workflow()
+        except BaseException as error:
+            failed = True
+            self.shutting_down = True
+            if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+                self.stop_reason = self.describe_unhandled_failure(error)
+            raise
+        finally:
+            self.shutting_down = True
+            self.flush_pending_usage()
+            final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
+            if final_paused:
+                self.publish_agent_states(paused_all=True)
+            if self.workgroups:
+                results = await asyncio.gather(
+                    *(workgroup.close_members() for workgroup in self.workgroups.values()),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, BaseException):
+                        logger.warning(
+                            "Workgroup member cleanup failed during shutdown: {}", result
+                        )
+            if not self.standby and not self.storage_abandoned:
+                if (
+                    self.portable_snapshot_task is not None
+                    and not self.portable_snapshot_task.done()
+                ):
+                    with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
+                        await self.portable_snapshot_task
+                with suppress(OSError, sqlite3.Error):
+                    from forersi.workflow_runtimes.session_snapshots import (
+                        snapshot_portable_harness_storage,
+                    )
+
+                    await asyncio.to_thread(
+                        snapshot_portable_harness_storage, self.session_directory
+                    )
+                    self.last_portable_snapshot_at = time.monotonic()
+                await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
+        return outcome or WorkflowState.COMPLETED
+
+    async def start_entry_agent(
+        self,
+        agent_class: type[AgentT],
+        workspace_id: str,
+        *,
+        workgroup: Workgroup | None = None,
+        focus_pane: bool = True,
+        dormant: bool = False,
+        initial_state: AgentState | None = None,
+    ) -> AgentT:
+        """Start the primary user-facing agent with CLI `--model` and `--effort` overrides.
+
+        Called by workflow subclasses inside `run_workflow` (e.g. `CoordinatorAgent` in
+        `TaskDefaultWorkflow`). Focuses the agent's pane in `workspace_id` when `focus_pane=True`,
+        or mounts it as a zero-PTY dormant pane in standby when `dormant=True`.
+        """
+        target_group = workgroup if workgroup is not None else self.workgroups.global_workgroup
+        has_cli_override = (
+            self.config.entry_model is not None or self.config.entry_effort is not None
+        )
+        entry_config = (
+            replace(
+                self.default_agent_config,
+                model=self.config.entry_model,
+                effort=self.config.entry_effort,
+            )
+            if has_cli_override
+            else None
+        )
+        headless_only = not workspace_id
+        return await self.agent_scheduler.create_agent(
+            agent_class=agent_class,
+            workgroup=target_group,
+            agent_config=entry_config,
+            workflow=self,
+            workspace_id=workspace_id,
+            is_entry_agent=True,
+            focus_pane=focus_pane and not headless_only,
+            dormant=dormant or headless_only,
+            initial_state=initial_state,
+        )
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
@@ -552,26 +693,7 @@ class BaseWorkflow(ABC):
                     self.member_usage_watermarks[wm_key] = (
                         member.usage
                         if existing_wm is None
-                        else TokenUsage(
-                            turns=max(existing_wm.turns, member.usage.turns),
-                            input_tokens=max(existing_wm.input_tokens, member.usage.input_tokens),
-                            cache_read_tokens=max(
-                                existing_wm.cache_read_tokens, member.usage.cache_read_tokens
-                            ),
-                            cache_write_tokens=max(
-                                existing_wm.cache_write_tokens, member.usage.cache_write_tokens
-                            ),
-                            output_tokens=max(
-                                existing_wm.output_tokens, member.usage.output_tokens
-                            ),
-                            cost_usd=round(max(existing_wm.cost_usd, member.usage.cost_usd), 6),
-                            priced_tokens=max(
-                                existing_wm.priced_tokens, member.usage.priced_tokens
-                            ),
-                            unpriced_tokens=max(
-                                existing_wm.unpriced_tokens, member.usage.unpriced_tokens
-                            ),
-                        )
+                        else monotonic_max_token_usage(existing_wm, member.usage)
                     )
 
     def active_work_pool(self) -> ExplorationPool | None:
@@ -773,36 +895,10 @@ class BaseWorkflow(ABC):
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
             delta = matched.usage.subtract(previous)
-            task_store = getattr(self, "task", None)
-            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
-            resolved_active = (
-                live_active
-                if live_active > 0
-                else (
-                    self.cached_usage_summary.active_seconds
-                    if self.cached_usage_summary is not None
-                    else None
-                )
-            )
             if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
                 if wm_key not in self.member_usage_watermarks:
                     self.member_usage_watermarks[wm_key] = matched.usage
-                updated_idle = build_session_usage_summary(
-                    tuple(self.cached_member_usages.values()),
-                    by_node=self.by_node_usage,
-                    member_watermarks=self.member_usage_watermarks,
-                    active_seconds=resolved_active,
-                    experiment_seconds=(
-                        self.cached_usage_summary.experiment_seconds
-                        if self.cached_usage_summary is not None
-                        else 0
-                    ),
-                    experiment_unit_seconds=(
-                        self.cached_usage_summary.experiment_unit_seconds
-                        if self.cached_usage_summary is not None
-                        else 0
-                    ),
-                )
+                updated_idle = self.build_cached_usage_summary()
                 self.cached_usage_summary = updated_idle
                 self.notify_usage_listeners(updated_idle)
                 return
@@ -814,26 +910,42 @@ class BaseWorkflow(ABC):
                     self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(
                         share
                     )
-            updated = build_session_usage_summary(
-                tuple(self.cached_member_usages.values()),
-                by_node=self.by_node_usage,
-                member_watermarks=self.member_usage_watermarks,
-                active_seconds=resolved_active,
-                experiment_seconds=(
-                    self.cached_usage_summary.experiment_seconds
-                    if self.cached_usage_summary is not None
-                    else 0
-                ),
-                experiment_unit_seconds=(
-                    self.cached_usage_summary.experiment_unit_seconds
-                    if self.cached_usage_summary is not None
-                    else 0
-                ),
-            )
+            updated = self.build_cached_usage_summary()
             self.cached_usage_summary = updated
             if not updated.is_empty:
                 self.persist_usage_coalesced(updated)
             self.notify_usage_listeners(updated)
+
+    def resolved_live_active_seconds(self) -> float | None:
+        """Return active `Task` elapsed seconds when positive, else cached `active_seconds`."""
+        task_store = getattr(self, "task", None)
+        live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
+        if live_active > 0:
+            return live_active
+        return (
+            self.cached_usage_summary.active_seconds
+            if self.cached_usage_summary is not None
+            else None
+        )
+
+    def build_cached_usage_summary(self) -> SessionUsageSummary:
+        """Assemble a `SessionUsageSummary` from in-memory cached members, nodes, and watermarks."""
+        return build_session_usage_summary(
+            tuple(self.cached_member_usages.values()),
+            by_node=self.by_node_usage,
+            member_watermarks=self.member_usage_watermarks,
+            active_seconds=self.resolved_live_active_seconds(),
+            experiment_seconds=(
+                self.cached_usage_summary.experiment_seconds
+                if self.cached_usage_summary is not None
+                else 0
+            ),
+            experiment_unit_seconds=(
+                self.cached_usage_summary.experiment_unit_seconds
+                if self.cached_usage_summary is not None
+                else 0
+            ),
+        )
 
     @staticmethod
     def seed_runtime_model_from_usage(agent: BaseAgent, trace: PromptTokenTrace | None) -> None:
@@ -929,32 +1041,7 @@ class BaseWorkflow(ABC):
                     by_model=merged_by_model,
                 )
 
-            task_store = getattr(self, "task", None)
-            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
-            updated = build_session_usage_summary(
-                tuple(self.cached_member_usages.values()),
-                by_node=self.by_node_usage,
-                member_watermarks=self.member_usage_watermarks,
-                active_seconds=(
-                    live_active
-                    if live_active > 0
-                    else (
-                        self.cached_usage_summary.active_seconds
-                        if self.cached_usage_summary is not None
-                        else None
-                    )
-                ),
-                experiment_seconds=(
-                    self.cached_usage_summary.experiment_seconds
-                    if self.cached_usage_summary is not None
-                    else 0
-                ),
-                experiment_unit_seconds=(
-                    self.cached_usage_summary.experiment_unit_seconds
-                    if self.cached_usage_summary is not None
-                    else 0
-                ),
-            )
+            updated = self.build_cached_usage_summary()
             self.cached_usage_summary = updated
             if self.pending_usage_handle is not None:
                 self.pending_usage_handle.cancel()
@@ -1447,7 +1534,7 @@ class BaseWorkflow(ABC):
                 payload_obj["auth_required_harnesses"] = sorted(self.auth_required_harnesses)
             if quota_notices := self.agent_scheduler.quota_notices_snapshot():
                 payload_obj["quota_notices"] = quota_notices
-            with suppress(Exception):
+            with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
                 for key, val in self.team_graph_metadata().items():
                     if key != "members" and val:
                         payload_obj[key] = val
@@ -1584,18 +1671,7 @@ class BaseWorkflow(ABC):
             return
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
-            task_store = getattr(self, "task", None)
-            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
-            resolved_active = (
-                live_active
-                if live_active > 0
-                else (
-                    self.cached_usage_summary.active_seconds
-                    if self.cached_usage_summary is not None
-                    else None
-                )
-            )
-            updated = self.collect_usage(active_seconds=resolved_active)
+            updated = self.collect_usage(active_seconds=self.resolved_live_active_seconds())
             if not updated.is_empty:
                 self.persist_usage_coalesced(updated)
             self.notify_usage_listeners(updated)
@@ -1633,7 +1709,7 @@ class BaseWorkflow(ABC):
                     prior_compactions = agent.observed_compaction_events
                     prior_tokens = agent.last_observed_prompt_tokens
                     prior_calls = agent.observed_call_count
-                    with suppress(Exception):
+                    with suppress(OSError, ValueError, sqlite3.Error):
                         self.record_member_turn_usage(agent)
                     if (
                         agent.observed_compaction_events != prior_compactions
@@ -1844,77 +1920,6 @@ class BaseWorkflow(ABC):
             usage=runner.workflow.collect_usage(),
         )
 
-    async def run(self, workspace_id: str) -> WorkflowState:
-        """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
-
-        Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
-        """
-        outcome: WorkflowState | None = None
-        failed = False
-        self.active_workspace_id = workspace_id
-        if not self.standby:
-            with suppress(OSError):
-                self.cache_directory.mkdir(parents=True, exist_ok=True)
-        if self.resume:
-            self.ensure_node_usage_loaded()
-        try:
-            async with self.subflow_tasks:
-                try:
-                    outcome = await self.run_workflow(workspace_id)
-                except BaseException as error:
-                    failed = True
-                    self.shutting_down = True
-                    if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
-                        self.stop_reason = self.describe_unhandled_failure(error)
-                    raise
-                finally:
-                    self.shutting_down = True
-                    if failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason):
-                        self.publish_agent_states(paused_all=True)
-                    await self.close_workflow()
-        except BaseException as error:
-            failed = True
-            self.shutting_down = True
-            if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
-                self.stop_reason = self.describe_unhandled_failure(error)
-            raise
-        finally:
-            self.shutting_down = True
-            self.flush_pending_usage()
-            final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
-            if final_paused:
-                self.publish_agent_states(paused_all=True)
-            if self.workgroups:
-                results = await asyncio.gather(
-                    *(workgroup.close_members() for workgroup in self.workgroups.values()),
-                    return_exceptions=True,
-                )
-                for result in results:
-                    if isinstance(result, asyncio.CancelledError):
-                        raise result
-                    if isinstance(result, BaseException):
-                        logger.warning(
-                            "Workgroup member cleanup failed during shutdown: {}", result
-                        )
-            if not self.standby and not self.storage_abandoned:
-                if (
-                    self.portable_snapshot_task is not None
-                    and not self.portable_snapshot_task.done()
-                ):
-                    with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
-                        await self.portable_snapshot_task
-                with suppress(OSError, sqlite3.Error):
-                    from forersi.workflow_runtimes.session_snapshots import (
-                        snapshot_portable_harness_storage,
-                    )
-
-                    await asyncio.to_thread(
-                        snapshot_portable_harness_storage, self.session_directory
-                    )
-                    self.last_portable_snapshot_at = time.monotonic()
-                await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
-        return outcome or WorkflowState.COMPLETED
-
     def describe_unhandled_failure(self, error: BaseException) -> str:
         """Unwrap `BaseExceptionGroup` leaves and append any unexpected MCP tool crash detail."""
         leaf: BaseException = error
@@ -1962,59 +1967,5 @@ class BaseWorkflow(ABC):
                 role_configs=self.saved_standby_role_configs(),
                 inner_session_name=self.subworkflow_pane_prefix,
             )
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError, CalledProcessError) as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
-
-    async def start_entry_agent(
-        self,
-        agent_class: type[AgentT],
-        workspace_id: str,
-        *,
-        workgroup: Workgroup | None = None,
-        focus_pane: bool = True,
-        dormant: bool = False,
-        initial_state: AgentState | None = None,
-    ) -> AgentT:
-        """Start the primary user-facing agent with CLI `--model` and `--effort` overrides.
-
-        Called by workflow subclasses inside `run_workflow` (e.g. `CoordinatorAgent` in
-        `TaskDefaultWorkflow`). Focuses the agent's pane in `workspace_id` when `focus_pane=True`,
-        or mounts it as a zero-PTY dormant pane in standby when `dormant=True`.
-        """
-        target_group = workgroup if workgroup is not None else self.workgroups.global_workgroup
-        has_cli_override = (
-            self.config.entry_model is not None or self.config.entry_effort is not None
-        )
-        entry_config = (
-            replace(
-                self.default_agent_config,
-                model=self.config.entry_model,
-                effort=self.config.entry_effort,
-            )
-            if has_cli_override
-            else None
-        )
-        headless_only = not workspace_id
-        return await self.agent_scheduler.create_agent(
-            agent_class=agent_class,
-            workgroup=target_group,
-            agent_config=entry_config,
-            workflow=self,
-            workspace_id=workspace_id,
-            is_entry_agent=True,
-            focus_pane=focus_pane and not headless_only,
-            dormant=dormant or headless_only,
-            initial_state=initial_state,
-        )
-
-    @abstractmethod
-    async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
-        """Run workflow orchestration in `workspace_id`.
-
-        Return `WorkflowState.STOPPED` when halted by a deadline, stop condition, or
-        exhausted step budget, or `None` when the workflow finishes normally.
-        """
-        ...
-
-    async def close_workflow(self) -> None:
-        """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
