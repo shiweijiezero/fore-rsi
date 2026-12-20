@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import shutil
 from contextlib import suppress
 from pathlib import Path
@@ -403,6 +404,32 @@ class ExplorerAgent(BaseAgent):
                 f"Write `{self.workflow.target_profile_path}` on disk before finishing `complete_primary_study(continue_study=False)`."
             )
         cleaned_summary = summary.strip()
+        if study_mode == "refresh_reference_ceiling":
+            if continue_study and not cleaned_summary:
+                raise ToolError(
+                    "Record fresh external ceiling-gap findings in `summary` so `research_corpus.md` is updated."
+                )
+            if not continue_study:
+                has_refresh_corpus = bool(cleaned_summary) or (
+                    self.workflow.research_corpus_path.is_file()
+                    and "(refresh_reference_ceiling)"
+                    in self.workflow.research_corpus_path.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                )
+                if not has_refresh_corpus:
+                    raise ToolError(
+                        "Run fresh external ceiling-gap research and record findings in `research_corpus.md` (`summary`) before settling `refresh_reference_ceiling`."
+                    )
+                inherited_sha = self.workflow.checkpoint.inherited_target_profile_sha256
+                if inherited_sha:
+                    current_sha = hashlib.sha256(
+                        self.workflow.target_profile_path.read_bytes()
+                    ).hexdigest()
+                    if current_sha == inherited_sha:
+                        raise ToolError(
+                            f"Update `{self.workflow.target_profile_path}` on disk with fresh ceiling-gap mechanisms and discriminating probes rather than rubber-stamping the inherited `--reference` profile."
+                        )
         if not self.workflow.checkpoint.network_reachability:
             self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
                 probe_network_reachability
@@ -440,6 +467,7 @@ class ExplorerAgent(BaseAgent):
         elif study_mode == "refresh_reference_ceiling":
             self.workflow.reference_profile_needs_refresh = False
             self.workflow.checkpoint.reference_profile_needs_refresh = False
+            self.workflow.checkpoint.inherited_target_profile_sha256 = ""
             self.workflow.checkpoint.target_profile_baseline_calibrated = True
         elif study_mode == "restudy_impasse":
             self.workflow.checkpoint.impasse_restudy_pending = False
@@ -553,6 +581,10 @@ class ExplorerAgent(BaseAgent):
             if self.workflow.reference_profile_needs_refresh:
                 self.workflow.checkpoint.reference_profile_needs_refresh = True
                 self.workflow.checkpoint.target_profile_baseline_calibrated = False
+                if self.workflow.target_profile_path.is_file():
+                    self.workflow.checkpoint.inherited_target_profile_sha256 = hashlib.sha256(
+                        self.workflow.target_profile_path.read_bytes()
+                    ).hexdigest()
                 if self.bound_slot is not None:
                     self.bound_slot.study_mode = "refresh_reference_ceiling"
                     self.workflow.explorers.primary_study_owner_slot = self.bound_slot.slot_index

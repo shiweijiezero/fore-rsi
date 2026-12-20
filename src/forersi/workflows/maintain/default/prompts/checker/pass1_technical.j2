@@ -28,4 +28,4 @@ Actions (zero author narrative provided in `evolve` mode):
 
 {% include "principles/core_principles.j2" %}
 
-Submit via `{{ step_tool }}`.
+Submit via `{{ step_tool | default("submit_blind_technical_review") }}`.

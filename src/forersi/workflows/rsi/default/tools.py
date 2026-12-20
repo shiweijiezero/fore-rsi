@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.sidecar.watchdog.watchdog_loop import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
@@ -78,6 +79,7 @@ __all__ = [
     "WorkflowCodeAndCraftAudit",
     "WorkflowDeploymentMode",
     "scaffold_overlay_workflow_directory",
+    "validate_candidate_workflow_directory",
 ]
 
 
@@ -162,6 +164,33 @@ class WorkflowCheckDecision(BaseModel):
     reason: RequiredText
     followup_notes: list[str] = Field(default_factory=list)
     confirmed_stop_condition: str | None = None
+
+
+def validate_candidate_workflow_directory(
+    cand_dir: Path,
+    *,
+    label: str,
+    require_hot_switch_compatible: bool = False,
+) -> None:
+    """Verify mechanical hygiene, zero-token `workflow_check` contracts, and hot-switch safety."""
+    hygiene = check_workflow_hygiene(cand_dir, knowledge_source="builtin")
+    if hygiene.violations:
+        raise ToolError(f"{label} failed mechanical hygiene: {list(hygiene.violations)}")
+    try:
+        loaded_cls = load_workflow_class_from_directory(cand_dir)
+        contract_bundle = verify_workflow_contracts(cand_dir)
+    except Exception as error:
+        raise ToolError(f"{label} failed workflow contract verification: {error}") from error
+    if contract_bundle.violations:
+        raise ToolError(
+            f"{label} failed workflow contract verification: {list(contract_bundle.violations)}"
+        )
+    if require_hot_switch_compatible and (
+        incompatible := find_hot_switch_incompatible_overrides(loaded_cls)
+    ):
+        raise ToolError(
+            f"{label} overrides {incompatible} incompatible with live `.workflow-switch`."
+        )
 
 
 def scaffold_overlay_workflow_directory(
@@ -498,16 +527,11 @@ class SupervisorAgent(BaseAgent):
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             raise ToolError(f"Candidate `#{cid}` has no workflow directory on disk.")
         cand_dir = Path(item.code_workspace_path).resolve()
-        hygiene = check_workflow_hygiene(cand_dir, knowledge_source="builtin")
-        if hygiene.violations:
-            raise ToolError(
-                f"Candidate `#{cid}` failed mechanical hygiene: {list(hygiene.violations)}"
-            )
-        loaded_cls = load_workflow_class_from_directory(cand_dir)
-        if incompatible := find_hot_switch_incompatible_overrides(loaded_cls):
-            raise ToolError(
-                f"Candidate `#{cid}` overrides {incompatible} incompatible with live `.workflow-switch`."
-            )
+        validate_candidate_workflow_directory(
+            cand_dir,
+            label=f"Candidate `#{cid}`",
+            require_hot_switch_compatible=True,
+        )
 
         inner_ref = (
             target_inner_session or self.workflow.checkpoint.active_inner_session or ""
@@ -547,6 +571,8 @@ class SupervisorAgent(BaseAgent):
         return {
             "switched_inner_session": inner_dir.name,
             "candidate_dir": str(cand_dir),
+            "switch_file": str(switch_file),
+            "switch_status": "staged_async_for_next_inner_checkpoint",
             "first_lap_hypothesis": hyp.model_dump(mode="json"),
         }
 
@@ -627,12 +653,11 @@ class SupervisorAgent(BaseAgent):
             cand_item = self.workflow.exploration_pool.get(cid)
             if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
                 cand_dir = Path(cand_item.code_workspace_path).resolve()
-                hygiene = check_workflow_hygiene(cand_dir, knowledge_source="builtin")
-                if hygiene.violations:
-                    raise ToolError(
-                        f"Candidate `#{cid}` failed mechanical hygiene: {list(hygiene.violations)}"
-                    )
-                load_workflow_class_from_directory(cand_dir)
+                validate_candidate_workflow_directory(
+                    cand_dir,
+                    label=f"Candidate `#{cid}`",
+                    require_hot_switch_compatible=(decision.deployment_mode == "hot_switch"),
+                )
                 if (
                     decision.deployment_mode == "hot_switch"
                     and self.workflow.checkpoint.active_inner_session
@@ -723,9 +748,10 @@ class CheckerAgent(BaseAgent):
             and self.audit_candidate_dir.is_dir()
             and not audit.code_and_prompt_defects
         ):
-            report = check_workflow_hygiene(self.audit_candidate_dir, knowledge_source="builtin")
-            if report.violations:
-                raise ToolError(f"Mechanical hygiene violations: {list(report.violations)}")
+            validate_candidate_workflow_directory(
+                self.audit_candidate_dir,
+                label="Audited workflow candidate",
+            )
         self.pending_pass1 = audit
         return {"recorded": True}
 

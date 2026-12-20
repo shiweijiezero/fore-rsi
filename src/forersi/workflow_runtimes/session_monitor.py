@@ -767,29 +767,38 @@ def build_monitored_session_context(
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
+        non_stateful_workgroups = {"auditors", "checkers", "global"}
+        non_stateful_prefixes = ("auditors/", "checkers/", "global/")
+
+        def is_stateful_worker_row(row: Mapping[str, object]) -> bool:
+            workgroup = str(row.get("workgroup") or "")
+            member = str(row.get("member") or "")
+            return (
+                workgroup not in non_stateful_workgroups
+                and not member.startswith(non_stateful_prefixes)
+                and not any(f"/{prefix}" in member for prefix in non_stateful_prefixes)
+            )
+
         planned_rotations = {
             str(row["member"]): planned_count
             for row in conversations
             if isinstance(planned_count := row.get("planned_rotation_count"), int)
             and planned_count > 0
-            and str(row.get("workgroup") or "") not in {"checkers", "global"}
-            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+            and is_stateful_worker_row(row)
         }
         stateful_resets = {
             str(row["member"]): unexpected_count
             for row in conversations
             if isinstance(unexpected_count := row.get("unexpected_reset_count"), int)
             and unexpected_count > 0
-            and str(row.get("workgroup") or "") not in {"checkers", "global"}
-            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+            and is_stateful_worker_row(row)
         }
         kick_respawns = {
             str(row["member"]): kick_count
             for row in conversations
             if isinstance(kick_count := row.get("kick_respawn_count"), int)
             and kick_count > 0
-            and str(row.get("workgroup") or "") not in {"checkers", "global"}
-            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+            and is_stateful_worker_row(row)
         }
         inflight_pulses = [
             pulse.to_dict()

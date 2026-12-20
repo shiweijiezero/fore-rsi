@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -307,6 +308,13 @@ class ExplorerPoolDriver:
             or self.workflow.checkpoint.reference_profile_needs_refresh
         ):
             if self.primary_study_owner_slot in (None, slot.slot_index):
+                if (
+                    not self.workflow.checkpoint.inherited_target_profile_sha256
+                    and self.workflow.target_profile_path.is_file()
+                ):
+                    self.workflow.checkpoint.inherited_target_profile_sha256 = hashlib.sha256(
+                        self.workflow.target_profile_path.read_bytes()
+                    ).hexdigest()
                 self.primary_study_owner_slot = slot.slot_index
                 slot.state = ExplorerStep.STUDY_PRIMARY
                 slot.study_mode = "refresh_reference_ceiling"

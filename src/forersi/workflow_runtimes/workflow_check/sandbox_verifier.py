@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -74,16 +75,21 @@ def verify_workflow_contracts(
           --> audit tool/parameter drift & load read-only `--task` / `--reference/shared/` docs
     """
     canonical_spec = loader.canonicalize_workflow_spec(str(workflow_spec).strip())
-    workflow_cls = loader.load_workflow_class(canonical_spec)
-    with tempfile.TemporaryDirectory(prefix="frsi-wf-check-") as sandbox:
-        return verify_loaded_workflow(
-            workflow_cls,
-            canonical_spec,
-            workflow_cls.workflow_name,
-            Path(sandbox).resolve(),
-            task_file,
-            reference_directories,
-        )
+    prior_no_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        workflow_cls = loader.load_workflow_class(canonical_spec)
+        with tempfile.TemporaryDirectory(prefix="frsi-wf-check-") as sandbox:
+            return verify_loaded_workflow(
+                workflow_cls,
+                canonical_spec,
+                workflow_cls.workflow_name,
+                Path(sandbox).resolve(),
+                task_file,
+                reference_directories,
+            )
+    finally:
+        sys.dont_write_bytecode = prior_no_bytecode
 
 
 def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:

@@ -92,6 +92,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
     reference_profile_needs_refresh: bool = False
+    inherited_target_profile_sha256: str = ""
     impasse_restudy_pending: bool = False
     study_rounds: int = 0
     network_reachability: str = ""

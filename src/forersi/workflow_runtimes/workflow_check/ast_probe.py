@@ -138,7 +138,14 @@ def render_ast_probed(
 
     context: dict[str, Any] = {}
     for var_name in usage.undeclared:
-        if var_name in defaults:
+        if (
+            not preferred_tools
+            and var_name in {"tool", "step_tool"}
+            and var_name in usage.filter_defaults
+            and isinstance(usage.filter_defaults[var_name], str)
+        ):
+            context[var_name] = usage.filter_defaults[var_name]
+        elif var_name in defaults:
             context[var_name] = defaults[var_name]
         elif var_name in {"knowledge_base", "shared_cache", "reference_sessions"} and hasattr(
             workflow_obj, var_name
