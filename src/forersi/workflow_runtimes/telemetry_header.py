@@ -342,6 +342,23 @@ def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16
     return lines
 
 
+def list_recent_shared_files(shared_directory: Path, *, limit: int = 5) -> list[str]:
+    """Return relative POSIX names of the most recently modified regular files under `shared/`."""
+    if not shared_directory.is_dir():
+        return []
+    entries: list[tuple[int, str]] = []
+    with suppress(OSError):
+        for path in shared_directory.rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel_parts = path.relative_to(shared_directory).parts
+            if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+                continue
+            entries.append((path.stat().st_mtime_ns, path.relative_to(shared_directory).as_posix()))
+    entries.sort(key=lambda item: (-item[0], item[1]))
+    return [name for _, name in entries[:limit]]
+
+
 def summarize_frontier_ledger(
     items: Sequence[ExplorationItem],
 ) -> tuple[list[str], dict[str, float]]:
@@ -469,6 +486,13 @@ def build_zero_prose_telemetry_header(
         ", ".join(f"{p.member}={p.compaction_events}" for p in pulses if p.compaction_events > 0)
         or "none"
     )
+    recent_mechs = (
+        ", ".join(
+            f"#{it.exploration_id}:{(it.mechanism_family.strip() or 'unspecified')}"
+            for it in settled_candidates[-5:]
+        )
+        or "none"
+    )
     lines.extend(
         [
             "### [PACE & BUDGET] / [RESEARCH & READ HYGIENE] / [FRONTIER DIVERSITY]",
@@ -486,7 +510,8 @@ def build_zero_prose_telemetry_header(
             f"- [FRONTIER DIVERSITY & STAGNATION] distinct_mechanism_families={metrics['distinct_mechanism_families']} | "
             f"untested_corpus_leads={metrics['untested_corpus_leads']} | "
             f"settled_since_primary_advance={metrics['settled_since_primary_advance']} | "
-            f"mature_non_baseline={metrics['mature_non_baseline']}",
+            f"mature_non_baseline={metrics['mature_non_baseline']} | "
+            f"recent_mechanisms=[{recent_mechs}]",
         ]
     )
     baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
@@ -507,6 +532,8 @@ def build_zero_prose_telemetry_header(
         baseline_item,
     )
     shared_dir = resolved / SHARED_DIR_NAME
+    recent_shared = list_recent_shared_files(shared_dir)
+    recent_shared_txt = f" | recent_shared=[{', '.join(recent_shared)}]" if recent_shared else ""
     if lead_item is not None and lead_item.code_workspace_path:
         fp = collect_workspace_code_footprint(
             Path(lead_item.code_workspace_path),
@@ -528,12 +555,12 @@ def build_zero_prose_telemetry_header(
         lines.append(
             f"- [WORKSPACE CODE FOOTPRINT] node=`#{lead_item.exploration_id}` | "
             f"source_files={fp['source_files']} | total_lines={fp['total_lines']}{delta_txt} | "
-            f"largest_files=[{top_txt}] | shared_files={fp['shared_files']} ({fp['shared_total_lines']}L)"
+            f"largest_files=[{top_txt}] | shared_files={fp['shared_files']} ({fp['shared_total_lines']}L){recent_shared_txt}"
         )
     elif shared_dir.is_dir():
         fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
         lines.append(
-            f"- [WORKSPACE CODE FOOTPRINT] shared_files={fp['shared_files']} ({fp['shared_total_lines']}L)"
+            f"- [WORKSPACE CODE FOOTPRINT] shared_files={fp['shared_files']} ({fp['shared_total_lines']}L){recent_shared_txt}"
         )
     reanchor_members = [p.member for p in pulses if p.compactions_since_principle_read >= 1]
     if reanchor_members:
