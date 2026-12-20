@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
@@ -41,6 +42,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
 )
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
@@ -304,6 +306,65 @@ async def run_blind_rsi_checker(
     return await workflow.run_resilient_checker_turn(workspace_id, invoke)
 
 
+def append_rsi_working_register(
+    raw_prompt: str,
+    *,
+    workflow: RsiDefaultWorkflow,
+    supervisor: SupervisorAgent,
+    step_label: str,
+    inner_dir: Path | None,
+    wake_reasons: Sequence[str],
+    first_lap_summary: dict[str, object] | None,
+    principle_reanchor_due: bool,
+    feedback: str | None,
+) -> str:
+    """Attach the Workflow-layer Live Working Register `<system-reminder>` to `Supervisor` step prompts."""
+    active_cand_ws: Path | None = None
+    active_cand_touched: list[Path] = []
+    cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id
+    if cand_id:
+        with suppress(FileNotFoundError):
+            reg_cand = workflow.exploration_pool.get(cand_id)
+            if reg_cand.code_workspace_path and Path(reg_cand.code_workspace_path).is_dir():
+                active_cand_ws = Path(reg_cand.code_workspace_path).resolve()
+                active_cand_touched = [
+                    p
+                    for p in active_cand_ws.rglob("*")
+                    if p.is_file() and p.suffix in {".py", ".j2", ".md"}
+                ][:24]
+
+    rsi_dyn_rows: list[str] = [
+        (
+            f"- Monitored inner session: `{workflow.checkpoint.active_inner_session or 'none'}` "
+            f"(`{inner_dir}`)"
+            if inner_dir is not None
+            else "- Monitored inner session: `none`"
+        ),
+        f"- Wake reasons: {list(wake_reasons)}",
+        f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
+    ]
+    if first_lap_summary is not None:
+        rsi_dyn_rows.append(
+            f"- Active First-Lap Hypothesis: `{first_lap_summary['target_mechanism']}` | "
+            f"expected_delta=`{first_lap_summary['expected_observable_delta']}` | "
+            f"slots_active={first_lap_summary['slots_on_active_workflow']}, "
+            f"slots_legacy={first_lap_summary['slots_pinned_to_legacy_workflow']}"
+        )
+    return append_working_register_reminder(
+        raw_prompt,
+        workflow.session_directory,
+        active_step=step_label,
+        active_member=supervisor.get_full_name(),
+        compaction_events=supervisor.observed_compaction_events,
+        compaction_reanchor_due=principle_reanchor_due,
+        latest_steers=[feedback] if feedback else (),
+        dynamic_sections=(("Workflow-Layer Supervision State", rsi_dyn_rows),),
+        touched_paths=active_cand_touched,
+        active_workspace=active_cand_ws,
+        default_topics=("oversight", "eval", "code_style"),
+    )
+
+
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
     """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with reactive inner pulse wakeups."""
     resolve_active_inner_dir(workflow)
@@ -423,6 +484,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         }
 
         try:
+            reanchor_due = bool(common_ctx["principle_reanchor_due"])
             if state == RsiStep.BOOTSTRAP_BASELINE:
                 supervisor.pending_turn_decision = None
                 body = workflow.render_role_prompt(
@@ -434,7 +496,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     },
                 )
                 await supervisor.request_submission(
-                    merge_prompts([user_hdr, inner_header, body]),
+                    append_rsi_working_register(
+                        merge_prompts([user_hdr, inner_header, body]),
+                        workflow=workflow,
+                        supervisor=supervisor,
+                        step_label=RsiStep.BOOTSTRAP_BASELINE.value,
+                        inner_dir=inner_dir,
+                        wake_reasons=wake_reasons,
+                        first_lap_summary=first_lap_summary,
+                        principle_reanchor_due=reanchor_due,
+                        feedback=feedback,
+                    ),
                     RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
                     retry_prompt="Register `#0` via `create_workflow_candidate` and call `submit_supervision_turn`.",
                 )
@@ -451,7 +523,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     },
                 )
                 await supervisor.request_submission(
-                    merge_prompts([user_hdr, inner_header, s1_body]),
+                    append_rsi_working_register(
+                        merge_prompts([user_hdr, inner_header, s1_body]),
+                        workflow=workflow,
+                        supervisor=supervisor,
+                        step_label=RsiStep.DIAGNOSE_INNER.value,
+                        inner_dir=inner_dir,
+                        wake_reasons=wake_reasons,
+                        first_lap_summary=first_lap_summary,
+                        principle_reanchor_due=reanchor_due,
+                        feedback=feedback,
+                    ),
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
                     retry_prompt="Call `submit_evidence_and_dynamics_review` now.",
                 )
@@ -478,7 +560,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     },
                 )
                 await supervisor.request_submission(
-                    s2_body,
+                    append_rsi_working_register(
+                        s2_body,
+                        workflow=workflow,
+                        supervisor=supervisor,
+                        step_label=RsiStep.EVOLVE_OR_OBSERVE.value,
+                        inner_dir=inner_dir,
+                        wake_reasons=wake_reasons,
+                        first_lap_summary=first_lap_summary,
+                        principle_reanchor_due=reanchor_due,
+                        feedback=feedback,
+                    ),
                     ExpectedToolCalls(
                         step="evolve_or_observe",
                         tools=frozenset({"submit_supervision_turn"}),

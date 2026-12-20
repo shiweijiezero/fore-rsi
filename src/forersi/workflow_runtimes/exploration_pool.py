@@ -76,6 +76,7 @@ __all__ = [
     "format_compact_duration",
     "format_seconds",
     "read_submission",
+    "validate_and_select_parent_anchors",
 ]
 
 EXPLORATIONS_DIR_NAME = "explorations"
@@ -3291,3 +3292,80 @@ def collect_workspace_code_footprint(
         "shared_total_lines": sh_lines,
         "shared_top_files": sh_top,
     }
+
+
+def validate_and_select_parent_anchors(
+    pool: ExplorationPool,
+    raw_parent_ids: Sequence[str],
+    *,
+    primary_parent_id: str | None = None,
+) -> tuple[list[str], str]:
+    """Validate non-baseline `parent_exploration_ids` and choose the physical checkout anchor.
+
+    Enforces two invariants across Task, Workflow, and Infrastructure pools:
+      1. Every referenced parent must exist and be settled (`status in ('mature', 'retired')` and
+         `not cleanup_pending`), rejecting missing, `'rejected'`, or unsettled in-flight nodes.
+      2. At least one parent must be `'mature'` or a settled baseline `'0'`, preventing anchorless
+         `retired -> retired` chains while preserving multi-parent extraction from a co-listed
+         non-mature snapshot.
+      3. When `primary_parent_id` is omitted, physical workspace provisioning defaults to the first
+         `'mature'` parent in `parents` (falling back to `'0'`), while honoring an explicit
+         `primary_parent_id` when continuing an imported `--reference` snapshot paired with an anchor.
+    """
+    parents = list(
+        dict.fromkeys(
+            cleaned
+            for raw in raw_parent_ids
+            if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+        )
+    )
+    if not parents:
+        parents = [BASELINE_ID]
+
+    parent_items: dict[str, ExplorationItem] = {}
+    for pid in parents:
+        try:
+            parent_item = pool.get(pid)
+        except FileNotFoundError as error:
+            raise ValueError(
+                f"Parent exploration `#{pid}` does not exist in the exploration pool."
+            ) from error
+        if parent_item.cleanup_pending or parent_item.status == "rejected":
+            raise ValueError(
+                f"Parent exploration `#{pid}` has status `{parent_item.status}` "
+                f"(cleanup_pending={parent_item.cleanup_pending}) and cannot be inherited."
+            )
+        if parent_item.status in ACTIVE_EXPLORATION_STATUSES:
+            raise ValueError(
+                f"Parent exploration `#{pid}` is still unsettled (`status={parent_item.status!r}`); "
+                "wait until it settles or branch from a settled `mature` frontier node (or `'0'`)."
+            )
+        parent_items[pid] = parent_item
+
+    has_mature_or_baseline_anchor = any(
+        parent_items[pid].status == "mature"
+        or (pid == BASELINE_ID and parent_items[pid].status in ("mature", "retired"))
+        for pid in parents
+    )
+    if not has_mature_or_baseline_anchor:
+        formatted = ", ".join(f"`#{pid}` ({parent_items[pid].status})" for pid in parents)
+        raise ValueError(
+            f"Inheriting non-mature parent node(s) [{formatted}] requires including at least one "
+            "`status == 'mature'` frontier node (or settled baseline `'0'`) in "
+            "`parent_exploration_ids` as a verified anchor."
+        )
+
+    clean_primary = primary_parent_id.strip().lstrip("#") if primary_parent_id else ""
+    if clean_primary:
+        if clean_primary not in parents:
+            raise ValueError(
+                f"`primary_parent_id` {primary_parent_id!r} must be listed in "
+                f"`parent_exploration_ids` {parents!r}."
+            )
+        return parents, clean_primary
+
+    chosen_primary = next(
+        (pid for pid in parents if parent_items[pid].status == "mature"),
+        BASELINE_ID if BASELINE_ID in parents else parents[0],
+    )
+    return parents, chosen_primary

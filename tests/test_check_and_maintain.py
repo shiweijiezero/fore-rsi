@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import time
 from enum import StrEnum
+from pathlib import Path
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -26,6 +29,11 @@ from forersi.workflow_runtimes.workflow_check import (
     verify_workflow_contracts,
     verify_workflow_templates_ast,
 )
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    read_working_register_text,
+    working_register_path,
+)
 from forersi.workflows.maintain.default.state_machine import (
     MAINTAIN_STATE_GRAPH,
     MaintainStep,
@@ -40,6 +48,7 @@ from forersi.workflows.maintain.default.tools import (
     PlannedMaintenanceSlice,
     ScopeAndDesignPlan,
     SliceExecutionReport,
+    create_maintenance_candidate,
     validate_scope_and_design_plan,
     validate_slice_execution,
 )
@@ -52,6 +61,7 @@ __all__ = [
     "test_all_builtin_workflows_pass_zero_token_contract_check",
     "test_maintain_state_graph_slice_relay_and_orphan_scan",
     "test_workflow_check_non_vacuity_fault_injections",
+    "test_working_register_non_compressed_overwrite_and_verify_pulse",
 ]
 
 
@@ -328,3 +338,113 @@ async def test_maintain_state_graph_slice_relay_and_orphan_scan(
         MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY).expected_tool_calls(),
         ExpectedToolCalls,
     )
+
+    # 4. Verify `create_maintenance_candidate` enforces the mature/`#0` parent anchor contract.
+    retired_mid = wf.exploration_pool.add(
+        ExplorationItem(
+            name="RetiredMaintainTry",
+            description="Retired worktree",
+            parent_exploration_ids=["0"],
+            status="retired",
+        ),
+        task_revision_number=1,
+    )
+    with pytest.raises(ToolError, match="mature"):
+        await create_maintenance_candidate(
+            name="AnchorlessChild",
+            description="Reject retired-only parent in forersi-maintain.",
+            repository_path=str(repo_root),
+            parent_exploration_ids=[retired_mid],
+            maintainer=maintainer,
+        )
+    anchored_res = await create_maintenance_candidate(
+        name="AnchoredChild",
+        description="Branch cleanly from #0 while referencing retired attempt.",
+        repository_path=str(repo_root),
+        parent_exploration_ids=[retired_mid, "0"],
+        maintainer=maintainer,
+    )
+    assert anchored_res["provisioned_from_parent_id"] == "0"
+
+
+def test_working_register_non_compressed_overwrite_and_verify_pulse(
+    isolated_forersi_sandbox: ForersiSandbox,
+) -> None:
+    """Verify in-place non-compressed `working_register.md` updates and `<2s` `verify_local.py --pulse`."""
+    repo_root = Path(__file__).resolve().parents[1]
+    sess_dir = isolated_forersi_sandbox.output_dir / "register-pulse-sess"
+    (sess_dir / "shared").mkdir(parents=True, exist_ok=True)
+    detailed_intent = "\n".join(
+        f"- Constraint {idx}: preserve exact cross-platform invariant and full mathematical boundary details without telegraphic truncation."
+        for idx in range(1, 45)
+    )
+    write_private_text(
+        sess_dir / "shared" / "operator_intent.md",
+        f"# Operator Charter\n{detailed_intent}\n",
+    )
+    write_private_text(
+        sess_dir / "shared" / "target_profile.md",
+        "# Target Profile\n- Fast probe: `pytest tests/test_check_and_maintain.py -k pulse`\n",
+    )
+
+    first_prompt = append_working_register_reminder(
+        "Step 1 instructions.",
+        sess_dir,
+        active_step="implement_slice_and_verify",
+        active_member="maintainers/maintainer-1",
+        compaction_events=0,
+        dynamic_sections=(("Pending Slices", ["- [PENDING] slice-old: legacy draft"]),),
+        touched_paths=["src/forersi/workflows/task/default/prompts/explorer/exploration.j2"],
+        repository_root=repo_root,
+    )
+    assert first_prompt.rstrip().endswith("</system-reminder>")
+    assert "[SELF-READ REQUIRED BEFORE SETTLING]" in first_prompt
+    assert "Constraint 44:" in first_prompt
+
+    # Overwrite in place on next step: stale `slice-old` disappears while all 44 constraints remain intact!
+    second_prompt = append_working_register_reminder(
+        "Step 2 instructions.",
+        sess_dir,
+        active_step="settle_turn",
+        active_member="maintainers/maintainer-1",
+        compaction_events=1,
+        compaction_reanchor_due=True,
+        dynamic_sections=(
+            ("Pending Slices", ["- [DONE] slice-1", "- [PENDING] slice-2: verify pulse"]),
+        ),
+        repository_root=repo_root,
+    )
+    disk_register = read_working_register_text(sess_dir)
+    assert "slice-old" not in disk_register
+    assert "slice-2: verify pulse" in disk_register
+    assert "Constraint 44:" in disk_register
+    assert len(disk_register.splitlines()) > 45
+    assert "compactions=1" in second_prompt
+
+    # Execute `scripts/verify_local.py --pulse` against an isolated git repo in `< 2.0s`.
+    pulse_repo = isolated_forersi_sandbox.root / "pulse-repo"
+    init_git_repo(pulse_repo)
+    write_private_text(pulse_repo / "src" / "pkg.py", "X = 1\n")
+    reg_file = working_register_path(sess_dir)
+    started = time.perf_counter()
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "verify_local.py"),
+            "--root",
+            str(pulse_repo),
+            "--pulse",
+            "--register-file",
+            str(reg_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = time.perf_counter() - started
+    assert completed.returncode == 0, completed.stderr
+    assert elapsed < 2.0
+    assert "ForeRSI Fast Pulse" in completed.stdout
+    assert "slice-2: verify pulse" in completed.stdout
+    assert "Constraint 44:" in completed.stdout
+    assert "Zero-Caller Orphan New Python Files" in completed.stdout

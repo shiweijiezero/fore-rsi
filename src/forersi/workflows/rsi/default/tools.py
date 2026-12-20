@@ -19,7 +19,11 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationSubmission
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationSubmission,
+    validate_and_select_parent_anchors,
+)
 from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
@@ -353,6 +357,7 @@ class SupervisorAgent(BaseAgent):
         description: str,
         source_workflow: str | None = None,
         parent_exploration_ids: list[str] | None = None,
+        primary_parent_id: str | None = None,
         target_inner_session: str | None = None,
         target_metrics: list[MetricTarget] | None = None,
         measurements: list[ExperimentMetricResult] | None = None,
@@ -366,20 +371,24 @@ class SupervisorAgent(BaseAgent):
         )
         is_empty = self.workflow.exploration_pool.is_empty()
         builtins = discover_builtin_workflows()
-        parent_ids = (
-            []
-            if is_empty
-            else [p.strip() for p in (parent_exploration_ids or [BASELINE_ID]) if p.strip()]
-        )
+        chosen_parent: str | None = None
 
         try:
+            if is_empty:
+                parent_ids: list[str] = []
+            else:
+                parent_ids, chosen_parent = validate_and_select_parent_anchors(
+                    self.workflow.exploration_pool,
+                    parent_exploration_ids or [BASELINE_ID],
+                    primary_parent_id=primary_parent_id,
+                )
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
                 parent_exploration_ids=parent_ids,
                 target_metrics=target_metrics or [],
             )
-        except ValidationError as error:
+        except (ValidationError, ValueError) as error:
             raise ToolError(str(error)) from error
 
         model_name = self.agent_runtime.agent_config.model
@@ -411,6 +420,7 @@ class SupervisorAgent(BaseAgent):
         else:
             item = ExplorationItem(
                 **sub.model_dump(),
+                provisioned_from_parent_id=chosen_parent,
                 status="exploring",
                 workgroup_name=self.workgroup.workgroup_name,
                 explorer_name=self.agent_name,
@@ -442,8 +452,8 @@ class SupervisorAgent(BaseAgent):
                 if not src_path.is_dir():
                     raise ToolError(f"`source_workflow` directory not found: {src_path}")
                 copy_workflow_tree(src_path, ws_dir)
-        elif parent_ids:
-            parent_item = self.workflow.exploration_pool.get(parent_ids[0])
+        elif chosen_parent is not None:
+            parent_item = self.workflow.exploration_pool.get(chosen_parent)
             if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
                 copy_workflow_tree(Path(parent_item.code_workspace_path).resolve(), ws_dir)
             else:

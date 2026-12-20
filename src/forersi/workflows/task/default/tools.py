@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationSubmission,
+    validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
 from forersi.workflow_runtimes.task import TaskSubmission
@@ -410,7 +411,9 @@ class ExplorerAgent(BaseAgent):
         self.workflow.checkpoint.study_rounds = next_round
         if cleaned_summary:
             existing_corpus = (
-                self.workflow.research_corpus_path.read_text(encoding="utf-8", errors="replace").strip()
+                self.workflow.research_corpus_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
                 if self.workflow.research_corpus_path.is_file()
                 else "# Shared Cross-Disciplinary Research Corpus"
             )
@@ -581,20 +584,22 @@ class ExplorerAgent(BaseAgent):
         slot = self.bound_slot
         assert slot is not None
         is_baseline = not self.workflow.has_baseline_item()
-        parents = (
-            []
-            if is_baseline
-            else [p.strip() for p in (parent_exploration_ids or ["0"]) if p.strip()]
-        )
-        if not is_baseline and not parents:
-            parents = [BASELINE_ID]
-
-        record_md = self.read_draft_text(self.record_draft_path) or description.strip()
-        spec_md = self.read_draft_text(self.spec_draft_path) or None
-
-        clean_family = " ".join(mechanism_family.split())[:120]
-        clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
+        chosen_parent = BASELINE_ID
         try:
+            if is_baseline:
+                parents: list[str] = []
+            else:
+                parents, chosen_parent = validate_and_select_parent_anchors(
+                    self.workflow.exploration_pool,
+                    parent_exploration_ids or [BASELINE_ID],
+                    primary_parent_id=primary_parent_id,
+                )
+
+            record_md = self.read_draft_text(self.record_draft_path) or description.strip()
+            spec_md = self.read_draft_text(self.spec_draft_path) or None
+
+            clean_family = " ".join(mechanism_family.split())[:120]
+            clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
@@ -667,11 +672,6 @@ class ExplorerAgent(BaseAgent):
                 self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
             return {"exploration_id": eid, "status": initial_status}
 
-        chosen_parent = (
-            primary_parent_id.strip()
-            if (primary_parent_id and primary_parent_id.strip() in parents)
-            else parents[0]
-        )
         parent_source = resolve_parent_checkout_source(
             self.workflow.exploration_pool,
             chosen_parent,
@@ -715,12 +715,18 @@ class ExplorerAgent(BaseAgent):
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
             self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
         slot.active_item_id = eid
+        slot.continuation_parent_id = None
+        slot.suggested_direction = None
         slot.prose_fix_used = False
         slot.live_focus = None
         slot.feedback = None
         self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
         self.workflow.wake_explorers()
-        return {"exploration_id": eid, "code_workspace_path": str(target_ws)}
+        return {
+            "exploration_id": eid,
+            "provisioned_from_parent_id": chosen_parent,
+            "code_workspace_path": str(target_ws),
+        }
 
     async def switch_primary_parent(
         self,
@@ -731,16 +737,20 @@ class ExplorerAgent(BaseAgent):
     ) -> dict[str, object]:
         """Re-provision an `exploring` multi-parent checkout onto a different `primary_parent_id`."""
         item = self.workflow.exploration_pool.get(exploration_id.strip())
-        if primary_parent_id.strip() not in item.parent_exploration_ids:
-            raise ToolError(
-                f"`primary_parent_id` {primary_parent_id!r} must be in {item.parent_exploration_ids!r}."
+        try:
+            _, chosen_primary = validate_and_select_parent_anchors(
+                self.workflow.exploration_pool,
+                item.parent_exploration_ids,
+                primary_parent_id=primary_parent_id,
             )
+        except ValueError as error:
+            raise ToolError(str(error)) from error
         parent_src = resolve_parent_checkout_source(
             self.workflow.exploration_pool,
-            primary_parent_id.strip(),
+            chosen_primary,
         )
         if parent_src is None or not item.code_workspace_path:
-            raise ToolError(f"Parent `#{primary_parent_id}` has no reconstructible checkout.")
+            raise ToolError(f"Parent `#{chosen_primary}` has no reconstructible checkout.")
         ws = Path(item.code_workspace_path)
         backup = ws.with_name(f".{ws.name}.bak")
         shutil.rmtree(backup, ignore_errors=True)
@@ -755,11 +765,11 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(f"Failed to switch primary parent checkout: {error}") from error
         finally:
             shutil.rmtree(backup, ignore_errors=True)
-        updates: dict[str, Any] = {"provisioned_from_parent_id": primary_parent_id.strip()}
+        updates: dict[str, Any] = {"provisioned_from_parent_id": chosen_primary}
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
         self.workflow.exploration_pool.update(exploration_id.strip(), updates)
-        return {"switched_to": primary_parent_id.strip(), "reason": reason.strip()}
+        return {"switched_to": chosen_primary, "reason": reason.strip()}
 
     async def submit_exploration_update(
         self,
@@ -816,9 +826,14 @@ class ExplorerAgent(BaseAgent):
                 " ".join(r.split()) for r in external_refs if str(r).strip()
             ]
         if parent_exploration_ids is not None and eid != BASELINE_ID:
-            updates["parent_exploration_ids"] = [
-                p.strip() for p in parent_exploration_ids if p.strip()
-            ]
+            try:
+                updated_parents, _ = validate_and_select_parent_anchors(
+                    self.workflow.exploration_pool,
+                    parent_exploration_ids,
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            updates["parent_exploration_ids"] = updated_parents
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             updates["submitted_workspace_fingerprint"] = compute_workspace_fingerprint(
                 Path(item.code_workspace_path)

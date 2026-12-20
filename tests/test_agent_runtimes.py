@@ -1310,9 +1310,7 @@ async def test_research_fetch_offline_tarball_safety_and_shallow_clone(
 
     lit_dir = tmp_path / "cache" / "literature"
     repos_dir = tmp_path / "cache" / "repos"
-    search_tool, fetch_tool = build_research_mcp_tools(
-        literature_dir=lit_dir, repos_dir=repos_dir
-    )
+    search_tool, fetch_tool = build_research_mcp_tools(literature_dir=lit_dir, repos_dir=repos_dir)
     offline_search = await search_tool(source="openalex", query_or_id="flash attention", limit=5)
     assert offline_search["status"] == "offline"
     assert offline_search["results"] == []
@@ -1430,13 +1428,48 @@ def test_inflight_pulse_splits_research_micro_slice_visual_and_principle_recency
             "message": {
                 "role": "assistant",
                 "content": [
-                    {"type": "tool_use", "id": "1", "name": "WebSearch", "input": {"query": "arxiv"}},
-                    {"type": "tool_use", "id": "2", "name": "mcp__forersi__research_search", "input": {"source": "openalex", "query_or_id": "x"}},
-                    {"type": "tool_use", "id": "3", "name": "Bash", "input": {"command": "git clone --depth 1 https://github.com/a/b"}},
-                    {"type": "tool_use", "id": "4", "name": "read_file", "input": {"Path": "/repo/main.py", "StartLine": 1, "EndLine": 50}},
-                    {"type": "tool_use", "id": "5", "name": "read_file", "input": {"Path": "/repo/full.py", "StartLine": 1, "EndLine": 400}},
-                    {"type": "tool_use", "id": "6", "name": "write_file", "input": {"Path": "/repo/artifacts/curve.png"}},
-                    {"type": "tool_use", "id": "7", "name": "read_file", "input": {"Path": "/repo/artifacts/curve.png"}},
+                    {
+                        "type": "tool_use",
+                        "id": "1",
+                        "name": "WebSearch",
+                        "input": {"query": "arxiv"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "2",
+                        "name": "mcp__forersi__research_search",
+                        "input": {"source": "openalex", "query_or_id": "x"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "3",
+                        "name": "Bash",
+                        "input": {"command": "git clone --depth 1 https://github.com/a/b"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "4",
+                        "name": "read_file",
+                        "input": {"Path": "/repo/main.py", "StartLine": 1, "EndLine": 50},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "5",
+                        "name": "read_file",
+                        "input": {"Path": "/repo/full.py", "StartLine": 1, "EndLine": 400},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "6",
+                        "name": "write_file",
+                        "input": {"Path": "/repo/artifacts/curve.png"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "7",
+                        "name": "read_file",
+                        "input": {"Path": "/repo/artifacts/curve.png"},
+                    },
                 ],
             },
         }
@@ -1446,7 +1479,14 @@ def test_inflight_pulse_splits_research_micro_slice_visual_and_principle_recency
     monitor = InFlightPulseMonitor()
     pulses = monitor.sample_session(
         sess,
-        live_agents=[{"member": "explorers/explorer-1", "state": "running", "transcript_path": str(tx_file), "item_ids": []}],
+        live_agents=[
+            {
+                "member": "explorers/explorer-1",
+                "state": "running",
+                "transcript_path": str(tx_file),
+                "item_ids": [],
+            }
+        ],
         items=[],
     )
     assert len(pulses) == 1
@@ -1469,7 +1509,14 @@ def test_inflight_pulse_splits_research_micro_slice_visual_and_principle_recency
                     "message": {
                         "role": "assistant",
                         "content": [
-                            {"type": "tool_use", "id": "8", "name": "read_file", "input": {"Path": "/repo/workflows/principles/eval_and_velocity.md"}}
+                            {
+                                "type": "tool_use",
+                                "id": "8",
+                                "name": "read_file",
+                                "input": {
+                                    "Path": "/repo/workflows/principles/eval_and_velocity.md"
+                                },
+                            }
                         ],
                     },
                 }
@@ -1478,7 +1525,14 @@ def test_inflight_pulse_splits_research_micro_slice_visual_and_principle_recency
         )
     pulses_after = monitor.sample_session(
         sess,
-        live_agents=[{"member": "explorers/explorer-1", "state": "running", "transcript_path": str(tx_file), "item_ids": []}],
+        live_agents=[
+            {
+                "member": "explorers/explorer-1",
+                "state": "running",
+                "transcript_path": str(tx_file),
+                "item_ids": [],
+            }
+        ],
         items=[],
     )
     assert pulses_after[0].principle_read_count == 1

@@ -37,6 +37,7 @@ Follow the same discipline inside classes and across file splits:
 - Write complete, unabbreviated domain names without leading single underscores (`rollback_failed_launch`, not `_rollback_failed_launch`). Express public boundaries through `__all__`, subpackage layout, and top-down ordering, reserving leading underscores for Python dunder methods or third-party framework hooks.
 - Keep code that changes together in one single-owner module, splitting only orthogonal concerns such as worker scheduling versus declarative state/driver loops, or SQLite persistence versus read-only UI views.
 - When a first-party file grows past 300 effective code lines or a function grows past 150 effective code lines (excluding blank lines, comments, and docstrings), read the whole module and simplify accumulated drift instead of appending more branches at the bottom.
+- Conciseness is not compression: cut redundant wrapper layers, dead branches, and obsolete shims, never readability. Do not code-golf multiple unrelated assignments onto one line, cram deeply nested comprehensions into 180-character one-liners, or strip invariant comments and docstrings to fit an arbitrary line count.
 - Never slice sequential steps by line count into single-caller fragments, leave one-line forwarding wrappers on host classes, pass parallel mutable dicts across modules, add reverse host callbacks, or mutate another module's storage files directly.
 
 ## Docstrings, comments, and ASCII flow diagrams

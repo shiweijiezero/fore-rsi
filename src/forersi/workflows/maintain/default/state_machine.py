@@ -17,6 +17,7 @@ from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 from forersi.workflow_runtimes.turn1_briefing import Turn1Briefing, VerifiedFact
+from forersi.workflow_runtimes.working_register import working_register_path
 from forersi.workflows.rsi.change_ledger import run_git_query
 
 from .tools import PlannedMaintenanceSlice
@@ -54,7 +55,12 @@ MAINTAIN_STATE_GRAPH: StateGraph[MaintainStep] = StateGraph(
             ),
             template="maintainer/scope_and_design.j2",
             exit_tools=frozenset({"submit_scope_and_design_plan"}),
-            allowed_next=frozenset({MaintainStep.IMPLEMENT_SLICE_AND_VERIFY, MaintainStep.SETTLE_TURN}),
+            allowed_next=frozenset(
+                {
+                    MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
+                    MaintainStep.SETTLE_TURN,
+                }
+            ),
         ),
         StepSpec(
             state=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
@@ -64,14 +70,24 @@ MAINTAIN_STATE_GRAPH: StateGraph[MaintainStep] = StateGraph(
             ),
             template="maintainer/implement_slice.j2",
             exit_tools=frozenset({"submit_slice_execution"}),
-            allowed_next=frozenset({MaintainStep.IMPLEMENT_SLICE_AND_VERIFY, MaintainStep.SETTLE_TURN}),
+            allowed_next=frozenset(
+                {
+                    MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
+                    MaintainStep.SETTLE_TURN,
+                }
+            ),
         ),
         StepSpec(
             state=MaintainStep.SETTLE_TURN,
             purpose="Settle cycle via promote_candidate, continue_iteration, retire_candidate, or finish.",
             template="maintainer/decide_turn.j2",
             exit_tools=frozenset({"submit_maintenance_turn"}),
-            allowed_next=frozenset({MaintainStep.SCOPE_AND_DESIGN, MaintainStep.BLIND_CHECK}),
+            allowed_next=frozenset(
+                {
+                    MaintainStep.SCOPE_AND_DESIGN,
+                    MaintainStep.BLIND_CHECK,
+                }
+            ),
         ),
         StepSpec(
             state=MaintainStep.BLIND_CHECK,
@@ -100,14 +116,27 @@ def scan_orphan_new_files(worktree_base: Path, *, git_base: str | None = None) -
     resolved = worktree_base.expanduser().resolve()
     if not resolved.is_dir() or not (resolved / ".git").exists():
         return []
+
     revision = (git_base or "HEAD").strip() or "HEAD"
-    added = run_git_query(resolved, ["diff", "--name-only", "--diff-filter=A", revision]).splitlines()
-    untracked = run_git_query(resolved, ["ls-files", "--others", "--exclude-standard"]).splitlines()
-    candidate_rels = sorted({
-        rel.strip().replace("\\", "/")
-        for rel in (*added, *untracked)
-        if rel.strip().endswith(".py") and not rel.strip().startswith("tests/") and Path(rel.strip()).name != "__init__.py"
-    })
+    added = run_git_query(
+        resolved,
+        ["diff", "--name-only", "--diff-filter=A", revision],
+    ).splitlines()
+    untracked = run_git_query(
+        resolved,
+        ["ls-files", "--others", "--exclude-standard"],
+    ).splitlines()
+
+    candidate_set: set[str] = set()
+    for raw_rel in (*added, *untracked):
+        cleaned = raw_rel.strip().replace("\\", "/")
+        if (
+            cleaned.endswith(".py")
+            and not cleaned.startswith("tests/")
+            and Path(cleaned).name != "__init__.py"
+        ):
+            candidate_set.add(cleaned)
+    candidate_rels = sorted(candidate_set)
     if not candidate_rels:
         return []
 
@@ -115,15 +144,30 @@ def scan_orphan_new_files(worktree_base: Path, *, git_base: str | None = None) -
     for root in (resolved / "src", resolved / "scripts", resolved / "tests"):
         if not root.is_dir():
             continue
-        for py in root.rglob("*.py"):
-            if not any(part in EXCLUDED_WALK_DIRECTORIES for part in py.relative_to(resolved).parts):
-                with suppress(OSError, UnicodeDecodeError):
-                    corpus.append((py.relative_to(resolved).as_posix(), py.read_text(encoding="utf-8")))
+        for py_file in root.rglob("*.py"):
+            rel_parts = py_file.relative_to(resolved).parts
+            if any(part in EXCLUDED_WALK_DIRECTORIES for part in rel_parts):
+                continue
+            with suppress(OSError, UnicodeDecodeError):
+                corpus.append(
+                    (
+                        py_file.relative_to(resolved).as_posix(),
+                        py_file.read_text(encoding="utf-8"),
+                    )
+                )
 
     orphans: list[str] = []
     for rel_path in candidate_rels:
         stem = Path(rel_path).stem
-        if len(stem) >= 3 and not any(peer != rel_path and stem in text and is_symbol_imported_or_referenced(text, stem) for peer, text in corpus):
+        if len(stem) < 3:
+            continue
+        has_caller = any(
+            peer_path != rel_path
+            and stem in source_text
+            and is_symbol_imported_or_referenced(source_text, stem)
+            for peer_path, source_text in corpus
+        )
+        if not has_caller:
             orphans.append(rel_path)
     return orphans
 
@@ -133,57 +177,119 @@ def is_symbol_imported_or_referenced(source_text: str, module_stem: str) -> bool
     with suppress(SyntaxError):
         tree = ast.parse(source_text)
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and ((node.module and module_stem in node.module.split(".")) or any(a.name == module_stem for a in node.names)):
-                return True
-            if isinstance(node, ast.Import) and any(module_stem in a.name.split(".") for a in node.names):
-                return True
-            if isinstance(node, ast.Name) and node.id == module_stem:
+            if isinstance(node, ast.ImportFrom):
+                in_module = bool(node.module and module_stem in node.module.split("."))
+                in_aliases = any(alias.name == module_stem for alias in node.names)
+                if in_module or in_aliases:
+                    return True
+            elif isinstance(node, ast.Import):
+                if any(module_stem in alias.name.split(".") for alias in node.names):
+                    return True
+            elif isinstance(node, ast.Name) and node.id == module_stem:
                 return True
         return False
     return module_stem in source_text
 
 
 def build_maintain_blind_check_header(
-    workflow: ForersiMaintainWorkflow, *, change_ledger_headline: str, candidate: ExplorationItem | None, orphan_new_files: Sequence[str],
+    workflow: ForersiMaintainWorkflow,
+    *,
+    change_ledger_headline: str,
+    candidate: ExplorationItem | None,
+    orphan_new_files: Sequence[str],
 ) -> str:
     """Build Pass-1 first-screen `Zero-Prose Telemetry Header` plus slice and orphan-file ledgers."""
-    cid = [candidate.exploration_id] if candidate is not None and candidate.exploration_id else ()
-    base_header = build_zero_prose_telemetry_header(workflow.session_directory, candidate_ids=cid)
+    candidate_ids = (
+        [candidate.exploration_id] if candidate is not None and candidate.exploration_id else ()
+    )
+    base_header = build_zero_prose_telemetry_header(
+        workflow.session_directory,
+        candidate_ids=candidate_ids,
+    )
     planned = load_planned_slices(workflow)
     completed = set(workflow.checkpoint.completed_slice_ids)
-    remaining = [s.slice_id for s in planned if s.slice_id not in completed]
+    remaining = [item.slice_id for item in planned if item.slice_id not in completed]
     ext_refs = workflow.checkpoint.external_primary_references
-    return "\n".join([
-        base_header, "", "### Maintain Diff, Slice Reconciliation & Orphan Scan",
-        f"- {change_ledger_headline}",
-        f"- Frozen slices: completed={len(completed)}/{len(planned)} (completed={sorted(completed)}, remaining={remaining})",
-        f"- External primary references: {len(ext_refs)}" + (f" ({', '.join(ext_refs[:4])})" if ext_refs else ""),
-        f"- Read-only prototype path: `{workflow.checkpoint.readonly_prototype_path or 'none'}`",
-        f"- Zero-caller orphan new Python modules: {list(orphan_new_files) if orphan_new_files else 'none'}",
-    ])
+    refs_suffix = f" ({', '.join(ext_refs[:4])})" if ext_refs else ""
+    orphan_summary = list(orphan_new_files) if orphan_new_files else "none"
+    return "\n".join(
+        [
+            base_header,
+            "",
+            "### Maintain Diff, Slice Reconciliation & Orphan Scan",
+            f"- {change_ledger_headline}",
+            (
+                f"- Frozen slices: completed={len(completed)}/{len(planned)} "
+                f"(completed={sorted(completed)}, remaining={remaining})"
+            ),
+            f"- External primary references: {len(ext_refs)}{refs_suffix}",
+            f"- Read-only prototype path: `{workflow.checkpoint.readonly_prototype_path or 'none'}`",
+            f"- Zero-caller orphan new Python modules: {orphan_summary}",
+        ]
+    )
 
 
 def build_slice_relay_turn1_briefing(
-    workflow: ForersiMaintainWorkflow, *, candidate_id: str, worktree_path: Path, summary_of_evidence: str,
+    workflow: ForersiMaintainWorkflow,
+    *,
+    candidate_id: str,
+    worktree_path: Path,
+    summary_of_evidence: str,
 ) -> Turn1Briefing:
     """Build a 4-section clean-boundary `Turn1Briefing` (zero code recipes) for same-worktree relay."""
     planned = load_planned_slices(workflow)
     completed_set = set(workflow.checkpoint.completed_slice_ids)
     facts: list[VerifiedFact] = [
-        VerifiedFact(source=str(worktree_path), fact=f"Preserved active candidate `#{candidate_id}` Git worktree with completed slice edits intact."),
+        VerifiedFact(
+            source=str(worktree_path),
+            fact=f"Preserved active candidate `#{candidate_id}` Git worktree with completed slice edits intact.",
+        ),
     ]
-    plan_file = workflow.workflow_runtime_directory / f"plan_cycle_{workflow.checkpoint.review_number}.json"
+    register_file = working_register_path(workflow.session_directory)
+    if register_file.is_file():
+        register_body = register_file.read_text(encoding="utf-8", errors="replace").strip()
+        if register_body:
+            facts.append(
+                VerifiedFact(
+                    source=str(register_file),
+                    fact=f"Inherited live working register:\n{register_body}",
+                )
+            )
+    plan_file = (
+        workflow.workflow_runtime_directory / f"plan_cycle_{workflow.checkpoint.review_number}.json"
+    )
     if plan_file.is_file():
-        facts.append(VerifiedFact(source=str(plan_file), fact="Frozen Stage-1 ScopeAndDesignPlan and slice checklist on disk."))
-    for item in (s for s in planned if s.slice_id in completed_set):
-        facts.append(VerifiedFact(source=", ".join(item.target_modules[:4]), fact=f"Slice `{item.slice_id}` passed `<3s` probe `{item.fast_probe_command}`."))
+        facts.append(
+            VerifiedFact(
+                source=str(plan_file),
+                fact="Frozen Stage-1 ScopeAndDesignPlan and slice checklist on disk.",
+            )
+        )
+    for item in planned:
+        if item.slice_id in completed_set:
+            facts.append(
+                VerifiedFact(
+                    source=", ".join(item.target_modules[:4]),
+                    fact=f"Slice `{item.slice_id}` passed `<3s` probe `{item.fast_probe_command}`.",
+                )
+            )
     if workflow.checkpoint.readonly_prototype_path:
-        facts.append(VerifiedFact(source=workflow.checkpoint.readonly_prototype_path, fact="Verified read-only prototype script."))
-    facts.extend(VerifiedFact(source=r, fact="External primary reference.") for r in workflow.checkpoint.external_primary_references[:4])
+        facts.append(
+            VerifiedFact(
+                source=workflow.checkpoint.readonly_prototype_path,
+                fact="Verified read-only prototype script.",
+            )
+        )
+    for ref in workflow.checkpoint.external_primary_references[:4]:
+        facts.append(VerifiedFact(source=ref, fact="External primary reference."))
 
     invariants = [
-        f"Remaining slice `{item.slice_id}` ({item.expected_net_direction}): modules={item.target_modules} | probe=`{item.fast_probe_command}`"
-        for item in planned if item.slice_id not in completed_set
+        (
+            f"Remaining slice `{item.slice_id}` ({item.expected_net_direction}): "
+            f"modules={item.target_modules} | probe=`{item.fast_probe_command}`"
+        )
+        for item in planned
+        if item.slice_id not in completed_set
     ]
     invariants.append(
         "Complete all remaining frozen slices, subtract dead code and tests cleanly, and pass "
@@ -192,8 +298,9 @@ def build_slice_relay_turn1_briefing(
     return Turn1Briefing(
         kind="boundary",
         clarified_stage_goal=(
-            f"Continue candidate `#{candidate_id}` from clean slice boundary (`{summary_of_evidence.strip()[:220]}`) "
-            "and finish remaining frozen slices without re-doing completed work."
+            f"Continue candidate `#{candidate_id}` from clean slice boundary "
+            f"(`{summary_of_evidence.strip()}`) and finish remaining frozen slices "
+            "without re-doing completed work."
         ),
         applicable_principles=(
             "Read complete modified and caller modules (`<=800` lines in one parallel batch) before editing.",

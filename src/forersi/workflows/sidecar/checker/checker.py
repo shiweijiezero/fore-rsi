@@ -498,10 +498,14 @@ class CheckerAgent(BaseAgent):
 
         blocks.append(
             "\nAudit raw code diffs, `#0` workload/invariant parity, and raw `artifacts/` BEFORE "
-            "weighing the author's claim. Classify any rejection honestly as `'premise_or_bloat'` "
-            "(direction, premise, parity, metric regression, or wrapper bloat) vs `'prose_only'` "
-            "(code and measurements 100% valid, only conclusion phrasing overstated). Submit via "
-            "`submit_publication_check`."
+            "weighing the author's claim. Verify that the candidate cleaned up its own trial "
+            "remnants and directly superseded code; for dedicated decomposition stepping stones "
+            "(`adopted_conditions=[]`), confirm deleted branches are truly dead paths and outputs "
+            "match the `mature` parent instance-by-instance across full eval, holdout/sub-family "
+            "buckets, and degenerate boundary inputs. Classify any rejection honestly as "
+            "`'premise_or_bloat'` (direction, premise, parity, metric regression, or wrapper "
+            "bloat) vs `'prose_only'` (code and measurements 100% valid, only conclusion phrasing "
+            "overstated). Submit via `submit_publication_check`."
         )
         prompt = "\n".join(blocks)
         prior_bound = self.temporary_bound_node_ids

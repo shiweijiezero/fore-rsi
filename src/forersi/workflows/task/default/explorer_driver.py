@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forersi.reporting import BASELINE_ID
+from forersi.reporting.frontier_brief import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.research_fetch import (
@@ -40,6 +41,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     DeadEndAutopsy,
     KickDirective,
 )
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
@@ -709,7 +711,9 @@ class ExplorerPoolDriver:
         }
 
         if slot.state == ExplorerStep.STUDY_PRIMARY:
-            reachability = self.workflow.checkpoint.network_reachability or probe_network_reachability()
+            reachability = (
+                self.workflow.checkpoint.network_reachability or probe_network_reachability()
+            )
             self.workflow.checkpoint.network_reachability = reachability
             ctx.update(
                 {
@@ -735,18 +739,31 @@ class ExplorerPoolDriver:
             if slot.suggested_direction is None and self.workflow.checkpoint.requested_directions:
                 slot.suggested_direction = self.workflow.checkpoint.requested_directions.pop(0)
             pool_items = self.workflow.exploration_pool.list()
-            parent_item: ExplorationItem | None = None
+            ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
+            parent_item: ExplorationItem | None = ranked_mature[0] if ranked_mature else None
+            continuation_snapshot: ExplorationItem | None = None
             if slot.continuation_parent_id:
                 with suppress(FileNotFoundError):
-                    parent_item = self.workflow.exploration_pool.get(slot.continuation_parent_id)
-            elif mature_items := [it for it in pool_items if it.status == "mature"]:
-                parent_item = mature_items[-1]
+                    cont_item = self.workflow.exploration_pool.get(slot.continuation_parent_id)
+                    if cont_item.status == "mature":
+                        parent_item = cont_item
+                    else:
+                        continuation_snapshot = cont_item
             if parent_item is not None and parent_item.exploration_id:
                 pdir = self.workflow.exploration_pool.item_directory(
                     parent_item.exploration_id, parent_item.name
                 )
                 ctx["exploration_item"] = parent_item
                 ctx["exploration_record_path"] = pdir / parent_item.exploration_record_path
+            if continuation_snapshot is not None and continuation_snapshot.exploration_id:
+                cdir = self.workflow.exploration_pool.item_directory(
+                    continuation_snapshot.exploration_id,
+                    continuation_snapshot.name,
+                )
+                ctx["continuation_snapshot_item"] = continuation_snapshot
+                ctx["continuation_snapshot_record_path"] = (
+                    cdir / continuation_snapshot.exploration_record_path
+                )
             ctx.update(
                 {
                     "suggested_direction": slot.suggested_direction,
@@ -781,7 +798,8 @@ class ExplorerPoolDriver:
                     / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "network_reachability": (
-                        self.workflow.checkpoint.network_reachability or probe_network_reachability()
+                        self.workflow.checkpoint.network_reachability
+                        or probe_network_reachability()
                     ),
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
@@ -803,7 +821,40 @@ class ExplorerPoolDriver:
             ctx,
             exploration_id=slot.active_item_id,
         )
-        return merge_prompts([user_hdr, body])
+        merged = merge_prompts([user_hdr, body])
+        active_ws: Path | None = None
+        slot_rows: list[str] = [
+            f"- Slot #{slot.slot_index}: step=`{slot.state}`, active_node=`{slot.active_item_id or 'none'}`"
+        ]
+        if slot.active_item_id:
+            with suppress(FileNotFoundError):
+                active_node = self.workflow.exploration_pool.get(slot.active_item_id)
+                if (
+                    active_node.code_workspace_path
+                    and Path(active_node.code_workspace_path).is_dir()
+                ):
+                    active_ws = Path(active_node.code_workspace_path).resolve()
+                slot_rows.append(
+                    f"- Active node `#{slot.active_item_id}` (`{active_node.name}`): "
+                    f"parents={list(active_node.parent_exploration_ids)}, "
+                    f"provisioned_base=`#{active_node.provisioned_from_parent_id or 'root'}`, "
+                    f"workspace=`{active_node.code_workspace_path}`"
+                )
+        if slot.suggested_direction:
+            slot_rows.append(f"- Queued requested direction: {slot.suggested_direction}")
+        if slot.feedback:
+            slot_rows.append(f"- Active step feedback: {slot.feedback}")
+        return append_working_register_reminder(
+            merged,
+            self.workflow.session_directory,
+            active_step=str(slot.state),
+            active_member=agent.get_full_name(),
+            compaction_events=agent.observed_compaction_events,
+            compaction_reanchor_due=bool(ctx.get("principle_reanchor_due")),
+            dynamic_sections=(("Active Explorer Slot State & Invariants", slot_rows),),
+            active_workspace=active_ws,
+            default_topics=("eval", "oversight", "code_style"),
+        )
 
     async def ensure_slot_agent(
         self,

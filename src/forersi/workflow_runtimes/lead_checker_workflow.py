@@ -1138,6 +1138,7 @@ class ResumableCycleSession:
         retry_prompt: str,
         validate: Callable[[ModelT], ModelT] | None = None,
         on_restored: Callable[[ModelT], ModelT | None] | None = None,
+        prompt_tail_builder: Callable[[str], str] | None = None,
     ) -> ModelT:
         """Restore `cache_key` from `saved_cycle` if valid, or execute `agent.ask` and checkpoint it."""
         if cache_key is not None:
@@ -1164,6 +1165,8 @@ class ResumableCycleSession:
                     )
         rendered_step = self.workflow.render_role_prompt(template, dict(context))
         prompt = self.prefix_user_header_once(rendered_step)
+        if prompt_tail_builder is not None:
+            prompt = prompt_tail_builder(prompt)
         result = await self.agent.ask(
             prompt,
             model_cls,

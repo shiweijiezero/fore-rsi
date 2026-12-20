@@ -394,7 +394,9 @@ async def wait_for_watchdog_anomaly(
             )
             has_settled = any(it.status in ("mature", "retired") for it in items)
             elapsed_target = int(
-                collect_session_telemetry_metrics(target_dir, pulses=pulses).get("elapsed_seconds", 0)
+                collect_session_telemetry_metrics(target_dir, pulses=pulses).get(
+                    "elapsed_seconds", 0
+                )
             )
             cold_cap = max(30, int(workflow.checkpoint.cold_start_checkin_seconds))
             if (
@@ -712,8 +714,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 review_number=rev_num,
             )
             workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
-            workflow.checkpoint.next_check_at_epoch = (
-                time.time() + float(decision.next_check_after_seconds)
+            workflow.checkpoint.next_check_at_epoch = time.time() + float(
+                decision.next_check_after_seconds
             )
             workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
             workflow.checkpoint.horizon_mode = decision.horizon_mode

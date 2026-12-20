@@ -403,10 +403,23 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
             if not raw_cmd or (" " not in raw_cmd and "/" not in raw_cmd):
                 continue
             low = raw_cmd.lower()
-            if any(
-                k in low
-                for k in ("pytest", "python", "uv ", "bench", "eval", "probe", "cargo", "./", "bash")
-            ) and raw_cmd not in seen_cmds:
+            if (
+                any(
+                    k in low
+                    for k in (
+                        "pytest",
+                        "python",
+                        "uv ",
+                        "bench",
+                        "eval",
+                        "probe",
+                        "cargo",
+                        "./",
+                        "bash",
+                    )
+                )
+                and raw_cmd not in seen_cmds
+            ):
                 seen_cmds.add(raw_cmd)
                 cmds.append(f"`{raw_cmd}`")
             if len(cmds) >= 4:

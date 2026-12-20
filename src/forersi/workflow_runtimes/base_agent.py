@@ -52,6 +52,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -1458,6 +1459,19 @@ class BaseAgent:
                 reanchor_note = self.build_compaction_reanchor_note().strip()
                 if reanchor_note:
                     composed = f"{reanchor_note}\n\n{composed}"
+                if not self.agent_runtime.is_entry_pane and self.role_name not in (
+                    "Coordinator",
+                    "Checker",
+                    "Watchdog",
+                ):
+                    composed = append_working_register_reminder(
+                        composed,
+                        self.base_workflow.session_directory,
+                        active_step=self.active_step_name,
+                        active_member=self.get_full_name(),
+                        compaction_events=self.observed_compaction_events,
+                        compaction_reanchor_due=True,
+                    )
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
                 inbox_json = format_bounded_inbox_json(
@@ -1592,6 +1606,19 @@ class BaseAgent:
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
             notice = f"[Urgent factual update from {sender_label}]\n{cleaned}"
+            if not self.agent_runtime.is_entry_pane and self.role_name not in (
+                "Coordinator",
+                "Checker",
+                "Watchdog",
+            ):
+                notice = append_working_register_reminder(
+                    notice,
+                    self.base_workflow.session_directory,
+                    active_step=self.active_step_name,
+                    active_member=self.get_full_name(),
+                    compaction_events=self.observed_compaction_events,
+                    latest_steers=(cleaned,),
+                )
             steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
             self.base_workflow.record_member_turn_usage(
                 self,

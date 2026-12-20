@@ -67,6 +67,7 @@ __all__ = [
     "test_directory_workflow_copy_load_archive_and_bad_template_rejection",
     "test_live_workflow_overlay_hot_switch_sub_ms_rollback_and_turn1_briefing",
     "test_maintain_and_sidecar_knowledge_safety_defaults",
+    "test_mature_parent_anchor_contract_and_parsimonious_frontier_ranking",
     "test_reference_frontier_adoption_and_reclaimed_root_continuation",
     "test_zero_prose_telemetry_header_and_global_situation_snapshot",
 ]
@@ -157,15 +158,17 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
 
     ws0 = prior_dir / "workspaces" / "0-baseline"
     ws1 = prior_dir / "workspaces" / "1-frontier"
-    ws2 = prior_dir / "workspaces" / "2-reclaimed-best"
+    ws2 = prior_dir / "workspaces" / "2-reclaimed-retired"
+    ws3 = prior_dir / "workspaces" / "3-reclaimed-mature"
     ws0.parent.mkdir(parents=True, exist_ok=True)
-    for target_ws in (ws0, ws1, ws2):
+    for target_ws in (ws0, ws1, ws2, ws3):
         subprocess.run(
             ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(target_ws)],
             check=True,
         )
     write_private_text(ws1 / "fastpath.py", "FAST = 2\n")
     write_private_text(ws2 / "reclaimed_opt.py", "BEST = 3\n")
+    write_private_text(ws3 / "reclaimed_mature.py", "MATURE_BEST = 4\n")
 
     base_metric = ExperimentMetricResult(
         condition="c16",
@@ -209,9 +212,9 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
         ),
         task_revision_number=1,
     )
-    reclaimed_id = pool.add(
+    reclaimed_retired_id = pool.add(
         ExplorationItem(
-            name="ReclaimedBest",
+            name="ReclaimedRetired",
             description="Measured retired node whose checkout was reclaimed",
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws2),
@@ -229,6 +232,18 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
         ),
         task_revision_number=1,
     )
+    reclaimed_mature_id = pool.add(
+        ExplorationItem(
+            name="ReclaimedMature",
+            description="Mature node whose live checkout was archived to workspace.patch",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(ws3),
+            status="mature",
+            adopted_conditions=["c16"],
+            measurements=[win_metric],
+        ),
+        task_revision_number=1,
+    )
     unmeasured_id = pool.add(
         ExplorationItem(
             name="UnmeasuredRetired",
@@ -239,12 +254,25 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
         task_revision_number=1,
     )
 
-    patch_path = pool.item_file(reclaimed_id, "workspace.patch", name="ReclaimedBest")
-    archive_retired_workspace(ws2, patch_path)
+    patch_retired = pool.item_file(reclaimed_retired_id, "workspace.patch", name="ReclaimedRetired")
+    archive_retired_workspace(ws2, patch_retired)
     shutil.rmtree(ws2)
+    patch_mature = pool.item_file(reclaimed_mature_id, "workspace.patch", name="ReclaimedMature")
+    archive_retired_workspace(ws3, patch_mature)
+    shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
-    write_private_text(prior_dir / "shared" / "target_profile.md", "# Target Profile\n")
+    write_private_text(
+        prior_dir / "shared" / "target_profile.md",
+        "# Target Profile\n- Fast probe: `python shared/eval_probe.py --quick`\n",
+    )
     write_private_text(prior_dir / "shared" / "experiment_runbook.md", "# Runbook\n")
+    write_private_text(prior_dir / "shared" / "eval_probe.py", "PROBE = True\n")
+    write_private_text(prior_dir / "shared" / "one_off_scratch_dump.py", "SCRATCH = 1\n")
+    write_private_text(prior_dir / "shared" / "explorers.md", "Old workgroup chat\n")
+    write_private_text(
+        prior_dir / "shared" / "messages" / "global.md",
+        "Old team broadcast chatter\n",
+    )
     (prior_dir / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(
         prior_dir / "runtime" / "workflow.json",
@@ -270,7 +298,8 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
     assert isinstance(next_wf, forersi.TaskDefaultWorkflow)
     next_wf.task.publish_task(sub)
 
-    for bad_ids in (["999"], ["0", unmeasured_id]):
+    # Reject unknown IDs AND anchorless non-mature-only selections (even when measured!).
+    for bad_ids in (["999"], [reclaimed_retired_id], [unmeasured_id]):
         with pytest.raises(ValueError):
             plan_reference_adoption(
                 ReferenceAdoptionSubmission(
@@ -278,18 +307,20 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
                         ReferenceNodeSelection(session=prior_name, exploration_id=eid)
                         for eid in bad_ids
                     ],
-                    rationale="reject invalid node",
+                    rationale="reject invalid or anchorless non-mature node",
                 ),
                 workflow=next_wf,
             )
 
+    # Pairing baseline "0" with a reclaimed retired snapshot succeeds and purifies active shared/.
     plan = plan_reference_adoption(
         ReferenceAdoptionSubmission(
             nodes=[
                 ReferenceNodeSelection(session=prior_name, exploration_id="0"),
                 ReferenceNodeSelection(session=prior_name, exploration_id=leaf_id),
+                ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_retired_id),
             ],
-            rationale="Adopt #0 and #1 frontier.",
+            rationale="Adopt #0, mature #1, and reclaimed retired #2 snapshot.",
         ),
         workflow=next_wf,
     )
@@ -301,11 +332,28 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
         checker_name="checker-1",
         checker_reason="Verified parity.",
     )
-    assert committed == ["0", "1"]
+    assert committed == ["0", "1", "2"]
     adopted_leaf = next_wf.exploration_pool.get("1")
+    assert adopted_leaf.status == "mature"
     assert adopted_leaf.reused_from == f"{prior_name} #{leaf_id}"
     assert (Path(adopted_leaf.code_workspace_path or "") / "fastpath.py").is_file()
+    adopted_snap = next_wf.exploration_pool.get("2")
+    assert adopted_snap.status == "retired"
+    assert (Path(adopted_snap.code_workspace_path or "") / "reclaimed_opt.py").is_file()
 
+    # Verify full read-only shared/ archive vs purified active shared/.
+    archive_dir = next_wf.session_directory / "runtime" / "reference_shared_archive" / prior_name
+    assert (archive_dir / "messages" / "global.md").is_file()
+    assert (archive_dir / "explorers.md").is_file()
+    assert (archive_dir / "one_off_scratch_dump.py").is_file()
+    assert (next_wf.shared_directory / "target_profile.md").is_file()
+    assert (next_wf.shared_directory / "experiment_runbook.md").is_file()
+    assert (next_wf.shared_directory / "eval_probe.py").is_file()
+    assert not (next_wf.shared_directory / "messages").exists()
+    assert not (next_wf.shared_directory / "explorers.md").exists()
+    assert not (next_wf.shared_directory / "one_off_scratch_dump.py").exists()
+
+    # Adopting a reclaimed `status="mature"` node alone directly seeds `#0`.
     direct_runner = WorkflowRunner(
         forersi.TaskInferenceWorkflow,
         WorkflowConfig(workflow_name="task-inference", references=(prior_name,)),
@@ -318,8 +366,8 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
     direct_wf.task.publish_task(sub)
     direct_plan = plan_reference_adoption(
         ReferenceAdoptionSubmission(
-            nodes=[ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_id)],
-            rationale="Adopt reclaimed node directly as #0.",
+            nodes=[ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_mature_id)],
+            rationale="Adopt reclaimed mature node directly as #0.",
         ),
         workflow=direct_wf,
     )
@@ -332,7 +380,7 @@ def test_reference_frontier_adoption_and_reclaimed_root_continuation(
         checker_reason="Verified reclaimed reconstruction.",
     ) == ["0"]
     root0 = direct_wf.exploration_pool.get("0")
-    assert (Path(root0.code_workspace_path or "") / "reclaimed_opt.py").is_file()
+    assert (Path(root0.code_workspace_path or "") / "reclaimed_mature.py").is_file()
 
 
 def test_directory_workflow_copy_load_archive_and_bad_template_rejection(
@@ -987,8 +1035,18 @@ def test_rsi_first_lap_hypothesis_and_active_vs_legacy_slot_counts(tmp_path: Pat
     old_wf_dir = "/tmp/cand-wf-1"
 
     pool = ExplorationPool(inner)
-    pool.add(ExplorationItem(name="Legacy Node", description="old", status="exploring", workflow_source=old_wf_dir), task_revision_number=1)
-    pool.add(ExplorationItem(name="New Node", description="new", status="exploring", workflow_source=new_wf_dir), task_revision_number=1)
+    pool.add(
+        ExplorationItem(
+            name="Legacy Node", description="old", status="exploring", workflow_source=old_wf_dir
+        ),
+        task_revision_number=1,
+    )
+    pool.add(
+        ExplorationItem(
+            name="New Node", description="new", status="exploring", workflow_source=new_wf_dir
+        ),
+        task_revision_number=1,
+    )
     (inner / "runtime" / "active_workflow.json").write_text(
         json.dumps({"workflow_dir": new_wf_dir}), encoding="utf-8"
     )
@@ -996,8 +1054,20 @@ def test_rsi_first_lap_hypothesis_and_active_vs_legacy_slot_counts(tmp_path: Pat
         json.dumps(
             {
                 "members": [
-                    {"workgroup": "explorers", "agent": "explorer-1", "role": "Explorer", "state": "running", "item_ids": ["0"]},
-                    {"workgroup": "explorers", "agent": "explorer-2", "role": "Explorer", "state": "running", "item_ids": ["1"]},
+                    {
+                        "workgroup": "explorers",
+                        "agent": "explorer-1",
+                        "role": "Explorer",
+                        "state": "running",
+                        "item_ids": ["0"],
+                    },
+                    {
+                        "workgroup": "explorers",
+                        "agent": "explorer-2",
+                        "role": "Explorer",
+                        "state": "running",
+                        "item_ids": ["1"],
+                    },
                 ]
             }
         ),
@@ -1043,9 +1113,13 @@ async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
     monkeypatch.setenv(NETWORK_REACHABILITY_ENV_VAR, "open")
     custom_cache = isolated_forersi_sandbox.root / "separated-cache"
     (custom_cache / "literature" / "2502_00001").mkdir(parents=True)
-    (custom_cache / "literature" / "2502_00001" / "main.tex").write_text("paper\n", encoding="utf-8")
+    (custom_cache / "literature" / "2502_00001" / "main.tex").write_text(
+        "paper\n", encoding="utf-8"
+    )
     (custom_cache / "literature" / "2502_00002").mkdir(parents=True)
-    (custom_cache / "literature" / "2502_00002" / "main.tex").write_text("paper2\n", encoding="utf-8")
+    (custom_cache / "literature" / "2502_00002" / "main.tex").write_text(
+        "paper2\n", encoding="utf-8"
+    )
     (custom_cache / "repos" / "sgl-project__sglang" / ".git").mkdir(parents=True)
 
     sess_dir = isolated_forersi_sandbox.output_dir / "study-sess"
@@ -1088,7 +1162,9 @@ async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
     agent1 = ExplorerAgent("explorer-2", wg, AgentConfig(harness="pi"), workflow=wf)
     agent1.bound_slot = slot1
     agent1.step_tool_calls = StepToolCalls(
-        expected=ExpectedToolCalls(step="select_direction", tools=frozenset({"request_primary_study"})),
+        expected=ExpectedToolCalls(
+            step="select_direction", tools=frozenset({"request_primary_study"})
+        ),
         attempt_number=1,
     )
     try:
@@ -1100,7 +1176,9 @@ async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
         agent0 = ExplorerAgent("explorer-1", wg, AgentConfig(harness="pi"), workflow=wf)
         agent0.bound_slot = slot0
         agent0.step_tool_calls = StepToolCalls(
-            expected=ExpectedToolCalls(step="study_primary", tools=frozenset({"complete_primary_study"})),
+            expected=ExpectedToolCalls(
+                step="study_primary", tools=frozenset({"complete_primary_study"})
+            ),
             attempt_number=1,
         )
         res_r1 = await agent0.complete_primary_study(
@@ -1127,7 +1205,9 @@ async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
             encoding="utf-8",
         )
         agent0.step_tool_calls = StepToolCalls(
-            expected=ExpectedToolCalls(step="study_primary", tools=frozenset({"complete_primary_study"})),
+            expected=ExpectedToolCalls(
+                step="study_primary", tools=frozenset({"complete_primary_study"})
+            ),
             attempt_number=2,
         )
         res_r2 = await agent0.complete_primary_study(
@@ -1147,7 +1227,9 @@ async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
         assert final_metrics["cached_fulltext_papers"] == 2
         assert final_metrics["cached_external_repos"] == 1
         header = build_zero_prose_telemetry_header(sess_dir)
-        assert "network=`open` | study_rounds=2 | cached_fulltext_papers=2 | cached_repos=1" in header
+        assert (
+            "network=`open` | study_rounds=2 | cached_fulltext_papers=2 | cached_repos=1" in header
+        )
 
         # Verify project-sibling `<root>/cache` fallback when `runtime/workflow.json` is absent.
         (sess_dir / "runtime" / "workflow.json").unlink()
@@ -1156,3 +1238,263 @@ async def test_task_default_multi_round_study_and_reference_refresh_ceiling(
         assert fallback_metrics["cached_fulltext_papers"] == 1
     finally:
         await wf.close_workflow()
+
+
+@pytest.mark.asyncio
+async def test_mature_parent_anchor_contract_and_parsimonious_frontier_ranking(
+    isolated_forersi_sandbox: ForersiSandbox,
+) -> None:
+    """Enforce mature/`#0` parent anchors across layers and rank equivalence-cluster parents by code parsimony."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from forersi.config import AgentConfig
+    from forersi.reporting.frontier_brief import (
+        rank_mature_frontier_nodes,
+        write_frontier_brief,
+    )
+    from forersi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from forersi.workflows.rsi.default.tools import SupervisorAgent
+    from forersi.workflows.task.default.tools import ExplorerAgent
+
+    sess_dir = isolated_forersi_sandbox.output_dir / "anchor-parsimony"
+    wf = forersi.TaskDefaultWorkflow(
+        WorkflowConfig(workflow_name="task-default"),
+        sess_dir,
+        cache_directory=isolated_forersi_sandbox.cache_dir,
+    )
+    wf.task.publish_task(build_sample_submission("Maximize kernel throughput cleanly."))
+    write_private_text(
+        sess_dir / "shared" / "operator_intent.md",
+        "# Operator Intent\nPreserve fp16 numerical parity across all batch sizes.\n",
+    )
+
+    def make_ws(label: str, filename: str, lines: int) -> Path:
+        target = sess_dir / "workspaces" / label
+        target.mkdir(parents=True, exist_ok=True)
+        write_private_text(target / filename, "x = 1\n" * lines)
+        return target
+
+    ws0 = make_ws("0-base", "kernel.py", 30)
+    ws1_clean = make_ws("1-clean-mature", "kernel.py", 45)
+    ws2_retired = make_ws("2-retired-snap", "snap_only.py", 60)
+    ws3_inflight = make_ws("3-inflight", "dirty.py", 50)
+    ws4_bloated_tie = make_ws("4-bloated-tie", "kernel.py", 420)
+    ws5_higher_complex = make_ws("5-higher-complex", "kernel.py", 260)
+
+    def tok_metric(val: float) -> list[ExperimentMetricResult]:
+        return [
+            ExperimentMetricResult(
+                condition="c16",
+                metric="throughput",
+                value=val,
+                unit="tok/s",
+                direction="higher",
+                status="valid",
+                evidence="artifacts/eval.json",
+            )
+        ]
+
+    pool = wf.exploration_pool
+    pool.add(
+        ExplorationItem(
+            name="Baseline",
+            description="Baseline checkout",
+            code_workspace_path=str(ws0),
+            status="mature",
+            adopted_conditions=["c16"],
+            measurements=tok_metric(100.0),
+        ),
+        task_revision_number=1,
+    )
+    mature_clean_id = pool.add(
+        ExplorationItem(
+            name="CleanMature",
+            description="Clean 45-line kernel",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(ws1_clean),
+            status="mature",
+            adopted_conditions=["c16"],
+            measurements=tok_metric(150.00),
+        ),
+        task_revision_number=1,
+    )
+    retired_id = pool.add(
+        ExplorationItem(
+            name="RetiredSnapshot",
+            description="Non-mature snapshot",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(ws2_retired),
+            status="retired",
+            measurements=tok_metric(140.0),
+        ),
+        task_revision_number=1,
+    )
+    inflight_id = pool.add(
+        ExplorationItem(
+            name="InFlightDirty",
+            description="Still exploring",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(ws3_inflight),
+            status="exploring",
+        ),
+        task_revision_number=1,
+    )
+    bloated_tie_id = pool.add(
+        ExplorationItem(
+            name="BloatedEquivalent",
+            description="420-line bloated kernel within 1e-4 relative tolerance of CleanMature",
+            parent_exploration_ids=[mature_clean_id],
+            code_workspace_path=str(ws4_bloated_tie),
+            status="mature",
+            adopted_conditions=["c16"],
+            measurements=tok_metric(150.01),
+        ),
+        task_revision_number=1,
+    )
+
+    # 1. Within `<= 1e-4` relative equivalence (`150.00` vs `150.01`), `CleanMature` (`45L`) outranks later `BloatedEquivalent` (`420L`).
+    ranked_tie = rank_mature_frontier_nodes(pool.list())
+    assert [it.exploration_id for it in ranked_tie] == [mature_clean_id, bloated_tie_id]
+
+    # 2. Once a genuinely higher primary metric arrives (`168.0` tok/s), it strictly outranks `CleanMature` despite 260L!
+    higher_id = pool.add(
+        ExplorationItem(
+            name="GenuineBreakthrough",
+            description="260-line fused kernel with genuine +68% primary gain",
+            parent_exploration_ids=[mature_clean_id],
+            code_workspace_path=str(ws5_higher_complex),
+            status="mature",
+            adopted_conditions=["c16"],
+            measurements=tok_metric(168.0),
+        ),
+        task_revision_number=1,
+    )
+    ranked_after_win = rank_mature_frontier_nodes(pool.list())
+    assert [it.exploration_id for it in ranked_after_win] == [
+        higher_id,
+        mature_clean_id,
+        bloated_tie_id,
+    ]
+    brief_md = write_frontier_brief(pool, goal="Maximize kernel throughput").read_text(
+        encoding="utf-8"
+    )
+    assert "LOC: 45L" in brief_md
+    assert "LOC: 260L" in brief_md
+
+    # 3. Task-layer `submit_exploration_item` rejects non-mature-only or in-flight parents,
+    #    defaults physical provisioning to the `mature` anchor, and honors explicit `primary_parent_id`.
+    wg = wf.workgroups.ensure("explorers")
+    slot = ExplorerSlot(slot_index=0, state=ExplorerStep.SELECT_DIRECTION)
+    explorer = ExplorerAgent("explorer-1", wg, AgentConfig(harness="pi"), workflow=wf)
+    explorer.bound_slot = slot
+    draft_dir = wf.workflow_runtime_directory / "drafts" / "slot-0"
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    explorer.record_draft_path = draft_dir / "record.md"
+    explorer.spec_draft_path = draft_dir / "spec.md"
+
+    for invalid_parents in ([retired_id], [mature_clean_id, inflight_id]):
+        explorer.step_tool_calls = StepToolCalls(
+            expected=ExpectedToolCalls(
+                step="select_direction",
+                tools=frozenset({"submit_exploration_item"}),
+            ),
+            attempt_number=1,
+        )
+        with pytest.raises(ToolError):
+            await explorer.submit_exploration_item(
+                name="InvalidParentChild",
+                description="Should fail parent anchor validation.",
+                parent_exploration_ids=invalid_parents,
+            )
+
+    # Listing `[retired_id, mature_clean_id]` without `primary_parent_id` defaults checkout to `mature_clean_id`!
+    explorer.step_tool_calls = StepToolCalls(
+        expected=ExpectedToolCalls(
+            step="select_direction",
+            tools=frozenset({"submit_exploration_item"}),
+        ),
+        attempt_number=1,
+    )
+    created_default = await explorer.submit_exploration_item(
+        name="AnchoredSynthesis",
+        description="Extracts sub-idea from retired snapshot onto clean mature base.",
+        parent_exploration_ids=[retired_id, mature_clean_id],
+    )
+    assert created_default["provisioned_from_parent_id"] == mature_clean_id
+    default_ws = Path(str(created_default["code_workspace_path"]))
+    assert (default_ws / "kernel.py").is_file()
+    assert not (default_ws / "snap_only.py").exists()
+
+    # Explicit `primary_parent_id=retired_id` paired with `"0"` provisions from `retired_id` for snapshot continuation.
+    explorer.step_tool_calls = StepToolCalls(
+        expected=ExpectedToolCalls(
+            step="select_direction",
+            tools=frozenset({"submit_exploration_item"}),
+        ),
+        attempt_number=1,
+    )
+    created_explicit = await explorer.submit_exploration_item(
+        name="ExplicitSnapshotResume",
+        description="Continues imported snapshot while anchored on #0.",
+        parent_exploration_ids=["0", retired_id],
+        primary_parent_id=retired_id,
+    )
+    assert created_explicit["provisioned_from_parent_id"] == retired_id
+    assert (Path(str(created_explicit["code_workspace_path"])) / "snap_only.py").is_file()
+
+    # Verify `render_slot_step_prompt` attaches the non-compressed `<system-reminder>` Live Working Register at the tail.
+    slot.state = ExplorerStep.SELECT_DIRECTION
+    slot.active_item_id = None
+    step_prompt = wf.explorers.render_slot_step_prompt(
+        slot,
+        explorer,
+        template="explorer/select_direction.j2",
+        record_draft=explorer.record_draft_path,
+        spec_draft=explorer.spec_draft_path,
+    )
+    assert step_prompt.rstrip().endswith("</system-reminder>")
+    assert "Live Working Register" in step_prompt
+    assert "Preserve fp16 numerical parity across all batch sizes." in step_prompt
+
+    # 4. Workflow-layer `create_workflow_candidate` enforces the exact same mature/`#0` anchor contract.
+    rsi_dir = isolated_forersi_sandbox.output_dir / "rsi-anchor-check"
+    rsi_wf = forersi.RsiDefaultWorkflow(
+        WorkflowConfig(workflow_name="rsi-default"),
+        rsi_dir,
+        cache_directory=isolated_forersi_sandbox.cache_dir,
+    )
+    rsi_wf.task.publish_task(build_sample_submission("Evolve task workflow."))
+    sup = SupervisorAgent(
+        "supervisor-1",
+        rsi_wf.workgroups.ensure("supervisors"),
+        AgentConfig(harness="pi"),
+        workflow=rsi_wf,
+    )
+    await sup.create_workflow_candidate(
+        name="BaseWorkflow",
+        description="Seeded workflow baseline",
+        source_workflow="task-default",
+    )
+    ret_wf = await sup.create_workflow_candidate(
+        name="RetiredOverlay",
+        description="Retired workflow overlay",
+        parent_exploration_ids=["0"],
+    )
+    rsi_wf.exploration_pool.update(str(ret_wf["candidate_id"]), status="retired")
+    with pytest.raises(ToolError, match="mature"):
+        await sup.create_workflow_candidate(
+            name="UnanchoredOverlay",
+            description="Must reject retired-only parent",
+            parent_exploration_ids=[str(ret_wf["candidate_id"])],
+        )
+    anchored_wf = await sup.create_workflow_candidate(
+        name="AnchoredOverlay",
+        description="Valid anchored overlay",
+        parent_exploration_ids=[str(ret_wf["candidate_id"]), "0"],
+    )
+    assert (
+        rsi_wf.exploration_pool.get(str(anchored_wf["candidate_id"])).provisioned_from_parent_id
+        == "0"
+    )
+    await wf.close_workflow()
+    await rsi_wf.close_workflow()

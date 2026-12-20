@@ -171,7 +171,10 @@ def collect_session_telemetry_metrics(
     if profile_path.is_file():
         with suppress(OSError, UnicodeError):
             profile_urls = len(
-                {m.lower() for m in PROFILE_URL_OR_ARXIV_RE.findall(profile_path.read_text("utf-8"))}
+                {
+                    m.lower()
+                    for m in PROFILE_URL_OR_ARXIV_RE.findall(profile_path.read_text("utf-8"))
+                }
             )
 
     literature_dir, repos_dir = resolve_cache_subdirs(resolved)
@@ -211,9 +214,7 @@ def collect_session_telemetry_metrics(
         or "unknown"
     )
     time_left = (
-        max(0, int(budgets.time_budget - elapsed))
-        if budgets.time_budget is not None
-        else -1
+        max(0, int(budgets.time_budget - elapsed)) if budgets.time_budget is not None else -1
     )
 
     return {
@@ -252,7 +253,9 @@ def format_checkin_reconciliation_lines(
     prior_expectation: Mapping[str, object],
 ) -> list[str]:
     """Render side-by-side prior check-in expectation vs actual elapsed physical deltas."""
-    expected_text = str(prior_expectation.get("expected_delta_evidence") or "").strip() or "(none recorded)"
+    expected_text = (
+        str(prior_expectation.get("expected_delta_evidence") or "").strip() or "(none recorded)"
+    )
     prior_reason = str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
     prev_raw = prior_expectation.get("last_checkin_metrics")
     prev = prev_raw if isinstance(prev_raw, Mapping) else {}
@@ -462,9 +465,10 @@ def build_zero_prose_telemetry_header(
 
     budget_left = coerce_int(metrics["budget_remaining_seconds"])
     budget_left_txt = f"{budget_left}s" if budget_left >= 0 else "unbounded"
-    slot_comp = ", ".join(
-        f"{p.member}={p.compaction_events}" for p in pulses if p.compaction_events > 0
-    ) or "none"
+    slot_comp = (
+        ", ".join(f"{p.member}={p.compaction_events}" for p in pulses if p.compaction_events > 0)
+        or "none"
+    )
     lines.extend(
         [
             "### [PACE & BUDGET] / [RESEARCH & READ HYGIENE] / [FRONTIER DIVERSITY]",
@@ -531,11 +535,12 @@ def build_zero_prose_telemetry_header(
         lines.append(
             f"- [WORKSPACE CODE FOOTPRINT] shared_files={fp['shared_files']} ({fp['shared_total_lines']}L)"
         )
-    reanchor_members = [
-        p.member for p in pulses if p.compactions_since_principle_read >= 1
-    ]
+    reanchor_members = [p.member for p in pulses if p.compactions_since_principle_read >= 1]
     if reanchor_members:
-        paths_txt = ", ".join(f"`{p}`" for p in principle_reanchor_paths) or "primary principles & `shared/operator_intent.md`"
+        paths_txt = (
+            ", ".join(f"`{p}`" for p in principle_reanchor_paths)
+            or "primary principles & `shared/operator_intent.md`"
+        )
         lines.append(
             f"- [PRINCIPLE RE-ANCHOR DUE] members={reanchor_members} compacted without re-reading {paths_txt}"
         )
@@ -593,9 +598,7 @@ def build_zero_prose_telemetry_header(
         )
         for pulse in pulses:
             degraded_tag = (
-                " [DEGRADED: multi-compaction context rot]"
-                if pulse.compaction_events >= 2
-                else ""
+                " [DEGRADED: multi-compaction context rot]" if pulse.compaction_events >= 2 else ""
             )
             lines.append(
                 f"- `{pulse.member}` (`state={pulse.state}`, `step={pulse.step}`, `items={list(pulse.item_ids)}`){degraded_tag}: "

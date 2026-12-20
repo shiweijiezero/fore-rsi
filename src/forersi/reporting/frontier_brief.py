@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -66,9 +67,13 @@ from . import (
 __all__ = [
     "FRONTIER_BRIEF_FILENAME",
     "MATURE_ARCHIVE_FILENAME",
+    "PARSIMONY_METRIC_REL_TOL",
+    "rank_mature_frontier_nodes",
+    "summarize_item_code_footprint",
     "write_frontier_brief",
 ]
 
+PARSIMONY_METRIC_REL_TOL = 1e-4
 MAX_FRONTIER_BRIEF_BYTES = 16_384
 MAX_FRONTIER_CATALOG_ITEMS = 16
 MAX_FRONTIER_MATURE_UNBOUNDED = 24
@@ -120,6 +125,188 @@ class FrontierMetricSummary:
     total_comparable_keys: int
     by_node: dict[str, NodeMetricSummary]
     pareto_ids: frozenset[str]
+
+
+def summarize_item_code_footprint(
+    item: ExplorationItem,
+) -> tuple[int, str, int] | None:
+    """Return `(total_lines, largest_file_relpath, largest_file_lines)` when a live checkout exists."""
+    if not is_populated_checkout_directory(item.code_workspace_path):
+        return None
+    assert item.code_workspace_path is not None
+    fp = collect_workspace_code_footprint(Path(item.code_workspace_path))
+    raw_files = fp.get("source_files")
+    raw_total = fp.get("total_lines")
+    if not isinstance(raw_files, int) or raw_files <= 0 or not isinstance(raw_total, int):
+        return None
+    raw_top = fp.get("top_largest_files")
+    if isinstance(raw_top, list) and raw_top:
+        max_name, max_lines = raw_top[0]
+        return (raw_total, str(max_name), int(max_lines))
+    return (raw_total, "", 0)
+
+
+def are_nodes_within_metric_equivalence(
+    anchor: ExplorationItem,
+    candidate: ExplorationItem,
+    *,
+    metrics: FrontierMetricSummary,
+    rel_tol: float = PARSIMONY_METRIC_REL_TOL,
+) -> bool:
+    """Return True when `anchor` and `candidate` sit in the same `<= rel_tol` metric equivalence cluster."""
+    aid = anchor.exploration_id or ""
+    cid = candidate.exploration_id or ""
+    a_sum = metrics.by_node.get(aid)
+    c_sum = metrics.by_node.get(cid)
+
+    a_frontier = int(aid in metrics.pareto_ids or bool(anchor.adopted_conditions))
+    c_frontier = int(cid in metrics.pareto_ids or bool(candidate.adopted_conditions))
+    a_found = int(is_foundation_milestone(anchor))
+    c_found = int(is_foundation_milestone(candidate))
+
+    a_gains = [g for g, _ in a_sum.gains] if a_sum is not None else []
+    c_gains = [g for g, _ in c_sum.gains] if c_sum is not None else []
+    a_noreg = int((bool(a_gains) and min(a_gains) >= -0.5) or not a_gains)
+    c_noreg = int((bool(c_gains) and min(c_gains) >= -0.5) or not c_gains)
+    a_cov = len(a_sum.oriented) if a_sum is not None else 0
+    c_cov = len(c_sum.oriented) if c_sum is not None else 0
+
+    if (a_frontier, a_found, a_noreg, a_cov) != (c_frontier, c_found, c_noreg, c_cov):
+        return False
+
+    a_vec = a_sum.oriented if a_sum is not None else {}
+    c_vec = c_sum.oriented if c_sum is not None else {}
+    if a_vec or c_vec:
+        if set(a_vec) != set(c_vec):
+            return False
+        for key, a_val in a_vec.items():
+            c_val = c_vec[key]
+            scale = max(1.0, abs(a_val), abs(c_val))
+            if abs(a_val - c_val) > rel_tol * scale:
+                return False
+        return True
+
+    if a_gains or c_gains:
+        if len(a_gains) != len(c_gains):
+            return False
+        pct_tol = rel_tol * 100.0
+        a_mean = sum(a_gains) / len(a_gains)
+        c_mean = sum(c_gains) / len(c_gains)
+        return (
+            abs(a_mean - c_mean) <= pct_tol
+            and abs(min(a_gains) - min(c_gains)) <= pct_tol
+            and abs(max(a_gains) - max(c_gains)) <= pct_tol
+        )
+    return True
+
+
+def rank_mature_frontier_nodes(
+    items: Sequence[ExplorationItem],
+    *,
+    metrics: FrontierMetricSummary | None = None,
+    include_baseline: bool = False,
+    rel_tol: float = PARSIMONY_METRIC_REL_TOL,
+    footprint_cache: dict[str, tuple[int, str, int] | None] | None = None,
+) -> list[ExplorationItem]:
+    """Rank `mature` frontier nodes: primary metric gain strictly first, code parsimony on equivalence ties.
+
+    Never sacrifices genuine primary metric gain outside `rel_tol`. When two `mature` nodes tie or
+    fall within the same `<= rel_tol` relative tolerance equivalence cluster against their cluster
+    anchor, prefers smaller workspace code footprint (`total_lines`, `max_file_lines`), fewer
+    already-spawned child branches, and earlier `num_id` instead of biasing toward late bloated IDs.
+    """
+    item_list = list(items)
+    resolved_metrics = metrics if metrics is not None else summarize_frontier_metrics(item_list)
+    mature_non_base = [
+        it
+        for it in item_list
+        if it.status == "mature"
+        and it.exploration_id is not None
+        and it.exploration_id != BASELINE_ID
+    ]
+    baseline_mature = [
+        it for it in item_list if it.status == "mature" and it.exploration_id == BASELINE_ID
+    ]
+    if not mature_non_base:
+        return list(baseline_mature) if include_baseline else []
+
+    spawned_children_by_id: Counter[str] = Counter()
+    for candidate in item_list:
+        if candidate.status == "rejected":
+            continue
+        for parent_id in dict.fromkeys(candidate.parent_exploration_ids):
+            spawned_children_by_id[parent_id] += 1
+
+    local_fp = footprint_cache if footprint_cache is not None else {}
+    for it in mature_non_base:
+        eid = it.exploration_id or ""
+        if eid not in local_fp:
+            local_fp[eid] = summarize_item_code_footprint(it)
+
+    def raw_metric_priority(
+        it: ExplorationItem,
+    ) -> tuple[int, int, int, int, float, float, float, float]:
+        eid = it.exploration_id or ""
+        node_metrics = resolved_metrics.by_node.get(eid)
+        gains = [g for g, _ in node_metrics.gains] if node_metrics is not None else []
+        oriented_vals = list(node_metrics.oriented.values()) if node_metrics is not None else []
+        is_frontier = int(eid in resolved_metrics.pareto_ids or bool(it.adopted_conditions))
+        is_foundation = int(is_foundation_milestone(it))
+        no_regression = int((bool(gains) and min(gains) >= -0.5) or not gains)
+        cov = len(oriented_vals)
+        fallback_score = 0.0 if is_foundation else float("-inf")
+        mean_g = sum(gains) / len(gains) if gains else fallback_score
+        min_g = min(gains) if gains else fallback_score
+        max_g = max(gains) if gains else fallback_score
+        oriented_mean = sum(oriented_vals) / len(oriented_vals) if oriented_vals else fallback_score
+        return (
+            is_frontier,
+            is_foundation,
+            no_regression,
+            cov,
+            mean_g,
+            min_g,
+            max_g,
+            oriented_mean,
+        )
+
+    metric_ordered = sorted(mature_non_base, key=raw_metric_priority, reverse=True)
+    cluster_by_id: dict[str, int] = {}
+    current_cluster = 0
+    cluster_anchor = metric_ordered[0]
+    for it in metric_ordered:
+        eid = it.exploration_id or ""
+        if it is not cluster_anchor and not are_nodes_within_metric_equivalence(
+            cluster_anchor,
+            it,
+            metrics=resolved_metrics,
+            rel_tol=rel_tol,
+        ):
+            current_cluster += 1
+            cluster_anchor = it
+        cluster_by_id[eid] = current_cluster
+
+    def parsimonious_cluster_key(
+        it: ExplorationItem,
+    ) -> tuple[int, int, int, int, int]:
+        eid = it.exploration_id or ""
+        fp_summary = local_fp.get(eid)
+        total_lines = fp_summary[0] if fp_summary is not None else sys.maxsize
+        max_file_lines = fp_summary[2] if fp_summary is not None else sys.maxsize
+        child_count = spawned_children_by_id.get(eid, 0)
+        num_id = int(eid) if eid.isdecimal() else sys.maxsize
+        return (
+            cluster_by_id[eid],
+            total_lines,
+            max_file_lines,
+            child_count,
+            num_id,
+        )
+
+    ranked_non_base = sorted(metric_ordered, key=parsimonious_cluster_key)
+    if include_baseline:
+        return [*ranked_non_base, *baseline_mature]
+    return ranked_non_base
 
 
 def write_frontier_brief(
@@ -187,27 +374,20 @@ def write_frontier_brief(
     catalog_leader_ids = valid_leader_ids | reference_leader_ids
 
     baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
-    non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
-
-    def mature_sort_key(
-        it: ExplorationItem,
-    ) -> tuple[int, int, int, float, float, int, float, int]:
-        eid = it.exploration_id or ""
-        node_metrics = metrics.by_node.get(eid)
-        gains = [g for g, _ in node_metrics.gains] if node_metrics is not None else []
-        is_frontier = int(eid in metrics.pareto_ids or bool(it.adopted_conditions))
-        is_foundation = int(is_foundation_milestone(it))
-        no_regression = int((bool(gains) and min(gains) >= -0.5) or not gains)
-        mean_g = sum(gains) / len(gains) if gains else (0.0 if is_foundation else float("-inf"))
-        min_g = min(gains) if gains else (0.0 if is_foundation else float("-inf"))
-        cov = len(node_metrics.oriented) if node_metrics is not None else 0
-        max_g = max(gains) if gains else (0.0 if is_foundation else float("-inf"))
-        num_id = int(eid) if eid.isdecimal() else -1
-        return (is_frontier, is_foundation, no_regression, mean_g, min_g, cov, max_g, num_id)
-
+    mature_footprints: dict[str, tuple[int, str, int] | None] = {
+        item.exploration_id: summarize_item_code_footprint(item)
+        for item in mature_items
+        if item.exploration_id is not None
+    }
+    ranked_non_baseline = rank_mature_frontier_nodes(
+        resolved_items,
+        metrics=metrics,
+        include_baseline=False,
+        footprint_cache=mature_footprints,
+    )
     selected_mature = [
         *baseline_nodes,
-        *sorted(non_baseline, key=mature_sort_key, reverse=True),
+        *ranked_non_baseline,
     ]
     ranked_mature_ids = tuple(
         item.exploration_id for item in selected_mature if item.exploration_id is not None
@@ -305,7 +485,13 @@ def write_frontier_brief(
                 if ws_path.is_relative_to(directory)
                 else ws_path.as_posix()
             )
-            ws_label = f" | code: `{rel_ws}`"
+            fp_info = mature_footprints.get(eid)
+            if fp_info is not None:
+                tot_l, max_f, max_l = fp_info
+                max_clause = f", max: `{max_f}` {max_l}L" if max_f else ""
+                ws_label = f" | code: `{rel_ws}` | LOC: {tot_l}L{max_clause}"
+            else:
+                ws_label = f" | code: `{rel_ws}`"
         else:
             patch_path = pool.item_directory(eid, item.name) / "workspace.patch"
             if patch_path.is_file():

@@ -153,7 +153,11 @@ class MemberInFlightPulse:
     @property
     def micro_slice_ratio(self) -> float:
         """Share of explicit slice reads inspecting at most 120 lines."""
-        return round(self.micro_slice_reads / self.file_slice_reads, 3) if self.file_slice_reads else 0.0
+        return (
+            round(self.micro_slice_reads / self.file_slice_reads, 3)
+            if self.file_slice_reads
+            else 0.0
+        )
 
     def to_dict(self) -> dict[str, object]:
         """Serialize this pulse snapshot for `target_context` JSON artifacts."""
@@ -836,22 +840,43 @@ def record_tool_invocation(
         )
         if cmd and EXTERNAL_FETCH_CMD_RE.search(cmd):
             cursor.external_fetch_commands += 1
-        if cmd and VISUAL_ASSET_RE.search(cmd) and any(
-            tok in cmd.lower() for tok in ("savefig", "write_image", "matplotlib", "render", ".png", ".pdf", ".svg")
+        if (
+            cmd
+            and VISUAL_ASSET_RE.search(cmd)
+            and any(
+                tok in cmd.lower()
+                for tok in (
+                    "savefig",
+                    "write_image",
+                    "matplotlib",
+                    "render",
+                    ".png",
+                    ".pdf",
+                    ".svg",
+                )
+            )
         ):
             cursor.visual_assets_generated += 1
     elif leaf in WRITE_TOOL_TOKENS:
         cursor.write_calls += 1
         cursor.writes_since_last_exec += 1
         target_path = str(
-            args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile") or ""
+            args.get("Path")
+            or args.get("path")
+            or args.get("file_path")
+            or args.get("TargetFile")
+            or ""
         )
         if target_path and VISUAL_ASSET_RE.search(target_path):
             cursor.visual_assets_generated += 1
     elif leaf in READ_TOOL_TOKENS:
         cursor.read_calls += 1
         target_path = str(
-            args.get("Path") or args.get("path") or args.get("file_path") or args.get("AbsolutePath") or ""
+            args.get("Path")
+            or args.get("path")
+            or args.get("file_path")
+            or args.get("AbsolutePath")
+            or ""
         )
         lower_path = target_path.replace("\\", "/").lower()
         if lower_path and any(tok in lower_path for tok in PRINCIPLE_REANCHOR_TOKENS):

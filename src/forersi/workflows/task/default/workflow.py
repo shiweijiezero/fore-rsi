@@ -864,6 +864,21 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ),
             )
         )
+        archive_root = (
+            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
+        )
+        if archive_root.is_dir():
+            archived_names = sorted(p.name for p in archive_root.iterdir() if p.is_dir())
+            if archived_names:
+                facts.append(
+                    VerifiedFact(
+                        source=str(archive_root.resolve()),
+                        fact=(
+                            "Read-only archive of prior `--reference` `shared/` scripts & history: "
+                            f"`{archive_root.resolve()}` ({', '.join(archived_names)})"
+                        ),
+                    )
+                )
         for doc_path, label, limit in (
             (
                 operator_intent_file_path(self.session_directory),
@@ -1118,10 +1133,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         demoted.append(eid)
         rev = self.task.current_task
         if role_quotas and rev is not None:
-            allowed_roles = (
-                {*self.agent_roles, *self.companion_role_names}
-                - {CoordinatorAgent.role_name}
-            )
+            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
+                CoordinatorAgent.role_name
+            }
             roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
             for raw_role, raw_quota in role_quotas.items():
                 role_name = str(raw_role).strip()
@@ -1136,9 +1150,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     )
                 )
                 if role_name == ExplorerAgent.role_name:
-                    self.explorer_quota_cap = (
-                        None if norm_quota == "unlimited" else int(norm_quota)
-                    )
+                    self.explorer_quota_cap = None if norm_quota == "unlimited" else int(norm_quota)
                 existing = roles_map.get(role_name, [])
                 if existing:
                     roles_map[role_name] = [
@@ -1146,9 +1158,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         *existing[1:],
                     ]
                 else:
-                    roles_map[role_name] = [
-                        AgentAllocation.model_validate({"quota": norm_quota})
-                    ]
+                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
                 updated_quotas[role_name] = norm_quota
             if updated_quotas:
                 team = rev.task_submission.agent_team

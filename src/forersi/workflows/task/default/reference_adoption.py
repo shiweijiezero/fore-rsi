@@ -10,7 +10,9 @@ seeding `#0` directly from the strongest verified prior node without re-benchmar
 and reconstructing reclaimed checkouts from Git snapshots or archived `workspace.patch`) should be
 adopted into the new pool, verified by `Checker` before any node is committed. Imported non-`mature`
 plateau and half-finished nodes are committed as immutable `status="retired"` snapshots so subsequent
-work opens a new child node (`parent_exploration_ids=["<imported_id>"]`) instead of mutating them in place:
+work opens a new child node anchored on a `mature` frontier node or `"0"` alongside the snapshot
+(`parent_exploration_ids=["0", "<imported_id>"]`, `primary_parent_id="<imported_id>"`) instead of
+mutating them in place:
 
     Explorer calls `submit_reference_adoption(nodes=[...], knowledge_sessions=[...], rationale=...)`
         --> `plan_reference_adoption()` validates root ancestry, verified checkouts, & projected DAG
@@ -94,6 +96,32 @@ __all__ = [
 ]
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
+AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
+    "target_profile.md",
+    "research_corpus.md",
+    "experiment_runbook.md",
+    "operator_intent.md",
+    "decision_ledger.md",
+    "upstream_graduation.md",
+)
+STUDY_ONLY_SHARED_DOCS: frozenset[str] = frozenset(
+    {
+        "target_profile.md",
+        "experiment_runbook.md",
+        "operator_intent.md",
+    }
+)
+WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
+    {
+        "explorers.md",
+        "experimenters.md",
+        "watchdogs.md",
+        "checkers.md",
+        "supervisors.md",
+        "maintainers.md",
+        "curators.md",
+    }
+)
 
 
 class ReferenceNodeSelection(BaseModel):
@@ -106,8 +134,8 @@ class ReferenceNodeSelection(BaseModel):
     )
     exploration_id: RequiredText = Field(
         description=(
-            "Exploration ID in that reference session (pass the strongest verified node alone to "
-            "seed `#0` directly, or include `'0'` / a settled root ancestor when adopting multiple "
+            "Exploration ID in that reference session (pass the strongest `mature` node alone to "
+            "seed `#0` directly, or include `'0'` / a `mature` root ancestor when adopting "
             "frontier, plateau, stepping-stone, or interrupted partial/pending branches)."
         )
     )
@@ -122,11 +150,11 @@ class ReferenceAdoptionSubmission(BaseModel):
         default_factory=list,
         description=(
             "Selected nodes from one compatible `--reference` session to materialize in this "
-            "session's pool: `mature` nodes, `retired` frontier/plateau/stepping-stone nodes, or "
-            "interrupted partial/queued code snapshots backed by a checkout, Git snapshot, or "
-            "`workspace.patch` (pass the strongest verified prior node alone to seed `#0` directly, "
-            "or include `'0'` alongside additional branches; imported non-`mature` snapshots stay "
-            "immutable so follow-up work opens a new child node; use `[]` when protocols differ)."
+            "session's pool (`nodes` must include at least one `status == 'mature'` node or "
+            "baseline `'0'` from the reference session): pass the strongest `mature` prior node "
+            "alone to seed `#0` directly, or include `'0'` / a `mature` ancestor alongside "
+            "`retired` plateau/stepping-stone or interrupted partial/queued snapshots; use `[]` "
+            "when protocols differ."
         ),
     )
     knowledge_sessions: list[SingleLineText] = Field(
@@ -264,6 +292,25 @@ def plan_reference_adoption(
     if missing:
         raise ValueError(
             f"Exploration ID(s) not found in reference session {ref.name!r}: {', '.join(sorted(missing))}."
+        )
+
+    has_mature_or_baseline_anchor = any(
+        item.status == "mature"
+        or (
+            item.exploration_id == BASELINE_ID
+            and item.status != "rejected"
+            and not item.cleanup_pending
+        )
+        for item in ordered_selected
+    )
+    if not has_mature_or_baseline_anchor:
+        selected_desc = ", ".join(
+            f"#{item.exploration_id} ({item.status})" for item in ordered_selected
+        )
+        raise ValueError(
+            f"Selected reference node(s) [{selected_desc}] in {ref.name!r} contain neither a "
+            "`status == 'mature'` node nor baseline `'0'`; include at least one `mature` frontier "
+            "node or `'0'` as a verified anchor when adopting non-mature snapshots."
         )
 
     ancestors_map = compute_ancestors_map(ref_items)
@@ -935,6 +982,47 @@ REFERENCE_RUNBOOK_NOTE_RE = re.compile(
 )
 
 
+def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
+    """Archive `<reference>/shared/` read-only into `<session>/runtime/reference_shared_archive/<ref>/`."""
+    archived_count = 0
+    for candidate in sorted(src_root.rglob("*")):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(src_root):
+            continue
+        rel = resolved.relative_to(src_root)
+        if any(part in (".git", "__pycache__") for part in rel.parts):
+            continue
+        target = (archive_root / rel).resolve()
+        if not target.is_relative_to(archive_root):
+            continue
+        with suppress(OSError):
+            if resolved.stat().st_size > MAX_COPIED_ARTIFACT_BYTES:
+                continue
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.exists():
+                target.chmod(0o600)
+            shutil.copy2(resolved, target)
+            is_exec = bool(resolved.stat().st_mode & 0o111)
+            target.chmod(0o500 if is_exec else 0o400)
+            archived_count += 1
+    return archived_count
+
+
+def is_explicitly_referenced_in_authoritative_docs(
+    rel: Path,
+    authoritative_corpus: str,
+) -> bool:
+    """Return True when `rel` is explicitly cited inside authoritative `shared/` study/runbook docs."""
+    if not authoritative_corpus:
+        return False
+    rel_posix = rel.as_posix()
+    if rel_posix in authoritative_corpus or f"shared/{rel_posix}" in authoritative_corpus:
+        return True
+    return len(rel.parts) == 1 and rel.name in authoritative_corpus
+
+
 def copy_reference_shared_docs(
     reference_dir: Path,
     dest_shared_dir: Path,
@@ -943,7 +1031,7 @@ def copy_reference_shared_docs(
     reference_name: str | None = None,
     include_study_docs: bool = True,
 ) -> int:
-    """Copy reusable `<reference>/shared/` tools and docs into `dest_shared_dir`, rewriting local session paths."""
+    """Archive `<reference>/shared/` read-only and import only authoritative docs and referenced harnesses."""
     src_docs = SharedDocs(reference_dir)
     dest_root = dest_shared_dir.resolve()
     ref_session_str = str(reference_dir.resolve())
@@ -951,58 +1039,93 @@ def copy_reference_shared_docs(
         dest_session_dir.resolve() if dest_session_dir is not None else dest_root.parent.resolve()
     )
     dest_session_str = str(dest_session_resolved)
-    ref_label = (reference_name or reference_dir.resolve().name).strip()
+    ref_label = (reference_name or reference_dir.resolve().name).strip() or "reference"
+    archive_root = (
+        dest_session_resolved / "runtime" / "reference_shared_archive" / ref_label
+    ).resolve()
     copied = 0
 
-    if src_docs.directory.is_dir() and not src_docs.directory.is_symlink():
-        src_root = src_docs.directory.resolve()
-        for candidate in sorted(src_root.rglob("*")):
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(src_root):
-                continue
-            rel = resolved.relative_to(src_root)
-            if any(
-                part.startswith(".")
-                or part == "__pycache__"
-                or part.lower() in EPHEMERAL_SHARED_DIRS
-                for part in rel.parts[:-1]
-            ) or resolved.name.startswith("."):
-                continue
-            if rel.parts and rel.parts[0] == MESSAGES_DIR_NAME:
-                continue
-            if not include_study_docs and rel in (
-                Path("target_profile.md"),
-                Path("experiment_runbook.md"),
-            ):
-                continue
-            if resolved.suffix.lower() not in TEXT_EXTENSIONS:
-                continue
+    if not src_docs.directory.is_dir() or src_docs.directory.is_symlink():
+        return 0
+
+    src_root = src_docs.directory.resolve()
+    archived_files = archive_reference_shared_tree(src_root, archive_root)
+
+    authoritative_texts: list[str] = []
+    for doc_name in AUTHORITATIVE_SHARED_DOCS:
+        doc_candidate = src_root / doc_name
+        if doc_candidate.is_file() and not doc_candidate.is_symlink():
+            with suppress(OSError, UnicodeDecodeError):
+                authoritative_texts.append(
+                    doc_candidate.read_text(encoding="utf-8", errors="replace")
+                )
+    authoritative_corpus = "\n".join(authoritative_texts)
+
+    for candidate in sorted(src_root.rglob("*")):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(src_root):
+            continue
+        rel = resolved.relative_to(src_root)
+        if any(
+            part.startswith(".") or part == "__pycache__" or part.lower() in EPHEMERAL_SHARED_DIRS
+            for part in rel.parts[:-1]
+        ) or resolved.name.startswith("."):
+            continue
+        if rel.parts and rel.parts[0] in (MESSAGES_DIR_NAME, "workgroups", "direct"):
+            continue
+        if rel.name.lower() in WORKGROUP_CHAT_SHARED_FILENAMES:
+            continue
+
+        rel_posix = rel.as_posix()
+        is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
+        if is_authoritative_doc and not include_study_docs and rel_posix in STUDY_ONLY_SHARED_DOCS:
+            continue
+        if not is_authoritative_doc:
             if PER_ITEM_WRAPPER_RE.search(resolved.stem):
                 continue
-            target = (dest_root / rel).resolve()
-            if not target.is_relative_to(dest_root) or target.exists():
+            if not is_explicitly_referenced_in_authoritative_docs(rel, authoritative_corpus):
                 continue
-            with suppress(OSError):
-                size = resolved.stat().st_size
-                if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    raw_text = resolved.read_text(encoding="utf-8", errors="replace")
-                    updated_text = raw_text.replace(ref_session_str, dest_session_str)
-                    dest_name = dest_session_resolved.name
-                    if ref_label and dest_name and ref_label != dest_name:
-                        for mutable_sub in ("candidates/", "runs/", "locks/", "scripts/"):
-                            updated_text = updated_text.replace(
-                                f"/{ref_label}/{mutable_sub}",
-                                f"/{dest_name}/{mutable_sub}",
-                            )
-                    if rel in (Path("experiment_runbook.md"), Path("target_profile.md")):
-                        updated_text = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                    write_private_text(target, updated_text)
-                    with suppress(OSError):
-                        shutil.copymode(resolved, target)
-                    copied += 1
+
+        if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+            continue
+        target = (dest_root / rel).resolve()
+        if not target.is_relative_to(dest_root) or target.exists():
+            continue
+        with suppress(OSError):
+            size = resolved.stat().st_size
+            if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+                updated_text = raw_text.replace(ref_session_str, dest_session_str)
+                dest_name = dest_session_resolved.name
+                if ref_label and dest_name and ref_label != dest_name:
+                    for mutable_sub in ("candidates/", "runs/", "locks/", "scripts/"):
+                        updated_text = updated_text.replace(
+                            f"/{ref_label}/{mutable_sub}",
+                            f"/{dest_name}/{mutable_sub}",
+                        )
+                if rel_posix in ("experiment_runbook.md", "target_profile.md"):
+                    stripped_body = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
+                    archive_banner = (
+                        f"> Inherited from reference session `{ref_label}` "
+                        f"(full prior `shared/` archived read-only at `{archive_root}`).\n\n"
+                    )
+                    updated_text = archive_banner + stripped_body
+                write_private_text(target, updated_text)
+                with suppress(OSError):
+                    shutil.copymode(resolved, target)
+                copied += 1
+
+    if archived_files or copied:
+        logger.info(
+            "Archived {} file(s) from reference '{}' shared/ to '{}' and imported {} active shared file(s).",
+            archived_files,
+            ref_label,
+            archive_root,
+            copied,
+        )
     return copied
 
 

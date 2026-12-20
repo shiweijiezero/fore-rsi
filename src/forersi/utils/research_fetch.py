@@ -255,8 +255,8 @@ def snowball_openalex_citations(
                 for entry in (b_data.get("results") or ())
                 if isinstance(entry, Mapping)
             ],
-            key=lambda item: -(
-                cited if isinstance(cited := item.get("cited_by_count"), int) else 0
+            key=lambda item: (
+                -(cited if isinstance(cited := item.get("cited_by_count"), int) else 0)
             ),
         )
 
@@ -423,7 +423,11 @@ def unpack_arxiv_eprint_blob(blob: bytes, dest_dir: Path, *, slug: str) -> list[
     if tarfile.is_tarfile(io.BytesIO(blob)):
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as archive:
             for member in archive.getmembers():
-                if not member.isfile() or member.size <= 0 or member.size > MAX_ARCHIVE_MEMBER_BYTES:
+                if (
+                    not member.isfile()
+                    or member.size <= 0
+                    or member.size > MAX_ARCHIVE_MEMBER_BYTES
+                ):
                     continue
                 raw_parts = Path(member.name.replace("\\", "/")).parts
                 if any(part == ".." for part in raw_parts):
@@ -545,7 +549,11 @@ def fetch_arxiv_fulltext(
             results.append(fetch_single_arxiv_fulltext(str(raw_id), literature_dir))
         except Exception as error:
             results.append({"id": str(raw_id).strip(), "status": "error", "error": str(error)})
-    return {"kind": "arxiv_fulltext", "literature_dir": str(literature_dir.resolve()), "items": results}
+    return {
+        "kind": "arxiv_fulltext",
+        "literature_dir": str(literature_dir.resolve()),
+        "items": results,
+    }
 
 
 def normalize_github_clone_target(spec: str) -> tuple[str, str]:
@@ -562,9 +570,7 @@ def normalize_github_clone_target(spec: str) -> tuple[str, str]:
         url = cleaned if cleaned.endswith(".git") else f"{cleaned}.git"
     else:
         if cleaned.count("/") != 1 or cleaned.startswith("-"):
-            raise ValueError(
-                f"Pass `owner/repo` or an `https://` repository URL, got {spec!r}."
-            )
+            raise ValueError(f"Pass `owner/repo` or an `https://` repository URL, got {spec!r}.")
         owner, repo = cleaned.split("/", 1)
         repo = repo.removesuffix(".git")
         url = f"https://github.com/{owner}/{repo}.git"
