@@ -892,9 +892,9 @@ class PiAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
-        _ = extra_directories
         excluded = [
             "ask_question",
             "ask_user",
@@ -906,6 +906,14 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
+        if read_only:
+            excluded.extend(["bash", "write", "edit"])
+        has_extra_dirs = any(Path(item).exists() for item in extra_directories)
+        tool_flags = (
+            ["--no-tools"]
+            if (read_only and not has_extra_dirs)
+            else ["--exclude-tools", ",".join(excluded)]
+        )
         cmd = [
             str(executable),
             "-p",
@@ -915,8 +923,7 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
-            "--exclude-tools",
-            ",".join(excluded),
+            *tool_flags,
         ]
         if model is not None:
             cmd.extend(["--model", model])

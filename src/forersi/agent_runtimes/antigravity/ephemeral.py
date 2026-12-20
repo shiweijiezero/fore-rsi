@@ -31,13 +31,30 @@ from .auth_gate import (
     is_agy_session_auth_error,
 )
 from .native_status import agy_python_command, stage_agy_script, stage_windows_runner
-from .turn_events import EPHEMERAL_ID_FILE_ENV
+from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
 from .usage import discover_agy_descendant_ids, find_agy_transcript
 
 __all__ = [
+    "READ_ONLY_DENIED_TOOLS",
     "delete_agy_conversations",
     "run_agy_ephemeral_subagent",
 ]
+
+READ_ONLY_DENIED_TOOLS: tuple[str, ...] = (
+    "run_command",
+    "manage_task",
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "create_file",
+    "delete_file",
+    "move_file",
+    "notebook_edit",
+    "call_mcp_tool",
+    "bash",
+    "sh",
+    "exec",
+)
 
 
 async def run_agy_ephemeral_subagent(
@@ -50,14 +67,17 @@ async def run_agy_ephemeral_subagent(
     environment: Mapping[str, str],
     timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     extra_directories: Sequence[Path] = (),
+    read_only: bool = False,
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
 
-    Called by `AntigravityAgentRuntime.run_ephemeral_subagent` for `delegate_subagent(harness="agy")`.
+    Called by `AntigravityAgentRuntime.run_ephemeral_subagent` for `delegate_subagent(harness="agy")`
+    and `forersi check` (`read_only=True`).
 
     Execution & cleanup flow:
         stage `.agents/hooks.json` (`SessionStart` records `conversationId`; `PreToolUse` denies
-            interactive prompt forms and nested subagent/workflow tools)
+            interactive prompt forms, nested subagent/workflow tools, and when `read_only=True`
+            denies all shell/write/edit mutations or all tools when `extra_directories` is empty)
             --> `run_headless_cli` (`agy --print=<prompt> --output-format json`)
             --> merge stdout JSON + transient `transcript.jsonl` (`model` & disjoint token counts)
             --> `finally`: `delete_agy_conversations` removes `.db`/`.pb`, `brain/<uuid>`, & SQLite rows
@@ -85,12 +105,21 @@ async def run_agy_ephemeral_subagent(
             "run_workflow",
             "schedule",
         ]
+        resolved_extra_dirs = tuple(
+            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
+        )
+        if read_only and not resolved_extra_dirs:
+            tool_matcher = ".*"
+        elif read_only:
+            tool_matcher = "|".join((*denied_tools, *READ_ONLY_DENIED_TOOLS))
+        else:
+            tool_matcher = "|".join(denied_tools)
         hooks_config = {
             "forersi-ephemeral": {
                 "SessionStart": [{"type": "command", "command": hook_command, "timeout": 10}],
                 "PreToolUse": [
                     {
-                        "matcher": "|".join(denied_tools),
+                        "matcher": tool_matcher,
                         "hooks": [{"type": "command", "command": hook_command, "timeout": 10}],
                     }
                 ],
@@ -101,7 +130,7 @@ async def run_agy_ephemeral_subagent(
         settings: dict[str, object] = {
             "agentMode": "",
             "artifactReviewPolicy": "always-proceed",
-            "allowNonWorkspaceAccess": True,
+            "allowNonWorkspaceAccess": not read_only,
         }
         if (
             environment.get("GEMINI_API_KEY")
@@ -119,22 +148,22 @@ async def run_agy_ephemeral_subagent(
         env["FORERSI_AGY_PYTHON"] = sys.executable
         env["FORERSI_AGY_TURN_HOOK"] = str(staged_hook)
         env[EPHEMERAL_ID_FILE_ENV] = str(cid_file)
+        if read_only and not resolved_extra_dirs:
+            env[EPHEMERAL_DENY_REASON_ENV] = (
+                "Read-only single-turn mode: all sections, schemas, and files are already "
+                "provided inline in the prompt; respond directly without calling tools."
+            )
+        elif read_only:
+            env[EPHEMERAL_DENY_REASON_ENV] = (
+                "Read-only ephemeral mode: shell commands and file modifications are disabled."
+            )
         if os.name == "nt":
             runner_dir = str(stage_windows_runner(staged_hook.parent).parent)
             current_path = env.get("PATH", "")
             env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
 
         add_dir_args: list[str] = []
-        for directory in dict.fromkeys(
-            (
-                ephemeral_ws.resolve(),
-                *(
-                    Path(item).expanduser().resolve()
-                    for item in extra_directories
-                    if Path(item).exists()
-                ),
-            )
-        ):
+        for directory in dict.fromkeys((ephemeral_ws.resolve(), *resolved_extra_dirs)):
             add_dir_args.extend(["--add-dir", str(directory)])
         cmd = [
             str(executable),
@@ -143,11 +172,13 @@ async def run_agy_ephemeral_subagent(
             "json",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
+            *(["--sandbox"] if read_only else []),
             *add_dir_args,
             "--settings",
             str(settings_path),
             *model_args,
         ]
+        effective_cwd = ephemeral_ws.resolve() if (read_only and not resolved_extra_dirs) else cwd
 
         effective_auth_wait = (
             min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
@@ -166,7 +197,7 @@ async def run_agy_ephemeral_subagent(
         try:
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
-                cwd=cwd,
+                cwd=effective_cwd,
                 stdin_text=None,
                 env=env,
                 timeout_seconds=timeout_seconds,

@@ -170,11 +170,12 @@ Delete a session's outputs and agent logs while preserving your cross-session ca
 forersi delete --session house-prices
 ```
 
-Validate workflow contracts, state graphs, templates, and MCP schemas before launching a run (`--static-only` exits in `<1.5s` with 0 LLM tokens, or omit it for a single-turn cognitive walkthrough and pre-mortem check):
+Check workflow contracts, state graphs, MCP schemas, and full rendered prompts before launching a run (opens an interactive TUI inspector with a background read-only walkthrough by default; add `--static-only` for a `<0.5s` 0-token check or `--detach` for plain-text output):
 
 ```bash
+forersi check --workflow task-default --task house-prices-cpu
 forersi check --workflow task-default --static-only
-forersi check --workflow task-default --task path/to/task.md
+forersi check --workflow task-default --task house-prices-cpu --detach
 ```
 
 ## How ForeRSI works

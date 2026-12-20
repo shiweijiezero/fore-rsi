@@ -60,7 +60,6 @@ async def main(args: Sequence[str] | None = None) -> None:
         await dispatch_workflow_check(
             config,
             explicit_output_dir=explicit_output_dir,
-            explicit_cache_dir=explicit_cache_dir,
         )
         return
 
@@ -209,28 +208,50 @@ async def dispatch_workflow_check(
     config: Config,
     *,
     explicit_output_dir: bool = False,
-    explicit_cache_dir: Path | None = None,
 ) -> None:
-    """Execute `forersi check` (Layer-1 0-token static contract check + optional Layer-2 walkthrough)."""
+    """Execute `forersi check` across `--static-only`, `--detach`/non-TTY, or interactive TUI modes.
+
+    Dispatch flow:
+        resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (< 0.4s, 0 tokens)
+          +-- `--static-only`          --> print static report (exit 1 on violations, else 0)
+          +-- `--detach` or non-TTY    --> exit 1 on violations; else run single-turn read-only
+                                           cognitive walkthrough & print report + USD cost
+          +-- interactive TTY          --> mount `WorkflowCheckApp` immediately (< 0.4s)
+                                           while Layer-2 runs asynchronously in background
+                                       --> on `q` / `Ctrl+C`, print static + completed report
+                                           into terminal scrollback and exit 0 / 1
+    """
     from forersi.logging import setup_logging
+    from forersi.sessions.manager import read_session_bindings
+    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
     from forersi.workflow_runtimes.workflow_check import (
         run_workflow_cognitive_check,
         verify_workflow_contracts,
     )
-    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     setup_logging(config.logging)
     reference_dirs: tuple[Path, ...] = ()
     if config.workflow.references:
         try:
-            resolved_refs = await asyncio.to_thread(
-                WorkflowRunner.resolve_reference_sessions,
-                config.workflow.references,
-                config.output_dir,
-                cache_dir=explicit_cache_dir,
-                explicit_output_dir=explicit_output_dir,
-            )
-            reference_dirs = tuple(ref.directory for ref in resolved_refs)
+            bindings = await asyncio.to_thread(read_session_bindings)
+            resolved_list: list[Path] = []
+            for ref_name in config.workflow.references:
+                inspected_ref = await asyncio.to_thread(
+                    inspect_cli_session_target,
+                    ref_name,
+                    config.output_dir,
+                    bindings=bindings,
+                    explicit_output_dir=explicit_output_dir,
+                    allow_new_directory=False,
+                    bind_storage=False,
+                    allow_bound_fallback=True,
+                )
+                if not inspected_ref.saved_record_exists:
+                    raise ValueError(f"Referenced session {ref_name!r} does not exist.")
+                ref_path = inspected_ref.session_directory.resolve()
+                if ref_path not in resolved_list:
+                    resolved_list.append(ref_path)
+            reference_dirs = tuple(resolved_list)
         except (OSError, ValueError, RuntimeError) as error:
             usage_error(str(error))
 
@@ -245,28 +266,58 @@ async def dispatch_workflow_check(
         raise SystemExit(f"forersi: {error}") from None
 
     static_report = bundle.format_static_report()
+    if config.static_only:
+        if bundle.violations:
+            print(static_report, file=sys.stderr)
+            raise SystemExit(1)
+        print(static_report)
+        return
+
+    interactive_tty = not config.detach and sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive_tty:
+        if bundle.violations:
+            print(static_report, file=sys.stderr)
+            raise SystemExit(1)
+        print(static_report)
+        try:
+            cognitive = await run_workflow_cognitive_check(
+                bundle,
+                config=config,
+                reference_directories=reference_dirs,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            raise SystemExit(f"forersi: {error}") from None
+        print(
+            f"\nCognitive walkthrough, STPA & pre-mortem ({cognitive.format_usage_summary()}):\n"
+            f"{cognitive.output}"
+        )
+        return
+
+    from forersi.ui.tui.workflow_check_app import WorkflowCheckApp
+
+    inspector_app = WorkflowCheckApp(
+        bundle=bundle,
+        config=config,
+        reference_directories=reference_dirs,
+    )
+    exit_code = await inspector_app.run_async()
+
     if bundle.violations:
         print(static_report, file=sys.stderr)
         raise SystemExit(1)
+
     print(static_report)
-    if config.static_only:
-        return
-
-    try:
-        cognitive = await run_workflow_cognitive_check(
-            bundle,
-            config=config,
-            reference_directories=reference_dirs,
+    if inspector_app.cognitive_result is not None:
+        cognitive = inspector_app.cognitive_result
+        print(
+            f"\nCognitive walkthrough, STPA & pre-mortem ({cognitive.format_usage_summary()}):\n"
+            f"{cognitive.output}"
         )
-    except (OSError, ValueError, RuntimeError) as error:
-        raise SystemExit(f"forersi: {error}") from None
-
-    model_label = f"{cognitive.harness}/{cognitive.model}" if cognitive.model else cognitive.harness
-    print(
-        f"\nCognitive walkthrough, STPA & pre-mortem ({model_label}, "
-        f"in={cognitive.input_tokens}, out={cognitive.output_tokens} tokens):\n"
-        f"{cognitive.output}"
-    )
+    elif inspector_app.cognitive_error:
+        print(f"forersi: {inspector_app.cognitive_error}", file=sys.stderr)
+        raise SystemExit(1)
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 async def dispatch_local_session_action(

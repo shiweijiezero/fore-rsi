@@ -2351,6 +2351,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -2366,6 +2367,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             environment=cls.agy_environment(),
             timeout_seconds=timeout_seconds,
             extra_directories=extra_directories,
+            read_only=read_only,
         )
 
 

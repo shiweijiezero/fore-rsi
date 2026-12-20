@@ -1590,6 +1590,7 @@ class AgentRuntime(ABC):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -1600,6 +1601,7 @@ class AgentRuntime(ABC):
             effort,
             timeout_seconds,
             extra_directories,
+            read_only,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."

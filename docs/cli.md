@@ -15,7 +15,7 @@ Command syntax, options, environment variables, exit codes, and session director
 ## Command synopsis
 
 ```text
-forersi [OPTIONS] [{run,resume,list,stop,delete}]
+forersi [OPTIONS] [{run,resume,check,list,stop,delete}]
 forersi --version
 forersi --help
 ```
@@ -29,6 +29,7 @@ Omitting the subcommand starts a new session if `--session` does not exist yet o
 | Default (no subcommand) | Starts a new session if absent, attaches live if running, or opens in standby viewer mode if saved and not running |
 | `run` | Requires a new session name or empty target directory and starts running immediately |
 | `resume` | Continues a saved session (`stopped`, `interrupted`, `failed`, or `completed`) from its latest checkpoint, or attaches if already `running` (supports `--detach` and `--ssh`) |
+| `check` | Verifies workflow contracts, state graphs, MCP schemas, and rendered prompts without creating a session (opens the interactive TUI inspector on a TTY, runs headlessly with `--detach`, or exits after 0-token static checks with `--static-only`) |
 | `list` | Prints known local or remote `--ssh` sessions and statuses (rejects `--session`) |
 | `stop` | Stops a running local or remote `--ssh` workflow host cleanly (requires `--session`) |
 | `delete` | Stops any active host, deletes the session folder and workflow transcripts, and keeps `--cache-dir` (requires `--session`) |
@@ -89,7 +90,8 @@ Click `[detach]` in the sidebar footer or press `Ctrl+B` then `q` to close the v
 | `--ssh HOST` | None | Remote SSH target (`[user@]host` or SSH config alias) rendered locally via delta sync |
 | `--output-dir PATH` | `./outputs` | Parent directory storing `<output-dir>/<session>/` (relative paths resolve against the enclosing Git repository root, or current directory outside Git) |
 | `--cache-dir PATH` | `./cache` | Shared directory for reusable repositories, virtualenvs, and build artifacts when starting or resuming a local session (relative paths resolve against the enclosing Git repository root, or current directory outside Git) |
-| `--detach` | `False` | Run a new session (`run` or no subcommand) or `resume` an existing one in the background without attaching a UI |
+| `--detach` | `False` | Run a new session (`run` or no subcommand) or `resume` an existing one in the background, or print `forersi check` reports directly to standard output without opening the TUI |
+| `--static-only` | `False` | Run 0-token static workflow contract checks and exit immediately without calling an LLM (`forersi check` only) |
 
 ## Workflow and agent options
 
@@ -97,12 +99,12 @@ Startup-only flags (`--task`, `--harness`, `--reference`) apply when creating a 
 
 | Option | Default | Scope | Description |
 | --- | --- | --- | --- |
-| `--workflow TARGET` | `task-default` | Run / Resume | Built-in name (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`), plugin, directory, `<file.py>[:Class]`, or `module:Class` |
-| `--task PATH` / `NAME` | None | Run only | Markdown task file path or built-in starter (`house-prices-cpu`, `house-prices-cpu_zh`) |
-| `--reference SESSION [...]` | None | Run only | Existing session names or directories mounted read-only (accepts space-separated, comma-separated, or repeated flags; see [User Guide](guide.md#continue-or-migrate-sessions)) |
-| `--harness {pi,codex,claude,agy}` | `pi` | Run only | Default CLI backend for roles without a per-role allocation (`antigravity` accepted as alias) |
-| `--model STR` | Backend default | Run / Resume | Model identifier for the entry agent (such as Coordinator) |
-| `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume | Reasoning effort level for the entry agent |
+| `--workflow TARGET` | `task-default` | Run / Resume / Check | Built-in name (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`), plugin, directory, `<file.py>[:Class]`, or `module:Class` |
+| `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter (`house-prices-cpu`, `house-prices-cpu_zh`) |
+| `--reference SESSION [...]` | None | Run / Check | Existing session names or directories mounted read-only (accepts space-separated, comma-separated, or repeated flags; see [User Guide](guide.md#continue-or-migrate-sessions)) |
+| `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role allocation (`antigravity` accepted as alias) |
+| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry agent (or cognitive walkthrough reviewer on `check`) |
+| `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry agent (or cognitive walkthrough reviewer on `check`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to `2x` slots while earlier members await downstream work |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Auto-resume from checkpoint after rolling quota resets and unexpected host kills |

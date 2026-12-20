@@ -35,7 +35,6 @@ CHECK_REJECTED_OPTIONS = frozenset(
     {
         "--session",
         "--ssh",
-        "--detach",
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
@@ -73,7 +72,6 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             (supplied_options & CHECK_REJECTED_OPTIONS)
             | ({"--session"} if config.session is not None else set())
             | ({"--ssh"} if config.ssh is not None else set())
-            | ({"--detach"} if config.detach else set())
         )
         if rejected_check:
             options_list = ", ".join(rejected_check)

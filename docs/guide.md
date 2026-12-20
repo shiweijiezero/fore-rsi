@@ -84,10 +84,10 @@ Keep these principles in mind when defining teams and constraints:
 - Whole-task vs branch stops: Put overall end conditions in stop conditions, while time, token, USD, and per-backend limits belong in budgets so raising a limit later does not alter the scientific goal.
 - Evaluation isolation: Write predictions, logs, and temporary build files inside `ARTIFACTS_DIR` instead of the code checkout so `workspaces/` stay clean across candidate branches.
 
-Try the bundled CPU starter task to see this structure in action, or run `forersi check` first to verify templates, MCP schemas, and task risks before spending compute:
+Try the bundled CPU starter task to see this structure in action. Run `forersi check` first to browse rendered prompts, MCP tool contracts, and pre-run risk findings in the interactive TUI inspector (or pass `--static-only` for a fast 0-token check):
 
 ```bash
-forersi check --workflow task-default --task house-prices-cpu --static-only
+forersi check --workflow task-default --task house-prices-cpu
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu

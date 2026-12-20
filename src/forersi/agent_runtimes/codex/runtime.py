@@ -1356,9 +1356,11 @@ class CodexAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         _ = extra_directories
+        sandbox_mode = "read-only" if read_only else "danger-full-access"
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
             cmd = [
@@ -1370,7 +1372,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "-C",
                 str(cwd),
                 "-s",
-                "danger-full-access",
+                sandbox_mode,
                 "-o",
                 str(last_msg_file),
                 "-c",

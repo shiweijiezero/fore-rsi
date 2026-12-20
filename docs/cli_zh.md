@@ -15,7 +15,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## 命令语法
 
 ```text
-forersi [OPTIONS] [{run,resume,list,stop,delete}]
+forersi [OPTIONS] [{run,resume,check,list,stop,delete}]
 forersi --version
 forersi --help
 ```
@@ -29,6 +29,7 @@ forersi --help
 | 无子命令 | 目标不存在时创建并启动；运行中时直接进入会话；已保存但未运行时以待命浏览模式打开 |
 | `run` | 要求目标为新会话或空目录并立即开始运行 |
 | `resume` | 从最新断点继续已保存的会话（`stopped`、`interrupted`、`failed` 或 `completed`），若已在 `running` 则直接进入会话（支持 `--detach` 与 `--ssh`） |
+| `check` | 在不创建会话目录的前提下核验工作流契约、状态图、MCP 工具与完整渲染提示词（交互终端下打开可视化页面，传 `--detach` 直接输出纯文本报告，传 `--static-only` 仅执行零 Token 静态核验） |
 | `list` | 列出本地或 `--ssh` 远端会话及状态（不接受 `--session`） |
 | `stop` | 安全停止本地或 `--ssh` 远端运行中的工作流宿主进程（需指定 `--session`） |
 | `delete` | 停止相关进程并删除会话目录与工作流关联的后端记录，保留 `--cache-dir`（需指定 `--session`） |
@@ -89,7 +90,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--ssh HOST` | 无 | 远程 SSH 目标（`[user@]host` 或 SSH 配置别名），通过增量同步在本地渲染界面 |
 | `--output-dir PATH` | `./outputs` | 存放各会话目录 `<output-dir>/<session>/` 的父目录（相对路径按所在 Git 仓库根目录解析，非 Git 目录按当前工作目录解析） |
 | `--cache-dir PATH` | `./cache` | 启动或恢复本地会话时，供跨分支与跨会话复用的代码库、环境与构建缓存目录（相对路径解析规则同 `--output-dir`） |
-| `--detach` | `False` | 新建会话（`run` 或无子命令）或 `resume` 已有会话时仅在后台运行，不挂接交互界面 |
+| `--detach` | `False` | 新建会话（`run` 或无子命令）或 `resume` 已有会话时在后台运行，或在 `forersi check` 中跳过交互页面直接向终端输出报告 |
+| `--static-only` | `False` | 仅运行零 Token 静态工作流契约核验并立即退出（仅适用于 `forersi check`） |
 
 ## 工作流与 Agent 参数
 
@@ -97,12 +99,12 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 | 参数 | 默认值 | 生效时机 | 说明 |
 | --- | --- | --- | --- |
-| `--workflow TARGET` | `task-default` | 启动 / 恢复 | 内置工作流名（`task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、插件名、目录、`<file.py>[:Class]` 或 `module:Class` |
-| `--task PATH` / `NAME` | 无 | 仅启动 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
-| `--reference SESSION [...]` | 无 | 仅启动 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（用法见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
-| `--harness {pi,codex,claude,agy}` | `pi` | 仅启动 | 未按角色单独分配后端时使用的默认 CLI 后端（兼容 `antigravity` 别名） |
-| `--model STR` | 后端默认 | 启动 / 恢复 | 入口 Agent（如 Coordinator）使用的模型名 |
-| `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 | 入口 Agent 的推理强度档位 |
+| `--workflow TARGET` | `task-default` | 启动 / 恢复 / 预检 | 内置工作流名（`task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、插件名、目录、`<file.py>[:Class]` 或 `module:Class` |
+| `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
+| `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（用法见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
+| `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独分配后端时使用的默认 CLI 后端（兼容 `antigravity` 别名） |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口 Agent（或 `check` 认知走查）使用的模型名 |
+| `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 / 预检 | 入口 Agent（或 `check` 认知走查）的推理强度档位 |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大尝试次数 |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许成员在等待下游排队或实验时弹性开启最高 `2` 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 滚动额度重置到期后自动从断点续跑，并在宿主意外终止时自动拉起 |

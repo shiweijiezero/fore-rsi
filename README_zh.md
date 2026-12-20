@@ -170,11 +170,12 @@ forersi resume --session house-prices
 forersi delete --session house-prices
 ```
 
-正式启动前预检工作流状态图、模板语法、MCP 接口与任务书隐患（加 `--static-only` 在 1.5 秒内完成零开销静态契约校验；省略则运行单轮跨模型走查与事前验尸）：
+正式启动前预检工作流状态图、MCP 工具签名、完整渲染提示词与任务风险（默认打开交互式可视化页面并在后台运行只读单轮走查；加 `--static-only` 在 `0.5` 秒内跑完零开销静态校验，加 `--detach` 直接输出纯文本报告）：
 
 ```bash
+forersi check --workflow task-default --task house-prices-cpu_zh
 forersi check --workflow task-default --static-only
-forersi check --workflow task-default --task path/to/task.md
+forersi check --workflow task-default --task house-prices-cpu_zh --detach
 ```
 
 ## 工作原理

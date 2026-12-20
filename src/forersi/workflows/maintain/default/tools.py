@@ -799,7 +799,8 @@ def validate_slice_execution(
             check_stray=report.local_verification_passed,
         )
         _, _, ledger = compute_candidate_change_ledger(workflow, worktree_base, cand)
-        if ledger.has_code_or_doc_changes and remaining_slices and report.local_verification_passed:
+        claiming_zero_code = not ledger.has_code_or_doc_changes and bool(clean_repro or clean_log)
+        if remaining_slices and report.local_verification_passed and not claiming_zero_code:
             raise ToolError(
                 "Cannot mark `ready_to_settle` while frozen slices remain uncompleted: "
                 f"{remaining_slices}."

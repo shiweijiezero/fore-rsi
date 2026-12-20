@@ -81,10 +81,10 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 - 区分停机条件与资源预算：只有代表最终达标的科学指标才写进停止条件；时间、Token 和费用上限写在预算里，后续加预算时无需改动任务目标。
 - 隔离评测产物：将预测结果、日志与临时文件统一写到 `$ARTIFACTS_DIR`，不要污染节点源码目录。
 
-运行内置示例任务前，可先跑一遍 `forersi check` 预检模板分支、MCP 接口与任务书隐患，再正式启动团队：
+运行内置示例任务前，可先跑一遍 `forersi check` 在交互式页面里查看完整渲染提示词、状态图、MCP 工具表与单轮只读走查报告（加 `--static-only` 则只跑零开销静态契约校验）：
 
 ```bash
-forersi check --workflow task-default --task house-prices-cpu_zh --static-only
+forersi check --workflow task-default --task house-prices-cpu_zh
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu_zh

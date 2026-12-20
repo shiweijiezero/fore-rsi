@@ -231,6 +231,23 @@ result = await self.run_subworkflow(
 
 Token usage and cost roll up into the parent session automatically, and the child run appears on node `#3` in `Work progress`.
 
+## Check workflow contracts
+
+Before starting a multi-hour session, verify your workflow package and task setup with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package hygiene, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), and FastMCP tool parameter parity. Layer 2 runs a single-turn physically read-only cognitive walkthrough against the full untruncated rendered prompts and any `--reference` shared evaluation scripts without writing to `outputs/` or modifying referenced directories.
+
+Open the interactive TUI inspector to browse the walkthrough report, `StateGraph` and MCP signatures, and full rendered prompts while Layer 2 runs in the background:
+
+```bash
+forersi check --workflow ./my_workflow --task task.md
+```
+
+Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates:
+
+```bash
+forersi check --workflow ./my_workflow --static-only
+forersi check --workflow ./my_workflow --task task.md --detach
+```
+
 ## Package as a plugin
 
 To make a custom workflow runnable by short name across projects, register an entry point under `forersi.workflows` in `pyproject.toml`:

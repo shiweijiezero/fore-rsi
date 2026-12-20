@@ -1485,14 +1485,26 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
-        add_dir_args: list[str] = []
-        for directory in dict.fromkeys(
+        if read_only:
+            disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
+        resolved_extra_dirs = tuple(
             Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
-        ):
+        )
+        add_dir_args: list[str] = []
+        for directory in dict.fromkeys(resolved_extra_dirs):
             add_dir_args.extend(["--add-dir", str(directory)])
+        if read_only and not resolved_extra_dirs:
+            tool_args = ["--tools", ""]
+        else:
+            tool_args = [
+                *add_dir_args,
+                f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
+                f"--disallowedTools={','.join(disallowed)}",
+            ]
         cmd = [
             str(executable),
             "-p",
@@ -1501,9 +1513,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--no-session-persistence",
             "--permission-mode",
             "dontAsk",
-            *add_dir_args,
-            f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
-            f"--disallowedTools={','.join(disallowed)}",
+            *tool_args,
         ]
         if model is not None:
             cmd.extend(["--model", model])

@@ -231,6 +231,23 @@ result = await self.run_subworkflow(
 
 子工作流的 Token 用量与费用会自动汇总到父会话，并挂在 `Work progress` 的 `#3` 节点详情下方便查看。
 
+## 预检工作流契约
+
+正式启动长时会话前，先用 `forersi check` 核验自定义工作流包与任务配置。第 1 层在半秒内完成零 Token 静态检查，覆盖包结构规范、Jinja2 模板继承与条件分支、`StateGraph` 可达性与活性、配套监督角色（`Checker` 与 `Watchdog`）以及 FastMCP 工具参数一致性。第 2 层在物理只读沙盒中执行单回合认知走查，一次性读取完整未截断的各阶段渲染提示词与 `--reference` 下的 `shared/` 脚本，不会在 `outputs/` 创建会话目录，也不会改动历史会话文件。
+
+在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、MCP 工具表与各阶段渲染提示词全文，一边等待后台认知走查出报告：
+
+```bash
+forersi check --workflow ./my_workflow --task task.md
+```
+
+在 CI 脚本中加上 `--static-only` 执行零开销静态校验，或在自动化流水线中加上 `--detach` 输出带 Token 与美元估算的无头纯文本报告：
+
+```bash
+forersi check --workflow ./my_workflow --static-only
+forersi check --workflow ./my_workflow --task task.md --detach
+```
+
 ## 打包成插件复用
 
 想在多个项目里用简短名字调用自定义工作流，可以在插件包的 `pyproject.toml` 中声明 `forersi.workflows` 入口点：
