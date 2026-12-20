@@ -13,10 +13,10 @@ Workflow-layer `Overview` and `Progress charts`.
 from __future__ import annotations
 
 import ctypes
-import json
 import os
 import platform
 import shutil
+import sqlite3
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -33,11 +33,17 @@ from forersi.reporting import (
     Observation,
     comparable_groups,
     comparison_baseline,
-    format_improvement_percent,
     group_measurements,
     improvement_percent,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+
+from .subworkflow_sessions import (
+    extract_managed_checkpoint_refs,
+    file_stat_signature,
+    read_json_file_dict,
+    resolve_session_ref_dir,
+)
 
 __all__ = [
     "ComputeSlotRow",
@@ -273,7 +279,7 @@ def read_resource_telemetry(
 def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse | None:
     """Return a cached live snapshot of an outer RSI session's active inner experiment session."""
     session_root = session_directory.resolve()
-    outer_ckpt = read_json_dict(
+    outer_ckpt = read_json_file_dict(
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     )
     if not outer_ckpt:
@@ -285,10 +291,12 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
     db_path = target_dir / "explorations" / "lineage.sqlite3"
     inner_ckpt_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     sig = (
-        stat_pair(session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"),
+        file_stat_signature(
+            session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+        ),
         target_dir,
-        stat_pair(db_path),
-        stat_pair(inner_ckpt_path),
+        file_stat_signature(db_path),
+        file_stat_signature(inner_ckpt_path),
     )
     cached = INNER_PULSE_CACHE.get(session_root)
     if cached is not None and cached.signature == sig:
@@ -300,7 +308,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
 
     try:
         inner_items = ExplorationPool(target_dir, read_only=True).list()
-    except Exception:
+    except (OSError, sqlite3.Error, ValueError, TypeError):
         INNER_PULSE_CACHE[session_root] = CachedInnerPulseEntry(signature=sig, pulse=None)
         return None
 
@@ -492,33 +500,28 @@ def resolve_compute_owner_directory(
     ckpt = (
         outer_ckpt
         if outer_ckpt is not None
-        else read_json_dict(
+        else read_json_file_dict(
             session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         )
     )
     if not ckpt:
         return session_root, False
-    candidates: list[str] = []
-    active_raw = ckpt.get("active_inner_session")
-    if isinstance(active_raw, str) and active_raw.strip():
-        candidates.append(active_raw.strip())
-    managed_raw = ckpt.get("managed_inner_sessions")
-    if isinstance(managed_raw, list):
-        for entry in reversed(managed_raw):
-            if isinstance(entry, str) and entry.strip() and entry.strip() not in candidates:
-                candidates.append(entry.strip())
+    managed_refs, active_ref = extract_managed_checkpoint_refs(ckpt)
+    candidates = [
+        *([active_ref] if active_ref else ()),
+        *(ref for ref in reversed(managed_refs) if ref != active_ref),
+    ]
     output_root = session_root.parent
     sub_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     for ref in candidates:
-        cand = Path(ref).expanduser()
-        if cand.is_absolute() or len(cand.parts) > 1:
-            resolved = cand.resolve()
-        elif (sub_cand := (sub_root / ref).resolve()).is_dir():
-            resolved = sub_cand
-        else:
-            resolved = (output_root / ref).resolve()
+        resolved = resolve_session_ref_dir(
+            ref,
+            session_root=session_root,
+            output_root=output_root,
+            sub_root=sub_root,
+        )
         if (
-            resolved != session_root
+            resolved is not None
             and resolved.is_dir()
             and (resolved / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json").is_file()
         ):
@@ -559,7 +562,7 @@ def read_revision_resource_pools(
 
 def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], str]:
     """Parse `experiment_resources.units` and a 1-line `deployment_resources` summary from `rev_path`."""
-    raw = read_json_dict(rev_path)
+    raw = read_json_file_dict(rev_path)
     if not raw:
         return {}, ""
     sub = raw.get("task_submission")
@@ -615,38 +618,23 @@ def read_active_unit_leases(
     """Return `(leased_by_unit_id, unmapped_item_owner_leases)` for currently running experiments."""
     leased_by_unit: dict[str, tuple[str, str]] = {}
     unmapped: list[tuple[str, str]] = []
-    mapped_items: set[str] = set()
-
-    ckpt = read_json_dict(
-        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
-    )
-    runs = ckpt.get("interrupted_runs") if ckpt else None
-    if isinstance(runs, Mapping):
-        for raw_item_id, meta in runs.items():
-            item_id = str(raw_item_id).strip()
-            if not item_id or not isinstance(meta, Mapping):
-                continue
-            owner = str(meta.get("owner") or "").strip()
-            units = meta.get("units")
-            if isinstance(units, list) and units:
-                for u in units:
-                    uid = str(u).strip()
-                    if uid:
-                        leased_by_unit[uid] = (item_id, owner)
-                        mapped_items.add(item_id)
-            else:
-                unmapped.append((item_id, owner))
-                mapped_items.add(item_id)
+    leases_by_item = read_leases_by_item(target_dir)
+    for item_id, (units, owner) in leases_by_item.items():
+        if units:
+            for uid in units:
+                leased_by_unit[uid] = (item_id, owner)
+        else:
+            unmapped.append((item_id, owner))
 
     pool_items: Sequence[ExplorationItem] = fallback_items
     if not pool_items and not leased_by_unit and not unmapped:
         db_path = target_dir / "explorations" / "lineage.sqlite3"
         if db_path.is_file():
-            with suppress(Exception):
+            with suppress(OSError, sqlite3.Error, ValueError, TypeError):
                 pool_items = ExplorationPool(target_dir, read_only=True).list()
     for it in pool_items:
         eid = it.exploration_id or ""
-        if it.status == "experimenting" and eid and eid not in mapped_items:
+        if it.status == "experimenting" and eid and eid not in leases_by_item:
             unmapped.append((eid, it.experimenter_name or ""))
     return leased_by_unit, unmapped
 
@@ -654,7 +642,7 @@ def read_active_unit_leases(
 def read_leases_by_item(target_dir: Path) -> dict[str, tuple[tuple[str, ...], str]]:
     """Map `item_id -> (leased_unit_ids, owner)` from `<target_dir>/runtime/workflow/checkpoint.json`."""
     out: dict[str, tuple[tuple[str, ...], str]] = {}
-    ckpt = read_json_dict(
+    ckpt = read_json_file_dict(
         target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     )
     runs = ckpt.get("interrupted_runs") if ckpt else None
@@ -727,7 +715,7 @@ def detect_total_ram_gib() -> float | None:
             if page_size > 0 and phys_pages > 0:
                 return (page_size * phys_pages) / gib
     if sys.platform == "win32":
-        with suppress(Exception):
+        with suppress(OSError, AttributeError, ValueError, TypeError):
 
             class MemoryStatusEx(ctypes.Structure):
                 _fields_ = [
@@ -772,32 +760,17 @@ def compute_files_signature(
         (it.exploration_id, it.experimenter_name) for it in items if it.status == "experimenting"
     )
     return (
-        stat_pair(session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"),
+        file_stat_signature(
+            session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+        ),
         target_dir,
         tuple(task_stats),
-        stat_pair(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"),
-        stat_pair(target_dir / "explorations" / "lineage.sqlite3"),
+        file_stat_signature(
+            target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+        ),
+        file_stat_signature(target_dir / "explorations" / "lineage.sqlite3"),
         exp_ids,
     )
-
-
-def stat_pair(path: Path) -> tuple[int, int] | None:
-    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
-    with suppress(OSError):
-        st = path.stat()
-        return (st.st_mtime_ns, st.st_size)
-    return None
-
-
-def read_json_dict(path: Path) -> dict[str, Any] | None:
-    """Read a JSON object from `path`, returning `None` on missing or invalid JSON."""
-    if not path.is_file():
-        return None
-    with suppress(OSError, ValueError):
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    return None
 
 
 def format_resource_value(raw: object) -> str:
@@ -824,8 +797,3 @@ def short_agent_name(raw_owner: str) -> str:
     if "/" in cleaned:
         return cleaned.rsplit("/", 1)[-1].strip()
     return cleaned
-
-
-def format_gain_badge(gain_pct: float | None) -> str:
-    """Format an optional improvement percentage via canonical reporting formatting."""
-    return format_improvement_percent(gain_pct) if gain_pct is not None else "—"
