@@ -37,11 +37,13 @@ from forersi.workflow_runtimes.exploration_pool import (
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
-from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
     commit_coordinator_task_submission,
     record_operator_intent,
+    resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -103,12 +105,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmission,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
         *,
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
-        """Publish or revise the task declaration and persist `shared/operator_intent.md`."""
-        roles = task_submission.agent_team.roles
+        """Publish or revise the task declaration via `task_submission` or `submission_file`, persisting `shared/operator_intent.md`."""
+        resolved_submission = resolve_coordinator_task_submission(
+            task_submission,
+            submission_file,
+            session_directory=workflow.session_directory,
+        )
+        roles = resolved_submission.agent_team.roles
         if CoordinatorAgent.role_name in roles:
             raise ToolError(
                 "Omit `Coordinator` from `agent_team.roles` (Coordinator uses the entry `--harness`/`--model`)."
@@ -126,20 +134,20 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
         previous, revision = await commit_coordinator_task_submission(
             workflow,
-            task_submission,
+            resolved_submission,
             effective_roles,
         )
         charter_body = "\n".join(
             [
-                *task_submission.task_comments,
-                f"Stop conditions: {list(task_submission.constraints.stop_conditions)}",
-                f"Invariants: {dict(task_submission.constraints.common_constraints)}",
+                *resolved_submission.task_comments,
+                f"Stop conditions: {list(resolved_submission.constraints.stop_conditions)}",
+                f"Invariants: {dict(resolved_submission.constraints.common_constraints)}",
             ]
         )
         record_operator_intent(
             workflow.session_directory,
             source=f"Coordinator expanded task charter (revision #{revision.revision_number})",
-            note=task_submission.goal,
+            note=resolved_submission.goal,
             interpreted_intent=charter_body,
         )
         await workflow.activate_from_coordinator()

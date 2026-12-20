@@ -23,10 +23,11 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Literal, TypeVar
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
@@ -123,7 +124,9 @@ LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
 
 __all__ = [
     "BaseCoordinatorAgent",
+    "SubmissionFileInput",
     "TaskPoolWorkflow",
+    "TaskSubmissionInput",
     "append_decision_ledger_entry",
     "commit_coordinator_task_submission",
     "coordinator_transcript_paths",
@@ -131,8 +134,28 @@ __all__ = [
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
+    "resolve_coordinator_task_submission",
     "resume_pool_workflow",
     "stop_pool_workflow",
+]
+
+TaskSubmissionInput = Annotated[
+    TaskSubmission | None,
+    Field(
+        description=(
+            "Inline `TaskSubmission` payload (omit or leave null when passing `submission_file`)."
+        )
+    ),
+]
+SubmissionFileInput = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Path (relative to the session directory or absolute) to a UTF-8 JSON file containing "
+            "the `TaskSubmission` object. Recommended for detailed, CJK, or shell-quoted charters "
+            "(especially on `agy`) so large nested payloads are never dropped in transit."
+        )
+    ),
 ]
 
 
@@ -1365,6 +1388,14 @@ class BaseCoordinatorAgent(BaseAgent):
             )
             if portable_task.is_file() and (portable_task.parent / "data").is_dir():
                 startup_task_file = portable_task.resolve()
+        submission_path = (
+            self.workflow.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "submission.json"
+        ).resolve()
+        submission_file_hint = (
+            "For detailed, CJK, or shell-quoted charters (especially on `agy`), write the "
+            f"`TaskSubmission` JSON object directly to `{submission_path}` via `write_file` "
+            "and call `submit_task(submission_file=...)` instead of nesting the entire payload inline."
+        )
         prompt = merge_prompts(
             [
                 self.workflow.render_role_prompt(
@@ -1379,6 +1410,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     "coordinator/parse_task.j2",
                     {"startup_task_file": str(startup_task_file)},
                 ),
+                submission_file_hint,
             ]
         )
         submitted = False
@@ -1389,8 +1421,9 @@ class BaseCoordinatorAgent(BaseAgent):
                     self.parse_task_tools,
                     max_attempts=2,
                     retry_prompt=(
-                        f"Using the task declaration you already read at `{startup_task_file}`, call "
-                        "`submit_task` now without repeating prior reads."
+                        f"Using the task declaration you already read at `{startup_task_file}`, "
+                        f"write the `TaskSubmission` JSON directly to `{submission_path}` and call "
+                        "`submit_task(submission_file=...)` now without repeating prior reads."
                     ),
                 )
                 break
@@ -1433,6 +1466,39 @@ class BaseCoordinatorAgent(BaseAgent):
 async def rotate_coordinator_session(*, coordinator: BaseCoordinatorAgent) -> dict[str, object]:
     """Refresh this Coordinator conversation losslessly after explicit user confirmation."""
     return coordinator.request_operator_confirmed_rotation()
+
+
+def resolve_coordinator_task_submission(
+    task_submission: TaskSubmission | None,
+    submission_file: str | None,
+    *,
+    session_directory: Path,
+) -> TaskSubmission:
+    """Resolve `TaskSubmission` from inline MCP args or a UTF-8 JSON file on disk."""
+    clean_file = submission_file.strip() if submission_file else ""
+    if task_submission is not None and clean_file:
+        raise ToolError("Pass either `task_submission` or `submission_file`, not both.")
+    if task_submission is not None:
+        return task_submission
+    if not clean_file:
+        suggested_path = (
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "submission.json"
+        ).resolve()
+        raise ToolError(
+            "Provide either `task_submission` or `submission_file`. If an inline "
+            "`task_submission` arrived as `null`, the harness dropped a large or deeply "
+            "quoted payload during tool-call serialization—write the JSON object via "
+            f"`write_file` to `{suggested_path}` and call `submit_task(submission_file=...)`."
+        )
+    candidate = Path(clean_file).expanduser()
+    resolved = candidate.resolve() if candidate.is_absolute() else (session_directory / candidate).resolve()
+    if not resolved.is_file():
+        raise ToolError(f"`submission_file` does not exist or is not a file: {resolved}")
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+        return TaskSubmission.model_validate_json(raw_text)
+    except (OSError, UnicodeDecodeError, ValidationError) as error:
+        raise ToolError(f"Invalid task submission in `{resolved}`: {error}") from error
 
 
 async def commit_coordinator_task_submission(

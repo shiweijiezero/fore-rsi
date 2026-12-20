@@ -40,9 +40,10 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
-from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
     operator_intent_file_path,
     resume_pool_workflow,
     stop_pool_workflow,
@@ -159,13 +160,15 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmission,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
         *,
         workflow: SidecarWatchdogWorkflow,
     ) -> dict[str, int]:
         """Submit or update the standalone Watchdog oversight task."""
         return await submit_lead_checker_task(
             task_submission,
+            submission_file,
             workflow=workflow,
             role_guidance="Allocate `Watchdog` quota >= 1.",
         )

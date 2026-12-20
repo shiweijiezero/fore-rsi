@@ -25,9 +25,10 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
     operator_intent_file_path,
     resume_pool_workflow,
     stop_pool_workflow,
@@ -185,13 +186,15 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmission,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
         *,
         workflow: SidecarCheckerWorkflow,
     ) -> dict[str, int]:
         """Submit or update the standalone blind-verification task."""
         return await submit_lead_checker_task(
             task_submission,
+            submission_file,
             workflow=workflow,
             role_guidance="Allocate `Checker` quota >= 1.",
         )

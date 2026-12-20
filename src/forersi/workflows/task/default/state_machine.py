@@ -82,6 +82,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"submit_reference_adoption", "submit_exploration_item"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
                     ExplorerStep.PREPARE_BASELINE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,
@@ -96,6 +97,8 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"submit_exploration_item", "submit_reference_adoption"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
+                    ExplorerStep.PREPARE_BASELINE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,
                     ExplorerStep.SELECT_DIRECTION,

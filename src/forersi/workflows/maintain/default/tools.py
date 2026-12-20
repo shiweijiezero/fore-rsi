@@ -28,9 +28,10 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     submit_lead_checker_task,
 )
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
-from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
     decision_ledger_file_path,
     operator_intent_file_path,
     resume_pool_workflow,
@@ -270,7 +271,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmission,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
         *,
         allow_remote_pr_actions: bool = False,
         workflow: ForersiMaintainWorkflow,
@@ -280,6 +282,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         workflow.save_checkpoint()
         result = await submit_lead_checker_task(
             task_submission,
+            submission_file,
             workflow=workflow,
             role_guidance=(
                 "(allocate `Maintainer` and `Checker`, plus optional `Watchdog` on `major_structural` "

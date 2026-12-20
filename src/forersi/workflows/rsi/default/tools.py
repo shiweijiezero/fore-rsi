@@ -39,9 +39,10 @@ from forersi.workflow_runtimes.session_monitor import (
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
 )
-from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -203,13 +204,15 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmission,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
         *,
         workflow: RsiDefaultWorkflow,
     ) -> dict[str, int]:
-        """Submit or revise the outer Workflow-layer evolution task."""
+        """Submit or revise the outer Workflow-layer evolution task (`constraints.cost_budget`/`token_budget`/`time_budget` govern the combined outer + managed inner total)."""
         return await submit_lead_checker_task(
             task_submission,
+            submission_file,
             workflow=workflow,
             role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
         )

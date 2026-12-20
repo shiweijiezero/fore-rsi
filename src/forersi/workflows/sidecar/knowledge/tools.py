@@ -41,9 +41,11 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -174,13 +176,15 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmission,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
         *,
         workflow: SidecarKnowledgeWorkflow,
     ) -> dict[str, int]:
         """Convert the user's knowledge-curation goal, sources, and target directory into a task declaration."""
         return await submit_lead_checker_task(
             task_submission,
+            submission_file,
             workflow=workflow,
             role_guidance="(`Curator` and `Checker`).",
         )

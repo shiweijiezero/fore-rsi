@@ -57,6 +57,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     TaskPoolWorkflow,
     commit_coordinator_task_submission,
     record_operator_intent,
+    resolve_coordinator_task_submission,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
@@ -1336,13 +1337,19 @@ def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None
 
 
 async def submit_lead_checker_task(
-    task_submission: TaskSubmission,
+    task_submission: TaskSubmission | None,
+    submission_file: str | None = None,
     *,
     workflow: LeadCheckerPoolWorkflow[Any],
     role_guidance: str,
 ) -> dict[str, int]:
     """Validate 3-role `Coordinator` + `Lead` + `Checker` allocations and publish `task_submission`."""
-    roles = task_submission.agent_team.roles
+    resolved_submission = resolve_coordinator_task_submission(
+        task_submission,
+        submission_file,
+        session_directory=workflow.session_directory,
+    )
+    roles = resolved_submission.agent_team.roles
     coordinator_role = workflow.coordinator_role_cls.role_name
     lead_role = workflow.lead_role_cls.role_name
     checker_role = workflow.checker_role_cls.role_name
@@ -1389,7 +1396,7 @@ async def submit_lead_checker_task(
     had_prior_task = workflow.task.current_task is not None
     _, revision = await commit_coordinator_task_submission(
         workflow,
-        task_submission,
+        resolved_submission,
         effective_roles,
     )
     await workflow.activate_from_coordinator()
