@@ -345,7 +345,8 @@ class SidecarWatchdogWorkflow(
                 if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
                     member.refresh_system_prompt()
 
-        if parent_revision.revision_number != self.synced_parent_revision:
+        revision_changed = parent_revision.revision_number != self.synced_parent_revision
+        if revision_changed:
             new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
             if new_submission is None:
                 self.request_operator_stop("Watchdog disabled on parent session")
@@ -364,7 +365,12 @@ class SidecarWatchdogWorkflow(
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
 
-        await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
+        # Mirror parent exhaustion AFTER any `role_quota_update` (replacing on revision refresh so
+        # stale `quota=0` standby exhaustion cleared on parent does not linger or re-poison parent).
+        await self.agent_scheduler.sync_exhaustion_from(
+            parent.agent_scheduler,
+            replace=revision_changed,
+        )
 
     def render_role_prompt(
         self,

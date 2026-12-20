@@ -25,6 +25,7 @@ from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -39,6 +40,7 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class_from_directory,
 )
+from forersi.workflow_runtimes.task import HarnessBudget
 from forersi.workflow_runtimes.telemetry_header import (
     build_zero_prose_telemetry_header,
     collect_session_telemetry_metrics,
@@ -47,7 +49,13 @@ from forersi.workflow_runtimes.workspace_patches import archive_retired_workspac
 from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
 from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
 from forersi.workflows.rsi.default.tools import SupervisorAgent
+from forersi.workflows.sidecar.checker.attach import build_checker_sidecar_submission
+from forersi.workflows.sidecar.checker.checker import CheckerAgent
+from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+from forersi.workflows.sidecar.watchdog.attach import build_watchdog_sidecar_submission
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
+from forersi.workflows.sidecar.watchdog.watchdog_loop import AuditorAgent
+from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
 from forersi.workflows.task.default.reference_adoption import (
     ReferenceAdoptionSubmission,
     ReferenceNodeSelection,
@@ -60,6 +68,7 @@ from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
     "test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap",
+    "test_intra_harness_peer_standby_failover_and_attached_sidecar_sync",
     "test_reference_frontier_adoption_and_sidecar_knowledge_curation",
     "test_task_default_full_lifecycle_with_attached_checker_and_watchdog",
 ]
@@ -1087,3 +1096,217 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()
+
+
+@pytest.mark.asyncio
+async def test_intra_harness_peer_standby_failover_and_attached_sidecar_sync(
+    isolated_forersi_sandbox: ForersiSandbox,
+) -> None:
+    """Verify intra-harness peer standby inheritance, companion quota parity, and attached sidecar sync."""
+    base_sub = build_sample_submission("Verify team-declared intra-harness standby failover.")
+    prior_standby_env = os.environ.pop("FORERSI_ENABLE_STANDBY_FAILOVER", None)
+    try:
+        parent_wf = forersi.TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default", harness="agy"),
+            isolated_forersi_sandbox.output_dir / "peer-standby-parent",
+            cache_directory=isolated_forersi_sandbox.cache_dir,
+        )
+        team_roles = {
+            "Explorer": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=2),
+                AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=2),
+            ],
+            "Experimenter": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="medium", quota=1),
+            ],
+            "Checker": [
+                AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=1),
+            ],
+            "Watchdog": [
+                AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=1),
+            ],
+        }
+        task_sub = base_sub.model_copy(
+            update={
+                "constraints": base_sub.constraints.model_copy(
+                    update={
+                        "time_budget": 3600,
+                        "cost_budget": 50.0,
+                        "harness_budgets": {"codex": HarnessBudget(token_budget=10)},
+                    }
+                ),
+                "agent_team": base_sub.agent_team.model_copy(update={"roles": team_roles}),
+            }
+        )
+        augmented = await parent_wf.with_standby_harness_allocations(
+            team_roles,
+            constraints=task_sub.constraints,
+        )
+        assert parent_wf.cached_standby_targets == ()
+        wd_allocs = augmented["Watchdog"]
+        assert len(wd_allocs) == 2
+        assert (
+            wd_allocs[1].harness,
+            wd_allocs[1].model,
+            wd_allocs[1].effort,
+            wd_allocs[1].quota,
+        ) == (
+            "antigravity",
+            "gemini-4-neon",
+            "high",
+            0,
+        )
+        exp_allocs = augmented["Experimenter"]
+        assert (
+            len(exp_allocs) == 2
+            and exp_allocs[1].model == "claude-opus-5-5"
+            and exp_allocs[1].quota == 0
+        )
+        assert len(augmented["Explorer"]) == 2
+
+        async with parent_wf.agent_scheduler.role_quota_update(augmented):
+            peer_rev = parent_wf.task.publish_task(task_sub)
+        parent_wf.agent_scheduler.exhausted_models.add(("antigravity", "claude-opus-5-5"))
+        assert parent_wf.agent_scheduler.companion_role_quota("Watchdog") == 1
+        assert parent_wf.agent_scheduler.companion_role_quota("Checker") == 1
+
+        # Re-applying quotas with a companion-only quota=0 standby preserves existing exhaustion.
+        companion_only_standby_roles = {
+            "Explorer": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=2),
+            ],
+            "Experimenter": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="medium", quota=1),
+            ],
+            "Checker": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=1),
+                AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=0),
+            ],
+            "Watchdog": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=1),
+                AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=0),
+            ],
+        }
+        async with parent_wf.agent_scheduler.role_quota_update(companion_only_standby_roles):
+            pass
+        assert ("antigravity", "claude-opus-5-5") in parent_wf.agent_scheduler.exhausted_models
+
+        # Attached sidecar-watchdog inherits parent peer standbys and transfers quota on sync.
+        wd_sub = build_watchdog_sidecar_submission(parent_wf, peer_rev)
+        assert wd_sub is not None
+        attached_wd_wf = SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog", harness="agy"),
+            isolated_forersi_sandbox.output_dir
+            / "peer-standby-parent"
+            / "subworkflows"
+            / "sidecar-watchdog",
+            cache_directory=isolated_forersi_sandbox.cache_dir,
+        )
+        attached_wd_wf.attached_parent = parent_wf
+        wd_effective = await attached_wd_wf.with_standby_harness_allocations(
+            attached_wd_wf.effective_team_roles(wd_sub.agent_team.roles),
+            constraints=wd_sub.constraints,
+        )
+        assert attached_wd_wf.cached_standby_targets == ()
+        async with attached_wd_wf.agent_scheduler.role_quota_update(wd_effective):
+            attached_wd_wf.task.publish_task(wd_sub)
+        await attached_wd_wf.agent_scheduler.sync_exhaustion_from(parent_wf.agent_scheduler)
+        assert attached_wd_wf.agent_scheduler.has_healthy_role_quota(AuditorAgent)
+
+        # Attached sidecar-checker inherits parent peer standbys and transfers quota on sync.
+        checker_sub = build_checker_sidecar_submission(parent_wf, peer_rev)
+        attached_checker_wf = SidecarCheckerWorkflow(
+            WorkflowConfig(workflow_name="sidecar-checker", harness="agy"),
+            isolated_forersi_sandbox.output_dir
+            / "peer-standby-parent"
+            / "subworkflows"
+            / "sidecar-checker",
+            cache_directory=isolated_forersi_sandbox.cache_dir,
+        )
+        attached_checker_wf.attached_parent = parent_wf
+        checker_effective = await attached_checker_wf.with_standby_harness_allocations(
+            attached_checker_wf.effective_team_roles(checker_sub.agent_team.roles),
+            constraints=checker_sub.constraints,
+        )
+        assert attached_checker_wf.cached_standby_targets == ()
+        async with attached_checker_wf.agent_scheduler.role_quota_update(checker_effective):
+            attached_checker_wf.task.publish_task(checker_sub)
+        await attached_checker_wf.agent_scheduler.sync_exhaustion_from(parent_wf.agent_scheduler)
+        assert attached_checker_wf.agent_scheduler.has_healthy_role_quota(CheckerAgent)
+
+        # Parent revision refresh clears stale quota=0 standby exhaustion on attached sidecars,
+        # preserves equal-effort tie-break parity, and never re-poisons parent on reverse sync.
+        attached_wd_wf.agent_scheduler.exhausted_models.add(("antigravity", "gemini-4-neon"))
+        attached_wd_wf.synced_parent_revision = peer_rev.revision_number
+        refreshed_roles = {
+            "Explorer": [
+                AgentAllocation(harness="agy", model="gemini-4-carbon", effort="high", quota=2),
+            ],
+            "Checker": [
+                AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=1),
+            ],
+            "Watchdog": [
+                AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=1),
+            ],
+        }
+        refreshed_sub = task_sub.model_copy(
+            update={"agent_team": task_sub.agent_team.model_copy(update={"roles": refreshed_roles})}
+        )
+        refreshed_parent_augmented = await parent_wf.with_standby_harness_allocations(
+            refreshed_roles,
+            constraints=refreshed_sub.constraints,
+        )
+        async with parent_wf.agent_scheduler.role_quota_update(refreshed_parent_augmented):
+            parent_wf.task.publish_task(refreshed_sub)
+        await attached_wd_wf.sync_from_attached_parent()
+        assert (
+            "antigravity",
+            "gemini-4-neon",
+        ) not in attached_wd_wf.agent_scheduler.exhausted_models
+        parent_wd_standbys = [
+            a.model
+            for a in parent_wf.agent_scheduler.companion_allocations["Watchdog"]
+            if a.quota == 0
+        ]
+        auditor_standbys = [
+            settings[1]
+            for settings, limit in attached_wd_wf.agent_scheduler.quotas.get(
+                AuditorAgent, {}
+            ).items()
+            if limit == 0
+        ]
+        assert parent_wd_standbys == ["gemini-4-carbon"]
+        assert auditor_standbys == ["gemini-4-carbon"]
+        await parent_wf.agent_scheduler.sync_exhaustion_from(attached_wd_wf.agent_scheduler)
+        assert ("antigravity", "gemini-4-neon") not in parent_wf.agent_scheduler.exhausted_models
+
+        # When both primary and standby are exhausted, companion_role_quota returns 0.
+        async with parent_wf.agent_scheduler.role_quota_update(augmented):
+            pass
+        parent_wf.agent_scheduler.exhausted_models.update(
+            {("antigravity", "claude-opus-5-5"), ("antigravity", "gemini-4-neon")}
+        )
+        assert parent_wf.agent_scheduler.companion_role_quota("Watchdog") == 0
+
+        # Opt-in standby targets cover a distinct family on the same harness while respecting exhausted harnesses.
+        parent_wf.agent_scheduler.exhausted_harnesses["codex"] = "budget exhausted"
+        parent_wf.cached_standby_targets = (
+            ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
+            ("codex", "gpt-5.4", "gpt-5.4"),
+        )
+        opt_in_roles = await parent_wf.with_standby_harness_allocations(
+            {
+                "Watchdog": [
+                    AgentAllocation(harness="agy", model="claude-opus-5-5", effort="high", quota=1),
+                ],
+            },
+            constraints=task_sub.constraints,
+        )
+        assert any(
+            a.harness == "antigravity" and a.model == "gemini-4-carbon" and a.quota == 0
+            for a in opt_in_roles["Watchdog"]
+        )
+        assert not any(a.harness == "codex" for a in opt_in_roles["Watchdog"])
+    finally:
+        if prior_standby_env is not None:
+            os.environ["FORERSI_ENABLE_STANDBY_FAILOVER"] = prior_standby_env

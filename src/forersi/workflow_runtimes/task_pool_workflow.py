@@ -50,13 +50,14 @@ from forersi.config import (
     AgentConfig,
     CanonicalHarness,
     Config,
+    ReasoningEffort,
     WorkflowConfig,
     user_pricing_path,
 )
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
 from forersi.workflow_runtimes.exploration_pool import (
@@ -124,6 +125,15 @@ COORDINATOR_INBOX_QUEUE_FILENAME = "coordinator_inbox.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
     {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
+EFFORT_STANDBY_RANK: dict[ReasoningEffort, int] = {
+    "max": 0,
+    "xhigh": 1,
+    "high": 2,
+    "medium": 3,
+    "low": 4,
+    "minimal": 5,
+    "off": 6,
+}
 
 __all__ = [
     "BaseCoordinatorAgent",
@@ -460,50 +470,69 @@ class TaskPoolWorkflow(BaseWorkflow):
         *,
         constraints: TaskConstraints | None = None,
     ) -> dict[str, list[AgentAllocation]]:
-        """Append `quota=0` standby allocations for verified signed-in fallback harnesses onto active roles."""
+        """Append `quota=0` standby allocations from peer team roles and optional standby harnesses.
+
+        Called by `TaskPoolWorkflow`, `TaskDefaultWorkflow`, and attached sidecars before updating
+        `AgentScheduler` quotas. Always appends at most one `quota=0` standby per distinct
+        `(harness, model_family)` pool already authorized on sibling active roles in the same
+        team (or attached parent team) with zero external CLI probing, preferring same-harness
+        independent model families first. When `FORERSI_ENABLE_STANDBY_FAILOVER=1`, also appends
+        verified `STANDBY_HARNESS_MODELS` targets for uncovered `(harness, model_family)` pools.
+        """
         normalized: dict[str, list[AgentAllocation]] = {
-            role_name: list(allocs) for role_name, allocs in effective_roles.items()
+            role_name: list(allocations) for role_name, allocations in effective_roles.items()
         }
-        targets = await self.resolve_standby_harness_targets()
-        if not targets:
-            return normalized
-
-        require_priced = constraints is not None and constraints.cost_budget is not None
-        blocked_harnesses: set[str] = set(self.agent_scheduler.exhausted_harnesses)
-        blocked_harnesses.update(self.task.exhausted_harness_budgets())
-        if constraints is not None:
-            for harness_key, harness_budget in constraints.normalized_harness_budgets().items():
-                if harness_budget.token_budget == 0 or (
-                    harness_budget.cost_budget is not None and harness_budget.cost_budget <= 0.0
-                ):
-                    blocked_harnesses.add(harness_key)
-
+        attached_parent = getattr(self, "attached_parent", None)
+        parent_workflow = attached_parent if isinstance(attached_parent, TaskPoolWorkflow) else None
+        parent_revision = parent_workflow.task.current_task if parent_workflow is not None else None
+        parent_constraints = (
+            parent_revision.task_submission.constraints if parent_revision is not None else None
+        )
+        require_priced = (constraints is not None and constraints.cost_budget is not None) or (
+            parent_constraints is not None and parent_constraints.cost_budget is not None
+        )
+        blocked_harnesses = collect_blocked_standby_harnesses(
+            self,
+            constraints,
+            parent_constraints=parent_constraints,
+            parent_workflow=parent_workflow,
+        )
         default_harness = canonical_harness_name(self.default_agent_config.harness)
-        for role_name, allocs in normalized.items():
-            if role_name == "Coordinator" or not any(item.quota != 0 for item in allocs):
+        peer_sources: list[tuple[CanonicalHarness, str, Sequence[AgentAllocation]]] = []
+        if parent_workflow is not None and parent_revision is not None:
+            parent_default_harness = canonical_harness_name(
+                parent_workflow.default_agent_config.harness
+            )
+            parent_roles = parent_workflow.effective_team_roles(
+                parent_revision.task_submission.agent_team.roles
+            )
+            peer_sources.extend(
+                (parent_default_harness, role_name, allocations)
+                for role_name, allocations in parent_roles.items()
+            )
+        peer_sources.extend(
+            (default_harness, role_name, allocations)
+            for role_name, allocations in normalized.items()
+        )
+
+        peer_candidates = collect_peer_standby_candidates(
+            peer_sources,
+            blocked_harnesses=blocked_harnesses,
+            require_priced=require_priced,
+        )
+        targets = await self.resolve_standby_harness_targets()
+        for role_name, allocations in normalized.items():
+            if role_name == "Coordinator" or not any(item.quota != 0 for item in allocations):
                 continue
-            present = {
-                canonical_harness_name(item.harness)
-                if item.harness is not None
-                else default_harness
-                for item in allocs
-            }
-            is_lead_role = role_name in LEAD_STANDBY_ROLE_NAMES
-            for hk, lead_m, pool_m in targets:
-                if hk in present or hk in blocked_harnesses:
-                    continue
-                chosen_model = lead_m if is_lead_role else pool_m
-                if require_priced and resolve_model_pricing(chosen_model) is None:
-                    continue
-                allocs.append(
-                    AgentAllocation(
-                        harness=hk,
-                        model=chosen_model,
-                        effort="high",
-                        quota=0,
-                    )
-                )
-                present.add(hk)
+            append_role_standby_allocations(
+                role_name,
+                allocations,
+                default_harness=default_harness,
+                peer_candidates=peer_candidates,
+                standby_targets=targets,
+                blocked_harnesses=blocked_harnesses,
+                require_priced=require_priced,
+            )
         return normalized
 
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
@@ -2070,3 +2099,129 @@ def record_task_submission_intent(
 async def rotate_coordinator_session(*, coordinator: BaseCoordinatorAgent) -> dict[str, object]:
     """Refresh this Coordinator conversation losslessly after explicit user confirmation."""
     return coordinator.request_operator_confirmed_rotation()
+
+
+def collect_blocked_standby_harnesses(
+    workflow: TaskPoolWorkflow,
+    constraints: TaskConstraints | None,
+    *,
+    parent_constraints: TaskConstraints | None = None,
+    parent_workflow: TaskPoolWorkflow | None = None,
+) -> set[str]:
+    """Return canonical harnesses blocked from standby failover by exhaustion or zero budgets."""
+    blocked: set[str] = set(workflow.agent_scheduler.exhausted_harnesses)
+    blocked.update(workflow.task.exhausted_harness_budgets())
+    if parent_workflow is not None:
+        blocked.update(parent_workflow.agent_scheduler.exhausted_harnesses)
+        blocked.update(parent_workflow.task.exhausted_harness_budgets())
+    for active_constraints in (constraints, parent_constraints):
+        if active_constraints is None:
+            continue
+        for harness_key, harness_budget in active_constraints.normalized_harness_budgets().items():
+            if harness_budget.token_budget == 0 or (
+                harness_budget.cost_budget is not None and harness_budget.cost_budget <= 0.0
+            ):
+                blocked.add(harness_key)
+    return blocked
+
+
+def collect_peer_standby_candidates(
+    peer_sources: Sequence[tuple[CanonicalHarness, str, Sequence[AgentAllocation]]],
+    *,
+    blocked_harnesses: set[str],
+    require_priced: bool,
+) -> list[tuple[CanonicalHarness, str, str, ReasoningEffort]]:
+    """Collect deduplicated `(harness, model_family, model, effort)` pools from active peer roles."""
+    best_by_pool: dict[tuple[CanonicalHarness, str], tuple[int, str, ReasoningEffort]] = {}
+    pool_order: list[tuple[CanonicalHarness, str]] = []
+    for source_default_harness, role_name, allocations in peer_sources:
+        if role_name == "Coordinator":
+            continue
+        for allocation in allocations:
+            if allocation.quota == 0:
+                continue
+            harness = (
+                canonical_harness_name(allocation.harness)
+                if allocation.harness is not None
+                else source_default_harness
+            )
+            if harness in blocked_harnesses:
+                continue
+            model = allocation.model
+            if require_priced and resolve_model_pricing(model) is None:
+                continue
+            pool_key = (harness, infer_model_family(harness, model))
+            rank = EFFORT_STANDBY_RANK.get(allocation.effort, 7)
+            existing = best_by_pool.get(pool_key)
+            if existing is None:
+                pool_order.append(pool_key)
+                best_by_pool[pool_key] = (rank, model, allocation.effort)
+            elif rank < existing[0]:
+                best_by_pool[pool_key] = (rank, model, allocation.effort)
+    return [
+        (harness, family, best_by_pool[(harness, family)][1], best_by_pool[(harness, family)][2])
+        for harness, family in pool_order
+    ]
+
+
+def append_role_standby_allocations(
+    role_name: str,
+    allocations: list[AgentAllocation],
+    *,
+    default_harness: CanonicalHarness,
+    peer_candidates: Sequence[tuple[CanonicalHarness, str, str, ReasoningEffort]],
+    standby_targets: Sequence[tuple[CanonicalHarness, str, str]],
+    blocked_harnesses: set[str],
+    require_priced: bool,
+) -> None:
+    """Append `quota=0` peer and opt-in standby allocations onto `allocations`, same-harness first."""
+    present_pools: set[tuple[CanonicalHarness, str]] = set()
+    active_harnesses: set[CanonicalHarness] = set()
+    for item in allocations:
+        item_harness = (
+            canonical_harness_name(item.harness) if item.harness is not None else default_harness
+        )
+        present_pools.add((item_harness, infer_model_family(item_harness, item.model)))
+        if item.quota != 0:
+            active_harnesses.add(item_harness)
+
+    ordered_peers = sorted(
+        peer_candidates,
+        key=lambda candidate: 0 if candidate[0] in active_harnesses else 1,
+    )
+    for harness, family, model, effort in ordered_peers:
+        if (harness, family) in present_pools:
+            continue
+        allocations.append(
+            AgentAllocation(
+                harness=harness,
+                model=model,
+                effort=effort,
+                quota=0,
+            )
+        )
+        present_pools.add((harness, family))
+
+    is_lead_role = role_name in LEAD_STANDBY_ROLE_NAMES
+    ordered_targets = sorted(
+        standby_targets,
+        key=lambda target: 0 if target[0] in active_harnesses else 1,
+    )
+    for harness, lead_model, pool_model in ordered_targets:
+        if harness in blocked_harnesses:
+            continue
+        chosen_model = lead_model if is_lead_role else pool_model
+        family = infer_model_family(harness, chosen_model)
+        if (harness, family) in present_pools:
+            continue
+        if require_priced and resolve_model_pricing(chosen_model) is None:
+            continue
+        allocations.append(
+            AgentAllocation(
+                harness=harness,
+                model=chosen_model,
+                effort="high",
+                quota=0,
+            )
+        )
+        present_pools.add((harness, family))

@@ -260,12 +260,15 @@ class AttachedCheckerSidecar:
             if sub_wf is None or sub_wf.shutting_down or self.closing:
                 return
             active_rev = revision or self.parent.task.current_task
+            revision_changed = (
+                active_rev is not None and active_rev.revision_number != self.synced_revision_number
+            )
             if active_rev is not None:
                 prompts_dirs = self.resolve_parent_prompts()
                 if prompts_dirs != self.synced_prompts_dirs:
                     sub_wf.parent_prompts_dirs = prompts_dirs
                     self.synced_prompts_dirs = prompts_dirs
-                if active_rev.revision_number != self.synced_revision_number:
+                if revision_changed:
                     new_sub = build_checker_sidecar_submission(self.parent, active_rev)
                     sub_wf.cached_standby_targets = self.parent.cached_standby_targets
                     effective = await sub_wf.with_standby_harness_allocations(
@@ -280,7 +283,10 @@ class AttachedCheckerSidecar:
                     ):
                         sub_wf.task.publish_task(new_sub)
                     self.synced_revision_number = active_rev.revision_number
-            await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
+            await sub_wf.agent_scheduler.sync_exhaustion_from(
+                self.parent.agent_scheduler,
+                replace=revision_changed,
+            )
 
     async def reconcile_idle_members(self) -> None:
         """Synchronize quotas and close unleased idle `Checker` members exceeding active quota."""

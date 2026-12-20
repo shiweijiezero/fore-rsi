@@ -440,6 +440,8 @@ class AgentScheduler:
         for comp_name in self.companion_role_names:
             comp_allocs = tuple(role_allocations.get(comp_name, ()))
             for allocation in comp_allocs:
+                if allocation.quota == 0:
+                    continue
                 norm_harness = (
                     canonical_harness_name(allocation.harness)
                     if allocation.harness is not None
@@ -466,7 +468,8 @@ class AgentScheduler:
                     if allocation.harness is not None
                     else self.default_harness
                 )
-                refreshed_models.add((norm_harness, allocation.model))
+                if allocation.quota != 0:
+                    refreshed_models.add((norm_harness, allocation.model))
                 key: ModelSettings = (norm_harness, allocation.model, allocation.effort)
                 prior = merged_role.get(key, 0)
                 if prior == "unlimited" or allocation.quota == "unlimited":
@@ -490,6 +493,14 @@ class AgentScheduler:
             if role not in self.entry_roles
             for settings in rq
         }
+        for comp_allocs in updated_companions.values():
+            for allocation in comp_allocs:
+                norm_harness = (
+                    canonical_harness_name(allocation.harness)
+                    if allocation.harness is not None
+                    else self.default_harness
+                )
+                configured_models.add((norm_harness, allocation.model))
         configured_harnesses: set[CanonicalHarness] = {h for h, _ in configured_models}
 
         async with self.scheduler_condition:
@@ -575,6 +586,34 @@ class AgentScheduler:
         self.scheduler_condition.notify_all()
         if self.on_capacity_change is not None:
             self.on_capacity_change()
+
+    def companion_role_quota(self, role_name: str) -> Quota:
+        """Return effective healthy quota for attached sidecar role `role_name`, including standbys.
+
+        Mirrors `transfer_depleted_role_quotas` for companion roles: as long as at least one
+        configured allocation (active or `quota=0` standby) is not exhausted, depleted active
+        quotas transfer onto that healthy fallback pool instead of reporting zero capacity.
+        """
+        allocations = self.companion_allocations.get(role_name, ())
+        if not allocations:
+            return 0
+        total_configured: Quota = 0
+        has_healthy_allocation = False
+        for allocation in allocations:
+            norm_harness = (
+                canonical_harness_name(allocation.harness)
+                if allocation.harness is not None
+                else self.default_harness
+            )
+            if not self.is_pair_exhausted(norm_harness, allocation.model):
+                has_healthy_allocation = True
+            if allocation.quota == "unlimited":
+                total_configured = "unlimited"
+            elif total_configured != "unlimited":
+                total_configured += max(0, int(allocation.quota))
+        if not has_healthy_allocation or total_configured == 0:
+            return 0
+        return total_configured
 
     def record_turn_quota_healthy(
         self,
@@ -841,11 +880,14 @@ class AgentScheduler:
         *,
         extra_agent: BaseAgent | None = None,
         extra_reason: str | None = None,
+        replace: bool = False,
     ) -> bool:
-        """Merge depleted models, harnesses, and reasons from `source` and transfer standbys.
+        """Mirror depleted models, harnesses, and reasons from `source` and transfer standbys.
 
         Reads immutable snapshots from `source` before acquiring `self.scheduler_condition` so
         bidirectional sync between parent and attached sidecar schedulers can never deadlock.
+        When `replace=True`, replaces local exhaustion sets with `source`'s snapshot (used after a
+        parent task revision refreshes quotas so stale `quota=0` standby exhaustion clears).
         Returns True when any exhaustion set, reason, or role quota changed.
         """
         src_models = set(source.exhausted_models)
@@ -861,17 +903,23 @@ class AgentScheduler:
                     src_tracked.add(extra_pair)
             if extra_reason and extra_reason.strip():
                 src_reasons[extra_pair] = extra_reason.strip()
-        if not src_models and not src_harnesses and not src_reasons:
+        if not replace and not src_models and not src_harnesses and not src_reasons:
             return False
 
         async with self.scheduler_condition:
             prior_models = set(self.exhausted_models)
             prior_harnesses = dict(self.exhausted_harnesses)
             prior_reasons = dict(self.exhausted_reasons)
-            self.quota_tracked_pairs.update(src_tracked)
-            self.exhausted_models.update(src_models)
-            self.exhausted_harnesses.update(src_harnesses)
-            self.exhausted_reasons.update(src_reasons)
+            if replace:
+                self.quota_tracked_pairs = src_tracked
+                self.exhausted_models = src_models
+                self.exhausted_harnesses = src_harnesses
+                self.exhausted_reasons = src_reasons
+            else:
+                self.quota_tracked_pairs.update(src_tracked)
+                self.exhausted_models.update(src_models)
+                self.exhausted_harnesses.update(src_harnesses)
+                self.exhausted_reasons.update(src_reasons)
             quotas_mutated = self.transfer_depleted_role_quotas()
             changed = (
                 self.exhausted_models != prior_models

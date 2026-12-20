@@ -50,7 +50,12 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
         submission = (
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
         )
-        if submission is None:
+        watchdog_exhausted = (
+            "Watchdog" in parent.agent_scheduler.companion_role_names
+            and bool(parent.agent_scheduler.companion_allocations.get("Watchdog"))
+            and parent.agent_scheduler.companion_role_quota("Watchdog") == 0
+        )
+        if submission is None or watchdog_exhausted:
             await parent.wait_for_first_signal(
                 parent.agent_scheduler.quota_changed.wait(),
                 parent.stop_requested.wait(),
