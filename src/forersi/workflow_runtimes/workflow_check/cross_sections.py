@@ -189,6 +189,7 @@ def render_neutral_cross_sections(
     for spec in companion_specs:
         render_companion_sidecar_sections(
             spec=spec,
+            parent_workflow_obj=workflow_obj,
             common_system_text=common_system_text,
             task_path=task_path,
             role_schemas=role_schemas,
@@ -326,6 +327,7 @@ def render_graph_and_extra_templates(
 def render_companion_sidecar_sections(
     *,
     spec: CompanionSidecarSpec,
+    parent_workflow_obj: BaseWorkflow,
     common_system_text: str,
     task_path: Path,
     role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
@@ -334,6 +336,16 @@ def render_companion_sidecar_sections(
 ) -> None:
     """Render system and turn-review prompt cross-sections for one companion sidecar role."""
     milestone = "M2" if spec.role_name == "Checker" else "M3"
+    resolve_target_fn = getattr(spec.sidecar_obj, "resolve_target_session_dir", None)
+    resolved_target_dir = (
+        resolve_target_fn()
+        if callable(resolve_target_fn)
+        else parent_workflow_obj.session_directory
+    ) or parent_workflow_obj.session_directory
+    sidecar_overrides = {
+        "target_session_directory": resolved_target_dir,
+        "operator_intent_path": resolved_target_dir / "shared" / "operator_intent.md",
+    }
     raw_companion_sys = (spec.agent_instance.system_prompt or "").strip()
     if raw_companion_sys:
         sidecar_common = ""
@@ -385,6 +397,7 @@ def render_companion_sidecar_sections(
                         spec.sidecar_obj,
                         task_path,
                         role_schemas.get(spec.role_name, {}),
+                        context_overrides=sidecar_overrides,
                     )
                     record_section(spec.role_name, step_title, rendered_companion_step)
                 except (TemplateError, TypeError, AttributeError, ValueError) as err:
@@ -464,6 +477,8 @@ def infer_state_context_overrides(
     """Infer causal template context overrides implied by a `StateGraph` state and its exit tools."""
     overrides: dict[str, Any] = {}
     lowered_state = state_name.lower()
+    if "study_primary" in lowered_state and has_explicit_references:
+        overrides["study_mode"] = "refresh_reference_ceiling"
     targets_reference_adoption = "adopt_reference" in lowered_state or any(
         "reference_adoption" in tool or "no_viable_reference" in tool for tool in exit_tools
     )

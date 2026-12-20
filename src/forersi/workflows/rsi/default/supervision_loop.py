@@ -26,6 +26,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
 from forersi.workflow_runtimes.session_monitor import (
     build_monitored_session_context,
     resolve_monitored_session_target,
@@ -225,18 +226,28 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             },
         )
         output_root = workflow.session_directory.parent.resolve()
+        inner_snap = (
+            await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
+            if workflow.checkpoint.active_inner_session
+            else None
+        )
         inner_ctx = (
             build_monitored_session_context(output_root, str(inner_dir))
             or {"session_directory": str(inner_dir)}
             if inner_dir is not None
             else {}
         )
+        intent_path = operator_intent_file_path(workflow.session_directory)
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "task_file": rev.revision_file_path.resolve(),
             "output_directory": output_root,
             "active_inner_session": workflow.checkpoint.active_inner_session,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
+            "auto_resume_on_quota_reset": bool(
+                workflow.config.auto_resume_on_quota_reset
+                or is_quota_auto_resume_enabled(workflow.session_directory)
+            ),
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
             "first_lap_hypothesis": first_lap_summary,
             "principle_reanchor_due": (
@@ -251,6 +262,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "budget_status": workflow.combined_spend_telemetry(),
             "workspaces_directory": workflow.workspaces_directory.resolve(),
             "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
+            "inner_snapshot": inner_snap.to_dict() if inner_snap is not None else None,
             "inner_context": inner_ctx,
             "coordinator_transcript_paths": (
                 list(raw_coord_tx)
@@ -260,7 +272,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 else []
             ),
-            "operator_intent_path": operator_intent_file_path(workflow.session_directory),
+            "operator_intent_path": intent_path,
+            "operator_intent_exists": intent_path.is_file(),
             "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
         }
 

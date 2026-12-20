@@ -29,14 +29,21 @@ __all__ = [
 BACKTICK_CALL_NAME_RE = re.compile(r"`([a-z][a-z0-9_]{2,})\s*(?:\([^`]*\))?`")
 STRING_VAR_SUFFIXES: tuple[str, ...] = (
     "_path",
-    "_paths",
     "_headline",
     "_id",
     "_name",
     "_header",
-    "_reasons",
     "mode",
     "scope",
+)
+LIST_ATTR_SUFFIXES: tuple[str, ...] = (
+    "_ids",
+    "_files",
+    "_paths",
+    "_reasons",
+    "_reports",
+    "_nodes",
+    "nodes_summary",
 )
 
 
@@ -67,6 +74,7 @@ class AstVariableUsage:
     loop_tuples: Mapping[str, int]
     numeric_vars: frozenset[str]
     string_vars: frozenset[str]
+    list_vars: frozenset[str]
     printed_vars: frozenset[str]
     filter_defaults: Mapping[str, Any]
     attr_map: Mapping[str, ProbedAttrDict]
@@ -131,6 +139,12 @@ def render_ast_probed(
         "output_directory": workflow_obj.session_directory.parent,
         "operator_intent_path": workflow_obj.shared_directory / "operator_intent.md",
         "allow_remote_pr_actions": False,
+        "auto_resume_on_quota_reset": False,
+        "network_reachability": "open",
+        "change_ledger_headline": "Objective change ledger: <computed diff vs #0/parent>",
+        "stop_conditions": ["<declared_stop_condition>"],
+        "budget_status": {"combined_cost_usd": 0.0, "combined_tokens": 0},
+        "spend_telemetry": {"combined_cost_usd": 0.0, "combined_tokens": 0},
         "tool": submission_tool,
         "step_tool": submission_tool,
         "exploration_id": "0",
@@ -171,6 +185,8 @@ def render_ast_probed(
             context[var_name] = usage.attr_map[var_name]
         elif var_name in usage.numeric_vars or var_name.endswith(("_number", "_count", "_index")):
             context[var_name] = 1
+        elif var_name in usage.list_vars or var_name.endswith(LIST_ATTR_SUFFIXES):
+            context[var_name] = [f"<{var_name}_item>"]
         elif (
             var_name in usage.string_vars
             or var_name in usage.printed_vars
@@ -196,6 +212,8 @@ def scan_ast_variable_usage(chain: Sequence[jnodes.Template]) -> AstVariableUsag
     loop_tuples: dict[str, int] = {}
     numeric_vars: set[str] = set()
     string_vars: set[str] = set()
+    list_vars: set[str] = set()
+    sliced_attr_chains: set[tuple[str, ...]] = set()
     printed_vars: set[str] = set()
     filter_defaults: dict[str, Any] = {}
     method_calls: set[tuple[str, str, bool]] = set()
@@ -227,21 +245,48 @@ def scan_ast_variable_usage(chain: Sequence[jnodes.Template]) -> AstVariableUsag
         for for_node in tree.find_all(jnodes.For):
             record_for_loop_shape(tree, for_node, ensure_attr_owner, loop_tuples, loop_attrs)
 
+        for getitem_node in tree.find_all(jnodes.Getitem):
+            if isinstance(getitem_node.arg, jnodes.Slice):
+                if isinstance(getitem_node.node, jnodes.Name):
+                    list_vars.add(getitem_node.node.name)
+                elif isinstance(getitem_node.node, jnodes.Getattr):
+                    chain_parts = extract_getattr_parts(getitem_node.node)
+                    if chain_parts:
+                        sliced_attr_chains.add(chain_parts)
+
         for node in tree.find_all((jnodes.Getattr, jnodes.Filter, jnodes.Mod, jnodes.Compare)):
             if isinstance(node, jnodes.Getattr):
-                record_getattr_chain(node, ensure_attr_owner)
-            elif isinstance(node, jnodes.Filter) and isinstance(node.node, jnodes.Name):
-                var_name = node.node.name
-                if node.name == "default" and node.args and isinstance(node.args[0], jnodes.Const):
-                    filter_defaults.setdefault(var_name, node.args[0].value)
-                    if isinstance(node.args[0].value, (int, float)) and not isinstance(
-                        node.args[0].value, bool
+                record_getattr_chain(node, ensure_attr_owner, sliced_attr_chains)
+            elif isinstance(node, jnodes.Filter):
+                if node.name == "list":
+                    target_expr = (
+                        node.node.node
+                        if isinstance(node.node, jnodes.Filter) and node.node.name == "default"
+                        else node.node
+                    )
+                    if isinstance(target_expr, jnodes.Name):
+                        list_vars.add(target_expr.name)
+                    elif isinstance(target_expr, jnodes.Getattr):
+                        chain_parts = extract_getattr_parts(target_expr)
+                        if chain_parts:
+                            sliced_attr_chains.add(chain_parts)
+                if isinstance(node.node, jnodes.Name):
+                    var_name = node.node.name
+                    if (
+                        node.name == "default"
+                        and node.args
+                        and isinstance(node.args[0], jnodes.Const)
                     ):
+                        filter_defaults.setdefault(var_name, node.args[0].value)
+                        if isinstance(node.args[0].value, (int, float)) and not isinstance(
+                            node.args[0].value, bool
+                        ):
+                            numeric_vars.add(var_name)
+                    elif node.name in {"round", "int", "float", "abs"}:
                         numeric_vars.add(var_name)
-                elif node.name in {"round", "int", "float", "abs"}:
-                    numeric_vars.add(var_name)
-                elif node.name == "join":
-                    loop_attrs.setdefault(var_name, set())
+                    elif node.name in {"join", "list"}:
+                        list_vars.add(var_name)
+                        loop_attrs.setdefault(var_name, set())
             elif (
                 isinstance(node, jnodes.Compare)
                 and isinstance(node.expr, jnodes.Name)
@@ -264,6 +309,7 @@ def scan_ast_variable_usage(chain: Sequence[jnodes.Template]) -> AstVariableUsag
         loop_tuples=loop_tuples,
         numeric_vars=frozenset(numeric_vars),
         string_vars=frozenset(string_vars),
+        list_vars=frozenset(list_vars),
         printed_vars=frozenset(printed_vars),
         filter_defaults=filter_defaults,
         attr_map=attr_map,
@@ -321,20 +367,28 @@ def record_for_loop_shape(
             loop_attrs[for_node.iter.name] = direct_attrs | nested_attrs
 
 
-def record_getattr_chain(
-    node: jnodes.Getattr,
-    ensure_attr_owner: Callable[[str], ProbedAttrDict],
-) -> None:
-    """Populate nested `ProbedAttrDict` entries for dotted `a.b.c` attribute accesses."""
+def extract_getattr_parts(node: jnodes.Getattr) -> tuple[str, ...]:
+    """Extract `('owner', 'child', ...)` from a dotted `jnodes.Getattr` chain, or `()` if dynamic."""
     parts: list[str] = []
     cursor_node: Any = node
     while isinstance(cursor_node, jnodes.Getattr):
         parts.append(cursor_node.attr)
         cursor_node = cursor_node.node
     if not isinstance(cursor_node, jnodes.Name):
+        return ()
+    return (cursor_node.name, *reversed(parts))
+
+
+def record_getattr_chain(
+    node: jnodes.Getattr,
+    ensure_attr_owner: Callable[[str], ProbedAttrDict],
+    sliced_attr_chains: set[tuple[str, ...]],
+) -> None:
+    """Populate nested `ProbedAttrDict` entries for dotted `a.b.c` attribute accesses."""
+    full_chain = extract_getattr_parts(node)
+    if not full_chain:
         return
-    full_chain = [cursor_node.name, *reversed(parts)]
-    cursor_map: dict[str, Any] = ensure_attr_owner(cursor_node.name)
+    cursor_map: dict[str, Any] = ensure_attr_owner(full_chain[0])
     for depth, part in enumerate(full_chain[1:-1], start=1):
         nested_owner = ".".join(full_chain[: depth + 1])
         if not isinstance(cursor_map.get(part), dict):
@@ -343,11 +397,14 @@ def record_getattr_chain(
     leaf = full_chain[-1]
     if leaf in {"cost", "budget", "line", "revision", "number"}:
         leaf_default: Any = 1
-    elif leaf.endswith(("_ids", "_files", "_paths")):
-        leaf_default = ["0"]
+    elif full_chain in sliced_attr_chains or leaf.endswith(LIST_ATTR_SUFFIXES):
+        leaf_default = [f"<{'_'.join(full_chain)}_item>"]
     else:
         leaf_default = f"<{'_'.join(full_chain)}>"
-    cursor_map.setdefault(leaf, leaf_default)
+    if full_chain in sliced_attr_chains and isinstance(cursor_map.get(leaf), str):
+        cursor_map[leaf] = leaf_default
+    else:
+        cursor_map.setdefault(leaf, leaf_default)
 
 
 def make_probed_method(

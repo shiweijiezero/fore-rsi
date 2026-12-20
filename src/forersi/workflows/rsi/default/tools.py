@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -622,18 +623,47 @@ class SupervisorAgent(BaseAgent):
                     label=f"Candidate `#{cid}`",
                     require_hot_switch_compatible=(decision.deployment_mode == "hot_switch"),
                 )
-                if (
-                    decision.deployment_mode == "hot_switch"
-                    and self.workflow.checkpoint.active_inner_session
-                ):
+                if cid != BASELINE_ID and self.workflow.checkpoint.active_inner_session:
                     _, _, inner_dir = resolve_monitored_session_target(
                         self.workflow.session_directory.parent.resolve(),
                         self.workflow.checkpoint.active_inner_session,
                     )
-                    if inner_dir.is_dir():
-                        sw = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
-                        sw.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        write_private_text(sw, str(cand_dir) + "\n")
+                    runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+                    pending_switch = runtime_dir / ".workflow-switch"
+                    if pending_switch.is_file():
+                        staged_target = pending_switch.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip()
+                        if staged_target == str(cand_dir):
+                            raise ToolError(
+                                f"Candidate `#{cid}` is still staged in `{pending_switch}` awaiting "
+                                f"inner turn-boundary adoption; submit `action='observe'` first and "
+                                "verify post-switch inner execution before `promote_candidate`."
+                            )
+                    if (
+                        decision.deployment_mode == "hot_switch"
+                        and (runtime_dir / WorkflowConfig.SESSION_RECORD_NAME).is_file()
+                    ):
+                        active_wf_path = runtime_dir / "active_workflow.json"
+                        adopted_dir = ""
+                        if active_wf_path.is_file():
+                            try:
+                                active_payload = json.loads(
+                                    active_wf_path.read_text(encoding="utf-8")
+                                )
+                            except (OSError, json.JSONDecodeError):
+                                active_payload = {}
+                            if (
+                                isinstance(active_payload, dict)
+                                and active_payload.get("status") == "active"
+                            ):
+                                adopted_dir = str(active_payload.get("workflow_dir") or "").strip()
+                        if adopted_dir != str(cand_dir):
+                            raise ToolError(
+                                f"Candidate `#{cid}` has not been adopted as active in `{active_wf_path}` "
+                                "yet; deploy via `switch_inner_workflow` and `action='observe'` so "
+                                "post-switch inner nodes execute before `promote_candidate`."
+                            )
             decision = decision.model_copy(update={"candidate_id": cid})
 
         self.pending_turn_decision = decision
