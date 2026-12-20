@@ -107,6 +107,7 @@ def render_progress_charts(
     write_svg: bool = True,
     animate: bool = True,
     dpi: int = 240,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` into `directory`.
 
@@ -139,6 +140,7 @@ def render_progress_charts(
         write_svg=write_svg,
         animate=animate,
         dpi=dpi,
+        cache_directory=cache_directory,
     )
 
 
@@ -153,6 +155,7 @@ def render_alternate_axis_charts(
     *,
     meta: ChartSessionMeta | None = None,
     write_svg: bool = True,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str] | None:
     """Render `<stem>-time-milestones.{png,svg}` and `<stem>-step-search.{png,svg}` when session timing exists."""
     effective_meta = meta or infer_fallback_meta(title, observations)
@@ -172,6 +175,7 @@ def render_alternate_axis_charts(
         baseline=baseline,
         meta=effective_meta,
         write_svg=write_svg,
+        cache_directory=cache_directory,
     )
 
 
@@ -191,6 +195,7 @@ def render_chart_pair(
     write_svg: bool = True,
     animate: bool = True,
     dpi: int = 240,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render or serve from LRU cache one `(milestones, search)` PNG/APNG + optional SVG pair."""
     milestones_path = directory / milestones_name
@@ -239,7 +244,7 @@ def render_chart_pair(
 
     from matplotlib import rc_context
 
-    disk_cache_dir = directory.parent if directory.name.startswith(".task-report-") else directory
+    disk_cache_dir = cache_directory if cache_directory is not None else directory
     milestones_digest = chart_cache_key_digest(milestones_key)
     search_digest = chart_cache_key_digest(search_key)
 
@@ -1838,13 +1843,17 @@ def record_disk_chart_digests(
     fallback_dir: Path,
     updates: dict[str, str],
 ) -> None:
-    """Persist updated `{png_filename: digest}` entries into `<staging_dir>/.chart-manifest.json`."""
+    """Persist live `{png_filename: digest}` entries into `<staging_dir>/.chart-manifest.json`."""
     with CHART_CACHE_LOCK:
-        merged = read_disk_chart_manifest(fallback_dir)
-        merged.update(read_disk_chart_manifest(staging_dir))
+        merged = (
+            read_disk_chart_manifest(fallback_dir)
+            if staging_dir == fallback_dir
+            else read_disk_chart_manifest(staging_dir)
+        )
         merged.update(updates)
+        live = {name: digest for name, digest in merged.items() if (staging_dir / name).is_file()}
         with suppress(OSError):
             write_private_text(
                 staging_dir / CHART_MANIFEST_FILENAME,
-                json.dumps(merged, sort_keys=True) + "\n",
+                json.dumps(live, sort_keys=True) + "\n",
             )

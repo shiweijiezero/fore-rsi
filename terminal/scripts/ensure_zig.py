@@ -42,7 +42,7 @@ def main() -> None:
     resolved_arg_zig: Path | None = None
     if args.zig is not None:
         found_zig = shutil.which(str(args.zig)) if not args.zig.is_file() else str(args.zig)
-        resolved_arg_zig = Path(found_zig).resolve() if found_zig else args.zig
+        resolved_arg_zig = Path(found_zig).absolute() if found_zig else args.zig
     executable = resolved_arg_zig or destination / ("zig.exe" if system == "windows" else "zig")
     if args.zig is None and not executable.is_file():
         archive_suffix = "zip" if system == "windows" else "tar.xz"

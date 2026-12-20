@@ -507,10 +507,16 @@ def validate_remote_root_syntax(remote_root: str) -> str | None:
 
 def probe_ssh_reachable(host: str) -> bool:
     """Return `True` when `host` is reachable over non-interactive SSH within 4 seconds."""
-    if shutil.which("ssh") is None or shutil.which("rsync") is None:
+    if (
+        os.name == "nt"
+        or not host
+        or host.startswith("-")
+        or shutil.which("ssh") is None
+        or shutil.which("rsync") is None
+    ):
         return False
     completed = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", host, "true"],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "--", host, "true"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -525,11 +531,12 @@ def resolve_and_prepare_remote_root(
     *,
     slug: str,
 ) -> str | None:
-    """Resolve remote user default root if needed, verify partition mountpoint, and create dirs."""
+    """Resolve remote user default root if needed, verify partition/free-space guard, and create dirs."""
     raw_root = target.remote_root
+    forbid_root_mount = "0" if raw_root else "1"
     if not raw_root:
         user_probe = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", target.host, "id -un"],
+            ["ssh", "-o", "BatchMode=yes", "--", target.host, "id -un"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -547,8 +554,8 @@ def resolve_and_prepare_remote_root(
     normalized_root = validate_remote_root_syntax(raw_root)
     if normalized_root is None:
         sys.stderr.write(
-            f"FAILED [verify-remote] remote_root `{raw_root}` must be an absolute path on a "
-            "dedicated large data partition (never `/`, `/home`, or `/tmp`).\n"
+            f"FAILED [verify-remote] remote_root `{raw_root}` must be an absolute path outside "
+            "`/`, `/home`, and `/tmp`.\n"
         )
         return None
 
@@ -567,20 +574,23 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-state')}; "
-        f"mount_target=$(df -P {quoted_root} | awk 'NR==2 {{print $NF}}'); "
-        'if [ "$mount_target" = "/" ] || [ "$mount_target" = "/home" ] || '
-        '[ "${mount_target#/home/}" != "$mount_target" ]; then '
-        'echo "FORBIDDEN_MOUNT:$mount_target" >&2; exit 23; fi'
+        f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
+        f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
+        'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
+        f'( [ "{forbid_root_mount}" = "1" ] && [ "$mount_target" = "/" ] ); then '
+        'echo "FORBIDDEN_MOUNT:$mount_target" >&2; exit 23; fi; '
+        'if [ "${avail_kb:-0}" -lt 10485760 ]; then '
+        'echo "LOW_DISK_KB:${avail_kb:-0}" >&2; exit 24; fi'
     )
     prepared = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", target.host, prepare_script],
+        ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(prepare_script)}"],
         stdin=subprocess.DEVNULL,
         check=False,
         creationflags=subprocess_background_flags(),
     )
     if prepared.returncode != 0:
         sys.stderr.write(
-            f"FAILED [verify-remote] `{target.host}:{normalized_root}` rejected or resides on `/` or `/home`.\n"
+            f"FAILED [verify-remote] `{target.host}:{normalized_root}` rejected (forbidden mount or <10 GiB free).\n"
         )
         return None
     return normalized_root
@@ -603,10 +613,10 @@ def build_remote_verification_script(
     quoted_slug = shlex.quote(slug)
     quoted_flags = " ".join(shlex.quote(flag) for flag in remote_flags)
     quoted_added = " ".join(shlex.quote(rel_path) for rel_path in locally_added)
+    caller_skip = os.environ.get("SKIP", "").strip()
+    skip_export = f"\nexport SKIP={shlex.quote(caller_skip)}" if caller_skip else ""
     terminal_env_line = (
-        "export FORERSI_VERIFY_TERMINAL=1"
-        if include_terminal_hooks
-        else 'export SKIP="forersi-terminal-format,forersi-terminal-clippy"'
+        f"export FORERSI_VERIFY_TERMINAL={'1' if include_terminal_hooks else '0'}{skip_export}"
     )
     return f"""set -euo pipefail
 REMOTE_ROOT={quoted_root}
@@ -643,7 +653,7 @@ cleanup() {{
   exit "$status"
 }}
 trap cleanup EXIT
-trap 'kill -TERM -$$ 2>/dev/null || true' INT TERM HUP
+trap 'trap - INT TERM HUP; kill -TERM -$$ 2>/dev/null || true; exit 143' INT TERM HUP
 (cat <&7 >/dev/null 2>&1 || true; kill -TERM -$$ 2>/dev/null || true) &
 WATCHDOG_PID=$!
 exec 7<&-
@@ -652,10 +662,12 @@ BUILD_CACHE_DIR="$REMOTE_ROOT/.cache_home/forersi/worktree-build/$SLUG"
 mkdir -p "$REMOTE_WS" "$BUILD_CACHE_DIR/cargo-target" "$BUILD_CACHE_DIR/zig-cache"
 touch "$REMOTE_WS" "$BUILD_CACHE_DIR"
 
-exec 9>"$REMOTE_WS.lock"
-if ! flock -n 9; then
-  echo "==> [verify-remote] Waiting for active verification lock on $REMOTE_WS.lock..."
-  flock 9
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$REMOTE_WS.lock"
+  if ! flock -n 9; then
+    echo "==> [verify-remote] Waiting for active verification lock on $REMOTE_WS.lock..."
+    flock 9
+  fi
 fi
 
 for old_ws in "$REMOTE_ROOT/dev-workspaces/forersi-verify"/*; do
@@ -664,10 +676,11 @@ for old_ws in "$REMOTE_ROOT/dev-workspaces/forersi-verify"/*; do
   if [ -n "$(find "$old_ws" -maxdepth 0 -mtime +{REMOTE_WORKSPACE_RETENTION_DAYS} 2>/dev/null)" ]; then
     old_slug="$(basename "$old_ws")"
     (
-      exec 8>"$old_ws.lock"
-      if flock -n 8; then
-        rm -rf "$old_ws" "$old_ws.lock" "$REMOTE_ROOT/.cache_home/forersi/worktree-build/$old_slug"
+      if command -v flock >/dev/null 2>&1; then
+        exec 8>"$old_ws.lock"
+        flock -n 8 || exit 0
       fi
+      rm -rf "$old_ws" "$old_ws.lock" "$REMOTE_ROOT/.cache_home/forersi/worktree-build/$old_slug"
     ) 2>/dev/null || true
   fi
 done
@@ -709,8 +722,24 @@ export {VERIFY_LOCK_HELD_ENV_VAR}=1
 {terminal_env_line}
 
 cd "$REMOTE_WS"
+if [ -f .forersi-sync-list.nul ]; then
+  python3 -c '
+import os
+from pathlib import Path
+keep = set(e.decode("utf-8", "surrogateescape") for e in Path(".forersi-sync-list.nul").read_bytes().split(b"\\0") if e)
+Path(".forersi-sync-list.nul").unlink(missing_ok=True)
+for root, dirs, files in os.walk(".", topdown=True):
+    if root == ".":
+        dirs[:] = [d for d in dirs if d not in (".git", ".venv")]
+    rel_root = "" if root == "." else root[2:]
+    for name in files:
+        rel = f"{{rel_root}}/{{name}}" if rel_root else name
+        if rel not in keep:
+            Path(rel).unlink(missing_ok=True)
+'
+fi
 if [ ! -d .git ]; then
-  git init -q
+  git init -q -b main 2>/dev/null || git init -q
   git config user.email "verify@forersi.local"
   git config user.name "ForeRSI Verify"
 fi
@@ -758,20 +787,65 @@ def run_remote_verification(
     sys.stdout.flush()
 
     try:
-        rsync_command = [
-            "rsync",
-            "-az",
-            "--delete",
-            *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
-            f"{resolved_root}/",
-            f"{target.host}:{remote_workspace}/",
-        ]
-        synced = subprocess.run(
-            rsync_command,
-            stdin=subprocess.DEVNULL,
-            check=False,
-            creationflags=subprocess_background_flags(),
+        git_files = (
+            run_git_nul_paths(
+                resolved_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+            )
+            if (resolved_root / ".git").exists() and shutil.which("git") is not None
+            else None
         )
+        if git_files is not None:
+            live_files = [
+                rel
+                for rel in git_files
+                if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
+            ]
+            with tempfile.TemporaryDirectory(prefix="forersi-rsync-") as sync_tmp:
+                list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
+                list_path.write_bytes(
+                    b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
+                    + b"\0"
+                )
+                synced = subprocess.run(
+                    [
+                        "rsync",
+                        "-az",
+                        "--from0",
+                        f"--files-from={list_path}",
+                        f"{resolved_root}/",
+                        f"{target.host}:{remote_workspace}/",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                    creationflags=subprocess_background_flags(),
+                )
+                if synced.returncode == 0:
+                    synced = subprocess.run(
+                        [
+                            "rsync",
+                            "-az",
+                            str(list_path),
+                            f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        check=False,
+                        creationflags=subprocess_background_flags(),
+                    )
+        else:
+            rsync_command = [
+                "rsync",
+                "-az",
+                "--delete",
+                *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
+                f"{resolved_root}/",
+                f"{target.host}:{remote_workspace}/",
+            ]
+            synced = subprocess.run(
+                rsync_command,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                creationflags=subprocess_background_flags(),
+            )
         if synced.returncode != 0:
             sys.stderr.write(
                 f"FAILED [verify-remote] rsync failed (exit code {synced.returncode})\n"
@@ -789,14 +863,19 @@ def run_remote_verification(
             remote_cargo_jobs=remote_cargo_jobs,
         )
         encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
-        remote_command = f"exec 7<&0; setsid bash -c 'eval \"$(printf %s {shlex.quote(encoded_payload)} | base64 -d)\"' </dev/null"
+        bash_payload = f'eval "$(printf %s {shlex.quote(encoded_payload)} | base64 -d)"'
+        remote_command = (
+            f"exec 7<&0; if command -v setsid >/dev/null 2>&1; then "
+            f"setsid bash -c {shlex.quote(bash_payload)} </dev/null; "
+            f"else bash -c {shlex.quote(bash_payload)} </dev/null; fi"
+        )
         sys.stdout.write(
             f"==> [verify-remote] Executing parallel verification on `{target.host}` "
             f"(TMPDIR=/dev/shm, CARGO_BUILD_JOBS={remote_cargo_jobs})...\n"
         )
         sys.stdout.flush()
         process = subprocess.Popen(
-            ["ssh", "-o", "BatchMode=yes", target.host, remote_command],
+            ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(remote_command)}"],
             stdin=subprocess.PIPE,
             creationflags=subprocess_background_flags(),
         )
@@ -903,12 +982,14 @@ def has_terminal_or_packaging_changes(
     force_full_terminal: bool = False,
 ) -> bool:
     """Return `True` when `terminal/` or packaging manifests changed relative to `origin/main`."""
-    if (
-        force_full_terminal
-        or is_ci_environment()
-        or os.environ.get("FORERSI_VERIFY_TERMINAL") == "1"
-        or shutil.which("git") is None
-    ):
+    if force_full_terminal or is_ci_environment():
+        return True
+    terminal_env = os.environ.get("FORERSI_VERIFY_TERMINAL")
+    if terminal_env == "1":
+        return True
+    if terminal_env == "0":
+        return False
+    if shutil.which("git") is None:
         return True
 
     base_ref = resolve_git_merge_base(repository_root)
@@ -988,8 +1069,6 @@ def acquire_global_verify_lock() -> Generator[None]:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         locked = False
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, b"0")
             deadline = time.monotonic() + VERIFY_LOCK_TIMEOUT_SECONDS
             announced_wait = False
             while True:
@@ -1147,24 +1226,10 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
 
 
 def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
-    """Return relative names of leftover temporary build/packaging directories without non-stdlib imports."""
-    resolved = worktree_root.expanduser().resolve()
-    if not resolved.is_dir():
-        return []
-    stray: list[str] = []
-    candidate_names = ["dist", "build", "_site"]
-    if not is_ci_environment():
-        candidate_names.append("terminal/target")
-    for candidate_name in candidate_names:
-        if (resolved / candidate_name).exists():
-            stray.append(candidate_name)
-    for egg_info in sorted(resolved.glob("*.egg-info")):
-        stray.append(egg_info.name)
-    src_directory = resolved / "src"
-    if src_directory.is_dir():
-        for egg_info in sorted(src_directory.glob("*.egg-info")):
-            stray.append(f"src/{egg_info.name}")
-    return stray
+    """Return relative names of leftover temporary build/packaging directories."""
+    from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
+
+    return find_stray_build_artifacts(worktree_root)
 
 
 def is_ci_environment() -> bool:

@@ -90,9 +90,13 @@ def build_pypi_readme(readme_path: Path, version: str) -> str:
     )
 
 
-def local_shared_build_env() -> dict[str, str]:
-    """Share one TCC-free Cargo/Zig cache and cap Cargo jobs on local non-CI machines."""
-    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") == "true":
+def local_shared_build_env(project_root: Path) -> dict[str, str]:
+    """Share one TCC-free Cargo/Zig cache and cap Cargo jobs inside local Git checkouts."""
+    if (
+        os.environ.get("CI")
+        or os.environ.get("GITHUB_ACTIONS") == "true"
+        or not (project_root / ".git").exists()
+    ):
         return {}
     if os.name == "nt":
         cache_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
@@ -102,6 +106,10 @@ def local_shared_build_env() -> dict[str, str]:
     else:
         cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
         cache_root = cache_base / "forersi" / "worktree-build"
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return {}
     overrides: dict[str, str] = {}
     if not os.environ.get("CARGO_TARGET_DIR"):
         overrides["CARGO_TARGET_DIR"] = str(cache_root / "cargo-target")
@@ -167,7 +175,7 @@ setup(
             ],
             env={
                 **os.environ,
-                **local_shared_build_env(),
+                **local_shared_build_env(root),
                 "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN") or toolchain,
                 "FORERSI_VERSION": project["version"],
             },
