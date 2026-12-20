@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `forersi-maintain`
 
-`ForersiMaintainWorkflow` (`--workflow forersi-maintain`) evolves ForeRSI's own runtimes, CLI, TUI, Rust terminal, built-in workflows, and documentation inside isolated Git worktrees using the declarative `MAINTAIN_STATE_GRAPH`, optional `sidecar-watchdog` supervision, clean-slice fresh-session relay, and 2-pass blind `Checker` verification.
+`ForersiMaintainWorkflow` (`--workflow forersi-maintain`) evolves ForeRSI's own runtimes, CLI, TUI, Rust terminal, built-in workflows, and documentation inside isolated Git worktrees. `Maintainer` scopes causal root causes and primary references into frozen implementation slices, validates each slice with fast targeted probes while the host automatically rotates to a fresh session with a clean handoff briefing at slice boundaries when context usage grows, and runs `scripts/verify_local.py` once before settlement. Promoted changes pass a two-pass fresh blind `Checker` review, with remote pushes and pull requests disabled unless explicitly authorized; interactive repository agents share the same standards through `.agents/skills/forersi-maintain/SKILL.md`.
 
 ## Run it
 
@@ -15,15 +15,14 @@ forersi --session consolidate-runtime \
   --reference rsi-inference
 ```
 
-## Roles
+## Package layout
 
-| Role | What it owns |
+| Path | Responsibility |
 | --- | --- |
-| `Coordinator` | Configures the run mode (`audit`, `evolve`, or `review_pr`), optional `Watchdog` (`quota: 1` for long `major_structural` runs; omit or `quota: 0` for `small_local` and `review_pr`), and target Git refs. Remote push and PR creation stay disabled by default. |
-| `Maintainer` | Executes `MAINTAIN_STATE_GRAPH`: audits causality and maintenance liability, studies external primary sources, hedges routes bidirectionally, freezes `PlannedMaintenanceSlice` items, works in `workspaces/<id>-<slug>/` with `<3s` probes (with automatic host session relay at clean slice boundaries), deletes dead code and bloated tests, and runs `scripts/verify_local.py` once at settlement. |
-| `Checker` | Reviews the first-screen `Zero-Prose Telemetry Header`, `git diff --numstat`, orphan-file scan, worktree files, and 100% goal reconciliation in a fresh blind session without author persuasion (`premise_or_bloat` reset vs `local_defect` rework). |
-| `Watchdog` | Optional attached `sidecar-watchdog` for `major_structural` runs watching pace, micro-reads, and compaction relay boundaries. |
-
-## Interactive parity
-
-Coding agents working directly in a checkout of the ForeRSI repository load `.agents/skills/forersi-maintain/SKILL.md` on Turn 1 and run the exact same `scripts/verify_local.py` suite before opening a pull request.
+| `workflow.py` | `ForersiMaintainWorkflow` lifecycle, isolated Git worktree provisioning, optional `Watchdog` attachment for large refactors, and checkpoint wiring |
+| `state_machine.py` | Declarative maintenance state graph, blind telemetry and slice-reconciliation headers, orphan new-file detection, and clean slice-boundary handoff briefings |
+| `maintenance_loop.py` | Step driver executing scope planning, per-slice implementation and automatic boundary rotation, settlement, and two-pass blind `Checker` review |
+| `tools.py` | `Coordinator`, `Maintainer`, and `Checker` roles plus typed MCP tools for slice plans, execution summaries, and verification verdicts |
+| `checkpoint.py` | Durable checkpoint schema tracking frozen slices, completed slice IDs, worktree paths, and external primary references |
+| `prompts/` | Jinja2 templates for scope analysis, slice execution, and blind code-and-evidence review |
+| `knowledge_base/` | Infrastructure-layer architecture and verification reference notes |
