@@ -646,11 +646,12 @@ def rollback_candidate_inner_switches(
     """Restore `<inner>/runtime/.workflow-switch` to `fallback_directory` (or `#0`) across sessions running `candidate_id`."""
     target_directory = (
         fallback_directory
-        if fallback_directory is not None and fallback_directory.is_dir()
+        if fallback_directory is not None and (fallback_directory / "workflow.py").is_file()
         else workflow.baseline_workspace_path()
     )
-    if target_directory is None or not target_directory.is_dir():
-        return
+    has_runnable_target = (
+        target_directory is not None and (target_directory / "workflow.py").is_file()
+    )
     candidate_item = None
     with suppress(FileNotFoundError):
         candidate_item = workflow.exploration_pool.get(candidate_id)
@@ -693,7 +694,10 @@ def rollback_candidate_inner_switches(
             or workflow.active_candidate_id_for_inner_snapshot(inner_snap) == candidate_id
         )
         if was_deployed and inner_runtime_dir.is_dir():
-            write_private_text(switch_file, f"{target_directory.resolve()}\n", newline="\n")
+            if has_runnable_target and target_directory is not None:
+                write_private_text(switch_file, f"{target_directory.resolve()}\n", newline="\n")
+            elif pending_switch_matches:
+                switch_file.unlink(missing_ok=True)
 
 
 def resolve_rsi_finish_candidate_id(

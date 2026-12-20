@@ -746,7 +746,7 @@ def apply_settled_watchdog_coverage_cursor(
     workflow: SidecarWatchdogWorkflow,
     auditor: AuditorAgent,
 ) -> None:
-    """Persist updated Watchdog node/spend/plane cursors onto `workflow.checkpoint` after settlement."""
+    """Persist updated Watchdog node and spend coverage cursors onto `workflow.checkpoint` after settlement."""
     cursor_update = auditor.last_audited_cursor_update
     if isinstance(cursor_update, dict):
         last_node_id = cursor_update.get("last_audited_node_id")

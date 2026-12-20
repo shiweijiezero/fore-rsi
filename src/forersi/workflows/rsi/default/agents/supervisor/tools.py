@@ -551,6 +551,26 @@ def commit_supervision_turn(
         if maturity_block is not None:
             raise ToolError(maturity_block)
 
+    expected_deleted = (
+        supervisor.current_review.superseded_rules_or_shims_to_delete
+        if supervisor.current_review is not None
+        else ()
+    )
+    has_changed_files = any(f and f.strip() for f in raw_decision.changed_files)
+    if (
+        raw_decision.action == "observe"
+        and raw_decision.deployment_mode is None
+        and (
+            has_changed_files
+            or (
+                supervisor.current_review is not None
+                and supervisor.current_review.requires_workflow_change
+            )
+        )
+    ):
+        raise ToolError(
+            "Specify `deployment_mode` (`'hot_switch'`, `'resume_reload'`, `'clean_relaunch'`, `'ready_for_promotion'`, or `'retire_falsified'`) when `requires_workflow_change=True` or `changed_files` is non-empty."
+        )
     if (
         raw_decision.deployment_mode is not None
         and raw_decision.deployment_mode != "retire_falsified"
@@ -560,11 +580,6 @@ def commit_supervision_turn(
                 "Specify `candidate_id` or `observing_candidate_id` with `deployment_mode`."
             )
         evolved_item = require_candidate_item(workflow, evolved_target_id)
-        expected_deleted = (
-            supervisor.current_review.superseded_rules_or_shims_to_delete
-            if supervisor.current_review is not None
-            else ()
-        )
         loaded_cls = require_verified_candidate_directory(
             workflow, evolved_item, expected_deleted=expected_deleted
         )
@@ -620,7 +635,15 @@ def commit_supervision_turn(
             observed_item_target.status in ("exploring", "experimenting")
             and observed_item_target.code_workspace_path
         ):
-            require_verified_candidate_directory(workflow, observed_item_target)
+            require_verified_candidate_directory(
+                workflow,
+                observed_item_target,
+                expected_deleted=(
+                    expected_deleted
+                    if observed_item_target.exploration_id == evolved_target_id
+                    else ()
+                ),
+            )
         if (
             raw_decision.action == "observe"
             and clean_observed_id not in (BASELINE_ID, prior_observed_id)
@@ -659,7 +682,13 @@ def commit_supervision_turn(
         if not (raw_decision.analysis_summary and raw_decision.analysis_summary.strip()):
             raise ToolError(f"`{raw_decision.action}` requires a non-empty `analysis_summary`.")
         if raw_decision.action == "promote_candidate":
-            require_verified_candidate_directory(workflow, cand_item)
+            require_verified_candidate_directory(
+                workflow,
+                cand_item,
+                expected_deleted=(
+                    expected_deleted if cand_item.exploration_id == evolved_target_id else ()
+                ),
+            )
     elif raw_decision.action == "finish":
         if (
             supervisor.current_review is not None

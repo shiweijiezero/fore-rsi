@@ -404,12 +404,16 @@ def collect_watchdog_telemetry(
                 if raw_workspace and Path(raw_workspace).is_dir():
                     baseline_workspace = Path(raw_workspace).resolve()
                 continue
+            if row.get("reused_from"):
+                continue
             if row.get("status") in ("experimenting", "queued_for_experiment"):
                 pool_in_flight += 1
             if (
-                row.get("experimenter")
+                row.get("measured_at_seconds") is not None
+                or int(row.get("stages") or 0) > 0
                 or int(row.get("measurements_count") or 0) > 0
                 or float(row.get("experiment_seconds") or 0) > 0
+                or bool(row.get("experimenter"))
             ):
                 experimented_non_baseline += 1
             if row.get("status") in ("mature", "retired"):
