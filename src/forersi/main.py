@@ -225,6 +225,7 @@ async def dispatch_workflow_check(
     from forersi.sessions.manager import read_session_bindings
     from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
     from forersi.workflow_runtimes.workflow_check import (
+        format_walkthrough_terminal_report,
         run_workflow_cognitive_check,
         verify_workflow_contracts,
     )
@@ -287,13 +288,10 @@ async def dispatch_workflow_check(
             )
         except (OSError, ValueError, RuntimeError) as error:
             raise SystemExit(f"forersi: {error}") from None
-        print(
-            f"\nCognitive walkthrough, STPA & pre-mortem ({cognitive.format_usage_summary()}):\n"
-            f"{cognitive.output}"
-        )
+        print(format_walkthrough_terminal_report(cognitive))
         return
 
-    from forersi.ui.tui.workflow_check_app import WorkflowCheckApp
+    from forersi.ui.tui.workflow_check import WorkflowCheckApp
 
     inspector_app = WorkflowCheckApp(
         bundle=bundle,
@@ -308,11 +306,7 @@ async def dispatch_workflow_check(
 
     print(static_report)
     if inspector_app.cognitive_result is not None:
-        cognitive = inspector_app.cognitive_result
-        print(
-            f"\nCognitive walkthrough, STPA & pre-mortem ({cognitive.format_usage_summary()}):\n"
-            f"{cognitive.output}"
-        )
+        print(format_walkthrough_terminal_report(inspector_app.cognitive_result))
     elif inspector_app.cognitive_error:
         print(f"forersi: {inspector_app.cognitive_error}", file=sys.stderr)
         raise SystemExit(1)

@@ -20,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import forersi
 from forersi.agent_runtimes.ephemeral import EphemeralSubagentResult
 from forersi.config import AgentConfig, Config, WorkflowConfig
-from forersi.ui.tui.workflow_check_app import WorkflowCheckApp
+from forersi.ui.tui.workflow_check import WorkflowCheckApp
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -577,7 +577,7 @@ async def test_workflow_check_readonly_isolation_harness_priority_and_pricing(
 
     stubs = {name: StubRuntime(name) for name in ("pi", "antigravity", "codex", "claude")}
     monkeypatch.setattr(
-        "forersi.workflow_runtimes.workflow_check.get_agent_runtime_class",
+        "forersi.workflow_runtimes.workflow_check.cognitive_runner.get_agent_runtime_class",
         lambda name: stubs[name],
     )
 
@@ -676,11 +676,11 @@ async def test_workflow_check_tui_app_mount_navigation_and_clean_exit(
 
             await pilot.press("2")
             await pilot.pause()
-            assert app.active_tab == "contracts-tab"
+            assert app.active_tab == "contracts"
 
             await pilot.press("3")
             await pilot.pause()
-            assert app.active_tab == "sections-tab"
+            assert app.active_tab == "sections"
             await pilot.press("j")
             await pilot.pause()
             assert app.selected_index == 1
