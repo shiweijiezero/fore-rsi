@@ -98,8 +98,6 @@ def active_account_profile_stamp(
     """Return `(profile_id, generation, mtime_ns)` in `<0.05ms` via cached `stat()` on `active.json`."""
     _ = home
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES:
-        return ("default", 0, 0)
     marker = harness_profiles_root(normalized) / ACTIVE_MARKER_FILENAME
     try:
         file_stat = marker.stat()
@@ -110,7 +108,11 @@ def active_account_profile_stamp(
     if (cached := PROFILE_STAMP_CACHE.get(marker)) and cached[:2] == signature:
         return cached[2]
     data = read_json_dict(marker)
-    raw_id = str(data.get("profile_id") or "default").strip() or "default"
+    raw_id = (
+        "default"
+        if normalized not in ISOLATED_PROFILE_HARNESSES
+        else (str(data.get("profile_id") or "default").strip() or "default")
+    )
     raw_gen = data.get("generation")
     generation = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
     raw_updated = data.get("updated_at")

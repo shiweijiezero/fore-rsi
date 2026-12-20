@@ -31,6 +31,7 @@ from forersi.agent_runtimes.account_profiles import (
     inspect_local_harness_account,
     list_account_profiles,
     models_match_quota_key,
+    profile_exhausted_models,
 )
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
 from forersi.utils.terminal import (
@@ -205,23 +206,27 @@ def probe_harness_account_status(
         )
     if snapshot.signed_in:
         effective_notice = quota_notice
-        if effective_notice is not None and normalized in ISOLATED_PROFILE_HARNESSES:
+        if effective_notice is not None:
             _, profile_generation, _ = active_account_profile_stamp(normalized)
-            profiles = list_account_profiles(normalized)
-            active_profile = next(
-                (p for p in profiles if p.profile_id == snapshot.active_profile_id), None
-            )
-            if active_profile is not None and (
-                profile_generation > 0
-                or any(
+            if normalized in ISOLATED_PROFILE_HARNESSES:
+                profiles = list_account_profiles(normalized)
+                active_profile = next(
+                    (p for p in profiles if p.profile_id == snapshot.active_profile_id), None
+                )
+                has_rotated = profile_generation > 0 or any(
                     p.exhausted_models
                     for p in profiles
-                    if p.profile_id != active_profile.profile_id
+                    if p.profile_id != snapshot.active_profile_id
                 )
-            ):
+                active_exhausted = active_profile.exhausted_models if active_profile else ()
+            else:
+                active_profile = None
+                has_rotated = profile_generation > 0
+                active_exhausted = profile_exhausted_models(normalized, "default")
+            if (active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES) and has_rotated:
                 notice_models = effective_notice.models or (None,)
                 if not any(
-                    any(models_match_quota_key(m, k) for k, _ in active_profile.exhausted_models)
+                    any(models_match_quota_key(m, k) for k, _ in active_exhausted)
                     for m in notice_models
                 ):
                     effective_notice = None

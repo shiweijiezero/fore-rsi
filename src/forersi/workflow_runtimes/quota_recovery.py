@@ -47,8 +47,10 @@ from forersi.agent_runtimes.account_profiles import (
     extract_quota_reset_timestamp,
     format_compact_eta_seconds,
     infer_harnesses_from_quota_text,
+    inspect_local_harness_account,
     list_account_profiles,
     models_match_quota_key,
+    profile_exhausted_models,
     select_healthy_backup_profile,
 )
 from forersi.config import AgentConfig, WorkflowConfig
@@ -672,9 +674,8 @@ def infer_paused_session_harnesses(
     )
     raw_entry = str(default_harness or raw_record.get("harness") or AgentConfig.harness).strip()
     fallback_harness = normalize_budget_harness_key(raw_entry)
-    effective_model = (
-        model_hint if model_hint is not None else parse_quota_stop_actor_and_model(stop_reason)[1]
-    ).strip()
+    parsed_member, parsed_model = parse_quota_stop_actor_and_model(stop_reason)
+    effective_model = (model_hint if model_hint is not None else parsed_model).strip()
     revision = (
         revision_payload
         if revision_payload is not None
@@ -694,7 +695,20 @@ def infer_paused_session_harnesses(
             else {}
         )
         if isinstance(roles, Mapping):
-            for raw_allocations in roles.values():
+            target_role = next(
+                (
+                    str(role_name)
+                    for role_name in roles
+                    if parsed_member and str(role_name).lower() == parsed_member.lower()
+                ),
+                None,
+            )
+            scoped_roles = (
+                {target_role: roles[target_role]}
+                if target_role is not None and not effective_model
+                else roles
+            )
+            for raw_allocations in scoped_roles.values():
                 for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
                     if not isinstance(allocation, Mapping):
                         continue
@@ -827,24 +841,25 @@ def is_active_profile_healthy_after_pause(
     now: float | None = None,
 ) -> bool:
     """Return whether `harness` switched onto a healthy active profile after `paused_at`."""
-    if (
-        harness not in ISOLATED_PROFILE_HARNESSES
-        or not candidate_models
-        or paused_at is None
-        or paused_at <= 0.0
-    ):
+    if not candidate_models or paused_at is None or paused_at <= 0.0:
         return False
     active_id, _, stamp_nanoseconds = active_account_profile_stamp(harness)
     if active_id == SIGNED_OUT_PROFILE_ID or (stamp_nanoseconds / 1_000_000_000.0) <= paused_at:
         return False
-    profiles = list_account_profiles(harness, now=now)
-    active_profile = next(
-        (profile for profile in profiles if profile.profile_id == active_id), None
-    )
-    if active_profile is None:
-        return False
+    if harness not in ISOLATED_PROFILE_HARNESSES:
+        if not inspect_local_harness_account(harness).signed_in:
+            return False
+        exhausted = profile_exhausted_models(harness, "default", now=now)
+    else:
+        profiles = list_account_profiles(harness, now=now)
+        active_profile = next(
+            (profile for profile in profiles if profile.profile_id == active_id), None
+        )
+        if active_profile is None:
+            return False
+        exhausted = active_profile.exhausted_models
     return any(
-        not any(models_match_quota_key(target, key) for key, _ in active_profile.exhausted_models)
+        not any(models_match_quota_key(target, key) for key, _ in exhausted)
         for target in candidate_models
     )
 
@@ -912,7 +927,9 @@ def inspect_paused_session_quota_state(
             )
             if found is not None and (earliest_reset is None or found[1] < earliest_reset):
                 earliest_reset = found[1]
-    if saw_signed_out:
+    if saw_healthy_switch:
+        return ((), None, True)
+    if saw_signed_out and earliest_reset is None:
         return (tuple(blocked), None, False)
     if (
         earliest_reset is None
@@ -921,7 +938,7 @@ def inspect_paused_session_quota_state(
         and effective_paused_at > 0.0
     ):
         earliest_reset = extract_quota_reset_timestamp(stop_reason, now=effective_paused_at)
-    return (tuple(blocked), earliest_reset, saw_healthy_switch and not blocked)
+    return (tuple(blocked), earliest_reset, False)
 
 
 def activate_due_quota_profile(session_directory: Path, *, now_epoch: float | None = None) -> bool:

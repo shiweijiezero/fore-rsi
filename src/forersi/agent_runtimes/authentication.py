@@ -29,6 +29,7 @@ from forersi.agent_runtimes.account_profiles import (
     read_json_dict,
     run_claude_isolated_logout,
 )
+from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, user_state_dir
 from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -288,6 +289,7 @@ async def run_isolated_or_default_sign_in(
         if staging_dir is not None:
             return finalize_staged_account_profile(harness_name, staging_dir) is not None
         clear_profile_quota_exhaustion(harness_name, "default")
+        write_active_profile_marker(harness_name, "default")
         return True
     finally:
         state_dir = user_state_dir()
