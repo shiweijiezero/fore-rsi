@@ -36,7 +36,7 @@ BaseWorkflow (async Python loop)
 ```
 
 - `BaseWorkflow`: Controls the loop in async Python, deciding when to start roles, what prompt to send next, and when the run finishes.
-- `Workgroup`: Gives one or more agents a working directory and terminal panes. Agents in the same workgroup share files on disk; separate workgroups run in isolated directories.
+- `Workgroup`: Groups collaborating agent instances with terminal panes, `scope="workgroup"` team messaging, saved member identities and inboxes, and shared teardown (isolate code branches on disk with separate directories or `ExplorationPool` checkouts as needed).
 - `step_models`: Pydantic schemas attached to a `BaseAgent`. ForeRSI exposes the active schema as a loopback MCP tool for that turn, validates the agent's submission, and returns the typed object to `await agent.ask(...)`.
 
 ## Write and run a workflow
@@ -158,12 +158,19 @@ from mcp.server.mcpserver.exceptions import ToolError
 async def record_note(note: str, *, author: AuthorAgent) -> dict[str, object]:
     if not note.strip():
         raise ToolError("Provide a non-empty note.")
-    author.require_tool_submission("record_note", allow_multiple=True)
-    return {"recorded": True}
+    author.notes.append(note.strip())
+    return {"recorded": True, "count": len(author.notes)}
 
 
 # Inside AuthorAgent.__init__:
-register_agent_tool(self.tools, record_note, author=self)
+self.notes: list[str] = []
+super().__init__(
+    name,
+    workgroup,
+    config,
+    workflow=workflow,
+    tools=[register_agent_tool(record_note, author=self)],
+)
 ```
 
 Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in Python, so the model sees only `note: str` in the MCP tool schema. Raising `ToolError` asks the agent to fix its arguments and retry in the same turn.

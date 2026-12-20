@@ -50,8 +50,8 @@ Inside procedural steps, match the order in which a person decides and acts:
 
 Natural language and code blocks serve complementary roles:
 
-- Prose explains intent, causality, ownership, and lifetimes: when to use an interface, why two directories have different cleanup rules, and what boundary condition changes the user's next move. Keep at most one or two backticked entry symbols in a prose sentence as landmarks.
-- Code blocks, ASCII flows, and tables carry exact syntax and multi-symbol details: whenever you need to show three or more overridable attributes, imports, or method hooks, write a 6-to-10-line commented code block instead of packing gray inline-code pills into a sentence.
+- Prose: explains intent, causality, ownership, and lifetimes, such as when to use an interface, why two directories have different cleanup rules, and what boundary condition changes the user's next move. Keep at most one or two backticked entry symbols in a prose sentence as landmarks.
+- Code blocks, ASCII flows, and tables: carry exact syntax and multi-symbol details. Whenever you need to show three or more overridable attributes, imports, or method hooks, write a 6-to-10-line commented code block instead of packing gray inline-code pills into a sentence.
 
 Avoid turning whole pages into walls of long `- Lead: four-line paragraph` bullets. When every bullet runs fifty words across three clauses, everything looks equally urgent and the eye cannot scan. Keep list items crisp, and promote multi-sentence explanations with commands into `###` subsections with short paragraphs.
 

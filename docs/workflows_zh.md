@@ -36,7 +36,7 @@ BaseWorkflow（异步 Python 主循环）
 ```
 
 - `BaseWorkflow`：在异步 Python 中控制全局节奏，决定何时启动角色、下一轮发什么指令、何时结束会话。
-- `Workgroup`：为一个或多个角色分配工作目录与终端窗格。同一工作组内的角色共享磁盘目录；需要隔离代码副本时创建独立工作组即可。
+- `Workgroup`：把一组角色实例编入同一工作组，统一管理终端窗格、组内消息广播（`scope="workgroup"`）、成员身份与收件箱持久化以及成组回收（代码副本隔离则由独立目录或 `ExplorationPool` 检出路径负责）。
 - `step_models`：绑定在 `BaseAgent` 上的 Pydantic 数据模型。每轮执行时，ForeRSI 自动把目标模型暴露为本地回环 MCP 工具，校验提交字段并把类型化结果返回给 `await agent.ask(...)`。
 
 ## 编写并运行第一个工作流
@@ -158,12 +158,19 @@ from mcp.server.mcpserver.exceptions import ToolError
 async def record_note(note: str, *, author: AuthorAgent) -> dict[str, object]:
     if not note.strip():
         raise ToolError("Provide a non-empty note.")
-    author.require_tool_submission("record_note", allow_multiple=True)
-    return {"recorded": True}
+    author.notes.append(note.strip())
+    return {"recorded": True, "count": len(author.notes)}
 
 
-# 在 AuthorAgent.__init__ 中注册：
-register_agent_tool(self.tools, record_note, author=self)
+# 在 AuthorAgent.__init__ 中传入 tools：
+self.notes: list[str] = []
+super().__init__(
+    name,
+    workgroup,
+    config,
+    workflow=workflow,
+    tools=[register_agent_tool(record_note, author=self)],
+)
 ```
 
 传入 `register_agent_tool` 的关键字参数（如 `author=self`）留在 Python 进程内，模型看到的工具参数只有 `note: str`。参数不符合要求时抛出 `ToolError`，模型会在同一轮内看到报错并修正重试。
