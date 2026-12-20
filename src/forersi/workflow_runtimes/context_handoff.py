@@ -325,6 +325,20 @@ def consume_pending_handoff_card(agent: BaseAgent) -> str | None:
         and handoffs_dir.is_dir()
         and agent.role_name != "Checker"
         and not agent.agent_runtime.is_entry_pane
+        and not agent.model_verified
+        and agent.last_observed_prompt_tokens == 0
+        and agent.observed_compaction_events == 0
+        and agent.agent_runtime.has_saved_conversation()
+    ):
+        agent.base_workflow.hydrate_member_prompt_trace(agent)
+    if (
+        not marker.is_file()
+        and handoffs_dir.is_dir()
+        and agent.role_name != "Checker"
+        and not agent.agent_runtime.is_entry_pane
+        and not agent.model_verified
+        and agent.last_observed_prompt_tokens == 0
+        and agent.observed_compaction_events == 0
     ):
         wg = agent.workgroup
         wg_prefix = SAFE_HANDOFF_TOKEN_RE.sub("--", wg.workgroup_name.strip("/")) + "--"

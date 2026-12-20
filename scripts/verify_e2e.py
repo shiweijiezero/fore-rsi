@@ -38651,7 +38651,19 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             )
         with (claude_proj / f"{conv_uuid}.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(
-                json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cb-1"}) + "\n"
+                json.dumps(
+                    {
+                        "isSidechain": True,
+                        "message": {
+                            "id": "sc-1",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 4_000, "output_tokens": 30},
+                        },
+                    }
+                )
+                + "\n"
+                + json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cb-1"})
+                + "\n"
             )
         claude_after_cb = collect_single_member_usage(
             session_u, workgroup="explorers", agent="explorer-c", harness="claude"
@@ -38661,8 +38673,9 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             or claude_after_cb.active_prompt_trace is None
             or claude_after_cb.active_prompt_trace.compaction_events != 1
             or claude_after_cb.active_prompt_trace.latest_prompt_tokens != 0
+            or claude_after_cb.active_prompt_trace.root_model != "claude-sonnet-4-6"
         ):
-            raise AssertionError(f"Claude compact_boundary not tracked: {claude_after_cb!r}")
+            raise AssertionError(f"Claude sidechain/compact_boundary mismatch: {claude_after_cb!r}")
 
         from forersi.agent_runtimes.codex.usage import apply_codex_record
         from forersi.agent_runtimes.usage_store import IncrementalFileLedger
@@ -38811,7 +38824,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             raise AssertionError("Overlay failed to delegate handoff hooks or leaked into Checker.")
         tp_wf.active_overlay = None
 
-        # Experimenter Turn-1 quota failover (`experimenter-1` -> `experimenter-2`) migrates pending handoff card.
+        # Experimenter Turn-1 quota failover (`experimenter-1` -> `experimenter-3`, skipping warm `experimenter-2`).
         exp_wg = tp_wf.workgroups.ensure("experimenters")
         write_pending_handoff(
             tp_wf.workflow_runtime_directory,
@@ -38821,21 +38834,34 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         )
         await discard_experimenter_member(tp_wf.experiments, td_runner, clear_saved_name=True)
         tp_wf.save_checkpoint()
-        td_runner_2 = ExperimenterAgent(
+        warm_peer = ExperimenterAgent(
             "experimenter-2", exp_wg, AgentConfig(harness="pi"), workflow=tp_wf
         )
-        exp_wg.agents["experimenter-2"] = td_runner_2
-        exp2_rt = OverflowTestRuntime(
+        warm_peer.model_verified = True
+        warm_peer.last_observed_prompt_tokens = 25_000
+        exp_wg.agents["experimenter-2"] = warm_peer
+        warm_rt = OverflowTestRuntime(
             tp_session, "experimenters", "experimenter-2", tp_wf.tool_mcp_host
+        )
+        warm_peer.agent_runtime = warm_rt  # type: ignore[assignment]
+        await warm_peer.send_message("Warm peer turn.")
+        await warm_peer.wait_for_settle()
+        td_runner_2 = ExperimenterAgent(
+            "experimenter-3", exp_wg, AgentConfig(harness="pi"), workflow=tp_wf
+        )
+        exp_wg.agents["experimenter-3"] = td_runner_2
+        exp2_rt = OverflowTestRuntime(
+            tp_session, "experimenters", "experimenter-3", tp_wf.tool_mcp_host
         )
         td_runner_2.agent_runtime = exp2_rt  # type: ignore[assignment]
         await td_runner_2.send_message("Failover Turn 1.")
         await td_runner_2.wait_for_settle()
         handoffs_dir = tp_wf.workflow_runtime_directory / "handoffs"
         if (
-            "[Context rotated at clean boundary (compactions=2)]" not in exp2_rt.sent_messages[-1]
+            "[Context rotated" in warm_rt.sent_messages[-1]
+            or "[Context rotated at clean boundary (compactions=2)]" not in exp2_rt.sent_messages[-1]
             or (handoffs_dir / "experimenters--experimenter-1.pending.json").exists()
-            or (handoffs_dir / "experimenters--experimenter-2.pending.json").exists()
+            or (handoffs_dir / "experimenters--experimenter-3.pending.json").exists()
         ):
             raise AssertionError(
                 f"Experimenter failover failed to migrate/settle pending handoff: {exp2_rt.sent_messages!r}"

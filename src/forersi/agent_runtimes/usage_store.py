@@ -582,6 +582,7 @@ class IncrementalFileLedger:
         output_tokens: int,
         provider_cost_usd: float | None = None,
         prompt_tokens: int = 0,
+        track_root_model: bool = True,
     ) -> None:
         """Insert or replace one streaming API call in O(1), adjusting per-model totals in place."""
         if prompt_tokens > 0:
@@ -598,8 +599,10 @@ class IncrementalFileLedger:
         )
         if built is None:
             return
-        if (clean_model := (model.strip() if model and model.strip() else None)) and not (
-            clean_model.startswith("<") and clean_model.endswith(">")
+        if (
+            track_root_model
+            and (clean_model := (model.strip() if model and model.strip() else None))
+            and not (clean_model.startswith("<") and clean_model.endswith(">"))
         ):
             self.current_model = clean_model
         prior = self.calls_by_key.get(call_key)
