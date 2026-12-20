@@ -23,9 +23,9 @@ Before reading line-by-line diffs, answer three questions from primary code and 
 
 Once Pass 0 holds, inspect the change in four separate passes, setting aside earlier notes between passes so each angle gets fresh attention.
 
-### Pass 1: full modules and related paths
+### Pass 1: full-module causal logic and related paths
 
-- Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency, cancellation, timeouts, rollback, recovery, and cleanup end to end.
+- Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency locks and cancellation safety, SQLite transaction boundaries, timeouts, rollback recovery, and cleanup end to end.
 - When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` turn-start inbox delivery and step guards, asking what a model with zero outside context will do first.
 - Check related entry paths in the same sweep (lifecycle commands, live versus dormant views, all four CLI backends, Linux/macOS/Windows, packaging manifests, and paired EN/ZH docs). Report only reachable bugs with concrete triggers.
 
@@ -33,7 +33,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Check `git log -S/-L` and related GitHub Issues or PRs on touched files so previously fixed edge cases stay intact.
 - Confirm single-owner boundaries without parallel mutable dicts across files, one-line forwarding shims, silent fallback branches, or cross-module writes into another module's storage files.
-- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, zero-caller new modules, and outdated prompt or doc lines in the same change. When continuing a `--reference` worktree or modifying an already oversized multi-responsibility module, audit the whole module beyond the single-step delta, splitting bloated responsibilities and deleting inherited dead branches instead of appending patches to crowded files. Apply equal subtraction to `tests/`: never add or keep `read_text()` source/prompt regex assertions or fake CLI/LLM stream mock puppets; fold new assertions into existing lifecycle and contract tests, and put an overall timeout on every wait loop.
+- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, zero-caller new modules, and outdated prompt or doc lines in the same change. When continuing a `--reference` worktree or modifying an already oversized multi-responsibility module, audit the whole module beyond the single-step delta, splitting bloated responsibilities and deleting inherited dead branches instead of appending patches to crowded files. Never add isolated unit tests, hand-crafted fake fixtures, `read_text()` source/prompt regex assertions, or internal mocks for helper functions or single classes; never fault a change for lacking unit tests, require deleting newly added unit-test bloat, and keep `tests/` strictly focused on the simple practical real end-to-end lifecycle closed loop (with an overall timeout on every wait loop and obsolete assertions pruned alongside deleted code).
 - Reconcile the delivered diff 100% item-by-item against the original goal and frozen slices, rejecting any half-finished tail pushed off to "future work".
 
 ### Pass 3: readability, UI, and documentation
