@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.ephemeral import (
     spawn_headless_tree,
+    stop_headless_runner,
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
@@ -114,7 +115,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_job = None
                 runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
-                runtime.pending_step_spawns = 0
+                runtime.subagents.pending_step_spawns = 0
                 runtime.sync_owned_conversations()
 
             rc = process.returncode or 0
@@ -188,19 +189,14 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
     task, runtime.headless_runner_task = runtime.headless_runner_task, None
     process, runtime.headless_process = runtime.headless_process, None
     job, runtime.headless_job = runtime.headless_job, None
-    if process is not None:
-        await terminate_ephemeral_tree(process, job)
-    if task is not None and not task.done():
-        task.cancel()
-        with suppress(asyncio.CancelledError, BaseException):
-            await task
+    await stop_headless_runner(task, process, job)
     runtime.sync_owned_conversations()
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_awaiting_background = False
         runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
-        runtime.pending_step_spawns = 0
+        runtime.subagents.pending_step_spawns = 0
         if runtime.headless_active:
             runtime.queue.clear()
             runtime.awaiting_turn_start = False

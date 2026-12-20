@@ -84,9 +84,140 @@ EXTERNAL_URL_OR_ARXIV_RE = re.compile(
     r"(?:https?://[^\s<>()\[\]\"'`,;]+|arXiv:\d{4}\.\d{4,5})",
     re.IGNORECASE,
 )
+FETCH_EXCEPTIONS = (OSError, urllib.error.URLError, tarfile.TarError, ValueError, RuntimeError)
 
 CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
 REACHABILITY_TTL_SECONDS = 120.0
+
+
+def build_research_mcp_tools(
+    *,
+    literature_dir: Path,
+    repos_dir: Path,
+) -> tuple[AgentTool, AgentTool]:
+    """Build read-only `research_search` and `research_fetch_fulltext` loopback MCP tools."""
+
+    async def research_search(
+        source: ResearchSearchSource,
+        query_or_id: str,
+        limit: int = 10,
+    ) -> dict[str, object]:
+        """Search OpenAlex, bidirectional citation snowball, OpenReview, or GitHub repos/issues.
+
+        Abstracts and previews (`abstract_filter_only`) are strictly for discarding irrelevant hits;
+        call `research_fetch_fulltext` to unpack full LaTeX/HTML/PDF papers or shallow-clone repos
+        before citing or implementing any external mechanism.
+        """
+        cleaned = query_or_id.strip()
+        if not cleaned:
+            raise ToolError("`query_or_id` must be non-empty.")
+        reachability = await asyncio.to_thread(probe_network_reachability)
+        papers_n, repos_n = count_cached_corpus_entries(
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+        )
+        corpus_status = {
+            "cached_fulltext_papers": papers_n,
+            "cached_repos": repos_n,
+        }
+        if reachability == "offline":
+            return {
+                "status": "offline",
+                "network_reachability": "offline",
+                "results": [],
+                "corpus_status": corpus_status,
+                "note": "External network is unreachable in this sandbox; inspect cached corpus or local code directly.",
+            }
+
+        def run_query() -> dict[str, object]:
+            if source == "openalex":
+                return search_openalex_works(cleaned, limit=limit)
+            if source == "snowball":
+                return snowball_openalex_citations(cleaned, limit=limit)
+            if source == "openreview":
+                return search_openreview_notes(cleaned, limit=limit)
+            if source == "github_repos":
+                return search_github("repositories", cleaned, limit=limit)
+            if source == "github_issues":
+                return search_github("issues", cleaned, limit=limit)
+            raise ValueError(f"Unsupported research search source: {source!r}")
+
+        try:
+            payload = await asyncio.wait_for(asyncio.to_thread(run_query), timeout=60.0)
+        except (OSError, TimeoutError, urllib.error.URLError, ValueError) as error:
+            return {
+                "status": "error",
+                "network_reachability": reachability,
+                "error": str(error),
+                "corpus_status": corpus_status,
+            }
+        return {
+            "status": "ok",
+            "network_reachability": reachability,
+            **payload,
+            "corpus_status": corpus_status,
+        }
+
+    async def research_fetch_fulltext(
+        kind: ResearchFetchKind,
+        identifiers: list[str],
+    ) -> dict[str, object]:
+        """Unpack full arXiv LaTeX/HTML/PDF papers into `cache/literature/` or shallow-clone GitHub repos into `cache/repos/`."""
+        clean_ids = [item.strip() for item in identifiers if item and item.strip()]
+        if not clean_ids:
+            raise ToolError("`identifiers` must contain at least one arXiv ID or GitHub repo.")
+        reachability = await asyncio.to_thread(probe_network_reachability)
+        if reachability == "offline":
+            papers_n, repos_n = count_cached_corpus_entries(
+                literature_dir=literature_dir,
+                repos_dir=repos_dir,
+            )
+            return {
+                "status": "offline",
+                "network_reachability": "offline",
+                "items": [],
+                "corpus_status": {
+                    "cached_fulltext_papers": papers_n,
+                    "cached_repos": repos_n,
+                },
+                "note": "External network is unreachable in this sandbox; inspect already-cached directories directly.",
+            }
+
+        def run_fetch() -> dict[str, object]:
+            if kind == "arxiv_fulltext":
+                return fetch_arxiv_fulltext(clean_ids[:12], literature_dir=literature_dir)
+            if kind == "github_clone":
+                return clone_github_repositories(clean_ids[:8], repos_dir=repos_dir)
+            raise ValueError(f"Unsupported fetch kind: {kind!r}")
+
+        try:
+            payload = await asyncio.wait_for(asyncio.to_thread(run_fetch), timeout=250.0)
+        except TimeoutError:
+            return {
+                "status": "timeout",
+                "network_reachability": reachability,
+                "kind": kind,
+                "items": [],
+                "error": "research_fetch_fulltext hit the 250s total timeout.",
+            }
+        papers_n, repos_n = count_cached_corpus_entries(
+            literature_dir=literature_dir,
+            repos_dir=repos_dir,
+        )
+        return {
+            "status": "ok",
+            "network_reachability": reachability,
+            **payload,
+            "corpus_status": {
+                "cached_fulltext_papers": papers_n,
+                "cached_repos": repos_n,
+            },
+        }
+
+    return (
+        register_agent_tool(research_search),
+        register_agent_tool(research_fetch_fulltext),
+    )
 
 
 def probe_network_reachability(
@@ -101,12 +232,8 @@ def probe_network_reachability(
     """
     global CACHED_REACHABILITY
     env_override = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
-    if env_override == "open":
-        return "open"
-    if env_override == "search_only":
-        return "search_only"
-    if env_override == "offline":
-        return "offline"
+    if env_override in ("open", "search_only", "offline"):
+        return env_override  # type: ignore[return-value]
 
     now = time.monotonic()
     if (
@@ -137,54 +264,74 @@ def probe_network_reachability(
     return status
 
 
-def http_get_bytes(
-    url: str,
+def count_cached_corpus_entries(
     *,
-    timeout: int = 45,
-    extra_headers: Mapping[str, str] | None = None,
-) -> bytes:
-    """Fetch raw bytes from `url` via `curl` with retries when present, falling back to `urllib`."""
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("https", "http"):
-        raise ValueError(f"Unsupported URL scheme {parsed.scheme!r} in {url!r}.")
+    literature_dir: Path | None,
+    repos_dir: Path | None,
+) -> tuple[int, int]:
+    """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
+    papers = 0
+    if literature_dir is not None and literature_dir.is_dir():
+        with suppress(OSError):
+            for entry in literature_dir.iterdir():
+                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
+                    papers += 1
+    repos = 0
+    if repos_dir is not None and repos_dir.is_dir():
+        with suppress(OSError):
+            for entry in repos_dir.iterdir():
+                if (
+                    not entry.name.startswith(".")
+                    and entry.is_dir()
+                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
+                ):
+                    repos += 1
+    return papers, repos
 
-    curl_bin = shutil.which("curl")
-    if curl_bin:
-        cmd = [
-            curl_bin,
-            "-fsSL",
-            "--retry",
-            "2",
-            "--retry-delay",
-            "1",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            str(max(5, int(timeout))),
-            "-A",
-            USER_AGENT,
-        ]
-        for header_name, header_val in (extra_headers or {}).items():
-            cmd.extend(["-H", f"{header_name}: {header_val}"])
-        cmd.append(url)
-        with suppress(OSError, subprocess.TimeoutExpired):
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=max(10, int(timeout) + 10),
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                return proc.stdout
 
-    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
-    if extra_headers:
-        headers.update(extra_headers)
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=max(5, int(timeout))) as resp:
-        return resp.read()
+def extract_session_untested_leads(corpus_path: Path, items: Sequence[object]) -> list[str]:
+    """Read `corpus_path` and return external leads not yet referenced across non-rejected `items`."""
+    if not corpus_path.is_file():
+        return []
+    corpus_text = ""
+    with suppress(OSError, UnicodeError):
+        corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
+    if not corpus_text.strip():
+        return []
+    tested_refs: list[str] = []
+    for item in items:
+        if getattr(item, "status", None) == "rejected":
+            continue
+        tested_refs.extend(getattr(item, "external_refs", ()) or ())
+        if desc := getattr(item, "description", None):
+            tested_refs.append(str(desc))
+        if summary := getattr(item, "analysis_summary", None):
+            tested_refs.append(str(summary))
+    return extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
+
+
+def extract_untested_corpus_leads(
+    corpus_markdown: str,
+    *,
+    tested_references: Sequence[str],
+) -> list[str]:
+    """Return distinct external URLs / arXiv IDs in `corpus_markdown` absent from `tested_references`."""
+    if not corpus_markdown.strip():
+        return []
+    tested_blob = "\n".join(tested_references).lower()
+    untested: list[str] = []
+    seen: set[str] = set()
+    for match in EXTERNAL_URL_OR_ARXIV_RE.finditer(corpus_markdown):
+        lead = match.group(0).rstrip(".,;:)]}")
+        norm = lead.lower()
+        arxiv_num_match = re.search(r"(\d{4}\.\d{4,5})", norm)
+        key = arxiv_num_match.group(1) if arxiv_num_match else norm
+        if key in seen:
+            continue
+        seen.add(key)
+        if key not in tested_blob and norm not in tested_blob:
+            untested.append(lead)
+    return untested
 
 
 def search_openalex_works(
@@ -400,130 +547,6 @@ def search_github(
     }
 
 
-def sanitize_arxiv_identifier(raw_id: str) -> tuple[str, str]:
-    """Normalize `raw_id` into `(clean_arxiv_id, safe_directory_slug)`."""
-    cleaned = raw_id.strip()
-    if cleaned.lower().startswith("arxiv:"):
-        cleaned = cleaned.split(":", 1)[1].strip()
-    match = re.search(r"(\d{4}\.\d{4,5}|[a-zA-Z-]+/\d{7})(?:v\d+)?", cleaned)
-    clean_id = match.group(1) if match else re.sub(r"v\d+$", "", cleaned)
-    clean_id = clean_id.strip().strip("/")
-    if not clean_id or ".." in clean_id:
-        raise ValueError(f"Invalid arXiv identifier: {raw_id!r}")
-    slug = SAFE_SLUG_RE.sub("_", clean_id.replace("/", "_")).strip("._-")
-    if not slug:
-        raise ValueError(f"Invalid arXiv identifier: {raw_id!r}")
-    return clean_id, slug
-
-
-def unpack_arxiv_eprint_blob(blob: bytes, dest_dir: Path, *, slug: str) -> list[str]:
-    """Safely extract flat `__`-joined text/LaTeX files from `blob` into `dest_dir` without traversal."""
-    extracted: list[str] = []
-    resolved_dest = dest_dir.resolve()
-    if tarfile.is_tarfile(io.BytesIO(blob)):
-        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as archive:
-            for member in archive.getmembers():
-                if (
-                    not member.isfile()
-                    or member.size <= 0
-                    or member.size > MAX_ARCHIVE_MEMBER_BYTES
-                ):
-                    continue
-                raw_parts = Path(member.name.replace("\\", "/")).parts
-                if any(part == ".." for part in raw_parts):
-                    continue
-                safe_parts = [
-                    SAFE_SLUG_RE.sub("_", part)
-                    for part in raw_parts
-                    if part not in ("", ".", "..", "/")
-                ]
-                safe_parts = [part for part in safe_parts if part and part not in (".", "..")]
-                if not safe_parts:
-                    continue
-                flat_name = "__".join(safe_parts)
-                if Path(flat_name).suffix.lower() not in ALLOWED_ARCHIVE_SUFFIXES:
-                    continue
-                target_file = (resolved_dest / flat_name).resolve()
-                if not target_file.is_relative_to(resolved_dest):
-                    continue
-                handle = archive.extractfile(member)
-                if handle is not None:
-                    target_file.write_bytes(handle.read(MAX_ARCHIVE_MEMBER_BYTES))
-                    extracted.append(flat_name)
-        return extracted
-
-    try:
-        decompressed = gzip.decompress(blob)
-        if len(decompressed) <= MAX_ARCHIVE_MEMBER_BYTES:
-            (resolved_dest / "main.tex").write_bytes(decompressed)
-            extracted.append("main.tex")
-    except OSError:
-        if blob.startswith(b"%PDF"):
-            pdf_name = f"{slug}.pdf"
-            (resolved_dest / pdf_name).write_bytes(blob)
-            extracted.append(pdf_name)
-    return extracted
-
-
-def fetch_single_arxiv_fulltext(raw_id: str, literature_dir: Path) -> dict[str, object]:
-    """Download and atomically stage one arXiv paper's LaTeX source (or HTML/PDF fallback)."""
-    clean_id, slug = sanitize_arxiv_identifier(raw_id)
-    out_root = literature_dir.expanduser().resolve()
-    out_root.mkdir(mode=0o755, parents=True, exist_ok=True)
-    final_dir = (out_root / slug).resolve()
-    if not final_dir.is_relative_to(out_root):
-        raise ValueError(f"Refusing path outside literature cache: {final_dir}")
-
-    if final_dir.is_dir():
-        existing = sorted(p.name for p in final_dir.iterdir() if p.is_file())
-        if existing:
-            return {
-                "id": clean_id,
-                "status": "cached",
-                "directory": str(final_dir),
-                "files": existing[:24],
-                "file_count": len(existing),
-            }
-
-    tmp_dir = out_root / f".{slug}.tmp-{os.getpid()}-{time.time_ns()}"
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    tmp_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    extracted: list[str] = []
-    try:
-        with suppress(Exception):
-            eprint_blob = http_get_bytes(f"https://arxiv.org/e-print/{clean_id}", timeout=75)
-            extracted = unpack_arxiv_eprint_blob(eprint_blob, tmp_dir, slug=slug)
-
-        if not extracted:
-            with suppress(Exception):
-                html_blob = http_get_bytes(f"https://arxiv.org/html/{clean_id}", timeout=60)
-                if b"<article" in html_blob or b"ltx_document" in html_blob:
-                    html_name = f"{slug}.html"
-                    (tmp_dir / html_name).write_bytes(html_blob)
-                    extracted.append(html_name)
-
-        if not extracted:
-            pdf_blob = http_get_bytes(f"https://arxiv.org/pdf/{clean_id}.pdf", timeout=75)
-            if not pdf_blob.startswith(b"%PDF"):
-                raise ValueError(f"No valid e-print, HTML, or PDF payload found for {clean_id!r}.")
-            pdf_name = f"{slug}.pdf"
-            (tmp_dir / pdf_name).write_bytes(pdf_blob)
-            extracted.append(pdf_name)
-
-        replace_path(tmp_dir, final_dir)
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-
-    return {
-        "id": clean_id,
-        "status": "fetched",
-        "directory": str(final_dir),
-        "files": sorted(extracted)[:24],
-        "file_count": len(extracted),
-    }
-
-
 def fetch_arxiv_fulltext(
     arxiv_ids: Sequence[str],
     *,
@@ -547,39 +570,13 @@ def fetch_arxiv_fulltext(
             continue
         try:
             results.append(fetch_single_arxiv_fulltext(str(raw_id), literature_dir))
-        except Exception as error:
+        except FETCH_EXCEPTIONS as error:
             results.append({"id": str(raw_id).strip(), "status": "error", "error": str(error)})
     return {
         "kind": "arxiv_fulltext",
         "literature_dir": str(literature_dir.resolve()),
         "items": results,
     }
-
-
-def normalize_github_clone_target(spec: str) -> tuple[str, str]:
-    """Normalize `owner/repo` or an HTTPS GitHub/Git URL into `(clone_url, safe_repo_slug)`."""
-    cleaned = spec.strip().rstrip("/")
-    if not cleaned:
-        raise ValueError("Repository identifier must be non-empty.")
-    if cleaned.startswith(("https://", "http://")):
-        parsed = urllib.parse.urlsplit(cleaned)
-        parts = [p for p in parsed.path.strip("/").split("/") if p]
-        if len(parts) < 2:
-            raise ValueError(f"Invalid Git repository URL: {spec!r}")
-        owner, repo = parts[-2], parts[-1].removesuffix(".git")
-        url = cleaned if cleaned.endswith(".git") else f"{cleaned}.git"
-    else:
-        if cleaned.count("/") != 1 or cleaned.startswith("-"):
-            raise ValueError(f"Pass `owner/repo` or an `https://` repository URL, got {spec!r}.")
-        owner, repo = cleaned.split("/", 1)
-        repo = repo.removesuffix(".git")
-        url = f"https://github.com/{owner}/{repo}.git"
-
-    safe_owner = SAFE_SLUG_RE.sub("-", owner).strip("._-")
-    safe_repo = SAFE_SLUG_RE.sub("-", repo).strip("._-")
-    if not safe_owner or not safe_repo:
-        raise ValueError(f"Invalid repository owner/name in {spec!r}.")
-    return url, f"{safe_owner}__{safe_repo}"
 
 
 def clone_github_repositories(
@@ -664,6 +661,7 @@ def clone_github_repositories(
                 text=True,
                 timeout=10,
                 check=False,
+                env=git_env,
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
             items.append(
@@ -674,227 +672,237 @@ def clone_github_repositories(
                     "directory": str(final_dir),
                 }
             )
-        except Exception as error:
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
             items.append({"repo": str(raw_spec).strip(), "status": "error", "error": str(error)})
 
     return {"kind": "github_clone", "repos_dir": str(out_root), "items": items}
 
 
-def count_cached_corpus_entries(
+def http_get_bytes(
+    url: str,
     *,
-    literature_dir: Path | None,
-    repos_dir: Path | None,
-) -> tuple[int, int]:
-    """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
-    papers = 0
-    if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in literature_dir.iterdir():
-                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
-                    papers += 1
-    repos = 0
-    if repos_dir is not None and repos_dir.is_dir():
-        with suppress(OSError):
-            for entry in repos_dir.iterdir():
-                if (
-                    not entry.name.startswith(".")
-                    and entry.is_dir()
-                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
-                ):
-                    repos += 1
-    return papers, repos
+    timeout: int = 45,
+    extra_headers: Mapping[str, str] | None = None,
+) -> bytes:
+    """Fetch raw bytes from `url` via `curl` with retries when present, falling back to `urllib`."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported URL scheme {parsed.scheme!r} in {url!r}.")
 
-
-def extract_untested_corpus_leads(
-    corpus_markdown: str,
-    *,
-    tested_references: Sequence[str],
-) -> list[str]:
-    """Return distinct external URLs / arXiv IDs in `corpus_markdown` absent from `tested_references`."""
-    if not corpus_markdown.strip():
-        return []
-    tested_blob = "\n".join(tested_references).lower()
-    untested: list[str] = []
-    seen: set[str] = set()
-    for match in EXTERNAL_URL_OR_ARXIV_RE.finditer(corpus_markdown):
-        lead = match.group(0).rstrip(".,;:)]}")
-        norm = lead.lower()
-        arxiv_num_match = re.search(r"(\d{4}\.\d{4,5})", norm)
-        key = arxiv_num_match.group(1) if arxiv_num_match else norm
-        if key in seen:
-            continue
-        seen.add(key)
-        if key not in tested_blob and norm not in tested_blob:
-            untested.append(lead)
-    return untested
-
-
-def extract_session_untested_leads(corpus_path: Path, items: Sequence[object]) -> list[str]:
-    """Read `corpus_path` and return external leads not yet referenced across non-rejected `items`."""
-    if not corpus_path.is_file():
-        return []
-    with suppress(OSError, UnicodeError):
-        corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
-    if not corpus_text.strip():
-        return []
-    tested_refs: list[str] = []
-    for item in items:
-        if getattr(item, "status", None) == "rejected":
-            continue
-        tested_refs.extend(getattr(item, "external_refs", ()) or ())
-        if desc := getattr(item, "description", None):
-            tested_refs.append(str(desc))
-        if summary := getattr(item, "analysis_summary", None):
-            tested_refs.append(str(summary))
-    return extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
-
-
-def build_research_mcp_tools(
-    *,
-    literature_dir: Path,
-    repos_dir: Path,
-) -> tuple[AgentTool, AgentTool]:
-    """Build read-only `research_search` and `research_fetch_fulltext` loopback MCP tools."""
-
-    async def research_search(
-        source: ResearchSearchSource,
-        query_or_id: str,
-        limit: int = 10,
-    ) -> dict[str, object]:
-        """Search OpenAlex, bidirectional citation snowball, OpenReview, or GitHub repos/issues.
-
-        Abstracts and previews (`abstract_filter_only`) are strictly for discarding irrelevant hits;
-        call `research_fetch_fulltext` to unpack full LaTeX/HTML/PDF papers or shallow-clone repos
-        before citing or implementing any external mechanism.
-        """
-        cleaned = query_or_id.strip()
-        if not cleaned:
-            raise ToolError("`query_or_id` must be non-empty.")
-        reachability = await asyncio.to_thread(probe_network_reachability)
-        papers_n, repos_n = count_cached_corpus_entries(
-            literature_dir=literature_dir,
-            repos_dir=repos_dir,
-        )
-        if reachability == "offline":
-            return {
-                "status": "offline",
-                "network_reachability": "offline",
-                "results": [],
-                "corpus_status": {
-                    "cached_fulltext_papers": papers_n,
-                    "cached_repos": repos_n,
-                },
-                "note": "External network is unreachable in this sandbox; inspect cached corpus or local code directly.",
-            }
-
-        def run_query() -> dict[str, object]:
-            if source == "openalex":
-                return search_openalex_works(cleaned, limit=limit)
-            if source == "snowball":
-                return snowball_openalex_citations(cleaned, limit=limit)
-            if source == "openreview":
-                return search_openreview_notes(cleaned, limit=limit)
-            if source == "github_repos":
-                return search_github("repositories", cleaned, limit=limit)
-            if source == "github_issues":
-                return search_github("issues", cleaned, limit=limit)
-            raise ValueError(f"Unsupported research search source: {source!r}")
-
-        try:
-            payload = await asyncio.wait_for(asyncio.to_thread(run_query), timeout=60.0)
-        except (OSError, TimeoutError, urllib.error.URLError, ValueError) as error:
-            return {
-                "status": "error",
-                "network_reachability": reachability,
-                "error": str(error),
-                "corpus_status": {
-                    "cached_fulltext_papers": papers_n,
-                    "cached_repos": repos_n,
-                },
-            }
-        return {
-            "status": "ok",
-            "network_reachability": reachability,
-            **payload,
-            "corpus_status": {
-                "cached_fulltext_papers": papers_n,
-                "cached_repos": repos_n,
-            },
-        }
-
-    async def research_fetch_fulltext(
-        kind: ResearchFetchKind,
-        identifiers: list[str],
-    ) -> dict[str, object]:
-        """Unpack full arXiv LaTeX/HTML/PDF papers into `cache/literature/` or shallow-clone GitHub repos into `cache/repos/`."""
-        clean_ids = [item.strip() for item in identifiers if item and item.strip()]
-        if not clean_ids:
-            raise ToolError("`identifiers` must contain at least one arXiv ID or GitHub repo.")
-        reachability = await asyncio.to_thread(probe_network_reachability)
-        if reachability == "offline":
-            papers_n, repos_n = count_cached_corpus_entries(
-                literature_dir=literature_dir,
-                repos_dir=repos_dir,
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        cmd = [
+            curl_bin,
+            "-fsSL",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            str(max(5, int(timeout))),
+            "-A",
+            USER_AGENT,
+        ]
+        for header_name, header_val in (extra_headers or {}).items():
+            cmd.extend(["-H", f"{header_name}: {header_val}"])
+        cmd.append(url)
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=max(10, int(timeout) + 10),
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=max(5, int(timeout))) as resp:
+        return resp.read()
+
+
+def fetch_single_arxiv_fulltext(raw_id: str, literature_dir: Path) -> dict[str, object]:
+    """Download and atomically stage one arXiv paper's LaTeX source (or HTML/PDF fallback)."""
+    clean_id, slug = sanitize_arxiv_identifier(raw_id)
+    out_root = literature_dir.expanduser().resolve()
+    out_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    final_dir = (out_root / slug).resolve()
+    if not final_dir.is_relative_to(out_root):
+        raise ValueError(f"Refusing path outside literature cache: {final_dir}")
+
+    if final_dir.is_dir():
+        existing = sorted(p.name for p in final_dir.iterdir() if p.is_file())
+        if existing:
             return {
-                "status": "offline",
-                "network_reachability": "offline",
-                "items": [],
-                "corpus_status": {
-                    "cached_fulltext_papers": papers_n,
-                    "cached_repos": repos_n,
-                },
-                "note": "External network is unreachable in this sandbox; inspect already-cached directories directly.",
+                "id": clean_id,
+                "status": "cached",
+                "directory": str(final_dir),
+                "files": existing[:24],
+                "file_count": len(existing),
             }
 
-        def run_fetch() -> dict[str, object]:
-            if kind == "arxiv_fulltext":
-                return fetch_arxiv_fulltext(clean_ids[:12], literature_dir=literature_dir)
-            if kind == "github_clone":
-                return clone_github_repositories(clean_ids[:8], repos_dir=repos_dir)
-            raise ValueError(f"Unsupported fetch kind: {kind!r}")
+    tmp_dir = out_root / f".{slug}.tmp-{os.getpid()}-{time.time_ns()}"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    extracted: list[str] = []
+    try:
+        with suppress(*FETCH_EXCEPTIONS):
+            eprint_blob = http_get_bytes(f"https://arxiv.org/e-print/{clean_id}", timeout=75)
+            extracted = unpack_arxiv_eprint_blob(eprint_blob, tmp_dir, slug=slug)
 
-        try:
-            payload = await asyncio.wait_for(asyncio.to_thread(run_fetch), timeout=250.0)
-        except TimeoutError:
-            return {
-                "status": "timeout",
-                "network_reachability": reachability,
-                "kind": kind,
-                "items": [],
-                "error": "research_fetch_fulltext hit the 250s total timeout.",
-            }
-        papers_n, repos_n = count_cached_corpus_entries(
-            literature_dir=literature_dir,
-            repos_dir=repos_dir,
-        )
-        return {
-            "status": "ok",
-            "network_reachability": reachability,
-            **payload,
-            "corpus_status": {
-                "cached_fulltext_papers": papers_n,
-                "cached_repos": repos_n,
-            },
-        }
+        if not extracted:
+            with suppress(*FETCH_EXCEPTIONS):
+                html_blob = http_get_bytes(f"https://arxiv.org/html/{clean_id}", timeout=60)
+                if b"<article" in html_blob or b"ltx_document" in html_blob:
+                    html_name = f"{slug}.html"
+                    (tmp_dir / html_name).write_bytes(html_blob)
+                    extracted.append(html_name)
 
-    return (
-        register_agent_tool(research_search),
-        register_agent_tool(research_fetch_fulltext),
-    )
+        if not extracted:
+            pdf_blob = http_get_bytes(f"https://arxiv.org/pdf/{clean_id}.pdf", timeout=75)
+            if not pdf_blob.startswith(b"%PDF"):
+                raise ValueError(f"No valid e-print, HTML, or PDF payload found for {clean_id!r}.")
+            pdf_name = f"{slug}.pdf"
+            (tmp_dir / pdf_name).write_bytes(pdf_blob)
+            extracted.append(pdf_name)
+
+        replace_path(tmp_dir, final_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    return {
+        "id": clean_id,
+        "status": "fetched",
+        "directory": str(final_dir),
+        "files": sorted(extracted)[:24],
+        "file_count": len(extracted),
+    }
 
 
-def decode_inverted_abstract(inv: object) -> str:
-    """Reconstruct plain abstract text from OpenAlex's inverted word-position mapping."""
-    if not isinstance(inv, Mapping) or not inv:
-        return ""
-    words: dict[int, str] = {}
-    for token, positions in inv.items():
-        if isinstance(token, str) and isinstance(positions, list):
-            for pos in positions:
-                if isinstance(pos, int):
-                    words[pos] = token
-    return " ".join(words[idx] for idx in sorted(words))
+def unpack_arxiv_eprint_blob(blob: bytes, dest_dir: Path, *, slug: str) -> list[str]:
+    """Safely extract flat `__`-joined text/LaTeX files from `blob` into `dest_dir` without traversal."""
+    extracted: list[str] = []
+    resolved_dest = dest_dir.resolve()
+    if tarfile.is_tarfile(io.BytesIO(blob)):
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as archive:
+            for member in archive.getmembers():
+                if (
+                    not member.isfile()
+                    or member.size <= 0
+                    or member.size > MAX_ARCHIVE_MEMBER_BYTES
+                ):
+                    continue
+                raw_parts = Path(member.name.replace("\\", "/")).parts
+                if any(part == ".." for part in raw_parts):
+                    continue
+                safe_parts = [
+                    SAFE_SLUG_RE.sub("_", part)
+                    for part in raw_parts
+                    if part not in ("", ".", "..", "/")
+                ]
+                safe_parts = [part for part in safe_parts if part and part not in (".", "..")]
+                if not safe_parts:
+                    continue
+                flat_name = "__".join(safe_parts)
+                if Path(flat_name).suffix.lower() not in ALLOWED_ARCHIVE_SUFFIXES:
+                    continue
+                target_file = (resolved_dest / flat_name).resolve()
+                if not target_file.is_relative_to(resolved_dest):
+                    continue
+                handle = archive.extractfile(member)
+                if handle is not None:
+                    target_file.write_bytes(handle.read(MAX_ARCHIVE_MEMBER_BYTES))
+                    extracted.append(flat_name)
+        return extracted
+
+    try:
+        decompressed = gzip.decompress(blob)
+        if len(decompressed) <= MAX_ARCHIVE_MEMBER_BYTES:
+            (resolved_dest / "main.tex").write_bytes(decompressed)
+            extracted.append("main.tex")
+    except OSError:
+        if blob.startswith(b"%PDF"):
+            pdf_name = f"{slug}.pdf"
+            (resolved_dest / pdf_name).write_bytes(blob)
+            extracted.append(pdf_name)
+    return extracted
+
+
+def sanitize_arxiv_identifier(raw_id: str) -> tuple[str, str]:
+    """Normalize `raw_id` into `(clean_arxiv_id, safe_directory_slug)`."""
+    cleaned = raw_id.strip()
+    if cleaned.lower().startswith("arxiv:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    match = re.search(r"(\d{4}\.\d{4,5}|[a-zA-Z-]+/\d{7})(?:v\d+)?", cleaned)
+    clean_id = match.group(1) if match else re.sub(r"v\d+$", "", cleaned)
+    clean_id = clean_id.strip().strip("/")
+    if not clean_id or ".." in clean_id:
+        raise ValueError(f"Invalid arXiv identifier: {raw_id!r}")
+    slug = SAFE_SLUG_RE.sub("_", clean_id.replace("/", "_")).strip("._-")
+    if not slug:
+        raise ValueError(f"Invalid arXiv identifier: {raw_id!r}")
+    return clean_id, slug
+
+
+def normalize_github_clone_target(spec: str) -> tuple[str, str]:
+    """Normalize `owner/repo` or an HTTPS GitHub/Git URL into `(clone_url, safe_repo_slug)`."""
+    cleaned = spec.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Repository identifier must be non-empty.")
+    if cleaned.startswith(("https://", "http://")):
+        parsed = urllib.parse.urlsplit(cleaned)
+        parts = [p for p in parsed.path.strip("/").split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"Invalid Git repository URL: {spec!r}")
+        owner, repo = parts[-2], parts[-1].removesuffix(".git")
+        url = cleaned if cleaned.endswith(".git") else f"{cleaned}.git"
+    else:
+        if cleaned.count("/") != 1 or cleaned.startswith("-"):
+            raise ValueError(f"Pass `owner/repo` or an `https://` repository URL, got {spec!r}.")
+        owner, repo = cleaned.split("/", 1)
+        repo = repo.removesuffix(".git")
+        url = f"https://github.com/{owner}/{repo}.git"
+
+    safe_owner = SAFE_SLUG_RE.sub("-", owner).strip("._-")
+    safe_repo = SAFE_SLUG_RE.sub("-", repo).strip("._-")
+    if not safe_owner or not safe_repo:
+        raise ValueError(f"Invalid repository owner/name in {spec!r}.")
+    return url, f"{safe_owner}__{safe_repo}"
+
+
+def format_openalex_work(work: Mapping[str, object]) -> dict[str, object]:
+    """Project an OpenAlex work record into a compact metadata row."""
+    oa = work.get("open_access")
+    oa_map = oa if isinstance(oa, Mapping) else {}
+    raw_authorships = work.get("authorships")
+    authors: list[str] = []
+    if isinstance(raw_authorships, list):
+        for entry in raw_authorships[:5]:
+            if isinstance(entry, Mapping) and isinstance(author := entry.get("author"), Mapping):
+                name = str(author.get("display_name") or "").strip()
+                if name:
+                    authors.append(name)
+    refs = work.get("referenced_works")
+    return {
+        "openalex_id": str(work.get("id") or "").rsplit("/", 1)[-1],
+        "title": work.get("display_name") or work.get("title"),
+        "year": work.get("publication_year"),
+        "cited_by_count": work.get("cited_by_count", 0),
+        "doi": work.get("doi"),
+        "arxiv_id": extract_arxiv_id_from_work(work),
+        "oa_url": oa_map.get("oa_url"),
+        "authors": authors,
+        "referenced_works_count": len(refs) if isinstance(refs, list) else 0,
+        "abstract_filter_only": decode_inverted_abstract(work.get("abstract_inverted_index"))[:360],
+    }
 
 
 def extract_arxiv_id_from_work(work: Mapping[str, object]) -> str | None:
@@ -930,28 +938,14 @@ def extract_arxiv_id_from_work(work: Mapping[str, object]) -> str | None:
     return None
 
 
-def format_openalex_work(work: Mapping[str, object]) -> dict[str, object]:
-    """Project an OpenAlex work record into a compact metadata row."""
-    oa = work.get("open_access")
-    oa_map = oa if isinstance(oa, Mapping) else {}
-    raw_authorships = work.get("authorships")
-    authors: list[str] = []
-    if isinstance(raw_authorships, list):
-        for entry in raw_authorships[:5]:
-            if isinstance(entry, Mapping) and isinstance(author := entry.get("author"), Mapping):
-                name = str(author.get("display_name") or "").strip()
-                if name:
-                    authors.append(name)
-    refs = work.get("referenced_works")
-    return {
-        "openalex_id": str(work.get("id") or "").rsplit("/", 1)[-1],
-        "title": work.get("display_name") or work.get("title"),
-        "year": work.get("publication_year"),
-        "cited_by_count": work.get("cited_by_count", 0),
-        "doi": work.get("doi"),
-        "arxiv_id": extract_arxiv_id_from_work(work),
-        "oa_url": oa_map.get("oa_url"),
-        "authors": authors,
-        "referenced_works_count": len(refs) if isinstance(refs, list) else 0,
-        "abstract_filter_only": decode_inverted_abstract(work.get("abstract_inverted_index"))[:360],
-    }
+def decode_inverted_abstract(inv: object) -> str:
+    """Reconstruct plain abstract text from OpenAlex's inverted word-position mapping."""
+    if not isinstance(inv, Mapping) or not inv:
+        return ""
+    words: dict[int, str] = {}
+    for token, positions in inv.items():
+        if isinstance(token, str) and isinstance(positions, list):
+            for pos in positions:
+                if isinstance(pos, int):
+                    words[pos] = token
+    return " ".join(words[idx] for idx in sorted(words))

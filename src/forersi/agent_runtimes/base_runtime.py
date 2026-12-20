@@ -298,7 +298,12 @@ class AgentRuntime(ABC):
                 executable, system_prompt=self.effective_system_prompt()
             )
             claim = asyncio.create_task(
-                self.launch_agent_pane(workspace_id, command, initial_state, is_entry)
+                self.launch_agent_pane(
+                    workspace_id,
+                    command,
+                    initial_state=initial_state,
+                    is_entry=is_entry,
+                )
             )
             try:
                 pane = await asyncio.shield(claim)
@@ -376,7 +381,7 @@ class AgentRuntime(ABC):
                             self.dormant = False
                             self.headless_active = True
                             if self.workspace_id and manager.is_pane_viewed(self.pane_id):
-                                with suppress(Exception):
+                                with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                                     pane = await self.mount_dormant_pane(
                                         self.workspace_id,
                                         initial_state=self.current_pane_state,
@@ -426,8 +431,8 @@ class AgentRuntime(ABC):
                 self.launch_agent_pane(
                     self.workspace_id,
                     command,
-                    self.current_pane_state,
-                    self.is_entry_pane,
+                    initial_state=self.current_pane_state,
+                    is_entry=self.is_entry_pane,
                 )
             )
             try:
@@ -578,9 +583,34 @@ class AgentRuntime(ABC):
         self.pending_delivery = None
         self.live_model_selection = None
 
-    async def reset_conversation(self) -> bool:
-        """Archive the active native conversation so the next turn starts from clean zero context."""
+    async def archive_active_conversation(self) -> bool:
+        """Archive the active member session/thread record into history before opening a clean session."""
         return False
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active native conversation so the next turn starts from clean zero context.
+
+        Rotation flow:
+            hold `self.lifecycle` --> check `was_live_entry` --> hold `self.message_lock`
+                --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
+                --> suspend non-dormant pane --> rebind live entry pane without stealing focus
+        """
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state != "paused"
+            )
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                archived = await self.archive_active_conversation()
+                if self.workspace_id is not None and (archived or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if was_live_entry and archived:
+                await self.rebind_live_entry_pane(focus=False)
+            return archived
 
     async def preempt_and_steer(
         self,
@@ -617,7 +647,7 @@ class AgentRuntime(ABC):
             self.live_model_selection = None
             self.reset_step_completion()
             if self.workspace_id and not self.is_entry_pane and not self.closed:
-                with suppress(Exception):
+                with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                     pane = await self.mount_dormant_pane(
                         self.workspace_id,
                         initial_state=self.current_pane_state,
@@ -780,7 +810,7 @@ class AgentRuntime(ABC):
                 return
             self.headless_preview_dirty = False
             self.last_headless_preview_at = time.monotonic()
-            with suppress(Exception):
+            with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                 pane = await self.mount_dormant_pane(
                     self.workspace_id,
                     initial_state=self.current_pane_state,
@@ -850,7 +880,7 @@ class AgentRuntime(ABC):
                     "{} settling lingering native turn in place after completed step",
                     self.session_display_name,
                 )
-                with suppress(Exception):
+                with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                     await self.interrupt_completed_turn()
                 await asyncio.sleep(5.0)
 
@@ -1361,6 +1391,7 @@ class AgentRuntime(ABC):
         self,
         workspace_id: str,
         command: Sequence[str],
+        *,
         initial_state: str,
         is_entry: bool,
     ) -> PaneLocation:
@@ -1371,7 +1402,7 @@ class AgentRuntime(ABC):
         terminal server if cancelled mid-flight.
         """
         pane = await self.get_pane(workspace_id, command, initial_state=initial_state)
-        await self.start_agent_in_pane(pane, command, is_entry)
+        await self.start_agent_in_pane(pane, command, is_entry=is_entry)
         return pane
 
     async def get_pane(
@@ -1414,6 +1445,7 @@ class AgentRuntime(ABC):
         self,
         pane: PaneLocation,
         command: Sequence[str],
+        *,
         is_entry: bool,
     ) -> None:
         """Spawn `command` inside `pane`, bind `pane_id`/`terminal_id`, and tag workspace entry."""
@@ -1636,6 +1668,11 @@ class AgentRuntime(ABC):
         )
 
 
+def member_pane_key(workgroup_name: str, agent_name: str) -> str:
+    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
+    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
+
+
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
     """Return True when the latest message in JSONL transcript `path` is a tool-free assistant reply."""
     with path.open("rb") as handle:
@@ -1679,8 +1716,3 @@ def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> b
             )
         return False
     return False
-
-
-def member_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
-    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"

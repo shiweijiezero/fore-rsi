@@ -19,9 +19,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    iter_jsonl_dicts,
     run_headless_cli,
 )
 from forersi.agent_runtimes.pricing import float_field, int_field
+from forersi.sessions.manager import immediate_sqlite_transaction
 from forersi.utils.paths import write_private_text
 
 from .auth_gate import (
@@ -259,23 +261,35 @@ def delete_agy_conversations(
         if summaries_db.is_file():
             with (
                 suppress(sqlite3.Error, OSError),
-                closing(sqlite3.connect(summaries_db, timeout=2.0)) as conn,
-                conn,
+                closing(
+                    sqlite3.connect(summaries_db, timeout=2.0, isolation_level=None)
+                ) as conn,
+                immediate_sqlite_transaction(conn),
             ):
                 placeholders = ",".join("?" for _ in session_ids)
                 params = tuple(session_ids)
                 for table in ("conversation_summaries", "conversations_fts"):
-                    with suppress(sqlite3.Error):
+                    with (
+                        suppress(sqlite3.Error),
+                        closing(
+                            conn.execute(
+                                f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
+                                params,
+                            )
+                        ),
+                    ):
+                        pass
+                with (
+                    suppress(sqlite3.Error),
+                    closing(
                         conn.execute(
-                            f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
-                            params,
+                            f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
+                            f"OR parent_id IN ({placeholders})",
+                            params + params,
                         )
-                with suppress(sqlite3.Error):
-                    conn.execute(
-                        f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
-                        f"OR parent_id IN ({placeholders})",
-                        params + params,
-                    )
+                    ),
+                ):
+                    pass
 
 
 def parse_agy_ephemeral_output(
@@ -289,20 +303,14 @@ def parse_agy_ephemeral_output(
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
     stream_init_model: str | None = None
-    for raw_line in raw_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped.startswith("{"):
-            continue
-        with suppress(ValueError):
-            loaded_line = json.loads(stripped)
-            if (
-                isinstance(loaded_line, dict)
-                and loaded_line.get("event") == "init"
-                and isinstance(init_obj := loaded_line.get("init"), dict)
-                and isinstance(raw_model := init_obj.get("model"), str)
-                and raw_model.strip()
-            ):
-                stream_init_model = raw_model.strip()
+    for loaded_line in iter_jsonl_dicts(raw_text):
+        if (
+            loaded_line.get("event") == "init"
+            and isinstance(init_obj := loaded_line.get("init"), dict)
+            and isinstance(raw_model := init_obj.get("model"), str)
+            and raw_model.strip()
+        ):
+            stream_init_model = raw_model.strip()
     for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
         stripped = candidate.strip()
         if not stripped.startswith("{"):
@@ -404,18 +412,11 @@ def read_agy_ephemeral_transcripts(
         if tp is None:
             continue
         try:
-            raw_lines = tp.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_content = tp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for raw_line in raw_lines:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                entry = json.loads(stripped)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+        for entry in iter_jsonl_dicts(raw_content):
+            if entry.get("type") != "PLANNER_RESPONSE":
                 continue
             if isinstance(entry.get("model"), str) and str(entry["model"]).strip():
                 detected_model = str(entry["model"]).strip()
