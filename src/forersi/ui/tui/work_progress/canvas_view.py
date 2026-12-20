@@ -492,50 +492,6 @@ def format_left_right_card_line(*, left: Text, right: Text, width: int) -> Text:
     return padded_card_line(Text.assemble(l_copy, " " * gap, r_copy), width)
 
 
-def active_comet_styles(color: str) -> tuple[str, str]:
-    """Return `(head_style, tail_style)` for the animated border comet given base `color`."""
-    if color in ("default", "dim"):
-        return f"bold {COLOR_BLUE}", COLOR_BLUE
-    return f"bold {color}", color
-
-
-def comet_border_cell(
-    perimeter_index: int,
-    half_perimeter: int,
-    head: int,
-    base_glyph: str,
-    heavy_glyph: str,
-    head_style: str,
-    tail_style: str,
-    base_style: str,
-) -> tuple[str, str]:
-    """Return `(glyph, style)` for one clockwise border cell with two symmetric trailing comets."""
-    distance = (head - perimeter_index) % half_perimeter
-    if distance <= 1:
-        return heavy_glyph, head_style
-    if distance <= 5:
-        return heavy_glyph, tail_style
-    if distance <= 8:
-        return base_glyph, tail_style
-    return base_glyph, base_style
-
-
-def coalesce_styled_cells(cells: Sequence[tuple[str, str]]) -> Text:
-    """Merge adjacent `(char, style)` cells with identical styles into minimal Spans."""
-    line = Text(no_wrap=True)
-    run: list[str] = []
-    current_style: str | None = None
-    for glyph, style in cells:
-        if style != current_style and run:
-            line.append("".join(run), style=current_style)
-            run.clear()
-        current_style = style
-        run.append(glyph)
-    if run:
-        line.append("".join(run), style=current_style)
-    return line
-
-
 def bake_comet_box(
     *,
     width: int,
@@ -729,6 +685,50 @@ def bake_comet_box(
         right_sides=tuple(right_sides),
         interior_frames=tuple(interior_frames),
     )
+
+
+def active_comet_styles(color: str) -> tuple[str, str]:
+    """Return `(head_style, tail_style)` for the animated border comet given base `color`."""
+    if color in ("default", "dim"):
+        return f"bold {COLOR_BLUE}", COLOR_BLUE
+    return f"bold {color}", color
+
+
+def comet_border_cell(
+    perimeter_index: int,
+    half_perimeter: int,
+    head: int,
+    base_glyph: str,
+    heavy_glyph: str,
+    head_style: str,
+    tail_style: str,
+    base_style: str,
+) -> tuple[str, str]:
+    """Return `(glyph, style)` for one clockwise border cell with two symmetric trailing comets."""
+    distance = (head - perimeter_index) % half_perimeter
+    if distance <= 1:
+        return heavy_glyph, head_style
+    if distance <= 5:
+        return heavy_glyph, tail_style
+    if distance <= 8:
+        return base_glyph, tail_style
+    return base_glyph, base_style
+
+
+def coalesce_styled_cells(cells: Sequence[tuple[str, str]]) -> Text:
+    """Merge adjacent `(char, style)` cells with identical styles into minimal Spans."""
+    line = Text(no_wrap=True)
+    run: list[str] = []
+    current_style: str | None = None
+    for glyph, style in cells:
+        if style != current_style and run:
+            line.append("".join(run), style=current_style)
+            run.clear()
+        current_style = style
+        run.append(glyph)
+    if run:
+        line.append("".join(run), style=current_style)
+    return line
 
 
 def node_midpoint(y: int, height: int) -> int:

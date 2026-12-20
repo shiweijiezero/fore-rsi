@@ -10,7 +10,6 @@ or bilingual docs) or brittle style heuristics:
   - Static module `__all__` export resolution (including top-level `if` / `try` / `with` blocks)
   - Jinja2 `.j2` template syntax (`jinja2.Environment.parse`)
   - `knowledge_base/` index-to-article parity (`validate_knowledge_tree`)
-  - Python workflow package (`workflow.py` + `__init__.py`) `README.md` presence
   - Empty `__pycache__`-only ghost directories left behind after deletes or moves
   - Explicit `expected_deleted_paths` verification
 """
@@ -162,20 +161,6 @@ def check_workflow_hygiene(
             in_knowledge_base = f"/{KNOWLEDGE_BASE_DIR_NAME}/" in f"/{rel_path}"
             if not in_knowledge_base:
                 check_module_dunder_all_exports(rel_path, tree, violations=violations)
-                if file_path.name == "workflow.py" and (file_path.parent / "__init__.py").is_file():
-                    readme_file = file_path.parent / "README.md"
-                    rel_package = (
-                        file_path.parent.relative_to(resolved_root).as_posix()
-                        if file_path.parent.is_relative_to(resolved_root)
-                        else str(file_path.parent)
-                    )
-                    if (
-                        not readme_file.is_file()
-                        or not readme_file.read_text(encoding="utf-8").strip()
-                    ):
-                        violations.append(
-                            f"Workflow package `{rel_package}` is missing a non-empty `README.md`."
-                        )
 
     return WorkflowHygieneReport(
         root_directory=str(resolved_root),

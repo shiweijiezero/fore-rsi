@@ -404,11 +404,10 @@ class BaseWorkflow(ABC):
         selecting_focuses: Sequence[str] = (),
         write_brief: bool = True,
     ) -> None:
-        """Invoke the installed report publisher via runtime module lookup without a reverse import."""
-        from importlib import import_module
+        """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
+        from forersi.reporting.task_report import write_task_report
 
-        report_module = import_module("forersi.reporting.task_report")
-        report_module.write_task_report(
+        write_task_report(
             pool,
             goal,
             outcome=outcome,
@@ -429,11 +428,10 @@ class BaseWorkflow(ABC):
         knowledge_base: KnowledgeBase | None = None,
         selecting_focuses: Sequence[str] = (),
     ) -> None:
-        """Invoke the installed frontier-brief publisher without a reverse package import."""
-        from importlib import import_module
+        """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
+        from forersi.reporting.frontier_brief import write_frontier_brief
 
-        brief_module = import_module("forersi.reporting.frontier_brief")
-        brief_module.write_frontier_brief(
+        write_frontier_brief(
             pool,
             goal,
             outcome=outcome,
