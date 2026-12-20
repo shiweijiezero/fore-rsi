@@ -251,6 +251,7 @@ class CodexAppServer:
             not isinstance(features, dict)
             or (
                 features.get("web_search_cached") is not True
+                and features.get("web_search_request") is not False
                 and features.get("web_search") is not False
             )
         ):

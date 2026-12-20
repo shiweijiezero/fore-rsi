@@ -3001,6 +3001,7 @@ async def verify_worker_dispatch() -> None:
                 ("disabled", {}, None, None),
                 ("cached", {}, None, None),
                 (None, {"web_search_cached": True}, None, None),
+                (None, {"web_search_request": False}, None, None),
                 (None, {"web_search": False}, None, None),
                 (None, {}, {"allowedWebSearchModes": ["cached"]}, None),
                 (None, {}, "error", None),
@@ -3025,6 +3026,7 @@ async def verify_worker_dispatch() -> None:
                     checks_reqs = (
                         native_search is None
                         and features.get("web_search_cached") is not True
+                        and features.get("web_search_request") is not False
                         and features.get("web_search") is not False
                     )
                     if checks_reqs:
@@ -22470,23 +22472,9 @@ def build_e2e_workflow_class() -> type:
                         claude_headless_cmd, _ = claude_live.build_headless_command(
                             Path("/usr/bin/claude")
                         )
-                        with tempfile.TemporaryDirectory(prefix="frsi-claude-eph-") as eph_tmp:
-                            fake_claude = Path(eph_tmp) / "claude"
-                            fake_claude.write_text(
-                                f"#!{sys.executable}\n"
-                                "import json, sys\n"
-                                'print(json.dumps({"result": json.dumps(sys.argv[1:])}))\n',
-                                encoding="utf-8",
-                            )
-                            fake_claude.chmod(0o755)
-                            eph_res = await ClaudeCodeAgentRuntime.run_ephemeral_subagent(
-                                fake_claude, prompt="check", cwd=Path(eph_tmp), timeout_seconds=5
-                            )
-                        claude_eph_cmd = json.loads(eph_res.output)
                         for label, argv in (
                             ("launch", claude_cmd),
                             ("headless", claude_headless_cmd),
-                            ("ephemeral", claude_eph_cmd),
                         ):
                             allowed_flag = next(
                                 (a for a in argv if a.startswith("--allowedTools=")), ""
@@ -23311,7 +23299,10 @@ async def verify_checker_pool_and_subagents() -> None:
             "    print(json.dumps({'loggedIn': True}))\n"
             "    raise SystemExit(0)\n"
             "disallowed = [a.split('=', 1)[1] for a in args if a.startswith('--disallowedTools=')]\n"
+            "allowed = [a.split('=', 1)[1] for a in args if a.startswith('--allowedTools=')]\n"
             "if not disallowed or any(tok in disallowed[0].split(',') for tok in ('Edit', 'Write', 'Bash')):\n"
+            "    raise SystemExit(2)\n"
+            "if not allowed or not {'WebSearch', 'WebFetch'} <= set(allowed[0].split(',')) or 'Bash' in allowed[0].split(','):\n"
             "    raise SystemExit(2)\n"
             "prompt = sys.stdin.read().strip()\n"
             f"bg = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'])\n"
