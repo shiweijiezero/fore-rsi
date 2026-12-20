@@ -216,7 +216,7 @@ async def test_wind_tunnel_task_default_full_lifecycle_resilience_and_tui(
         assert any((session_dir / "report_assets").glob("*.svg"))
 
         # 3. Verify #226 quota failover (`default` -> `acct-backup01` + ambient-key stripping)
-        #    and #234 clean turn-boundary context rotation (`rotations.jsonl` + `<= 3.5 KB` card).
+        #    and #234 clean turn-boundary context rotation (`rotations.jsonl` + `<= 24 KB` Turn-1 briefing).
         telemetry = read_wind_tunnel_state(scenario_path)
         assert telemetry.get("quota_exhaustion_triggered") is True
         assert telemetry.get("backup_profile_verified") is True

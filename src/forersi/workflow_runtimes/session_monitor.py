@@ -78,6 +78,7 @@ MONITOR_POLL_SECONDS = 0.5
 MAX_CACHED_POOL_SNAPSHOTS = 128
 POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
 POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
+SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
@@ -792,7 +793,7 @@ def build_monitored_session_context(
         }
         inflight_pulses = [
             pulse.to_dict()
-            for pulse in InFlightPulseMonitor().sample_session(
+            for pulse in SHARED_INFLIGHT_PULSE_MONITOR.sample_session(
                 session_dir,
                 live_agents=live_agents,
                 items=items,
@@ -1027,6 +1028,14 @@ def write_and_summarize_monitored_context(
     )
     raw_resets = full_context.get("stateful_role_resets")
     resets_map = raw_resets if isinstance(raw_resets, Mapping) else {}
+    raw_kicks = full_context.get("kick_respawns")
+    kicks_map = dict(raw_kicks) if isinstance(raw_kicks, Mapping) and raw_kicks else {}
+    raw_pulses = full_context.get("inflight_pulses")
+    pulse_rows = (
+        [row for row in raw_pulses if isinstance(row, Mapping)]
+        if isinstance(raw_pulses, list)
+        else []
+    )
     disk_free = full_context.get("disk_free_gib")
 
     anomalies: list[str] = []
@@ -1099,11 +1108,30 @@ def write_and_summarize_monitored_context(
             },
             "disk_free_gib": disk_free,
             "planned_context_rotations": full_context.get("planned_context_rotations") or {},
+            "kick_respawns": kicks_map,
             "stateful_role_resets": full_context.get("stateful_role_resets") or {},
             "active_anomalies": anomalies,
             "recent_watchdog_reports": watchdog_reports[-report_limit:] if report_limit > 0 else [],
             "all_transcript_paths": transcripts[-transcript_limit:] if transcript_limit > 0 else [],
         }
+        if pulse_rows and include_extra_paths:
+            summary["inflight_pulses"] = [
+                {
+                    key: row.get(key)
+                    for key in (
+                        "member",
+                        "step",
+                        "item_ids",
+                        "tool_calls_total",
+                        "consecutive_tool_error_streak",
+                        "writes_since_last_exec",
+                        "workspace_added_lines",
+                        "compaction_events",
+                    )
+                    if row.get(key) not in (None, 0, (), [])
+                }
+                for row in pulse_rows[:4]
+            ]
         if budget_status_map is not None:
             summary["budget_status"] = budget_status_map
         if include_extra_paths:

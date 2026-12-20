@@ -445,7 +445,7 @@ class PiAgentRuntime(AgentRuntime):
     async def kick_and_archive_conversation(self) -> bool:
         """Kill any active Pi process tree out-of-band and archive `session.jsonl`."""
         async with self.preempt_lock:
-            self.kicked_in_flight = True
+            self.kicked_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
             self.pending_settled_seq = None
             try:
                 if self.headless_active or self.headless_process is not None:
@@ -518,6 +518,7 @@ class PiAgentRuntime(AgentRuntime):
         if self.dormant and mode == "steer":
             raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
+            self.kicked_in_flight = False
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:

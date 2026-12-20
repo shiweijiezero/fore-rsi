@@ -729,6 +729,13 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def kick_and_archive_conversation(self) -> bool:
         """Kill any active `agy` process tree out-of-band and archive `.id` into `.history-ids`."""
         async with self.preempt_lock:
+            had_in_flight_turn = (
+                self.turn_in_progress
+                or self.active_turn
+                or self.workflow_turn_active
+                or self.awaiting_turn_start
+                or self.has_pending_prompt
+            )
             current_id = self.native_session_id()
             try:
                 if self.headless_active or self.headless_process is not None:
@@ -738,7 +745,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                         await self.stop_agent_runtime(fast=True)
                 archived = self.archive_active_id_file(current_id)
                 async with self.changed:
-                    self.failure = "Antigravity workflow turn terminated by kick_and_respawn."
+                    self.failure = (
+                        "Antigravity workflow turn terminated by kick_and_respawn."
+                        if had_in_flight_turn
+                        else None
+                    )
                     self.active_turn = False
                     self.workflow_turn_active = False
                     self.awaiting_turn_start = False

@@ -19,7 +19,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
@@ -386,21 +386,23 @@ class InFlightPulseMonitor:
             with resolved.open("rb") as stream:
                 file_stat = os.fstat(stream.fileno())
                 with self.lock:
-                    cursor = self.transcript_cursors.get(resolved)
+                    cached = self.transcript_cursors.get(resolved)
                     if (
-                        cursor is not None
-                        and cursor.inode == file_stat.st_ino
-                        and cursor.mtime_ns == file_stat.st_mtime_ns
-                        and cursor.file_size == file_stat.st_size
+                        cached is not None
+                        and cached.inode == file_stat.st_ino
+                        and cached.mtime_ns == file_stat.st_mtime_ns
+                        and cached.file_size == file_stat.st_size
                     ):
                         self.transcript_cursors.move_to_end(resolved)
-                        return cursor
+                        return cached
                     if (
-                        cursor is None
-                        or (file_stat.st_ino != 0 and cursor.inode != file_stat.st_ino)
-                        or file_stat.st_size < cursor.offset
+                        cached is None
+                        or (file_stat.st_ino != 0 and cached.inode != file_stat.st_ino)
+                        or file_stat.st_size < cached.offset
                     ):
                         cursor = TranscriptIncrementalCursor(inode=file_stat.st_ino)
+                    else:
+                        cursor = replace(cached, open_tools=dict(cached.open_tools))
 
                 if cursor.offset > 0:
                     stream.seek(cursor.offset)
@@ -429,11 +431,19 @@ class InFlightPulseMonitor:
         cursor.mtime_ns = end_stat.st_mtime_ns
         cursor.file_size = end_stat.st_size
         with self.lock:
-            self.transcript_cursors[resolved] = cursor
+            existing = self.transcript_cursors.get(resolved)
+            if (
+                existing is None
+                or (cursor.inode != 0 and existing.inode != cursor.inode)
+                or cursor.offset >= existing.offset
+            ):
+                self.transcript_cursors[resolved] = cursor
+                self.transcript_cursors.move_to_end(resolved)
+                while len(self.transcript_cursors) > self.MAX_CACHED_CURSORS:
+                    self.transcript_cursors.popitem(last=False)
+                return cursor
             self.transcript_cursors.move_to_end(resolved)
-            while len(self.transcript_cursors) > self.MAX_CACHED_CURSORS:
-                self.transcript_cursors.popitem(last=False)
-        return cursor
+            return existing
 
     def sample_workspace_diff(
         self,

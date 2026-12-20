@@ -159,7 +159,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.interactive_subagent_turns: set[tuple[str, str]] = set()
         self.last_headless_result_error: str | None = None
         self.headless_preempt_requested = False
-        self.kicked_in_flight = False
 
     @property
     def connected(self) -> bool:
@@ -431,10 +430,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.headless_preempt_requested = False
                     if was_preempted and self.pending_delivery is not None:
                         if dispatched_mode == "queue":
+                            steered_notes = "\n\n".join(
+                                entry["message"] for entry in self.steers if entry.get("message")
+                            )
+                            self.clear_steers()
                             self.pending_delivery = None
-                            self.queue.appendleft(prompt)
+                            self.queue.appendleft(
+                                f"{prompt}\n\n{steered_notes}" if steered_notes else prompt
+                            )
                         else:
-                            self.accept_prompt()
+                            self.pending_delivery = None
                     if not was_completed_step and not was_preempted and not self.closed:
                         if result_error:
                             self.failure = result_error
@@ -721,6 +726,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def kick_and_archive_conversation(self) -> bool:
         """Kill any active Claude process tree out-of-band and archive `.session` to history."""
         async with self.preempt_lock:
+            had_in_flight_turn = (
+                self.turn_in_progress
+                or self.active_turn is not None
+                or self.workflow_turn is not None
+                or self.has_pending_prompt
+            )
             profile_dir = resolve_profile_config_dir("claude")
             try:
                 if self.headless_active or self.headless_process is not None:
@@ -738,8 +749,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         await asyncio.to_thread(self.snapshot_active_transcript, profile_dir)
                 had_session = self.archive_active_session_file()
                 async with self.changed:
-                    self.kicked_in_flight = True
-                    self.failure = "Claude Code workflow turn terminated by kick_and_respawn."
+                    self.failure = (
+                        "Claude Code workflow turn terminated by kick_and_respawn."
+                        if had_in_flight_turn
+                        else None
+                    )
                     self.active_turn = None
                     self.workflow_turn = None
                     self.pending_delivery = None
@@ -748,9 +762,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 return had_session
             finally:
                 await self.finalize_kicked_pane_and_permits()
-                async with self.changed:
-                    if not self.turn_in_progress:
-                        self.kicked_in_flight = False
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule a resume restart if subagent, tool, or profile changed."""

@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import stat
 import subprocess
 import sys
 import time
@@ -484,6 +483,7 @@ async def test_four_harnesses_kick_and_respawn_lossless_billing_and_dormant_view
         )
         assert await pi_rt.kick_and_archive_conversation() is True
         assert not pi_rt.record_file.exists()
+        assert not pi_rt.kicked_in_flight
 
         # 2. Claude conversation write + kick archive
         await manager.acquire_headless_turn_permit(claude_rt)
@@ -517,6 +517,7 @@ async def test_four_harnesses_kick_and_respawn_lossless_billing_and_dormant_view
         )
         assert await claude_rt.kick_and_archive_conversation() is True
         assert not claude_rt.get_agent_file_path(".session").exists()
+        assert claude_rt.failure is None
 
         # 3. Codex rollout write + kick archive
         await manager.acquire_headless_turn_permit(codex_rt)
@@ -617,6 +618,7 @@ async def test_four_harnesses_kick_and_respawn_lossless_billing_and_dormant_view
         )
         assert await agy_rt.kick_and_archive_conversation() is True
         assert not agy_rt.id_file.exists()
+        assert agy_rt.failure is None
 
     assert len(seen_pi_ids) == 3
     assert len(seen_claude_ids) == 3
@@ -815,6 +817,8 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "prev = json.loads(log_p.read_text()) if log_p.is_file() else []\n"
         "prev.append({'cid': cid, 'is_resume': is_resume, 'prompt': prompt})\n"
         "log_p.write_text(json.dumps(prev))\n"
+        "if 'PRE_INIT_WAIT' in prompt and 'Urgent factual update' not in prompt:\n"
+        "    time.sleep(30)\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
         "with tx.open('a', encoding='utf-8') as f:\n"
         "    f.write(json.dumps({'type':'assistant','uuid':f'u-{len(prev)}','sessionId':cid,'message':{'id':f'm-{len(prev)}','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':f'toolu-{len(prev)}','name':'Bash','input':{}}],'usage':{'input_tokens':500,'output_tokens':100}}}) + '\\n')\n"
@@ -834,18 +838,9 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
         encoding="utf-8",
     )
-    launcher = bin_dir / ("claude.cmd" if os.name == "nt" else "claude")
-    if os.name == "nt":
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" -u "{script}" %*\r\n', encoding="utf-8"
-        )
-    else:
-        launcher.write_text(
-            f"#!{sys.executable}\nimport runpy; runpy.run_path({json.dumps(str(script))})\n",
-            encoding="utf-8",
-        )
-        launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return launcher
+    from tests.wind_tunnel_cli import write_cli_launcher
+
+    return write_cli_launcher(bin_dir / "claude", script)
 
 
 @pytest.mark.asyncio
@@ -1007,6 +1002,31 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
             assert kick_counts == {"explorers/explorer-1": 1}
             total_usage = collect_session_usage(session_dir)
             assert total_usage.total.total_tokens == 4 * 600
+
+            # 4. Pre-`init` `preempt_and_steer`: fold urgent steer into the unstarted queued prompt
+            #    so neither the step prompt nor the steer is dropped on early startup preemption.
+            before_pre_init = len(calls_after)
+            pre_init_task = asyncio.create_task(
+                agent.ask("PRE_INIT_WAIT unstarted prompt", SampleStepSubmission)
+            )
+            await wait_until_async(
+                lambda: (
+                    len(json.loads(invocations_log.read_text(encoding="utf-8"))) > before_pre_init
+                ),
+                timeout=5.0,
+                description="pre-init turn spawned",
+            )
+            assert (
+                await agent.preempt_and_steer(
+                    "Early pre-init calibration fact.",
+                    sender="sidecar-watchdog/auditor-1",
+                )
+                is True
+            )
+            await asyncio.wait_for(pre_init_task, timeout=8.0)
+            combined_call = json.loads(invocations_log.read_text(encoding="utf-8"))[-1]
+            assert "PRE_INIT_WAIT unstarted prompt" in combined_call["prompt"]
+            assert "Early pre-init calibration fact." in combined_call["prompt"]
         finally:
             await agent.close()
 

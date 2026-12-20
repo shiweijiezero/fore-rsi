@@ -53,6 +53,7 @@ __all__ = [
     "SCENARIO_ENV",
     "main",
     "provision_wind_tunnel_harnesses",
+    "write_cli_launcher",
 ]
 
 PI_AMBIENT_KEYS = (
@@ -143,28 +144,40 @@ def provision_wind_tunnel_harnesses(
     }
 
 
-def write_cli_launcher(target: Path, script_path: Path, subcommand: str) -> None:
+def write_cli_launcher(
+    target: Path,
+    script_path: Path,
+    subcommand: str | None = None,
+) -> Path:
     """Create a direct `#!` script (POSIX) or native `.exe` wrapper (Windows) named `pi` or `claude`."""
+    argv_prefix = (
+        f"[{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]"
+        if subcommand is not None
+        else f"[{json.dumps(str(script_path))}, *sys.argv[1:]]"
+    )
     entry_source = (
         "import runpy, sys\n"
         f"sys.path.insert(0, {json.dumps(str(script_path.parents[1]))})\n"
-        f"sys.argv = [{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]\n"
+        f"sys.argv = {argv_prefix}\n"
         f"runpy.run_path({json.dumps(str(script_path))}, run_name='__main__')\n"
     )
     if sys.platform == "win32":
-        if write_windows_cli_exe(target.with_suffix(".exe"), entry_source):
-            return
+        exe_target = target.with_suffix(".exe")
+        if write_windows_cli_exe(exe_target, entry_source):
+            return exe_target
         cmd_target = target.with_suffix(".cmd")
+        sub_arg = f"{subcommand} " if subcommand is not None else ""
         cmd_target.write_text(
-            f'@echo off\r\n"{sys.executable}" -u "{script_path}" {subcommand} %*\r\n',
+            f'@echo off\r\n"{sys.executable}" -u "{script_path}" {sub_arg}%*\r\n',
             encoding="utf-8",
         )
-        return
+        return cmd_target
     # A direct `#!<python>` shebang gives `/proc/<pid>/cmdline` = `[python, "<dir>/pi", ...]`
     # without intermediate `sh`/`python -c` hops, so `forersi-terminal`'s `script_arg_agent_name`
     # identifies `Agent::Pi` / `Agent::Claude` on Linux, macOS, and BSD immediately.
     target.write_text(f"#!{sys.executable}\n{entry_source}", encoding="utf-8")
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return target
 
 
 def write_windows_cli_exe(exe_target: Path, entry_source: str) -> bool:
