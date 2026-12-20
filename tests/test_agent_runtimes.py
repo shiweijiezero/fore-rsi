@@ -838,7 +838,7 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
         encoding="utf-8",
     )
-    from tests.wind_tunnel_cli import write_cli_launcher
+    from tests.conftest import write_cli_launcher
 
     return write_cli_launcher(bin_dir / "claude", script)
 
