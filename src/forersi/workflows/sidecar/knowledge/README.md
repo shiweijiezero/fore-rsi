@@ -20,7 +20,7 @@ forersi --session inference-kb \
 | Path | Responsibility |
 | --- | --- |
 | `workflow.py` | `SidecarKnowledgeWorkflow` entry point, optional `--reference` auto-binding under `run_subworkflow`, and external sync-directory access |
-| `subflows/curation_subflow.py` | Continuous `Curator` batch authoring loop, deterministic knowledge-tree validation, and fresh blind `Checker` promotion |
-| `agents/` | `Coordinator`, `Curator`, and `Checker` agent definitions and typed MCP submission schemas |
+| `curation_loop.py` | Continuous `Curator` batch authoring loop, deterministic knowledge-tree validation, and fresh blind `Checker` promotion |
+| `tools.py` | `Coordinator`, `Curator`, and `Checker` agent definitions, batch creation MCP tool, and typed submission validators |
 | `checkpoint.py` | Durable checkpoint model tracking active batch IDs and optional external sync target paths |
 | `prompts/` | Jinja2 templates for primary-source curation, deduplication, and blind knowledge review |

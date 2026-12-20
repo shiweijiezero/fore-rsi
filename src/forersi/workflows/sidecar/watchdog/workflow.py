@@ -46,9 +46,6 @@ from .checkpoint import (
     AUDITORS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     SidecarWatchdogCheckpoint,
-    load_watchdog_checkpoint,
-    save_watchdog_checkpoint,
-    watchdog_checkpoint_path,
 )
 from .watchdog_loop import AuditorAgent, CoordinatorAgent, run_watchdog_loop
 
@@ -60,9 +57,6 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "SidecarWatchdogCheckpoint",
     "SidecarWatchdogWorkflow",
-    "load_watchdog_checkpoint",
-    "save_watchdog_checkpoint",
-    "watchdog_checkpoint_path",
 ]
 
 
@@ -103,32 +97,9 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         """Drive the anomaly-triggered `AuditorAgent` Priority-0 supervision loop."""
         await run_watchdog_loop(self, workspace_id)
 
-    def resolve_target_session_dir(self) -> Path | None:
-        """Resolve attached parent, explicit/persisted `--reference`, or enclosing parent session."""
-        if self.attached_parent is not None:
-            return self.attached_parent.session_directory.resolve()
-        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
-        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
-        persisted_refs = read_persisted_session_references(self.session_directory)
-        resolved: Path | None = None
-        if self.reference_sessions:
-            _, _, resolved = resolve_monitored_session_target(
-                sibling_root, str(self.reference_sessions[0].directory)
-            )
-        elif enclosing is not None and not persisted_refs:
-            resolved = enclosing
-        else:
-            raw = (self.checkpoint.target_session or "").strip()
-            if raw:
-                _, _, candidate = resolve_monitored_session_target(sibling_root, raw)
-                if candidate.is_dir() or not persisted_refs:
-                    resolved = candidate
-            if resolved is None and persisted_refs:
-                _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
-        if resolved is None:
-            return None
-        self.checkpoint.target_session = str(resolved)
-        return resolved
+    # ------------------------------------------------------------------
+    # Read-only directory access, handoff, and prompt context queries
+    # ------------------------------------------------------------------
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Grant read access to `<session>`, `<target_session>`, and candidate checkouts."""
@@ -218,6 +189,87 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
         }
 
+    # ------------------------------------------------------------------
+    # Target-session binding, parent sync, member provisioning, and prompt rendering
+    # ------------------------------------------------------------------
+
+    def resolve_target_session_dir(self) -> Path | None:
+        """Resolve attached parent, explicit/persisted `--reference`, or enclosing parent session."""
+        if self.attached_parent is not None:
+            return self.attached_parent.session_directory.resolve()
+        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
+        persisted_refs = read_persisted_session_references(self.session_directory)
+        resolved: Path | None = None
+        if self.reference_sessions:
+            _, _, resolved = resolve_monitored_session_target(
+                sibling_root, str(self.reference_sessions[0].directory)
+            )
+        elif enclosing is not None and not persisted_refs:
+            resolved = enclosing
+        else:
+            raw = (self.checkpoint.target_session or "").strip()
+            if raw:
+                _, _, candidate = resolve_monitored_session_target(sibling_root, raw)
+                if candidate.is_dir() or not persisted_refs:
+                    resolved = candidate
+            if resolved is None and persisted_refs:
+                _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
+        if resolved is None:
+            return None
+        self.checkpoint.target_session = str(resolved)
+        return resolved
+
+    async def sync_from_attached_parent(self) -> None:
+        """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, and overlay prompts."""
+        from .attach import build_watchdog_sidecar_submission
+
+        parent = self.attached_parent
+        if parent is None or parent.shutting_down or self.shutting_down:
+            return
+        parent_revision = parent.task.current_task
+        if parent_revision is None:
+            return
+        active_prompts_hook = getattr(parent, "active_prompts_dirs", None)
+        if callable(active_prompts_hook):
+            prompts_dirs = tuple(Path(p).resolve() for p in active_prompts_hook())
+        else:
+            prompts_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
+        if prompts_dirs != self.synced_parent_prompts:
+            self.parent_prompts_dirs = prompts_dirs
+            self.synced_parent_prompts = prompts_dirs
+            for member in (
+                *self.agent_scheduler.active_agents,
+                *self.agent_scheduler.dormant_agents,
+            ):
+                if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
+                    member.refresh_system_prompt()
+
+        if parent_revision.revision_number != self.synced_parent_revision:
+            new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
+            if new_submission is None:
+                self.request_operator_stop("Watchdog disabled on parent session")
+                return
+            self.cached_standby_targets = parent.cached_standby_targets
+            effective_roles = await self.with_standby_harness_allocations(
+                self.effective_team_roles(new_submission.agent_team.roles),
+                constraints=parent_revision.task_submission.constraints,
+            )
+            async with self.agent_scheduler.role_quota_update(
+                effective_roles,
+                context_window_tokens=new_submission.agent_team.effective_context_window_tokens,
+                auto_compact_percent=new_submission.agent_team.effective_auto_compact_percent,
+                elastic_slots=new_submission.agent_team.elastic_slots,
+            ):
+                self.task.publish_task(new_submission)
+            self.synced_parent_revision = parent_revision.revision_number
+
+        await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
+
+    async def ensure_auditor_member(self, workspace_id: str) -> AuditorAgent:
+        """Ensure one live quota-eligible `AuditorAgent` in `watchdogs`."""
+        return cast("AuditorAgent", await self.ensure_lead_member(workspace_id))
+
     def render_role_prompt(
         self,
         template: str,
@@ -275,53 +327,3 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
                 )
                 return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)
-
-    async def sync_from_attached_parent(self) -> None:
-        """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, and overlay prompts."""
-        from .attach import build_watchdog_sidecar_submission
-
-        parent = self.attached_parent
-        if parent is None or parent.shutting_down or self.shutting_down:
-            return
-        parent_revision = parent.task.current_task
-        if parent_revision is None:
-            return
-        active_prompts_hook = getattr(parent, "active_prompts_dirs", None)
-        if callable(active_prompts_hook):
-            prompts_dirs = tuple(Path(p).resolve() for p in active_prompts_hook())
-        else:
-            prompts_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
-        if prompts_dirs != self.synced_parent_prompts:
-            self.parent_prompts_dirs = prompts_dirs
-            self.synced_parent_prompts = prompts_dirs
-            for member in (
-                *self.agent_scheduler.active_agents,
-                *self.agent_scheduler.dormant_agents,
-            ):
-                if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
-                    member.refresh_system_prompt()
-
-        if parent_revision.revision_number != self.synced_parent_revision:
-            new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
-            if new_submission is None:
-                self.request_operator_stop("Watchdog disabled on parent session")
-                return
-            self.cached_standby_targets = parent.cached_standby_targets
-            effective_roles = await self.with_standby_harness_allocations(
-                self.effective_team_roles(new_submission.agent_team.roles),
-                constraints=parent_revision.task_submission.constraints,
-            )
-            async with self.agent_scheduler.role_quota_update(
-                effective_roles,
-                context_window_tokens=new_submission.agent_team.effective_context_window_tokens,
-                auto_compact_percent=new_submission.agent_team.effective_auto_compact_percent,
-                elastic_slots=new_submission.agent_team.elastic_slots,
-            ):
-                self.task.publish_task(new_submission)
-            self.synced_parent_revision = parent_revision.revision_number
-
-        await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
-
-    async def ensure_auditor_member(self, workspace_id: str) -> AuditorAgent:
-        """Ensure one live quota-eligible `AuditorAgent` in `watchdogs`."""
-        return cast("AuditorAgent", await self.ensure_lead_member(workspace_id))

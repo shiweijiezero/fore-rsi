@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Sequence
 from contextlib import suppress
 from enum import StrEnum
@@ -67,62 +68,6 @@ __all__ = [
 ]
 
 
-def compute_first_lap_slot_summary(
-    inner_dir: Path | None,
-    hypothesis: FirstLapHypothesis | None,
-) -> dict[str, object] | None:
-    """Summarize active vs legacy workflow slot transition counts for an active `FirstLapHypothesis`."""
-    if hypothesis is None:
-        return None
-    active_dir = hypothesis.switched_workflow_dir.strip()
-    on_active = 0
-    on_legacy = 0
-    if inner_dir is not None and inner_dir.is_dir():
-        active_wf_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
-        if active_wf_file.is_file():
-            with suppress(OSError, json.JSONDecodeError):
-                raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
-                if isinstance(raw_aw, dict) and raw_aw.get("workflow_dir"):
-                    active_dir = str(raw_aw["workflow_dir"]).strip() or active_dir
-        items_by_id = {}
-        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        if db_file.is_file():
-            with suppress(Exception):
-                items_by_id = {
-                    it.exploration_id: it
-                    for it in ExplorationPool(inner_dir, read_only=True).list()
-                    if it.exploration_id
-                }
-        states_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        if states_file.is_file():
-            with suppress(OSError, json.JSONDecodeError):
-                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
-                members = raw_states.get("members") if isinstance(raw_states, dict) else None
-                if isinstance(members, list):
-                    for entry in members:
-                        if not isinstance(entry, dict) or entry.get("role") != "Explorer":
-                            continue
-                        item_ids = entry.get("item_ids") or []
-                        if not item_ids:
-                            on_active += 1
-                            continue
-                        item = items_by_id.get(str(item_ids[0]))
-                        if item is not None and active_dir and item.workflow_source == active_dir:
-                            on_active += 1
-                        else:
-                            on_legacy += 1
-    return {
-        "switched_workflow_dir": active_dir,
-        "target_mechanism": hypothesis.target_mechanism,
-        "expected_observable_delta": hypothesis.expected_observable_delta,
-        "falsification_signal": hypothesis.falsification_signal,
-        "verification_horizon_sec": hypothesis.verification_horizon_sec,
-        "switched_at_elapsed": hypothesis.switched_at_elapsed,
-        "slots_on_active_workflow": on_active,
-        "slots_pinned_to_legacy_workflow": on_legacy,
-    }
-
-
 class RsiStep(StrEnum):
     """Explicit small-step cognitive states for Workflow-layer `RsiDefaultWorkflow`."""
 
@@ -182,243 +127,27 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
 )
 
 
-def resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
-    """Resolve the monitored inner session directory on disk when configured or referenced."""
-    if workflow.checkpoint.active_inner_session:
-        _, _, target = resolve_monitored_session_target(
-            workflow.session_directory.parent.resolve(),
-            workflow.checkpoint.active_inner_session,
-        )
-        if target.is_dir():
-            return target
-    if workflow.reference_sessions:
-        ref_dir = workflow.reference_sessions[0].directory.resolve()
-        workflow.bind_active_inner_session(ref_dir.name)
-        return ref_dir
-    return None
-
-
-async def run_blind_rsi_checker(
-    workflow: RsiDefaultWorkflow,
-    workspace_id: str,
-    decision: SupervisionTurnDecision,
-) -> tuple[CheckerAgent, WorkflowCheckDecision]:
-    """Execute fresh-context 2-pass cross-family blind `Checker` verification."""
-    rev = workflow.task.current_task
-    assert rev is not None
-    cid = decision.candidate_id
-    candidate = workflow.exploration_pool.get(cid) if cid else None
-    cand_dir = (
-        Path(candidate.code_workspace_path).resolve()
-        if (
-            candidate
-            and candidate.code_workspace_path
-            and Path(candidate.code_workspace_path).is_dir()
-        )
-        else None
-    )
-    base_dir = workflow.baseline_workspace_path()
-    ledger_headline = "Objective change ledger: session finish review"
-    if cand_dir is not None and base_dir is not None and cand_dir != base_dir:
-        ledger = compute_directory_overlay_ledger(
-            cand_dir,
-            base_dir,
-            effective_j2_delta_bytes=None,
-        )
-        ledger_headline = ledger.format_headline()
-
-    inner_dir = resolve_active_inner_dir(workflow)
-    inner_header = (
-        build_zero_prose_telemetry_header(inner_dir)
-        if inner_dir is not None
-        else "## Zero-Prose Physical Telemetry Header\n- No active inner session on disk."
-    )
-    output_root = workflow.session_directory.parent.resolve()
-    inner_ctx = (
-        build_monitored_session_context(output_root, str(inner_dir))
-        or {"session_directory": str(inner_dir)}
-        if inner_dir is not None
-        else {}
-    )
-
-    async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
-        await checker.reset_conversation()
-        checker.pending_pass1 = None
-        checker.pending_pass2 = None
-        checker.audit_candidate_dir = cand_dir
-
-        p1_body = workflow.render_role_prompt(
-            "checker/pass1_code_and_craft.j2",
-            {
-                "change_ledger_headline": ledger_headline,
-                "revision": rev.revision_number,
-                "task_file": rev.revision_file_path.resolve(),
-                "is_finish": decision.action == "finish",
-                "candidate": candidate,
-                "baseline_path": base_dir,
-                "operator_intent_path": operator_intent_file_path(workflow.session_directory),
-                "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
-                "principle_paths": resolve_principle_paths(
-                    ("code_review", "code_style", "oversight")
-                ),
-                "pool_items": workflow.exploration_pool.list(),
-                "step_tool": "submit_workflow_code_and_craft_audit",
-            },
-        )
-        await checker.request_submission(
-            p1_body,
-            checker.pass1_tools,
-            retry_prompt="Call `submit_workflow_code_and_craft_audit` now.",
-        )
-
-        p2_body = merge_prompts(
-            [
-                inner_header,
-                workflow.render_role_prompt(
-                    "checker/pass2_evidence_and_verdict.j2",
-                    {
-                        "revision": rev.revision_number,
-                        "task_file": rev.revision_file_path.resolve(),
-                        "is_finish": decision.action == "finish",
-                        "candidate": candidate,
-                        "pass1": checker.pending_pass1,
-                        "active_inner_session": workflow.checkpoint.active_inner_session,
-                        "output_directory": workflow.session_directory.parent.resolve(),
-                        "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
-                        "candidate_inner_sessions": workflow.checkpoint.candidate_inner_sessions,
-                        "spend_telemetry": workflow.combined_spend_telemetry(),
-                        "inner_context": inner_ctx,
-                        "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
-                        "confirmed_stop_condition": decision.confirmed_stop_condition,
-                        "step_tool": "submit_workflow_check",
-                        "tool": "submit_workflow_check",
-                    },
-                ),
-            ]
-        )
-        await checker.request_submission(
-            p2_body,
-            checker.pass2_tools,
-            retry_prompt="Call `submit_workflow_check` now.",
-        )
-        if checker.pending_pass2 is None:
-            raise RuntimeError("RSI Checker did not call `submit_workflow_check`.")
-        return checker.pending_pass2
-
-    return await workflow.run_resilient_checker_turn(workspace_id, invoke)
-
-
-def build_supervisor_observe_briefing(
-    workflow: RsiDefaultWorkflow,
-    *,
-    inner_dir: Path | None,
-) -> Turn1Briefing:
-    """Build a clean-boundary Turn-1 briefing preserving active `observing_candidate_id` and `first_lap_hypothesis`."""
-    facts: list[VerifiedFact] = []
-    if inner_dir is not None:
-        facts.append(
-            VerifiedFact(
-                source=str(inner_dir),
-                fact=f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`.",
-            )
-        )
-    obs_id = workflow.checkpoint.observing_candidate_id
-    if obs_id:
-        with suppress(FileNotFoundError):
-            cand = workflow.exploration_pool.get(obs_id)
-            if cand.code_workspace_path:
-                facts.append(
-                    VerifiedFact(
-                        source=str(cand.code_workspace_path),
-                        fact=f"In-flight observing workflow candidate `#{obs_id}` (`{cand.name}`).",
-                    )
-                )
-    hyp = workflow.checkpoint.first_lap_hypothesis
-    invariants = [TURN1_DISK_VERIFICATION_CONTRACT]
-    if hyp is not None:
-        invariants.append(
-            f"Active First-Lap Hypothesis on `{hyp.switched_workflow_dir}`: "
-            f"mechanism=`{hyp.target_mechanism}`, expected_delta=`{hyp.expected_observable_delta}`, "
-            f"falsification_signal=`{hyp.falsification_signal}`. Do not prematurely roll back "
-            "this candidate without primary inner falsification evidence."
-        )
-    return Turn1Briefing(
-        kind="boundary",
-        clarified_stage_goal=(
-            "Resume Workflow-layer inner session supervision from a clean observation boundary "
-            "with all staged workflow overlays and first-lap verification hypotheses intact."
-        ),
-        applicable_principles=(
-            "Judge inner progress strictly from Zero-Prose Telemetry Header, raw SQLite lineage, "
-            "and primary inner transcripts before reading worker narratives.",
-            "Keep workflow overlays minimal, task-agnostic, and delta-only.",
-        ),
-        verified_code_and_env_facts=tuple(facts),
-        invariants_and_acceptance=tuple(invariants),
-    )
-
-
-def append_rsi_working_register(
-    raw_prompt: str,
-    *,
-    workflow: RsiDefaultWorkflow,
-    supervisor: SupervisorAgent,
-    step_label: str,
-    inner_dir: Path | None,
-    wake_reasons: Sequence[str],
-    first_lap_summary: dict[str, object] | None,
-    principle_reanchor_due: bool,
-    feedback: str | None,
-) -> str:
-    """Attach the Workflow-layer Live Working Register `<system-reminder>` to `Supervisor` step prompts."""
-    active_cand_ws: Path | None = None
-    active_cand_touched: list[Path] = []
-    cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id
-    if cand_id:
-        with suppress(FileNotFoundError):
-            reg_cand = workflow.exploration_pool.get(cand_id)
-            if reg_cand.code_workspace_path and Path(reg_cand.code_workspace_path).is_dir():
-                active_cand_ws = Path(reg_cand.code_workspace_path).resolve()
-                active_cand_touched = [
-                    p
-                    for p in active_cand_ws.rglob("*")
-                    if p.is_file() and p.suffix in {".py", ".j2", ".md"}
-                ][:24]
-
-    rsi_dyn_rows: list[str] = [
-        (
-            f"- Monitored inner session: `{workflow.checkpoint.active_inner_session or 'none'}` "
-            f"(`{inner_dir}`)"
-            if inner_dir is not None
-            else "- Monitored inner session: `none`"
-        ),
-        f"- Wake reasons: {list(wake_reasons)}",
-        f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
-    ]
-    if first_lap_summary is not None:
-        rsi_dyn_rows.append(
-            f"- Active First-Lap Hypothesis: `{first_lap_summary['target_mechanism']}` | "
-            f"expected_delta=`{first_lap_summary['expected_observable_delta']}` | "
-            f"slots_active={first_lap_summary['slots_on_active_workflow']}, "
-            f"slots_legacy={first_lap_summary['slots_pinned_to_legacy_workflow']}"
-        )
-    return append_working_register_reminder(
-        raw_prompt,
-        workflow.session_directory,
-        active_step=step_label,
-        active_member=supervisor.get_full_name(),
-        compaction_events=supervisor.observed_compaction_events,
-        compaction_reanchor_due=principle_reanchor_due,
-        latest_steers=[feedback] if feedback else (),
-        dynamic_sections=(("Workflow-Layer Supervision State", rsi_dyn_rows),),
-        touched_paths=active_cand_touched,
-        active_workspace=active_cand_ws,
-        default_topics=("oversight", "eval", "code_style"),
-    )
+# ------------------------------------------------------------------
+# Primary state-driven supervision loop and 2-pass blind Checker
+# ------------------------------------------------------------------
 
 
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
-    """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with reactive inner pulse wakeups."""
+    """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with reactive inner pulse wakeups.
+
+    Called by `RsiDefaultWorkflow.run_lead_subflow`. Returns `True` when a verified whole-task stop
+    condition or explicit session finalization settles cleanly, and `False` on pause/shutdown.
+
+    Supervision loop:
+        BOOTSTRAP_BASELINE (register #0 workflow snapshot & bind inner session)
+            --> SLEEP_MONITOR_INNER (0-token SessionMonitor / InFlightPulseMonitor wait)
+                --> DIAGNOSE_INNER (Zero-Prose Telemetry Header -> submit_evidence_and_dynamics_review)
+                    --> EVOLVE_OR_OBSERVE (create_workflow_candidate / switch_inner_workflow / observe)
+                        +-- observe / retire_candidate --> SLEEP_MONITOR_INNER | DIAGNOSE_INNER
+                        +-> promote_candidate / finish --> 2-pass BLIND_CHECK
+                                                               +-- approved --> mature + graduation handoff
+                                                               +-> rejected --> kick/rework -> DIAGNOSE_INNER
+    """
     resolve_active_inner_dir(workflow)
     state = (
         RsiStep.BOOTSTRAP_BASELINE
@@ -565,7 +294,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 decision = supervisor.pending_turn_decision
                 assert decision is not None
             else:
-                # Step 1: DIAGNOSE_INNER
+                # Stage 1: DIAGNOSE_INNER
                 supervisor.current_review = None
                 s1_body = workflow.render_role_prompt(
                     "supervisor/inspect_and_diagnose.j2",
@@ -594,7 +323,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 state = RsiStep.EVOLVE_OR_OBSERVE
 
-                # Step 2: EVOLVE_OR_OBSERVE
+                # Stage 2: EVOLVE_OR_OBSERVE
                 supervisor.pending_turn_decision = None
                 s2_body = workflow.render_role_prompt(
                     "supervisor/decide_turn.j2",
@@ -708,7 +437,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             await workflow.rotate_lead_if_needed(supervisor)
             continue
 
-        # `promote_candidate` or `finish` -> 2-pass blind `Checker` verification!
+        # Stage: `promote_candidate` or `finish` -> 2-pass blind `Checker` verification.
         RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
         state = RsiStep.BLIND_CHECK
         checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
@@ -756,7 +485,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             await workflow.rotate_lead_if_needed(supervisor)
             continue
 
-        # Rejected by blind `Checker`!
         if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":
             cand_item = workflow.exploration_pool.get(cid)
             workflow.exploration_pool.update(
@@ -798,5 +526,300 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         wake_reasons = ["checker_rework_requested"]
         RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
         state = RsiStep.DIAGNOSE_INNER
-        workflow.save_checkpoint()
     return False
+
+
+async def run_blind_rsi_checker(
+    workflow: RsiDefaultWorkflow,
+    workspace_id: str,
+    decision: SupervisionTurnDecision,
+) -> tuple[CheckerAgent, WorkflowCheckDecision]:
+    """Execute fresh-context 2-pass cross-family blind `Checker` verification."""
+    rev = workflow.task.current_task
+    assert rev is not None
+    cid = decision.candidate_id
+    candidate = workflow.exploration_pool.get(cid) if cid else None
+    cand_dir = (
+        Path(candidate.code_workspace_path).resolve()
+        if (
+            candidate
+            and candidate.code_workspace_path
+            and Path(candidate.code_workspace_path).is_dir()
+        )
+        else None
+    )
+    base_dir = workflow.baseline_workspace_path()
+    ledger_headline = "Objective change ledger: session finish review"
+    if cand_dir is not None and base_dir is not None and cand_dir != base_dir:
+        ledger = compute_directory_overlay_ledger(
+            cand_dir,
+            base_dir,
+            effective_j2_delta_bytes=None,
+        )
+        ledger_headline = ledger.format_headline()
+
+    inner_dir = resolve_active_inner_dir(workflow)
+    inner_header = (
+        build_zero_prose_telemetry_header(inner_dir)
+        if inner_dir is not None
+        else "## Zero-Prose Physical Telemetry Header\n- No active inner session on disk."
+    )
+    output_root = workflow.session_directory.parent.resolve()
+    inner_ctx = (
+        build_monitored_session_context(output_root, str(inner_dir))
+        or {"session_directory": str(inner_dir)}
+        if inner_dir is not None
+        else {}
+    )
+
+    async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
+        await checker.reset_conversation()
+        checker.pending_pass1 = None
+        checker.pending_pass2 = None
+        checker.audit_candidate_dir = cand_dir
+
+        p1_body = workflow.render_role_prompt(
+            "checker/pass1_code_and_craft.j2",
+            {
+                "change_ledger_headline": ledger_headline,
+                "revision": rev.revision_number,
+                "task_file": rev.revision_file_path.resolve(),
+                "is_finish": decision.action == "finish",
+                "candidate": candidate,
+                "baseline_path": base_dir,
+                "operator_intent_path": operator_intent_file_path(workflow.session_directory),
+                "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
+                "principle_paths": resolve_principle_paths(
+                    ("code_review", "code_style", "oversight")
+                ),
+                "pool_items": workflow.exploration_pool.list(),
+                "step_tool": "submit_workflow_code_and_craft_audit",
+            },
+        )
+        await checker.request_submission(
+            p1_body,
+            checker.pass1_tools,
+            retry_prompt="Call `submit_workflow_code_and_craft_audit` now.",
+        )
+
+        p2_body = merge_prompts(
+            [
+                inner_header,
+                workflow.render_role_prompt(
+                    "checker/pass2_evidence_and_verdict.j2",
+                    {
+                        "revision": rev.revision_number,
+                        "task_file": rev.revision_file_path.resolve(),
+                        "is_finish": decision.action == "finish",
+                        "candidate": candidate,
+                        "pass1": checker.pending_pass1,
+                        "active_inner_session": workflow.checkpoint.active_inner_session,
+                        "output_directory": workflow.session_directory.parent.resolve(),
+                        "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
+                        "candidate_inner_sessions": workflow.checkpoint.candidate_inner_sessions,
+                        "spend_telemetry": workflow.combined_spend_telemetry(),
+                        "inner_context": inner_ctx,
+                        "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
+                        "confirmed_stop_condition": decision.confirmed_stop_condition,
+                        "step_tool": "submit_workflow_check",
+                        "tool": "submit_workflow_check",
+                    },
+                ),
+            ]
+        )
+        await checker.request_submission(
+            p2_body,
+            checker.pass2_tools,
+            retry_prompt="Call `submit_workflow_check` now.",
+        )
+        if checker.pending_pass2 is None:
+            raise RuntimeError("RSI Checker did not call `submit_workflow_check`.")
+        return checker.pending_pass2
+
+    return await workflow.run_resilient_checker_turn(workspace_id, invoke)
+
+
+# ------------------------------------------------------------------
+# Read-only inner-session, first-lap telemetry, briefing, and register helpers
+# ------------------------------------------------------------------
+
+
+def compute_first_lap_slot_summary(
+    inner_dir: Path | None,
+    hypothesis: FirstLapHypothesis | None,
+) -> dict[str, object] | None:
+    """Summarize active vs legacy workflow slot transition counts for an active `FirstLapHypothesis`."""
+    if hypothesis is None:
+        return None
+    active_dir = hypothesis.switched_workflow_dir.strip()
+    on_active = 0
+    on_legacy = 0
+    if inner_dir is not None and inner_dir.is_dir():
+        active_wf_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
+        if active_wf_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
+                if isinstance(raw_aw, dict) and raw_aw.get("workflow_dir"):
+                    active_dir = str(raw_aw["workflow_dir"]).strip() or active_dir
+        items_by_id = {}
+        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, ValueError, sqlite3.Error):
+                items_by_id = {
+                    it.exploration_id: it
+                    for it in ExplorationPool(inner_dir, read_only=True).list()
+                    if it.exploration_id
+                }
+        states_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        if states_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
+                members = raw_states.get("members") if isinstance(raw_states, dict) else None
+                if isinstance(members, list):
+                    for entry in members:
+                        if not isinstance(entry, dict) or entry.get("role") != "Explorer":
+                            continue
+                        item_ids = entry.get("item_ids") or []
+                        if not item_ids:
+                            on_active += 1
+                            continue
+                        item = items_by_id.get(str(item_ids[0]))
+                        if item is not None and active_dir and item.workflow_source == active_dir:
+                            on_active += 1
+                        else:
+                            on_legacy += 1
+    return {
+        "switched_workflow_dir": active_dir,
+        "target_mechanism": hypothesis.target_mechanism,
+        "expected_observable_delta": hypothesis.expected_observable_delta,
+        "falsification_signal": hypothesis.falsification_signal,
+        "verification_horizon_sec": hypothesis.verification_horizon_sec,
+        "switched_at_elapsed": hypothesis.switched_at_elapsed,
+        "slots_on_active_workflow": on_active,
+        "slots_pinned_to_legacy_workflow": on_legacy,
+    }
+
+
+def resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
+    """Resolve the monitored inner session directory on disk when configured or referenced."""
+    if workflow.checkpoint.active_inner_session:
+        _, _, target = resolve_monitored_session_target(
+            workflow.session_directory.parent.resolve(),
+            workflow.checkpoint.active_inner_session,
+        )
+        if target.is_dir():
+            return target
+    if workflow.reference_sessions:
+        ref_dir = workflow.reference_sessions[0].directory.resolve()
+        workflow.bind_active_inner_session(ref_dir.name)
+        return ref_dir
+    return None
+
+
+def build_supervisor_observe_briefing(
+    workflow: RsiDefaultWorkflow,
+    *,
+    inner_dir: Path | None,
+) -> Turn1Briefing:
+    """Build a clean-boundary Turn-1 briefing preserving active `observing_candidate_id` and `first_lap_hypothesis`."""
+    facts: list[VerifiedFact] = []
+    if inner_dir is not None:
+        facts.append(
+            VerifiedFact(
+                source=str(inner_dir),
+                fact=f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`.",
+            )
+        )
+    obs_id = workflow.checkpoint.observing_candidate_id
+    if obs_id:
+        with suppress(FileNotFoundError):
+            cand = workflow.exploration_pool.get(obs_id)
+            if cand.code_workspace_path:
+                facts.append(
+                    VerifiedFact(
+                        source=str(cand.code_workspace_path),
+                        fact=f"In-flight observing workflow candidate `#{obs_id}` (`{cand.name}`).",
+                    )
+                )
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    invariants = [TURN1_DISK_VERIFICATION_CONTRACT]
+    if hyp is not None:
+        invariants.append(
+            f"Active First-Lap Hypothesis on `{hyp.switched_workflow_dir}`: "
+            f"mechanism=`{hyp.target_mechanism}`, expected_delta=`{hyp.expected_observable_delta}`, "
+            f"falsification_signal=`{hyp.falsification_signal}`. Do not prematurely roll back "
+            "this candidate without primary inner falsification evidence."
+        )
+    return Turn1Briefing(
+        kind="boundary",
+        clarified_stage_goal=(
+            "Resume Workflow-layer inner session supervision from a clean observation boundary "
+            "with all staged workflow overlays and first-lap verification hypotheses intact."
+        ),
+        applicable_principles=(
+            "Judge inner progress strictly from Zero-Prose Telemetry Header, raw SQLite lineage, "
+            "and primary inner transcripts before reading worker narratives.",
+            "Keep workflow overlays minimal, task-agnostic, and delta-only.",
+        ),
+        verified_code_and_env_facts=tuple(facts),
+        invariants_and_acceptance=tuple(invariants),
+    )
+
+
+def append_rsi_working_register(
+    raw_prompt: str,
+    *,
+    workflow: RsiDefaultWorkflow,
+    supervisor: SupervisorAgent,
+    step_label: str,
+    inner_dir: Path | None,
+    wake_reasons: Sequence[str],
+    first_lap_summary: dict[str, object] | None,
+    principle_reanchor_due: bool,
+    feedback: str | None,
+) -> str:
+    """Attach the Workflow-layer Live Working Register `<system-reminder>` to `Supervisor` step prompts."""
+    active_cand_ws: Path | None = None
+    active_cand_touched: list[Path] = []
+    cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id
+    if cand_id:
+        with suppress(FileNotFoundError):
+            reg_cand = workflow.exploration_pool.get(cand_id)
+            if reg_cand.code_workspace_path and Path(reg_cand.code_workspace_path).is_dir():
+                active_cand_ws = Path(reg_cand.code_workspace_path).resolve()
+                active_cand_touched = [
+                    p
+                    for p in active_cand_ws.rglob("*")
+                    if p.is_file() and p.suffix in {".py", ".j2", ".md"}
+                ][:24]
+
+    rsi_dyn_rows: list[str] = [
+        (
+            f"- Monitored inner session: `{workflow.checkpoint.active_inner_session or 'none'}` "
+            f"(`{inner_dir}`)"
+            if inner_dir is not None
+            else "- Monitored inner session: `none`"
+        ),
+        f"- Wake reasons: {list(wake_reasons)}",
+        f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
+    ]
+    if first_lap_summary is not None:
+        rsi_dyn_rows.append(
+            f"- Active First-Lap Hypothesis: `{first_lap_summary['target_mechanism']}` | "
+            f"expected_delta=`{first_lap_summary['expected_observable_delta']}` | "
+            f"slots_active={first_lap_summary['slots_on_active_workflow']}, "
+            f"slots_legacy={first_lap_summary['slots_pinned_to_legacy_workflow']}"
+        )
+    return append_working_register_reminder(
+        raw_prompt,
+        workflow.session_directory,
+        active_step=step_label,
+        active_member=supervisor.get_full_name(),
+        compaction_events=supervisor.observed_compaction_events,
+        compaction_reanchor_due=principle_reanchor_due,
+        latest_steers=[feedback] if feedback else (),
+        dynamic_sections=(("Workflow-Layer Supervision State", rsi_dyn_rows),),
+        touched_paths=active_cand_touched,
+        active_workspace=active_cand_ws,
+        default_topics=("oversight", "eval", "code_style"),
+    )

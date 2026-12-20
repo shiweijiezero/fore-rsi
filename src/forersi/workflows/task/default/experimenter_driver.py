@@ -20,7 +20,6 @@ from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
-    ExpectedToolCalls,
 )
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -47,24 +46,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ExperimentLeaseTable",
+    "is_pid_alive",
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
-
-
-def is_pid_alive(pid: int | None) -> bool:
-    """Return `True` when local `pid` exists and has not exited."""
-    if pid is None or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 class ExperimentLeaseTable:
@@ -82,6 +67,498 @@ class ExperimentLeaseTable:
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
         self.saved_agent_names: list[str] = []
+
+    async def run_experimenter_worker(
+        self,
+        worker_index: int,
+        workspace_id: str,
+    ) -> None:
+        """Drive one `Experimenter` worker slot across `EXPERIMENTER_STATE_GRAPH`.
+
+        Called by `TaskDefaultWorkflow.run_workflow` for each authorized `Experimenter` slot.
+        Releases and requeues any held hardware leases on `AgentKickedTurnError` or
+        `AgentQuotaExhaustedError` so queued candidate measurements never stall on an orphaned unit.
+
+        Worker step loop:
+            STUDY_ENVIRONMENT (worker 0 writes shared/experiment_runbook.md)
+                --> AWAIT_QUEUE (0-token condition wait until free unit + queued item or inbox notice)
+                    +-- [active leases owned] --> CHECK_EXPERIMENTS (wait_for_due_leases -> settle/re-track)
+                    +-- [inbox maintenance]   --> host_maintenance turn (atomic shared/ repair)
+                    +-> [queued item + unit]  --> RUN_EXPERIMENT (direct #0 lease or concurrent #1+ menu)
+        """
+        state = (
+            ExperimenterStep.STUDY_ENVIRONMENT
+            if (worker_index == 0 and not self.runbook_ready)
+            else ExperimenterStep.AWAIT_QUEUE
+        )
+        agent: ExperimenterAgent | None = None
+
+        while not self.workflow.should_stop_execution():
+            max_exp = self.workflow.authorized_experimenter_slots()
+            desired_workers = min(max_exp, max(1, len(self.resource_units)))
+            my_leases = [
+                eid
+                for eid, lease in self.active_leases.items()
+                if agent is not None and lease.owner == agent.agent_name
+            ]
+            if (
+                worker_index >= desired_workers
+                and not my_leases
+                and state != ExperimenterStep.STUDY_ENVIRONMENT
+            ):
+                async with self.condition:
+                    await self.workflow.wait_for_first_signal(
+                        self.condition.wait(),
+                        self.workflow.stop_requested.wait(),
+                        self.workflow.task.wait_for_stop(),
+                    )
+                continue
+
+            if state == ExperimenterStep.STUDY_ENVIRONMENT:
+                if self.workflow.runbook_path.is_file():
+                    self.runbook_ready = True
+                if self.runbook_ready or self.study_in_progress:
+                    state = ExperimenterStep.AWAIT_QUEUE
+                    continue
+                if (
+                    self.workflow.reference_sessions
+                    and not self.reference_adoption_resolved
+                    and not self.workflow.has_baseline_item()
+                ):
+                    async with self.condition:
+                        await self.workflow.wait_for_first_signal(
+                            self.condition.wait(),
+                            self.workflow.stop_requested.wait(),
+                            self.workflow.task.wait_for_stop(),
+                        )
+                    continue
+                self.study_in_progress = True
+                try:
+                    agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
+                    rev = self.workflow.task.current_task
+                    assert rev is not None
+                    baseline_item = (
+                        self.workflow.exploration_pool.get(BASELINE_ID)
+                        if self.workflow.has_baseline_item()
+                        else None
+                    )
+                    study_prompt = self.render_worker_prompt(
+                        agent,
+                        "experimenter/study_framework.j2",
+                        {
+                            "task_file": rev.revision_file_path.resolve(),
+                            "workspaces_directory": self.workflow.workspaces_directory,
+                            "resource_units": dict(self.resource_units),
+                            "free_units": self.free_units(),
+                            "allocations": {},
+                            "refresh_existing": self.workflow.runbook_path.is_file(),
+                            "baseline_registered": baseline_item is not None,
+                            "baseline_workspace_path": (
+                                baseline_item.code_workspace_path
+                                if baseline_item is not None
+                                else None
+                            ),
+                            "baseline_experiment_spec": (
+                                baseline_item.experiment_spec if baseline_item is not None else None
+                            ),
+                            "baseline_experiment_commands": (
+                                list(baseline_item.experiment_commands)
+                                if baseline_item is not None
+                                else []
+                            ),
+                        },
+                    )
+                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.STUDY_ENVIRONMENT)
+                    await agent.request_submission(
+                        study_prompt,
+                        spec.expected_tool_calls(),
+                        retry_prompt=(
+                            f"Write `{self.workflow.runbook_path}` and call "
+                            "`complete_environment_study` now."
+                        ),
+                        is_step_complete=self.workflow.runbook_path.is_file,
+                    )
+                    self.runbook_ready = self.workflow.runbook_path.is_file()
+                    self.workflow.explorers.wake_all()
+                    EXPERIMENTER_STATE_GRAPH.validate_transition(
+                        state, ExperimenterStep.AWAIT_QUEUE
+                    )
+                    state = ExperimenterStep.AWAIT_QUEUE
+                except (AgentKickedTurnError, AgentTransientTurnError):
+                    await asyncio.sleep(0.5)
+                except AgentQuotaExhaustedError as quota_err:
+                    agent = await self.handle_experimenter_quota_failover(agent, quota_err)
+                finally:
+                    self.study_in_progress = False
+                continue
+
+            if state == ExperimenterStep.AWAIT_QUEUE:
+                if worker_index > 0 and not self.runbook_ready:
+                    await asyncio.sleep(0.2)
+                    continue
+                if my_leases:
+                    EXPERIMENTER_STATE_GRAPH.validate_transition(
+                        state, ExperimenterStep.CHECK_EXPERIMENTS
+                    )
+                    state = ExperimenterStep.CHECK_EXPERIMENTS
+                    continue
+                while self.fifo_queue:
+                    head = self.fifo_queue[0]
+                    try:
+                        if (
+                            self.workflow.exploration_pool.get(head).status
+                            == "queued_for_experiment"
+                        ):
+                            break
+                    except FileNotFoundError:
+                        pass
+                    self.fifo_queue.popleft()
+
+                has_claimable = bool(self.fifo_queue and self.free_units())
+                has_inbox = bool(agent is not None and agent.inbox)
+                if not has_claimable and not has_inbox:
+                    async with self.condition:
+                        await self.workflow.wait_for_first_signal(
+                            self.condition.wait(),
+                            self.workflow.stop_requested.wait(),
+                            self.workflow.task.wait_for_stop(),
+                        )
+                    continue
+
+                if has_inbox and not has_claimable and agent is not None:
+                    rev = self.workflow.task.current_task
+                    assert rev is not None
+                    maint_prompt = self.render_worker_prompt(
+                        agent,
+                        "experimenter/study_framework.j2",
+                        {
+                            "maintenance_mode": "inbox_request",
+                            "task_file": rev.revision_file_path.resolve(),
+                            "resource_units": dict(self.resource_units),
+                            "free_units": self.free_units(),
+                            "allocations": {
+                                eid: list(lease.units) for eid, lease in self.active_leases.items()
+                            },
+                        },
+                    )
+                    try:
+                        await agent.run_unstructured_turn(
+                            maint_prompt,
+                            step="host_maintenance",
+                        )
+                    except (AgentKickedTurnError, AgentTransientTurnError):
+                        await asyncio.sleep(0.5)
+                    except AgentQuotaExhaustedError as quota_err:
+                        agent = await self.handle_experimenter_quota_failover(agent, quota_err)
+                    continue
+
+                EXPERIMENTER_STATE_GRAPH.validate_transition(state, ExperimenterStep.RUN_EXPERIMENT)
+                state = ExperimenterStep.RUN_EXPERIMENT
+                continue
+
+            agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
+            rev = self.workflow.task.current_task
+            assert rev is not None
+            agent.settled_in_turn.clear()
+            agent.tracked_in_turn.clear()
+
+            try:
+                if state == ExperimenterStep.RUN_EXPERIMENT:
+                    direct_id: str | None = None
+                    if self.fifo_queue and self.fifo_queue[0] == BASELINE_ID and self.free_units():
+                        with suppress(ValueError):
+                            self.claim_units(
+                                BASELINE_ID,
+                                owner=agent.agent_name,
+                                resource_ids=None,
+                                experimenter_model=agent.agent_runtime.agent_config.model,
+                            )
+                            direct_id = BASELINE_ID
+                            self.workflow.save_checkpoint()
+
+                    menu_ids = [
+                        eid
+                        for eid in list(self.fifo_queue)
+                        if self.workflow.exploration_pool.get(eid).status == "queued_for_experiment"
+                    ]
+                    if direct_id is None and not menu_ids:
+                        state = ExperimenterStep.AWAIT_QUEUE
+                        continue
+
+                    common_ctx: dict[str, Any] = {
+                        "task_file": rev.revision_file_path.resolve(),
+                        "inventory": dict(self.resource_units),
+                        "free_units": self.free_units(),
+                        "allocations": {
+                            eid: {"owner": lease.owner, "units": list(lease.units)}
+                            for eid, lease in self.active_leases.items()
+                        },
+                        "active_experiments": [],
+                        "peer_active_experiments": [],
+                        "queued_experiments": menu_ids,
+                        "comparison_catalog": self.workflow.comparison_catalog_summary(),
+                        "tool": "submit_experiment_report",
+                        "track_tool": "track_experiment",
+                        "claim_tool": "claim_experiment",
+                        "return_tool": "return_queued_experiment",
+                    }
+                    if direct_id is not None:
+                        run_prompt = self.render_worker_prompt(
+                            agent,
+                            "experimenter/run_experiment.j2",
+                            {
+                                **common_ctx,
+                                **self.build_item_prompt_entry(direct_id),
+                                "menu_mode": False,
+                                "batch_assignments": None,
+                                "node_spend": None,
+                            },
+                            exploration_id=direct_id,
+                        )
+                    else:
+                        run_prompt = self.render_worker_prompt(
+                            agent,
+                            "experimenter/run_experiment.j2",
+                            {
+                                **common_ctx,
+                                "menu_mode": True,
+                                "menu_entries": [
+                                    self.build_item_prompt_entry(eid) for eid in menu_ids
+                                ],
+                                "batch_assignments": None,
+                            },
+                        )
+
+                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.RUN_EXPERIMENT)
+                    await agent.request_submission(
+                        run_prompt,
+                        spec.expected_tool_calls(),
+                        retry_prompt=(
+                            "Settle or track your claimed/queued experiment via "
+                            "`submit_experiment_report`, `track_experiment`, or `return_queued_experiment`."
+                        ),
+                    )
+                else:
+                    owned_ids = [
+                        eid
+                        for eid, lease in list(self.active_leases.items())
+                        if lease.owner == agent.agent_name or not lease.owner
+                    ]
+                    if not owned_ids:
+                        state = ExperimenterStep.AWAIT_QUEUE
+                        continue
+                    await self.wait_for_due_leases(owned_ids)
+                    if self.workflow.should_stop_execution():
+                        return
+                    due_runs = [
+                        self.build_item_prompt_entry(eid)
+                        for eid in owned_ids
+                        if eid in self.active_leases
+                    ]
+                    if not due_runs:
+                        state = ExperimenterStep.AWAIT_QUEUE
+                        continue
+                    your_resources = {
+                        uid: self.resource_units.get(uid, "")
+                        for eid in owned_ids
+                        if eid in self.active_leases
+                        for uid in self.active_leases[eid].units
+                    }
+                    peer_active = [
+                        self.build_item_prompt_entry(eid)
+                        for eid, lease in self.active_leases.items()
+                        if lease.owner and lease.owner != agent.agent_name
+                    ]
+                    check_prompt = self.render_worker_prompt(
+                        agent,
+                        "experimenter/check_experiments.j2",
+                        {
+                            "task_file": rev.revision_file_path.resolve(),
+                            "your_resources": your_resources,
+                            "free_units": self.free_units(),
+                            "allocations": {
+                                eid: {"owner": lease.owner, "units": list(lease.units)}
+                                for eid, lease in self.active_leases.items()
+                            },
+                            "due_runs": due_runs,
+                            "other_active_runs": [],
+                            "peer_active_experiments": peer_active,
+                            "queued_experiments": list(self.fifo_queue),
+                            "comparison_catalog": self.workflow.comparison_catalog_summary(),
+                            "tool": "submit_experiment_report",
+                            "track_tool": "track_experiment",
+                            "return_tool": "return_queued_experiment",
+                        },
+                    )
+                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.CHECK_EXPERIMENTS)
+                    await agent.request_submission(
+                        check_prompt,
+                        spec.expected_tool_calls(),
+                        retry_prompt=(
+                            "Call `submit_experiment_report`, `track_experiment`, or "
+                            "`return_queued_experiment` for your tracked run(s)."
+                        ),
+                    )
+
+                still_owned = [
+                    eid
+                    for eid, lease in self.active_leases.items()
+                    if lease.owner == agent.agent_name
+                ]
+                next_state = (
+                    ExperimenterStep.CHECK_EXPERIMENTS
+                    if still_owned
+                    else ExperimenterStep.AWAIT_QUEUE
+                )
+                EXPERIMENTER_STATE_GRAPH.validate_transition(state, next_state)
+                state = next_state
+                if not still_owned:
+                    await agent.rotate_conversation_if_needed()
+            except AgentKickedTurnError:
+                for eid in [
+                    k
+                    for k, lease in list(self.active_leases.items())
+                    if lease.owner == agent.agent_name
+                ]:
+                    self.release_item_lease(eid, requeue=True)
+                state = ExperimenterStep.AWAIT_QUEUE
+            except AgentTransientTurnError:
+                await asyncio.sleep(1.0)
+            except AgentQuotaExhaustedError as quota_err:
+                agent = await self.handle_experimenter_quota_failover(agent, quota_err)
+                state = ExperimenterStep.AWAIT_QUEUE
+
+    # ------------------------------------------------------------------
+    # Read-only unit, queue, checkpoint, and prompt queries
+    # ------------------------------------------------------------------
+
+    def free_units(self) -> list[str]:
+        """Return currently unleased unit IDs in deterministic configuration order."""
+        leased = {u for lease in self.active_leases.values() for u in lease.units}
+        return [u for u in self.resource_units if u not in leased]
+
+    def snapshot_interrupted_runs(self) -> dict[str, InterruptedRunCheckpoint]:
+        """Serialize active hardware leases for `checkpoint.json` and `Work progress` TUI."""
+        return {
+            eid: InterruptedRunCheckpoint(
+                owner=lease.owner or None,
+                units=list(lease.units),
+                pid=lease.pid,
+                note=lease.note,
+                evaluation_mode=lease.evaluation_mode,
+            )
+            for eid, lease in self.active_leases.items()
+        }
+
+    def snapshot_agent_names(self) -> list[str]:
+        """Return active/saved `Experimenter` member names for `checkpoint.json`."""
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if group is None:
+            return list(self.saved_agent_names)
+        names = [m.agent_name for m in group.members_of_role(ExperimenterAgent)]
+        return names or list(self.saved_agent_names)
+
+    def build_item_prompt_entry(self, eid: str) -> dict[str, Any]:
+        """Build template dictionary for one queued or leased experiment item."""
+        item = self.workflow.exploration_pool.get(eid)
+        item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
+        lease = self.active_leases.get(eid)
+        return {
+            "exploration_id": eid,
+            "name": item.name,
+            "exploration_item": item,
+            "ancestor_ids": list(item.parent_exploration_ids),
+            "code_workspace_path": item.code_workspace_path,
+            "exploration_record_path": item_dir / item.exploration_record_path,
+            "artifacts_directory": item_dir / ARTIFACTS_DIR_NAME,
+            "report_path": item_dir / EXPERIMENT_REPORT_FILENAME,
+            "report_markdown_path": item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+            "leased_units": list(lease.units) if lease is not None else [],
+            "units": list(lease.units) if lease is not None else [],
+            "resource_grant": ", ".join(lease.units) if lease is not None else "menu_claim",
+            "evaluation_mode": (
+                lease.evaluation_mode if lease is not None else self.queued_modes.get(eid, "full")
+            ),
+            "requested_direction": False,
+            "warm_free_units": self.free_units(),
+            "coalescing_capacity": False,
+            "resumed_interrupted": bool(lease and lease.note),
+            "interrupted_note": lease.note if lease else "",
+            "elapsed_seconds": 0,
+            "pid": lease.pid if lease else None,
+            "pid_running": is_pid_alive(lease.pid) if lease else False,
+            "note": lease.note if lease else "",
+            "experiment_commands": list(lease.experiment_commands) if lease else [],
+            "estimated_seconds": lease.estimated_seconds if lease else None,
+        }
+
+    def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
+        """Return structured status for `list_experiments` MCP tool calls."""
+        queued_entries = []
+        for eid in list(self.fifo_queue):
+            with suppress(FileNotFoundError):
+                entry = self.build_item_prompt_entry(eid)
+                queued_entries.append(
+                    {
+                        "exploration_id": eid,
+                        "name": entry["name"],
+                        "required_units": entry["exploration_item"].required_units,
+                        "code_workspace_path": str(entry["code_workspace_path"] or ""),
+                        "exploration_record_path": str(entry["exploration_record_path"]),
+                        "evaluation_mode": entry["evaluation_mode"],
+                    }
+                )
+        active_entries = []
+        for eid, lease in list(self.active_leases.items()):
+            if lease.owner == agent_name or not lease.owner:
+                with suppress(FileNotFoundError):
+                    entry = self.build_item_prompt_entry(eid)
+                    active_entries.append(
+                        {
+                            "exploration_id": eid,
+                            "name": entry["name"],
+                            "leased_units": list(lease.units),
+                            "code_workspace_path": str(entry["code_workspace_path"] or ""),
+                            "artifacts_directory": str(entry["artifacts_directory"]),
+                            "exploration_record_path": str(entry["exploration_record_path"]),
+                            "report_path": str(entry["report_path"]),
+                            "report_markdown_path": str(entry["report_markdown_path"]),
+                        }
+                    )
+        return {
+            "free_resources": self.free_units(),
+            "resource_inventory": dict(self.resource_units),
+            "queued_items": queued_entries,
+            "active_runs": active_entries,
+        }
+
+    def render_worker_prompt(
+        self,
+        agent: ExperimenterAgent,
+        template: str,
+        context: dict[str, Any],
+        *,
+        exploration_id: str | None = None,
+    ) -> str:
+        """Render `common/user.j2` + `template` for `agent`."""
+        user_hdr = self.workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": agent.workgroup.workgroup_name,
+                "viewer_member": agent.get_full_name(),
+            },
+            exploration_id=exploration_id,
+        )
+        body = self.workflow.render_role_prompt(
+            template,
+            context,
+            exploration_id=exploration_id,
+        )
+        return merge_prompts([user_hdr, body])
+
+    # ------------------------------------------------------------------
+    # Hardware unit leases, queue mutations, report commits, and failover
+    # ------------------------------------------------------------------
 
     def sync_units_from_revision(self) -> None:
         """Load configured `experiment_resources.units` from the latest `TaskRevision`."""
@@ -134,32 +611,6 @@ class ExperimentLeaseTable:
             elif item.status == "experimenting" and eid not in self.active_leases:
                 self.workflow.exploration_pool.update(eid, status="queued_for_experiment")
                 self.fifo_queue.appendleft(eid)
-
-    def snapshot_interrupted_runs(self) -> dict[str, InterruptedRunCheckpoint]:
-        """Serialize active hardware leases for `checkpoint.json` and `Work progress` TUI."""
-        return {
-            eid: InterruptedRunCheckpoint(
-                owner=lease.owner or None,
-                units=list(lease.units),
-                pid=lease.pid,
-                note=lease.note,
-                evaluation_mode=lease.evaluation_mode,
-            )
-            for eid, lease in self.active_leases.items()
-        }
-
-    def snapshot_agent_names(self) -> list[str]:
-        """Return active/saved `Experimenter` member names for `checkpoint.json`."""
-        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
-        if group is None:
-            return list(self.saved_agent_names)
-        names = [m.agent_name for m in group.members_of_role(ExperimenterAgent)]
-        return names or list(self.saved_agent_names)
-
-    def free_units(self) -> list[str]:
-        """Return currently unleased unit IDs in deterministic configuration order."""
-        leased = {u for lease in self.active_leases.values() for u in lease.units}
-        return [u for u in self.resource_units if u not in leased]
 
     def notify_queue(self) -> None:
         """Wake sleeping `Experimenter` workers when queue or unit availability changes."""
@@ -368,449 +819,6 @@ class ExperimentLeaseTable:
         self.notify_queue()
         return submission
 
-    def build_item_prompt_entry(self, eid: str) -> dict[str, Any]:
-        """Build template dictionary for one queued or leased experiment item."""
-        item = self.workflow.exploration_pool.get(eid)
-        item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
-        lease = self.active_leases.get(eid)
-        return {
-            "exploration_id": eid,
-            "name": item.name,
-            "exploration_item": item,
-            "ancestor_ids": list(item.parent_exploration_ids),
-            "code_workspace_path": item.code_workspace_path,
-            "exploration_record_path": item_dir / item.exploration_record_path,
-            "artifacts_directory": item_dir / ARTIFACTS_DIR_NAME,
-            "report_path": item_dir / EXPERIMENT_REPORT_FILENAME,
-            "report_markdown_path": item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-            "leased_units": list(lease.units) if lease is not None else [],
-            "units": list(lease.units) if lease is not None else [],
-            "resource_grant": ", ".join(lease.units) if lease is not None else "menu_claim",
-            "evaluation_mode": (
-                lease.evaluation_mode if lease is not None else self.queued_modes.get(eid, "full")
-            ),
-            "requested_direction": False,
-            "warm_free_units": self.free_units(),
-            "coalescing_capacity": False,
-            "resumed_interrupted": bool(lease and lease.note),
-            "interrupted_note": lease.note if lease else "",
-            "elapsed_seconds": 0,
-            "pid": lease.pid if lease else None,
-            "pid_running": is_pid_alive(lease.pid) if lease else False,
-            "note": lease.note if lease else "",
-            "experiment_commands": list(lease.experiment_commands) if lease else [],
-            "estimated_seconds": lease.estimated_seconds if lease else None,
-        }
-
-    def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
-        """Return structured status for `list_experiments` MCP tool calls."""
-        queued_entries = []
-        for eid in list(self.fifo_queue):
-            with suppress(FileNotFoundError):
-                entry = self.build_item_prompt_entry(eid)
-                queued_entries.append(
-                    {
-                        "exploration_id": eid,
-                        "name": entry["name"],
-                        "required_units": entry["exploration_item"].required_units,
-                        "code_workspace_path": str(entry["code_workspace_path"] or ""),
-                        "exploration_record_path": str(entry["exploration_record_path"]),
-                        "evaluation_mode": entry["evaluation_mode"],
-                    }
-                )
-        active_entries = []
-        for eid, lease in list(self.active_leases.items()):
-            if lease.owner == agent_name or not lease.owner:
-                with suppress(FileNotFoundError):
-                    entry = self.build_item_prompt_entry(eid)
-                    active_entries.append(
-                        {
-                            "exploration_id": eid,
-                            "name": entry["name"],
-                            "leased_units": list(lease.units),
-                            "code_workspace_path": str(entry["code_workspace_path"] or ""),
-                            "artifacts_directory": str(entry["artifacts_directory"]),
-                            "exploration_record_path": str(entry["exploration_record_path"]),
-                            "report_path": str(entry["report_path"]),
-                            "report_markdown_path": str(entry["report_markdown_path"]),
-                        }
-                    )
-        return {
-            "free_resources": self.free_units(),
-            "resource_inventory": dict(self.resource_units),
-            "queued_items": queued_entries,
-            "active_runs": active_entries,
-        }
-
-    async def run_experimenter_worker(
-        self,
-        worker_index: int,
-        workspace_id: str,
-    ) -> None:
-        """Drive one `Experimenter` worker slot across `EXPERIMENTER_STATE_GRAPH`."""
-        state = (
-            ExperimenterStep.STUDY_ENVIRONMENT
-            if (worker_index == 0 and not self.runbook_ready)
-            else ExperimenterStep.AWAIT_QUEUE
-        )
-        agent: ExperimenterAgent | None = None
-
-        while not self.workflow.should_stop_execution():
-            max_exp = self.workflow.authorized_experimenter_slots()
-            desired_workers = min(max_exp, max(1, len(self.resource_units)))
-            my_leases = [
-                eid
-                for eid, lease in self.active_leases.items()
-                if agent is not None and lease.owner == agent.agent_name
-            ]
-            if (
-                worker_index >= desired_workers
-                and not my_leases
-                and state != ExperimenterStep.STUDY_ENVIRONMENT
-            ):
-                async with self.condition:
-                    await self.workflow.wait_for_first_signal(
-                        self.condition.wait(),
-                        self.workflow.stop_requested.wait(),
-                        self.workflow.task.wait_for_stop(),
-                    )
-                continue
-
-            if state == ExperimenterStep.STUDY_ENVIRONMENT:
-                if self.workflow.runbook_path.is_file():
-                    self.runbook_ready = True
-                if self.runbook_ready or self.study_in_progress:
-                    state = ExperimenterStep.AWAIT_QUEUE
-                    continue
-                if (
-                    self.workflow.reference_sessions
-                    and not self.reference_adoption_resolved
-                    and not self.workflow.has_baseline_item()
-                ):
-                    async with self.condition:
-                        await self.workflow.wait_for_first_signal(
-                            self.condition.wait(),
-                            self.workflow.stop_requested.wait(),
-                            self.workflow.task.wait_for_stop(),
-                        )
-                    continue
-                self.study_in_progress = True
-                try:
-                    agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
-                    rev = self.workflow.task.current_task
-                    assert rev is not None
-                    baseline_item = (
-                        self.workflow.exploration_pool.get(BASELINE_ID)
-                        if self.workflow.has_baseline_item()
-                        else None
-                    )
-                    user_hdr = self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": agent.workgroup.workgroup_name,
-                            "viewer_member": agent.get_full_name(),
-                        },
-                    )
-                    study_body = self.workflow.render_role_prompt(
-                        "experimenter/study_framework.j2",
-                        {
-                            "task_file": rev.revision_file_path.resolve(),
-                            "workspaces_directory": self.workflow.workspaces_directory,
-                            "resource_units": dict(self.resource_units),
-                            "free_units": self.free_units(),
-                            "allocations": {},
-                            "refresh_existing": self.workflow.runbook_path.is_file(),
-                            "baseline_registered": baseline_item is not None,
-                            "baseline_workspace_path": (
-                                baseline_item.code_workspace_path
-                                if baseline_item is not None
-                                else None
-                            ),
-                            "baseline_experiment_spec": (
-                                baseline_item.experiment_spec
-                                if baseline_item is not None
-                                else None
-                            ),
-                            "baseline_experiment_commands": (
-                                list(baseline_item.experiment_commands)
-                                if baseline_item is not None
-                                else []
-                            ),
-                        },
-                    )
-                    # Support both structured `complete_environment_study` and unstructured runbook creation.
-                    await agent.run_unstructured_turn(
-                        merge_prompts([user_hdr, study_body]),
-                        step="study_environment",
-                    )
-                    if self.workflow.runbook_path.is_file():
-                        self.runbook_ready = True
-                    else:
-                        spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.STUDY_ENVIRONMENT)
-                        await agent.request_submission(
-                            f"Write `{self.workflow.runbook_path}` and call `complete_environment_study` now.",
-                            spec.expected_tool_calls(),
-                        )
-                        self.runbook_ready = self.workflow.runbook_path.is_file()
-                    self.workflow.wake_explorers()
-                    EXPERIMENTER_STATE_GRAPH.validate_transition(
-                        state, ExperimenterStep.AWAIT_QUEUE
-                    )
-                    state = ExperimenterStep.AWAIT_QUEUE
-                except (AgentKickedTurnError, AgentTransientTurnError):
-                    await asyncio.sleep(0.5)
-                except AgentQuotaExhaustedError as quota_err:
-                    agent = await self.handle_experimenter_quota_failover(agent, quota_err)
-                finally:
-                    self.study_in_progress = False
-                continue
-
-            if state == ExperimenterStep.AWAIT_QUEUE:
-                if worker_index > 0 and not self.runbook_ready:
-                    await asyncio.sleep(0.2)
-                    continue
-                if my_leases:
-                    EXPERIMENTER_STATE_GRAPH.validate_transition(
-                        state, ExperimenterStep.CHECK_EXPERIMENTS
-                    )
-                    state = ExperimenterStep.CHECK_EXPERIMENTS
-                    continue
-                # Purge any stale queue items no longer in `queued_for_experiment`.
-                while self.fifo_queue:
-                    head = self.fifo_queue[0]
-                    try:
-                        if (
-                            self.workflow.exploration_pool.get(head).status
-                            == "queued_for_experiment"
-                        ):
-                            break
-                    except FileNotFoundError:
-                        pass
-                    self.fifo_queue.popleft()
-
-                has_claimable = bool(self.fifo_queue and self.free_units())
-                has_inbox = bool(agent is not None and agent.inbox)
-                if not has_claimable and not has_inbox:
-                    async with self.condition:
-                        await self.workflow.wait_for_first_signal(
-                            self.condition.wait(),
-                            self.workflow.stop_requested.wait(),
-                            self.workflow.task.wait_for_stop(),
-                        )
-                    continue
-
-                if has_inbox and not has_claimable and agent is not None:
-                    rev = self.workflow.task.current_task
-                    assert rev is not None
-                    user_hdr = self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": agent.workgroup.workgroup_name,
-                            "viewer_member": agent.get_full_name(),
-                        },
-                    )
-                    maint_body = self.workflow.render_role_prompt(
-                        "experimenter/study_framework.j2",
-                        {
-                            "maintenance_mode": "inbox_request",
-                            "task_file": rev.revision_file_path.resolve(),
-                            "resource_units": dict(self.resource_units),
-                            "free_units": self.free_units(),
-                            "allocations": {
-                                eid: list(lease.units) for eid, lease in self.active_leases.items()
-                            },
-                        },
-                    )
-                    with suppress(Exception):
-                        await agent.run_unstructured_turn(
-                            merge_prompts([user_hdr, maint_body]),
-                            step="host_maintenance",
-                        )
-                    continue
-
-                EXPERIMENTER_STATE_GRAPH.validate_transition(state, ExperimenterStep.RUN_EXPERIMENT)
-                state = ExperimenterStep.RUN_EXPERIMENT
-                continue
-
-            agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
-            rev = self.workflow.task.current_task
-            assert rev is not None
-            agent.settled_in_turn.clear()
-            agent.tracked_in_turn.clear()
-            user_hdr = self.workflow.render_role_prompt(
-                "common/user.j2",
-                {
-                    "viewer_workgroup": agent.workgroup.workgroup_name,
-                    "viewer_member": agent.get_full_name(),
-                },
-            )
-
-            try:
-                if state == ExperimenterStep.RUN_EXPERIMENT:
-                    # Pre-lease `#0` directly onto available unit(s); use concurrent menu mode for `#1+`.
-                    direct_id: str | None = None
-                    if self.fifo_queue and self.fifo_queue[0] == BASELINE_ID and self.free_units():
-                        with suppress(ValueError):
-                            self.claim_units(
-                                BASELINE_ID,
-                                owner=agent.agent_name,
-                                resource_ids=None,
-                                experimenter_model=agent.agent_runtime.agent_config.model,
-                            )
-                            direct_id = BASELINE_ID
-                            self.workflow.save_checkpoint()
-
-                    menu_ids = [
-                        eid
-                        for eid in list(self.fifo_queue)
-                        if self.workflow.exploration_pool.get(eid).status == "queued_for_experiment"
-                    ]
-                    if direct_id is None and not menu_ids:
-                        state = ExperimenterStep.AWAIT_QUEUE
-                        continue
-
-                    common_ctx: dict[str, Any] = {
-                        "task_file": rev.revision_file_path.resolve(),
-                        "inventory": dict(self.resource_units),
-                        "free_units": self.free_units(),
-                        "allocations": {
-                            eid: {"owner": lease.owner, "units": list(lease.units)}
-                            for eid, lease in self.active_leases.items()
-                        },
-                        "active_experiments": [],
-                        "peer_active_experiments": [],
-                        "queued_experiments": menu_ids,
-                        "comparison_catalog": self.workflow.comparison_catalog_summary(),
-                        "tool": "submit_experiment_report",
-                        "track_tool": "track_experiment",
-                        "claim_tool": "claim_experiment",
-                        "return_tool": "return_queued_experiment",
-                    }
-                    if direct_id is not None:
-                        entry = self.build_item_prompt_entry(direct_id)
-                        body = self.workflow.render_role_prompt(
-                            "experimenter/run_experiment.j2",
-                            {
-                                **common_ctx,
-                                **entry,
-                                "menu_mode": False,
-                                "batch_assignments": None,
-                                "node_spend": None,
-                            },
-                            exploration_id=direct_id,
-                        )
-                    else:
-                        body = self.workflow.render_role_prompt(
-                            "experimenter/run_experiment.j2",
-                            {
-                                **common_ctx,
-                                "menu_mode": True,
-                                "menu_entries": [
-                                    self.build_item_prompt_entry(eid) for eid in menu_ids
-                                ],
-                                "batch_assignments": None,
-                            },
-                        )
-
-                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.RUN_EXPERIMENT)
-                    await agent.request_submission(
-                        merge_prompts([user_hdr, body]),
-                        ExpectedToolCalls(
-                            step="run_experiment",
-                            tools=spec.exit_tools,
-                        ),
-                        retry_prompt=(
-                            "Settle or track your claimed/queued experiment via "
-                            "`submit_experiment_report`, `track_experiment`, or `return_queued_experiment`."
-                        ),
-                    )
-                else:
-                    owned_ids = [
-                        eid
-                        for eid, lease in list(self.active_leases.items())
-                        if lease.owner == agent.agent_name or not lease.owner
-                    ]
-                    if not owned_ids:
-                        state = ExperimenterStep.AWAIT_QUEUE
-                        continue
-                    await self.wait_for_due_leases(owned_ids)
-                    if self.workflow.should_stop_execution():
-                        return
-                    due_runs = [self.build_item_prompt_entry(eid) for eid in owned_ids if eid in self.active_leases]
-                    if not due_runs:
-                        state = ExperimenterStep.AWAIT_QUEUE
-                        continue
-                    your_resources = {
-                        uid: self.resource_units.get(uid, "")
-                        for eid in owned_ids
-                        for uid in self.active_leases[eid].units
-                    }
-                    peer_active = [
-                        self.build_item_prompt_entry(eid)
-                        for eid, lease in self.active_leases.items()
-                        if lease.owner and lease.owner != agent.agent_name
-                    ]
-                    body = self.workflow.render_role_prompt(
-                        "experimenter/check_experiments.j2",
-                        {
-                            "task_file": rev.revision_file_path.resolve(),
-                            "your_resources": your_resources,
-                            "free_units": self.free_units(),
-                            "allocations": {
-                                eid: {"owner": lease.owner, "units": list(lease.units)}
-                                for eid, lease in self.active_leases.items()
-                            },
-                            "due_runs": due_runs,
-                            "other_active_runs": [],
-                            "peer_active_experiments": peer_active,
-                            "queued_experiments": list(self.fifo_queue),
-                            "comparison_catalog": self.workflow.comparison_catalog_summary(),
-                            "tool": "submit_experiment_report",
-                            "track_tool": "track_experiment",
-                            "return_tool": "return_queued_experiment",
-                        },
-                    )
-                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.CHECK_EXPERIMENTS)
-                    await agent.request_submission(
-                        merge_prompts([user_hdr, body]),
-                        ExpectedToolCalls(
-                            step="check_experiments",
-                            tools=spec.exit_tools,
-                        ),
-                        retry_prompt=(
-                            "Call `submit_experiment_report`, `track_experiment`, or "
-                            "`return_queued_experiment` for your tracked run(s)."
-                        ),
-                    )
-
-                still_owned = [
-                    eid
-                    for eid, lease in self.active_leases.items()
-                    if lease.owner == agent.agent_name
-                ]
-                next_state = (
-                    ExperimenterStep.CHECK_EXPERIMENTS
-                    if still_owned
-                    else ExperimenterStep.AWAIT_QUEUE
-                )
-                EXPERIMENTER_STATE_GRAPH.validate_transition(state, next_state)
-                state = next_state
-                if not still_owned:
-                    await agent.rotate_conversation_if_needed()
-            except AgentKickedTurnError:
-                for eid in [
-                    k
-                    for k, lease in list(self.active_leases.items())
-                    if lease.owner == agent.agent_name
-                ]:
-                    self.release_item_lease(eid, requeue=True)
-                state = ExperimenterStep.AWAIT_QUEUE
-            except AgentTransientTurnError:
-                await asyncio.sleep(1.0)
-            except AgentQuotaExhaustedError as quota_err:
-                agent = await self.handle_experimenter_quota_failover(agent, quota_err)
-                state = ExperimenterStep.AWAIT_QUEUE
-
     async def wait_for_due_leases(self, owned_ids: list[str]) -> None:
         """Sleep at 0 LLM tokens until `check_after_seconds` elapses, a local tracked PID exits, or shutdown."""
         wait_seconds = max(
@@ -886,3 +894,18 @@ class ExperimentLeaseTable:
         if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
             raise error
         return None
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Return `True` when local `pid` exists and has not exited."""
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True

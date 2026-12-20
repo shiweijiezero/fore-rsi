@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import ValidationError
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -71,55 +72,7 @@ __all__ = [
     "ExplorerAgent",
 ]
 
-
-def slugify_workspace_label(name: str) -> str:
-    """Convert an exploration `name` into a clean filesystem directory suffix."""
-    chars = [ch if ch.isalnum() else "-" for ch in name.strip()]
-    collapsed = "-".join(part for part in "".join(chars).split("-") if part)
-    return (collapsed[:48] or "node").strip("-")
-
-
-async def send_scoped_team_message(
-    sender: BaseAgent,
-    workflow: TaskDefaultWorkflow,
-    *,
-    scope: SharedVisibilityScope,
-    message: str,
-    target: str | None = None,
-) -> dict[str, object]:
-    """Persist and deliver a concise Stigmergy team message across `workgroup`, `global`, or `member`."""
-    cleaned = message.strip()
-    if not cleaned:
-        raise ToolError("`message` must be non-empty.")
-    resolved_target = (
-        sender.workgroup.workgroup_name
-        if scope == "workgroup" and not (target and target.strip())
-        else (target.strip() if target else None)
-    )
-    workflow.shared_docs.append_message(
-        sender=sender.get_full_name(),
-        scope=scope,
-        audience=resolved_target or "global",
-        message=cleaned,
-    )
-    delivered: list[str] = []
-    for member in (
-        *workflow.agent_scheduler.active_agents,
-        *workflow.agent_scheduler.dormant_agents,
-    ):
-        if member is sender or member.role_name in ("Coordinator", "Checker"):
-            continue
-        matches = (
-            scope == "global"
-            or (scope == "workgroup" and member.workgroup.workgroup_name == resolved_target)
-            or (
-                scope == "member" and resolved_target in (member.get_full_name(), member.agent_name)
-            )
-        )
-        if matches:
-            member.add_to_inbox(cleaned, sender=sender.get_full_name())
-            delivered.append(member.get_full_name())
-    return {"posted": True, "scope": scope, "delivered_to": delivered}
+DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -133,149 +86,157 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         workflow: TaskDefaultWorkflow,
     ) -> None:
-        async def submit_task(
-            task_submission: TaskSubmission,
-            *,
-            workflow: TaskDefaultWorkflow,
-        ) -> dict[str, object]:
-            """Publish or revise the task declaration and persist `shared/operator_intent.md`."""
-            roles = task_submission.agent_team.roles
-            if CoordinatorAgent.role_name in roles:
-                raise ToolError(
-                    "Omit `Coordinator` from `agent_team.roles` (Coordinator uses the entry `--harness`/`--model`)."
-                )
-            allowed = {*workflow.agent_roles, *workflow.companion_role_names} - {
-                CoordinatorAgent.role_name
-            }
-            unknown = sorted(set(roles) - allowed)
-            if unknown:
-                raise ToolError(f"Unknown role(s) {unknown}; allowed roles: {sorted(allowed)}.")
-            effective_roles = workflow.effective_team_roles(roles)
-            for req_role in workflow.required_team_role_names:
-                if not any(a.quota != 0 for a in effective_roles.get(req_role, ())):
-                    raise ToolError(f"`agent_team.roles.{req_role}` must allocate quota >= 1.")
-
-            previous, revision = await commit_coordinator_task_submission(
-                workflow,
-                task_submission,
-                effective_roles,
-            )
-            charter_body = "\n".join(
-                [
-                    *task_submission.task_comments,
-                    f"Stop conditions: {list(task_submission.constraints.stop_conditions)}",
-                    f"Invariants: {dict(task_submission.constraints.common_constraints)}",
-                ]
-            )
-            record_operator_intent(
-                workflow.session_directory,
-                source=f"Coordinator expanded task charter (revision #{revision.revision_number})",
-                note=task_submission.goal,
-                interpreted_intent=charter_body,
-            )
-            await workflow.activate_from_coordinator()
-            if previous is not None:
-                await workflow.on_coordinator_task_revised(previous, revision)
-            return {
-                "revision_number": revision.revision_number,
-                "operator_intent_path": str(
-                    (workflow.session_directory / "shared" / "operator_intent.md").resolve()
-                ),
-            }
-
-        async def request_exploration_direction(
-            direction: str,
-            suggested_parallel_explorers: int | None = None,
-            *,
-            workflow: TaskDefaultWorkflow,
-        ) -> dict[str, object]:
-            """Queue an explicit user/Coordinator strategic direction for autonomous Explorer pickup."""
-            cleaned = direction.strip()
-            if not cleaned:
-                raise ToolError("`direction` must be non-empty.")
-            if cleaned not in workflow.checkpoint.requested_directions:
-                workflow.checkpoint.requested_directions.append(cleaned)
-            if suggested_parallel_explorers is not None and suggested_parallel_explorers >= 1:
-                workflow.checkpoint.suggested_orthogonal_tracks = int(suggested_parallel_explorers)
-            record_operator_intent(
-                workflow.session_directory,
-                source="Operator direction request (`Coordinator`)",
-                note=cleaned,
-            )
-            workflow.save_checkpoint()
-            workflow.wake_explorers()
-            return {
-                "queued_direction": cleaned,
-                "pending_count": len(workflow.checkpoint.requested_directions),
-            }
-
-        async def relay_experiment_result(
-            exploration_id: str,
-            report_submission: ExperimentReportSubmission,
-            report_markdown: str | None = None,
-            *,
-            workflow: TaskDefaultWorkflow,
-        ) -> dict[str, object]:
-            """Relay an externally executed `ExperimentReportSubmission` when `Experimenter` is omitted."""
-            item = workflow.exploration_pool.get(exploration_id.strip())
-            eid = item.exploration_id or exploration_id.strip()
-            item_dir = workflow.exploration_pool.item_directory(eid, item.name)
-            write_private_text(
-                item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-                (report_markdown or report_submission.experiment_summary).strip() + "\n",
-            )
-            write_private_text(
-                item_dir / EXPERIMENT_REPORT_FILENAME,
-                report_submission.model_dump_json(indent=2) + "\n",
-            )
-            workflow.experiments.publish_report_from_disk(
-                eid,
-                experimenter_name="coordinator",
-                experimenter_model=self.agent_runtime.agent_config.model,
-            )
-            return {"settled_experiment_id": eid}
-
-        async def confirm_experiment_cleanup(
-            exploration_id: str,
-            *,
-            workflow: TaskDefaultWorkflow,
-        ) -> dict[str, object]:
-            """Release any interrupted hardware lease held by `exploration_id`."""
-            workflow.experiments.release_item_lease(exploration_id.strip())
-            workflow.save_checkpoint()
-            return {"released_exploration_id": exploration_id.strip()}
-
-        async def resume_workflow(*, workflow: TaskDefaultWorkflow) -> dict[str, int]:
-            """Resume a paused `TaskDefaultWorkflow` session."""
-            rev = await resume_pool_workflow(workflow)
-            await workflow.activate_from_coordinator()
-            workflow.wake_explorers()
-            workflow.experiments.notify_queue()
-            return {"resumed_revision_number": rev.revision_number}
-
-        async def stop_workflow(
-            reason: str,
-            finish_task: bool = False,
-            *,
-            workflow: TaskDefaultWorkflow,
-        ) -> dict[str, object]:
-            """Pause (`finish_task=False`) or conclude (`finish_task=True`) the active session."""
-            return stop_pool_workflow(workflow, reason, finish_task=finish_task)
-
         super().__init__(
             agent_name,
             workgroup,
             agent_config,
             workflow=workflow,
             coordinator_tools=(
-                submit_task,
-                request_exploration_direction,
-                relay_experiment_result,
-                confirm_experiment_cleanup,
-                resume_workflow,
-                stop_workflow,
+                self.submit_task,
+                self.request_exploration_direction,
+                self.relay_experiment_result,
+                self.confirm_experiment_cleanup,
+                self.resume_workflow,
+                self.stop_workflow,
             ),
         )
+
+    async def submit_task(
+        self,
+        task_submission: TaskSubmission,
+        *,
+        workflow: TaskDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Publish or revise the task declaration and persist `shared/operator_intent.md`."""
+        roles = task_submission.agent_team.roles
+        if CoordinatorAgent.role_name in roles:
+            raise ToolError(
+                "Omit `Coordinator` from `agent_team.roles` (Coordinator uses the entry `--harness`/`--model`)."
+            )
+        allowed = {*workflow.agent_roles, *workflow.companion_role_names} - {
+            CoordinatorAgent.role_name
+        }
+        unknown = sorted(set(roles) - allowed)
+        if unknown:
+            raise ToolError(f"Unknown role(s) {unknown}; allowed roles: {sorted(allowed)}.")
+        effective_roles = workflow.effective_team_roles(roles)
+        for req_role in workflow.required_team_role_names:
+            if not any(a.quota != 0 for a in effective_roles.get(req_role, ())):
+                raise ToolError(f"`agent_team.roles.{req_role}` must allocate quota >= 1.")
+
+        previous, revision = await commit_coordinator_task_submission(
+            workflow,
+            task_submission,
+            effective_roles,
+        )
+        charter_body = "\n".join(
+            [
+                *task_submission.task_comments,
+                f"Stop conditions: {list(task_submission.constraints.stop_conditions)}",
+                f"Invariants: {dict(task_submission.constraints.common_constraints)}",
+            ]
+        )
+        record_operator_intent(
+            workflow.session_directory,
+            source=f"Coordinator expanded task charter (revision #{revision.revision_number})",
+            note=task_submission.goal,
+            interpreted_intent=charter_body,
+        )
+        await workflow.activate_from_coordinator()
+        if previous is not None:
+            await workflow.on_coordinator_task_revised(previous, revision)
+        return {
+            "revision_number": revision.revision_number,
+            "operator_intent_path": str(
+                (workflow.session_directory / "shared" / "operator_intent.md").resolve()
+            ),
+        }
+
+    async def request_exploration_direction(
+        self,
+        direction: str,
+        suggested_parallel_explorers: int | None = None,
+        *,
+        workflow: TaskDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Queue an explicit user/Coordinator strategic direction for autonomous Explorer pickup."""
+        cleaned = direction.strip()
+        if not cleaned:
+            raise ToolError("`direction` must be non-empty.")
+        if cleaned not in workflow.checkpoint.requested_directions:
+            workflow.checkpoint.requested_directions.append(cleaned)
+        if suggested_parallel_explorers is not None and suggested_parallel_explorers >= 1:
+            workflow.checkpoint.suggested_orthogonal_tracks = int(suggested_parallel_explorers)
+        record_operator_intent(
+            workflow.session_directory,
+            source="Operator direction request (`Coordinator`)",
+            note=cleaned,
+        )
+        workflow.save_checkpoint()
+        workflow.explorers.wake_all()
+        return {
+            "queued_direction": cleaned,
+            "pending_count": len(workflow.checkpoint.requested_directions),
+        }
+
+    async def relay_experiment_result(
+        self,
+        exploration_id: str,
+        report_submission: ExperimentReportSubmission,
+        report_markdown: str | None = None,
+        *,
+        workflow: TaskDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Relay an externally executed `ExperimentReportSubmission` when `Experimenter` is omitted."""
+        item = workflow.exploration_pool.get(exploration_id.strip())
+        eid = item.exploration_id or exploration_id.strip()
+        item_dir = workflow.exploration_pool.item_directory(eid, item.name)
+        write_private_text(
+            item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+            (report_markdown or report_submission.experiment_summary).strip() + "\n",
+        )
+        write_private_text(
+            item_dir / EXPERIMENT_REPORT_FILENAME,
+            report_submission.model_dump_json(indent=2) + "\n",
+        )
+        try:
+            workflow.experiments.publish_report_from_disk(
+                eid,
+                experimenter_name="coordinator",
+                experimenter_model=self.agent_runtime.agent_config.model,
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        return {"settled_experiment_id": eid}
+
+    async def confirm_experiment_cleanup(
+        self,
+        exploration_id: str,
+        *,
+        workflow: TaskDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Release any interrupted hardware lease held by `exploration_id`."""
+        workflow.experiments.release_item_lease(exploration_id.strip())
+        workflow.save_checkpoint()
+        return {"released_exploration_id": exploration_id.strip()}
+
+    async def resume_workflow(self, *, workflow: TaskDefaultWorkflow) -> dict[str, int]:
+        """Resume a paused `TaskDefaultWorkflow` session."""
+        rev = await resume_pool_workflow(workflow)
+        await workflow.activate_from_coordinator()
+        workflow.explorers.wake_all()
+        workflow.experiments.notify_queue()
+        return {"resumed_revision_number": rev.revision_number}
+
+    async def stop_workflow(
+        self,
+        reason: str,
+        *,
+        finish_task: bool = False,
+        workflow: TaskDefaultWorkflow,
+    ) -> dict[str, object]:
+        """Pause (`finish_task=False`) or conclude (`finish_task=True`) the active session."""
+        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class ExplorerAgent(BaseAgent):
@@ -317,19 +278,9 @@ class ExplorerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
-        """Render `common/system.j2` + `explorer/system.j2` across active/node-pinned overlays."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
-                self.workflow.render_role_prompt(
-                    "explorer/system.j2",
-                    {"role_name": self.role_name},
-                    exploration_id=exploration_id,
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
+    # ------------------------------------------------------------------
+    # Read-only state queries
+    # ------------------------------------------------------------------
 
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Surface active slot step, node checkout, record, and artifacts on Turn-1 boundary rotation cards."""
@@ -368,6 +319,24 @@ class ExplorerAgent(BaseAgent):
             return draft_path.read_text(encoding="utf-8").strip()
         return ""
 
+    # ------------------------------------------------------------------
+    # Prompt refresh and step-gated MCP tool mutations
+    # ------------------------------------------------------------------
+
+    def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
+        """Render `common/system.j2` + `explorer/system.j2` across active/node-pinned overlays."""
+        prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
+                self.workflow.render_role_prompt(
+                    "explorer/system.j2",
+                    {"role_name": self.role_name},
+                    exploration_id=exploration_id,
+                ),
+            ]
+        )
+        self.update_system_prompt(prompt)
+
     async def send_team_message(
         self,
         scope: SharedVisibilityScope,
@@ -395,6 +364,7 @@ class ExplorerAgent(BaseAgent):
         study_mode: TargetProfileStudyMode = "cold_start",
         orthogonal_parallel_tracks: int | None = None,
         summary: str = "",
+        *,
         continue_study: bool = False,
     ) -> dict[str, object]:
         """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md` and `target_profile.md`."""
@@ -485,7 +455,7 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.explorers.baseline_claim_owner_slot = self.bound_slot.slot_index
         else:
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
-            self.workflow.wake_explorers()
+            self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
         return {
             "completed_study_mode": study_mode,
@@ -550,7 +520,7 @@ class ExplorerAgent(BaseAgent):
                 rationale=rationale,
             )
             plan = plan_reference_adoption(submission, workflow=self.workflow)
-        except Exception as error:
+        except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
         plan_text = format_adoption_plan_for_review(plan)
@@ -593,7 +563,7 @@ class ExplorerAgent(BaseAgent):
                 if self.workflow.target_profile_path.is_file():
                     self.workflow.checkpoint.target_profile_baseline_calibrated = True
                 self.step_next_state = ExplorerStep.SELECT_DIRECTION
-                self.workflow.wake_explorers()
+                self.workflow.explorers.wake_all()
         else:
             self.step_next_state = ExplorerStep.PREPARE_BASELINE
         return {"adopted_ids": committed_ids, "checker": checker_name}
@@ -629,7 +599,6 @@ class ExplorerAgent(BaseAgent):
 
             record_md = self.read_draft_text(self.record_draft_path) or description.strip()
             spec_md = self.read_draft_text(self.spec_draft_path) or None
-
             clean_family = " ".join(mechanism_family.split())[:120]
             clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
             sub = ExplorationSubmission(
@@ -644,7 +613,7 @@ class ExplorerAgent(BaseAgent):
             )
             if not is_baseline:
                 self.workflow.validate_direction_submission(sub, record_md)
-        except Exception as error:
+        except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
         rev = self.workflow.task.current_task
@@ -686,12 +655,15 @@ class ExplorerAgent(BaseAgent):
                 record_entry=record_md,
             )
             item = self.workflow.exploration_pool.get(eid)
-            self.workflow.validate_exploration_submission(
-                item,
-                record_markdown=record_md,
-                experiment_spec=spec_md,
-                evaluation_mode="full",
-            )
+            try:
+                self.workflow.validate_exploration_submission(
+                    item,
+                    record_markdown=record_md,
+                    experiment_spec=spec_md,
+                    evaluation_mode="full",
+                )
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
             slot.active_item_id = eid
             slot.prose_fix_used = False
             slot.live_focus = None
@@ -753,7 +725,7 @@ class ExplorerAgent(BaseAgent):
         slot.live_focus = None
         slot.feedback = None
         self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
-        self.workflow.wake_explorers()
+        self.workflow.explorers.wake_all()
         return {
             "exploration_id": eid,
             "provisioned_from_parent_id": chosen_parent,
@@ -790,7 +762,7 @@ class ExplorerAgent(BaseAgent):
             ws.rename(backup)
         try:
             provision_workspace_checkout(parent_src[0], ws)
-        except Exception as error:
+        except DOMAIN_TOOL_ERRORS as error:
             shutil.rmtree(ws, ignore_errors=True)
             if backup.exists():
                 backup.rename(ws)
@@ -806,6 +778,7 @@ class ExplorerAgent(BaseAgent):
     async def submit_exploration_update(
         self,
         exploration_id: str,
+        *,
         has_experiment: bool = True,
         required_units: int = 1,
         evaluation_mode: EvaluationMode = "full",
@@ -887,14 +860,14 @@ class ExplorerAgent(BaseAgent):
             )
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
-                self.workflow.settle_retired_candidate(
+                self.workflow.explorers.settle_retired_candidate(
                     self.bound_slot,
                     updated_item,
                     reason=reason_text,
                 )
                 self.step_next_state = (
                     ExplorerStep.STUDY_PRIMARY
-                    if self.workflow.should_route_slot_to_impasse_study(self.bound_slot)
+                    if self.workflow.explorers.should_route_slot_to_impasse_study(self.bound_slot)
                     else ExplorerStep.SELECT_DIRECTION
                 )
             else:
@@ -905,7 +878,7 @@ class ExplorerAgent(BaseAgent):
                     analysis_summary=reason_text,
                 )
                 self.step_next_state = ExplorerStep.SELECT_DIRECTION
-                self.workflow.wake_explorers()
+                self.workflow.explorers.wake_all()
             return {"exploration_id": eid, "status": "retired"}
 
         try:
@@ -934,6 +907,7 @@ class ExplorerAgent(BaseAgent):
         exploration_id: str,
         action: NextAction,
         analysis_summary: str,
+        *,
         adopted_conditions: list[str] | None = None,
         publish: bool = False,
         knowledge_note: KnowledgeNoteProposal | None = None,
@@ -951,7 +925,7 @@ class ExplorerAgent(BaseAgent):
         if knowledge_note is not None:
             try:
                 knowledge_note.validated_markdown()
-            except Exception as error:
+            except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(f"Invalid `knowledge_note`: {error}") from error
 
         try:
@@ -995,7 +969,7 @@ class ExplorerAgent(BaseAgent):
             self.step_next_state = ExplorerStep.BLIND_CHECK
             return {"exploration_id": eid, "next_step": "blind_check"}
 
-        self.workflow.settle_retired_candidate(
+        self.workflow.explorers.settle_retired_candidate(
             slot,
             item,
             reason=analysis_summary.strip(),
@@ -1003,7 +977,7 @@ class ExplorerAgent(BaseAgent):
         )
         self.step_next_state = (
             ExplorerStep.STUDY_PRIMARY
-            if self.workflow.should_route_slot_to_impasse_study(slot)
+            if self.workflow.explorers.should_route_slot_to_impasse_study(slot)
             else ExplorerStep.SELECT_DIRECTION
         )
         return {"exploration_id": eid, "status": "retired"}
@@ -1040,6 +1014,10 @@ class ExperimenterAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
+    # ------------------------------------------------------------------
+    # Read-only queries
+    # ------------------------------------------------------------------
+
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose leased node IDs owned by this Experimenter for `agent_states.json` and usage attribution."""
         return tuple(
@@ -1047,6 +1025,14 @@ class ExperimenterAgent(BaseAgent):
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
         )
+
+    async def list_experiments(self) -> dict[str, object]:
+        """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
+        return self.workflow.experiments.snapshot_status_for_agent(self.agent_name)
+
+    # ------------------------------------------------------------------
+    # Prompt refresh and MCP tool mutations
+    # ------------------------------------------------------------------
 
     def refresh_system_prompt(self) -> None:
         """Render `common/system.j2` + `experimenter/system.j2`."""
@@ -1090,7 +1076,7 @@ class ExperimenterAgent(BaseAgent):
                 f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
             )
         self.workflow.experiments.runbook_ready = True
-        self.workflow.wake_explorers()
+        self.workflow.explorers.wake_all()
         return {"runbook_ready": True, "summary": summary.strip()}
 
     async def set_experiment_capacity(
@@ -1106,10 +1092,6 @@ class ExperimenterAgent(BaseAgent):
         if self.workflow.runbook_path.is_file():
             self.workflow.experiments.runbook_ready = True
         return {"units": list(clean), "reason": reason.strip()}
-
-    async def list_experiments(self) -> dict[str, object]:
-        """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
-        return self.workflow.experiments.snapshot_status_for_agent(self.agent_name)
 
     async def claim_experiment(
         self,
@@ -1158,13 +1140,16 @@ class ExperimenterAgent(BaseAgent):
 
         lease = self.workflow.experiments.active_leases.get(eid)
         if lease is None:
-            lease = self.workflow.experiments.claim_units(
-                eid,
-                owner=self.agent_name,
-                resource_ids=None,
-                note=note.strip(),
-                experimenter_model=self.agent_runtime.agent_config.model,
-            )
+            try:
+                lease = self.workflow.experiments.claim_units(
+                    eid,
+                    owner=self.agent_name,
+                    resource_ids=None,
+                    note=note.strip(),
+                    experimenter_model=self.agent_runtime.agent_config.model,
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         lease.pid = pid
         lease.note = note.strip()
         if experiment_commands:
@@ -1180,6 +1165,7 @@ class ExperimenterAgent(BaseAgent):
         self,
         exploration_id: str,
         reason: str,
+        *,
         disposition: Literal["bounce", "retire", "supersede", "defer"] = "bounce",
         retire: bool = False,
         resources_released: bool = True,
@@ -1204,7 +1190,7 @@ class ExperimenterAgent(BaseAgent):
             )
         self.settled_in_turn.add(eid)
         self.workflow.save_checkpoint()
-        self.workflow.wake_explorers()
+        self.workflow.explorers.wake_all()
         return {"exploration_id": eid, "disposition": disposition}
 
     async def submit_experiment_report(self, exploration_id: str) -> dict[str, object]:
@@ -1217,12 +1203,67 @@ class ExperimenterAgent(BaseAgent):
                 experimenter_name=self.agent_name,
                 experimenter_model=self.agent_runtime.agent_config.model,
             )
-        except Exception as error:
+        except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         self.settled_in_turn.add(eid)
         self.workflow.save_checkpoint()
-        self.workflow.wake_explorers()
+        self.workflow.explorers.wake_all()
         return {
             "exploration_id": eid,
             "measurements_recorded": len(report.measurements),
         }
+
+
+# ------------------------------------------------------------------
+# Shared team-messaging and filesystem slug helpers
+# ------------------------------------------------------------------
+
+
+async def send_scoped_team_message(
+    sender: BaseAgent,
+    workflow: TaskDefaultWorkflow,
+    *,
+    scope: SharedVisibilityScope,
+    message: str,
+    target: str | None = None,
+) -> dict[str, object]:
+    """Persist and deliver a concise Stigmergy team message across `workgroup`, `global`, or `member`."""
+    cleaned = message.strip()
+    if not cleaned:
+        raise ToolError("`message` must be non-empty.")
+    resolved_target = (
+        sender.workgroup.workgroup_name
+        if scope == "workgroup" and not (target and target.strip())
+        else (target.strip() if target else None)
+    )
+    workflow.shared_docs.append_message(
+        sender=sender.get_full_name(),
+        scope=scope,
+        audience=resolved_target or "global",
+        message=cleaned,
+    )
+    delivered: list[str] = []
+    for member in (
+        *workflow.agent_scheduler.active_agents,
+        *workflow.agent_scheduler.dormant_agents,
+    ):
+        if member is sender or member.role_name in ("Coordinator", "Checker"):
+            continue
+        matches = (
+            scope == "global"
+            or (scope == "workgroup" and member.workgroup.workgroup_name == resolved_target)
+            or (
+                scope == "member" and resolved_target in (member.get_full_name(), member.agent_name)
+            )
+        )
+        if matches:
+            member.add_to_inbox(cleaned, sender=sender.get_full_name())
+            delivered.append(member.get_full_name())
+    return {"posted": True, "scope": scope, "delivered_to": delivered}
+
+
+def slugify_workspace_label(name: str) -> str:
+    """Convert an exploration `name` into a clean filesystem directory suffix."""
+    chars = [ch if ch.isalnum() else "-" for ch in name.strip()]
+    collapsed = "-".join(part for part in "".join(chars).split("-") if part)
+    return (collapsed[:48] or "node").strip("-")

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Pure `MAINTAIN_STATE_GRAPH` state-driven execution loop, slice relay, and blind checker dispatch."""
+"""Declarative `MAINTAIN_STATE_GRAPH` execution loop, clean slice relay, and 2-pass blind `Checker`."""
 
 from __future__ import annotations
 
@@ -55,17 +55,19 @@ from .tools import (
     SliceExecutionReport,
     build_maintain_shared_context,
     commit_maintenance_turn,
-    compute_candidate_change_ledger,
     create_maintenance_candidate,
+    validate_blind_technical_review,
+    validate_maintenance_check,
+    validate_scope_and_design_plan,
+    validate_slice_execution,
+)
+from .worktree import (
+    compute_candidate_change_ledger,
     discover_git_changed_paths,
     reset_maintenance_worktree_to_base,
     resolve_active_maintainer_worktree,
     resolve_parent_worktree_path,
     resolve_worktree_base_revision,
-    validate_blind_technical_review,
-    validate_maintenance_check,
-    validate_scope_and_design_plan,
-    validate_slice_execution,
 )
 
 if TYPE_CHECKING:
@@ -81,608 +83,31 @@ __all__ = [
 ]
 
 
-def compute_maintain_module_footprint_rows(
-    worktree_root: Path,
-    *,
-    base_rev: str | None,
-    planned_slices: Sequence[PlannedMaintenanceSlice],
-    touched_paths: Sequence[str | Path],
-) -> list[str]:
-    """Build objective `base_lines -> current_lines (+delta)` footprint rows with zero magic thresholds."""
-    if not worktree_root.is_dir():
-        return []
-    candidate_rels: set[str] = set()
-    for slice_item in planned_slices:
-        for mod in slice_item.target_modules:
-            cleaned = mod.strip().lstrip("./")
-            if cleaned and (worktree_root / cleaned).is_file():
-                candidate_rels.add(cleaned)
-    for raw_p in touched_paths:
-        p = Path(raw_p)
-        resolved = p if p.is_absolute() else (worktree_root / p)
-        if resolved.is_file():
-            with suppress(ValueError):
-                candidate_rels.add(
-                    resolved.resolve().relative_to(worktree_root.resolve()).as_posix()
-                )
-
-    if not candidate_rels:
-        src_root = worktree_root / "src"
-        if not src_root.is_dir():
-            return []
-        sized: list[tuple[int, str]] = []
-        for py_file in src_root.rglob("*.py"):
-            with suppress(OSError, ValueError):
-                lines_now = py_file.read_bytes().count(b"\n")
-                rel = py_file.resolve().relative_to(worktree_root.resolve()).as_posix()
-                sized.append((lines_now, rel))
-        sized.sort(reverse=True)
-        return [
-            f"- `{rel}`: `{lines_now}` lines (repository largest modules reference)"
-            for lines_now, rel in sized[:8]
-        ]
-
-    rev = (base_rev or "HEAD").strip() or "HEAD"
-    deltas = compute_touched_file_line_deltas(
-        worktree_root,
-        diff_target=rev,
-        changed_rel_paths=sorted(candidate_rels),
-    )
-    rows: list[str] = []
-    for rel, base_lines, cur_lines, state_tag in deltas[:16]:
-        delta = cur_lines - base_lines
-        if state_tag == "new":
-            rows.append(f"- `{rel}`: `0 -> {cur_lines}` lines (`+{cur_lines}` new)")
-        elif state_tag == "deleted":
-            rows.append(f"- `{rel}`: `{base_lines} -> 0` lines (`{delta}` deleted)")
-        else:
-            rows.append(f"- `{rel}`: `{base_lines} -> {cur_lines}` lines (`{delta:+d}`)")
-    return rows
-
-
-def build_maintain_register_sections(
-    workflow: ForersiMaintainWorkflow,
-    maintainer: MaintainerAgent,
-    *,
-    planned_slices: Sequence[PlannedMaintenanceSlice],
-    completed_slice_ids: Sequence[str],
-    unresolved_defects: Sequence[str] = (),
-    footprint_rows: Sequence[str] = (),
-) -> list[tuple[str, list[str]]]:
-    """Build non-compressed frozen-slice and worktree status sections for `working_register.md`."""
-    sections: list[tuple[str, list[str]]] = []
-    state_rows: list[str] = [
-        f"- Active mode: `{workflow.checkpoint.active_mode}` | scope: `{workflow.checkpoint.active_scope}`",
-        f"- Active candidate: `{maintainer.active_candidate_id or 'none'}` | remote PR actions authorized: `{workflow.checkpoint.allow_remote_pr_actions}`",
-    ]
-    if maintainer.active_candidate_id:
-        active_wt = resolve_active_maintainer_worktree(maintainer)
-        state_rows.append(f"- Active worktree checkout: `{active_wt}`")
-    sections.append(("Active Maintenance Worktree & Exclusive Scope", state_rows))
-
-    if planned_slices:
-        completed_set = set(completed_slice_ids)
-        slice_rows: list[str] = []
-        for item in planned_slices:
-            marker = "DONE" if item.slice_id in completed_set else "PENDING"
-            modules = ", ".join(f"`{mod}`" for mod in item.target_modules)
-            slice_rows.append(
-                f"- [{marker}] `{item.slice_id}` ({item.expected_net_direction}): "
-                f"modules={modules} | fast probe: `{item.fast_probe_command}`"
-            )
-        sections.append(("Frozen Maintenance Slices & Fast Probes", slice_rows))
-
-    if footprint_rows:
-        sections.append(
-            (
-                "Touched & Planned Module Line-Count Footprint (Base -> Current)",
-                list(footprint_rows),
-            )
-        )
-
-    clean_defects = [defect.strip() for defect in unresolved_defects if defect and defect.strip()]
-    if clean_defects:
-        sections.append(
-            (
-                "Unresolved Slice Defects / Carryover Pitfalls",
-                [f"- {defect}" for defect in clean_defects],
-            )
-        )
-    return sections
-
-
-async def run_maintainer_graph_cycle(
-    maintainer: MaintainerAgent,
-    revision: TaskRevision,
-    *,
-    wake_reasons: tuple[str, ...],
-    feedback: str | None = None,
-) -> tuple[MaintenanceTurnDecision, SliceExecutionReport | None]:
-    """Drive `SCOPE_AND_DESIGN` -> `IMPLEMENT_SLICE_AND_VERIFY` (or relay) -> `SETTLE_TURN`."""
-    workflow = maintainer.workflow
-    repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
-    intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, repo_root)
-    started_steering_rev = int(workflow.checkpoint.steering_revision)
-    cycle = workflow.start_resumable_cycle(
-        maintainer,
-        revision_number=int(revision.revision_number),
-        cycle_signature=[
-            int(revision.revision_number),
-            feedback or "",
-            operator_intent_digest(intent_path),
-            started_steering_rev,
-        ],
-        next_review_number=len(maintainer.reports.published_names()) + 1,
-    )
-    maintainer.review_number = cycle.review_number
-    maintainer.review_path = cycle.review_path
-    maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
-    maintainer.current_plan = None
-    maintainer.current_execution = None
-    await workflow.ensure_fresh_report()
-
-    def attach_register_tail(
-        step_prompt: str,
-        *,
-        step_name: str,
-        planned: Sequence[PlannedMaintenanceSlice] = (),
-        completed: Sequence[str] = (),
-        defects: Sequence[str] = (),
-        touched: Sequence[str | Path] = (),
-    ) -> str:
-        active_wt = (
-            resolve_active_maintainer_worktree(maintainer)
-            if maintainer.active_candidate_id
-            else repo_root
-        )
-        effective_touched: list[str | Path] = list(touched)
-        base_rev = (
-            resolve_worktree_base_revision(workflow, active_wt)
-            if active_wt.is_dir() and (active_wt / ".git").exists()
-            else None
-        )
-        if not effective_touched and active_wt.is_dir() and (active_wt / ".git").exists():
-            parent_wt = resolve_parent_worktree_path(workflow, active_wt)
-            effective_touched = list(
-                discover_git_changed_paths(
-                    active_wt,
-                    git_base=base_rev,
-                    parent_directory=parent_wt,
-                )
-            )
-        planned_target_paths = [
-            mod for slice_item in planned for mod in slice_item.target_modules
-        ]
-        footprint_rows = compute_maintain_module_footprint_rows(
-            active_wt,
-            base_rev=base_rev,
-            planned_slices=planned,
-            touched_paths=effective_touched,
-        )
-        steers = [feedback] if feedback else []
-        return append_working_register_reminder(
-            step_prompt,
-            workflow.session_directory,
-            active_step=step_name,
-            active_member=maintainer.get_full_name(),
-            compaction_events=maintainer.observed_compaction_events,
-            compaction_reanchor_due=(
-                maintainer.observed_compaction_events > 0
-                or step_name == MaintainStep.SETTLE_TURN.value
-            ),
-            latest_steers=steers,
-            dynamic_sections=build_maintain_register_sections(
-                workflow,
-                maintainer,
-                planned_slices=planned,
-                completed_slice_ids=completed,
-                unresolved_defects=defects,
-                footprint_rows=footprint_rows,
-            ),
-            touched_paths=effective_touched,
-            planned_paths=planned_target_paths,
-            active_workspace=active_wt,
-            repository_root=repo_root,
-            default_topics=("code_style", "code_review"),
-        )
-
-    s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
-    assert s1_spec.template is not None
-    stage1_ctx: dict[str, object] = {
-        "revision": revision.revision_number,
-        "task_file": revision.revision_file_path.resolve(),
-        "operator_intent_path": intent_path,
-        "operator_intent_exists": intent_path.is_file(),
-        "coordinator_transcript_paths": coordinator_transcript_paths(workflow.session_directory),
-        "wake_reasons": wake_reasons,
-        "feedback": feedback,
-        "repository_root": str(repo_root),
-        "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
-        "pool_items": workflow.exploration_pool.list(),
-        "workspaces_directory": workflow.workspaces_directory,
-        "review_path": maintainer.review_path,
-        "reference_sessions": workflow.reference_sessions,
-        "graduation_paths": grad_paths,
-        "principle_paths": principle_paths,
-        "shared_directory": workflow.shared_directory,
-        "step_tool": ScopeAndDesignPlan.tool_name,
-    }
-
-    def sync_restored_execution(item: SliceExecutionReport) -> None:
-        maintainer.active_candidate_id = item.candidate_id
-
-    try:
-        with maintainer.track_cycle_active_work():
-            workflow.checkpoint.current_stage = MaintainStep.SCOPE_AND_DESIGN.value
-            plan = await cycle.run_step(
-                "plan",
-                ScopeAndDesignPlan,
-                template=s1_spec.template,
-                context=stage1_ctx,
-                step=MaintainStep.SCOPE_AND_DESIGN.value,
-                validate=lambda item: validate_scope_and_design_plan(maintainer, item),
-                on_restored=lambda item: validate_scope_and_design_plan(maintainer, item),
-                prompt_tail_builder=lambda raw_prompt: attach_register_tail(
-                    raw_prompt,
-                    step_name=MaintainStep.SCOPE_AND_DESIGN.value,
-                    planned=load_planned_slices(workflow),
-                    completed=workflow.checkpoint.completed_slice_ids,
-                ),
-                retry_prompt=(
-                    "Complete causal/liability audit, primary sources, bidirectional tradeoffs, "
-                    f"and frozen slices via `{ScopeAndDesignPlan.tool_name}`."
-                ),
-            )
-            maintainer.current_plan = plan
-            plan_path = (
-                workflow.workflow_runtime_directory / f"plan_cycle_{maintainer.review_number}.json"
-            )
-            plan_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(
-                plan_path,
-                json.dumps(plan.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-            )
-            frozen_slice_ids = [slice_item.slice_id for slice_item in plan.planned_slices]
-            cycle.write_state_card(
-                [
-                    f"# Infrastructure-Layer Cycle #{maintainer.review_number} State Card",
-                    f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
-                    f"- Plan artifact: `{plan_path}` | Frozen slices: {frozen_slice_ids}",
-                ]
-            )
-
-            if plan.requires_new_worktree_execution:
-                MAINTAIN_STATE_GRAPH.validate_transition(
-                    MaintainStep.SCOPE_AND_DESIGN,
-                    MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
-                )
-                workflow.checkpoint.current_stage = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
-                s2_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
-                assert s2_spec.template is not None
-                while True:
-                    planned_slices = load_planned_slices(workflow)
-                    completed_ids = list(workflow.checkpoint.completed_slice_ids)
-                    remaining_slices = [
-                        slice_item
-                        for slice_item in planned_slices
-                        if slice_item.slice_id not in completed_ids
-                    ]
-                    active_worktree_str = (
-                        str(resolve_active_maintainer_worktree(maintainer))
-                        if maintainer.active_candidate_id
-                        else None
-                    )
-                    prior_defects = (
-                        maintainer.current_execution.unresolved_defects
-                        if maintainer.current_execution is not None
-                        else ()
-                    )
-                    prior_touched = (
-                        maintainer.current_execution.touched_or_reviewed_files
-                        if maintainer.current_execution is not None
-                        else ()
-                    )
-                    execution = await cycle.run_step(
-                        "execution",
-                        SliceExecutionReport,
-                        template=s2_spec.template,
-                        step=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
-                        context={
-                            "mode": plan.mode,
-                            "scope": plan.scope,
-                            "repository_root": plan.repository_root,
-                            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
-                            "active_candidate_id": maintainer.active_candidate_id,
-                            "active_worktree_path": active_worktree_str,
-                            "plan_artifact_path": str(plan_path),
-                            "operator_intent_path": str(intent_path)
-                            if intent_path.is_file()
-                            else None,
-                            "planned_slices": planned_slices,
-                            "completed_slice_ids": completed_ids,
-                            "remaining_slices": remaining_slices,
-                            "superseded_paths_to_delete": plan.superseded_paths_to_delete,
-                            "verification_plan": plan.verification_plan,
-                            "feedback": feedback,
-                            "principle_paths": principle_paths,
-                            "create_tool": create_maintenance_candidate.__name__,
-                            "step_tool": SliceExecutionReport.tool_name,
-                        },
-                        validate=lambda item: validate_slice_execution(maintainer, item),
-                        on_restored=sync_restored_execution,
-                        prompt_tail_builder=lambda raw_prompt, ps=planned_slices, ci=completed_ids, pd=prior_defects, pt=prior_touched: (
-                            attach_register_tail(
-                                raw_prompt,
-                                step_name=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
-                                planned=ps,
-                                completed=ci,
-                                defects=pd,
-                                touched=pt,
-                            )
-                        ),
-                        retry_prompt=(
-                            "Complete slice edits, subtraction, and probe/local checks, then "
-                            f"submit `{SliceExecutionReport.tool_name}`."
-                        ),
-                    )
-                    maintainer.current_execution = execution
-                    cycle.write_state_card(
-                        [
-                            f"# Infrastructure-Layer Cycle #{maintainer.review_number} State Card",
-                            (
-                                f"- Candidate: `#{execution.candidate_id}` | "
-                                f"completed_slices={workflow.checkpoint.completed_slice_ids} | "
-                                f"verified={execution.local_verification_passed}"
-                            ),
-                            f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
-                        ],
-                        carryover_items=execution.unresolved_defects,
-                    )
-                    if execution.action == "next_slice":
-                        MAINTAIN_STATE_GRAPH.validate_transition(
-                            MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
-                            MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
-                        )
-                        latest_planned = load_planned_slices(workflow)
-                        still_remaining = [
-                            s
-                            for s in latest_planned
-                            if s.slice_id not in workflow.checkpoint.completed_slice_ids
-                        ]
-                        rotation_reason = should_rotate_conversation(
-                            compaction_events=maintainer.observed_compaction_events,
-                            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
-                            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
-                            call_count=maintainer.observed_call_count,
-                        )
-                        if (
-                            rotation_reason is not None
-                            and still_remaining
-                            and not execution.unresolved_defects
-                        ):
-                            attach_register_tail(
-                                "",
-                                step_name=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
-                                planned=latest_planned,
-                                completed=workflow.checkpoint.completed_slice_ids,
-                                defects=execution.unresolved_defects,
-                                touched=execution.touched_or_reviewed_files,
-                            )
-                            cycle.saved_cycle.pop("execution", None)
-                            workflow.persist_cycle_step(
-                                cycle.saved_cycle,
-                                expected_steering_revision=started_steering_rev,
-                            )
-                            relay_decision = MaintenanceTurnDecision(
-                                action="continue_iteration",
-                                candidate_id=execution.candidate_id,
-                                analysis_summary=execution.summary_of_evidence,
-                            )
-                            return relay_decision, execution
-                        cycle.saved_cycle.pop("execution", None)
-                        workflow.persist_cycle_step(
-                            cycle.saved_cycle,
-                            expected_steering_revision=started_steering_rev,
-                        )
-                        continue
-                    break
-
-            from_step = (
-                MaintainStep.IMPLEMENT_SLICE_AND_VERIFY
-                if plan.requires_new_worktree_execution
-                else MaintainStep.SCOPE_AND_DESIGN
-            )
-            MAINTAIN_STATE_GRAPH.validate_transition(from_step, MaintainStep.SETTLE_TURN)
-            workflow.checkpoint.current_stage = MaintainStep.SETTLE_TURN.value
-            s3_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SETTLE_TURN)
-            assert s3_spec.template is not None
-            planned_slices_final = load_planned_slices(workflow)
-            planned_ids = [slice_item.slice_id for slice_item in planned_slices_final]
-            completed_ids = list(workflow.checkpoint.completed_slice_ids)
-            remaining_ids = [sid for sid in planned_ids if sid not in completed_ids]
-            latest_exec = maintainer.current_execution
-            final_defects = latest_exec.unresolved_defects if latest_exec is not None else []
-            final_touched = latest_exec.touched_or_reviewed_files if latest_exec is not None else []
-            decision = await cycle.run_step(
-                None,
-                MaintenanceTurnDecision,
-                template=s3_spec.template,
-                step=MaintainStep.SETTLE_TURN.value,
-                context={
-                    "mode": plan.mode,
-                    "scope": plan.scope,
-                    "active_candidate_id": (
-                        latest_exec.candidate_id
-                        if latest_exec is not None
-                        else maintainer.active_candidate_id
-                    ),
-                    "active_worktree_path": str(resolve_active_maintainer_worktree(maintainer)),
-                    "local_verification_passed": (
-                        latest_exec.local_verification_passed if latest_exec is not None else None
-                    ),
-                    "completed_slice_ids": completed_ids,
-                    "remaining_slice_ids": remaining_ids,
-                    "unresolved_defects": final_defects,
-                    "review_path": maintainer.review_path,
-                    "pool_items": workflow.exploration_pool.list(),
-                    "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
-                    "tool": MaintenanceTurnDecision.tool_name,
-                },
-                validate=lambda item: commit_maintenance_turn(maintainer, item),
-                prompt_tail_builder=lambda raw_prompt: attach_register_tail(
-                    raw_prompt,
-                    step_name=MaintainStep.SETTLE_TURN.value,
-                    planned=planned_slices_final,
-                    completed=completed_ids,
-                    defects=final_defects,
-                    touched=final_touched,
-                ),
-                retry_prompt=f"Finalize this cycle via `{MaintenanceTurnDecision.tool_name}`.",
-            )
-            workflow.checkpoint.pending_cycle_state.clear()
-            return decision, None
-    finally:
-        maintainer.current_plan = None
-        maintainer.current_execution = None
-
-
-async def run_blind_check_passes(
-    checker: CheckerAgent,
-    revision: TaskRevision,
-    *,
-    decision: MaintenanceTurnDecision,
-    candidate: ExplorationItem | None,
-) -> MaintenanceCheckDecision:
-    """Execute a fresh-context zero-poisoning 2-pass blind review (`Pass 1` + `Pass 2`)."""
-    workflow = checker.workflow
-    await checker.reset_conversation()
-    checker.active_candidate_id = candidate.exploration_id if candidate is not None else None
-    try:
-        active_mode = workflow.checkpoint.active_mode
-        cand_wt = (
-            Path(candidate.code_workspace_path).resolve()
-            if (
-                candidate is not None
-                and candidate.code_workspace_path
-                and Path(candidate.code_workspace_path).is_dir()
-            )
-            else None
-        )
-        repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
-        audit_base = cand_wt or repo_root
-        intent_path, grad_paths, principle_paths = build_maintain_shared_context(
-            workflow,
-            audit_base,
-        )
-        base_rev, _, ledger = compute_candidate_change_ledger(workflow, audit_base, candidate)
-        orphans = (
-            scan_orphan_new_files(audit_base, git_base=base_rev) if active_mode == "evolve" else []
-        )
-        zero_code = bool(active_mode == "evolve" and not ledger.has_code_or_doc_changes)
-        disproof = (
-            workflow.checkpoint.zero_code_disproofs.get(candidate.exploration_id)
-            if candidate is not None and candidate.exploration_id
-            else None
-        )
-        blind_header = build_maintain_blind_check_header(
-            workflow,
-            change_ledger_headline=ledger.format_headline(),
-            candidate=candidate,
-            orphan_new_files=orphans,
-        )
-        common_ctx: dict[str, object] = {
-            "change_ledger_headline": ledger.format_headline(),
-            "is_zero_code_closure": zero_code,
-            "zero_code_disproof": disproof,
-            "maintenance_mode": active_mode,
-            "candidate": candidate,
-            "repository_root": str(repo_root),
-            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
-            "confirmed_stop_condition": decision.confirmed_stop_condition,
-            "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
-        }
-        pass1_ctx: dict[str, object] = {
-            **common_ctx,
-            "revision": revision.revision_number,
-            "task_file": revision.revision_file_path.resolve(),
-            "operator_intent_path": intent_path if intent_path.is_file() else None,
-            "graduation_paths": grad_paths,
-            "coordinator_transcript_paths": coordinator_transcript_paths(
-                workflow.session_directory
-            ),
-            "principle_paths": principle_paths,
-            "is_finish": decision.action == "finish",
-            "report_path": (
-                decision.report_path if active_mode in ("audit", "review_pr") else None
-            ),
-            "orphan_new_files": orphans,
-            "planned_slices": workflow.checkpoint.planned_slices,
-            "completed_slice_ids": workflow.checkpoint.completed_slice_ids,
-            "external_primary_references": workflow.checkpoint.external_primary_references,
-            "readonly_prototype_path": workflow.checkpoint.readonly_prototype_path,
-            "step_tool": BlindTechnicalReview.tool_name,
-        }
-        user_header = workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": checker.workgroup.workgroup_name,
-                "viewer_member": checker.get_full_name(),
-                "include_shared_messages": False,
-            },
-        )
-        pass1_prompt = merge_prompts(
-            [
-                blind_header,
-                workflow.render_role_prompt("checker/pass1_technical.j2", pass1_ctx),
-                user_header,
-            ]
-        )
-        pass1 = await checker.ask(
-            pass1_prompt,
-            BlindTechnicalReview,
-            step="pass1_blind_technical_review",
-            validate=lambda item: validate_blind_technical_review(
-                workflow,
-                item,
-                base_directory=audit_base,
-            ),
-            retry_prompt=(
-                "Read complete modified/caller modules, reconcile target items and tests "
-                f"cleanly, then submit `{BlindTechnicalReview.tool_name}`."
-            ),
-        )
-        pass2_ctx: dict[str, object] = {
-            **common_ctx,
-            "pass1_blocking_defects": pass1.blocking_defects,
-            "pass1_followup_notes": pass1.followup_notes,
-            "tool": MaintenanceCheckDecision.tool_name,
-        }
-        return await checker.ask(
-            workflow.render_role_prompt("checker/pass2_verdict.j2", pass2_ctx),
-            MaintenanceCheckDecision,
-            step="pass2_craft_and_verdict",
-            validate=lambda item: validate_maintenance_check(
-                workflow,
-                item,
-                pass1=pass1,
-                base_directory=audit_base,
-                inspected_paths=pass1.complete_modules_read,
-                is_zero_code_closure=zero_code,
-            ),
-            retry_prompt=(
-                "Verify code quality, bilingual docs, real checks, and PR authorization via "
-                f"`{MaintenanceCheckDecision.tool_name}`."
-            ),
-        )
-    finally:
-        checker.active_candidate_id = None
+# ------------------------------------------------------------------
+# Primary state-driven maintenance loop and stage drivers
+# ------------------------------------------------------------------
 
 
 async def run_maintenance_subflow(
     workflow: ForersiMaintainWorkflow,
     workspace_id: str,
 ) -> None:
-    """Drive `MAINTAIN_STATE_GRAPH`, same-worktree clean slice relay, and 2-pass blind `Checker`."""
+    """Drive `MAINTAIN_STATE_GRAPH`, same-worktree clean slice relay, and 2-pass blind `Checker`.
+
+    Called by `ForersiMaintainWorkflow.run_lead_subflow`. Persists `checkpoint.json`, `working_register.md`,
+    and `report.md` across every step, preserves pending operator feedback if interrupted mid-cycle,
+    and fails over `Maintainer` or `Checker` onto backup quota on `AgentQuotaExhaustedError`:
+
+        SCOPE_AND_DESIGN (freeze slices & route tradeoffs)
+            --> IMPLEMENT_SLICE_AND_VERIFY (per-slice <3s probes in isolated Git worktree)
+                +-- [next_slice + context rotation due] --> Turn-1 clean slice relay on same worktree
+                +-> [ready_to_settle] --> SETTLE_TURN
+                                              +-- promote_candidate / finish --> 2-pass BLIND_CHECK
+                                              |       +-- approved --> mature / confirm stop
+                                              |       +-- premise_or_bloat --> archive diff & hard-reset
+                                              |       +-> local_defect --> rework feedback
+                                              +-> retire_candidate / continue_iteration
+    """
     wake_reasons: tuple[str, ...] = ("session_resumed",) if workflow.resume else ("initial_intake",)
     transient_failures = 0
     while not workflow.shutting_down and not workflow.task.should_stop:
@@ -818,6 +243,308 @@ async def run_maintenance_subflow(
         workflow.checkpoint.pending_wake_reasons.clear()
 
 
+async def run_maintainer_graph_cycle(
+    maintainer: MaintainerAgent,
+    revision: TaskRevision,
+    *,
+    wake_reasons: tuple[str, ...],
+    feedback: str | None = None,
+) -> tuple[MaintenanceTurnDecision, SliceExecutionReport | None]:
+    """Drive `SCOPE_AND_DESIGN` -> `IMPLEMENT_SLICE_AND_VERIFY` (or relay) -> `SETTLE_TURN`."""
+    workflow = maintainer.workflow
+    repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
+    intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, repo_root)
+    started_steering_rev = int(workflow.checkpoint.steering_revision)
+    cycle = workflow.start_resumable_cycle(
+        maintainer,
+        revision_number=int(revision.revision_number),
+        cycle_signature=[
+            int(revision.revision_number),
+            feedback or "",
+            operator_intent_digest(intent_path),
+            started_steering_rev,
+        ],
+        next_review_number=len(maintainer.reports.published_names()) + 1,
+    )
+    maintainer.review_number = cycle.review_number
+    maintainer.review_path = cycle.review_path
+    maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
+    maintainer.current_plan = None
+    maintainer.current_execution = None
+    await workflow.ensure_fresh_report()
+
+    s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
+    assert s1_spec.template is not None
+    stage1_ctx: dict[str, object] = {
+        "revision": revision.revision_number,
+        "task_file": revision.revision_file_path.resolve(),
+        "operator_intent_path": intent_path,
+        "operator_intent_exists": intent_path.is_file(),
+        "coordinator_transcript_paths": coordinator_transcript_paths(workflow.session_directory),
+        "wake_reasons": wake_reasons,
+        "feedback": feedback,
+        "repository_root": str(repo_root),
+        "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+        "pool_items": workflow.exploration_pool.list(),
+        "workspaces_directory": workflow.workspaces_directory,
+        "review_path": maintainer.review_path,
+        "reference_sessions": workflow.reference_sessions,
+        "graduation_paths": grad_paths,
+        "principle_paths": principle_paths,
+        "shared_directory": workflow.shared_directory,
+        "step_tool": ScopeAndDesignPlan.tool_name,
+    }
+
+    def sync_restored_execution(item: SliceExecutionReport) -> None:
+        maintainer.active_candidate_id = item.candidate_id
+
+    try:
+        with maintainer.track_cycle_active_work():
+            workflow.checkpoint.current_stage = MaintainStep.SCOPE_AND_DESIGN.value
+            plan = await cycle.run_step(
+                "plan",
+                ScopeAndDesignPlan,
+                template=s1_spec.template,
+                context=stage1_ctx,
+                step=MaintainStep.SCOPE_AND_DESIGN.value,
+                validate=lambda item: validate_scope_and_design_plan(maintainer, item),
+                on_restored=lambda item: validate_scope_and_design_plan(maintainer, item),
+                prompt_tail_builder=lambda raw_prompt: attach_maintain_register_tail(
+                    maintainer,
+                    raw_prompt,
+                    repo_root=repo_root,
+                    step_name=MaintainStep.SCOPE_AND_DESIGN.value,
+                    feedback=feedback,
+                    planned=load_planned_slices(workflow),
+                    completed=workflow.checkpoint.completed_slice_ids,
+                ),
+                retry_prompt=(
+                    "Complete causal/liability audit, primary sources, bidirectional tradeoffs, "
+                    f"and frozen slices via `{ScopeAndDesignPlan.tool_name}`."
+                ),
+            )
+            maintainer.current_plan = plan
+            plan_path = (
+                workflow.workflow_runtime_directory / f"plan_cycle_{maintainer.review_number}.json"
+            )
+            plan_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(
+                plan_path,
+                json.dumps(plan.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
+            )
+            frozen_slice_ids = [slice_item.slice_id for slice_item in plan.planned_slices]
+            cycle.write_state_card(
+                [
+                    f"# Infrastructure-Layer Cycle #{maintainer.review_number} State Card",
+                    f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
+                    f"- Plan artifact: `{plan_path}` | Frozen slices: {frozen_slice_ids}",
+                ]
+            )
+
+            if plan.requires_new_worktree_execution:
+                MAINTAIN_STATE_GRAPH.validate_transition(
+                    MaintainStep.SCOPE_AND_DESIGN,
+                    MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
+                )
+                workflow.checkpoint.current_stage = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
+                s2_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
+                assert s2_spec.template is not None
+                while True:
+                    planned_slices = load_planned_slices(workflow)
+                    completed_ids = list(workflow.checkpoint.completed_slice_ids)
+                    remaining_slices = [
+                        slice_item
+                        for slice_item in planned_slices
+                        if slice_item.slice_id not in completed_ids
+                    ]
+                    active_worktree_str = (
+                        str(resolve_active_maintainer_worktree(maintainer))
+                        if maintainer.active_candidate_id
+                        else None
+                    )
+                    prior_defects = (
+                        maintainer.current_execution.unresolved_defects
+                        if maintainer.current_execution is not None
+                        else ()
+                    )
+                    prior_touched = (
+                        maintainer.current_execution.touched_or_reviewed_files
+                        if maintainer.current_execution is not None
+                        else ()
+                    )
+                    execution = await cycle.run_step(
+                        "execution",
+                        SliceExecutionReport,
+                        template=s2_spec.template,
+                        step=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
+                        context={
+                            "mode": plan.mode,
+                            "scope": plan.scope,
+                            "repository_root": plan.repository_root,
+                            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+                            "active_candidate_id": maintainer.active_candidate_id,
+                            "active_worktree_path": active_worktree_str,
+                            "plan_artifact_path": str(plan_path),
+                            "operator_intent_path": (
+                                str(intent_path) if intent_path.is_file() else None
+                            ),
+                            "planned_slices": planned_slices,
+                            "completed_slice_ids": completed_ids,
+                            "remaining_slices": remaining_slices,
+                            "superseded_paths_to_delete": plan.superseded_paths_to_delete,
+                            "verification_plan": plan.verification_plan,
+                            "feedback": feedback,
+                            "principle_paths": principle_paths,
+                            "create_tool": create_maintenance_candidate.__name__,
+                            "step_tool": SliceExecutionReport.tool_name,
+                        },
+                        validate=lambda item: validate_slice_execution(maintainer, item),
+                        on_restored=sync_restored_execution,
+                        prompt_tail_builder=lambda raw_prompt, ps=planned_slices, ci=completed_ids, pd=prior_defects, pt=prior_touched: (
+                            attach_maintain_register_tail(
+                                maintainer,
+                                raw_prompt,
+                                repo_root=repo_root,
+                                step_name=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
+                                feedback=feedback,
+                                planned=ps,
+                                completed=ci,
+                                defects=pd,
+                                touched=pt,
+                            )
+                        ),
+                        retry_prompt=(
+                            "Complete slice edits, subtraction, and probe/local checks, then "
+                            f"submit `{SliceExecutionReport.tool_name}`."
+                        ),
+                    )
+                    maintainer.current_execution = execution
+                    cycle.write_state_card(
+                        [
+                            f"# Infrastructure-Layer Cycle #{maintainer.review_number} State Card",
+                            (
+                                f"- Candidate: `#{execution.candidate_id}` | "
+                                f"completed_slices={workflow.checkpoint.completed_slice_ids} | "
+                                f"verified={execution.local_verification_passed}"
+                            ),
+                            f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
+                        ],
+                        carryover_items=execution.unresolved_defects,
+                    )
+                    if execution.action == "next_slice":
+                        MAINTAIN_STATE_GRAPH.validate_transition(
+                            MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
+                            MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
+                        )
+                        latest_planned = load_planned_slices(workflow)
+                        still_remaining = [
+                            s
+                            for s in latest_planned
+                            if s.slice_id not in workflow.checkpoint.completed_slice_ids
+                        ]
+                        rotation_reason = should_rotate_conversation(
+                            compaction_events=maintainer.observed_compaction_events,
+                            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
+                            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
+                            call_count=maintainer.observed_call_count,
+                        )
+                        if (
+                            rotation_reason is not None
+                            and still_remaining
+                            and not execution.unresolved_defects
+                        ):
+                            attach_maintain_register_tail(
+                                maintainer,
+                                "",
+                                repo_root=repo_root,
+                                step_name=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
+                                feedback=feedback,
+                                planned=latest_planned,
+                                completed=workflow.checkpoint.completed_slice_ids,
+                                defects=execution.unresolved_defects,
+                                touched=execution.touched_or_reviewed_files,
+                            )
+                            cycle.saved_cycle.pop("execution", None)
+                            workflow.persist_cycle_step(
+                                cycle.saved_cycle,
+                                expected_steering_revision=started_steering_rev,
+                            )
+                            relay_decision = MaintenanceTurnDecision(
+                                action="continue_iteration",
+                                candidate_id=execution.candidate_id,
+                                analysis_summary=execution.summary_of_evidence,
+                            )
+                            return relay_decision, execution
+                        cycle.saved_cycle.pop("execution", None)
+                        workflow.persist_cycle_step(
+                            cycle.saved_cycle,
+                            expected_steering_revision=started_steering_rev,
+                        )
+                        continue
+                    break
+
+            from_step = (
+                MaintainStep.IMPLEMENT_SLICE_AND_VERIFY
+                if plan.requires_new_worktree_execution
+                else MaintainStep.SCOPE_AND_DESIGN
+            )
+            MAINTAIN_STATE_GRAPH.validate_transition(from_step, MaintainStep.SETTLE_TURN)
+            workflow.checkpoint.current_stage = MaintainStep.SETTLE_TURN.value
+            s3_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SETTLE_TURN)
+            assert s3_spec.template is not None
+            planned_slices_final = load_planned_slices(workflow)
+            planned_ids = [slice_item.slice_id for slice_item in planned_slices_final]
+            completed_ids = list(workflow.checkpoint.completed_slice_ids)
+            remaining_ids = [sid for sid in planned_ids if sid not in completed_ids]
+            latest_exec = maintainer.current_execution
+            final_defects = latest_exec.unresolved_defects if latest_exec is not None else []
+            final_touched = latest_exec.touched_or_reviewed_files if latest_exec is not None else []
+            decision = await cycle.run_step(
+                None,
+                MaintenanceTurnDecision,
+                template=s3_spec.template,
+                step=MaintainStep.SETTLE_TURN.value,
+                context={
+                    "mode": plan.mode,
+                    "scope": plan.scope,
+                    "active_candidate_id": (
+                        latest_exec.candidate_id
+                        if latest_exec is not None
+                        else maintainer.active_candidate_id
+                    ),
+                    "active_worktree_path": str(resolve_active_maintainer_worktree(maintainer)),
+                    "local_verification_passed": (
+                        latest_exec.local_verification_passed if latest_exec is not None else None
+                    ),
+                    "completed_slice_ids": completed_ids,
+                    "remaining_slice_ids": remaining_ids,
+                    "unresolved_defects": final_defects,
+                    "review_path": maintainer.review_path,
+                    "pool_items": workflow.exploration_pool.list(),
+                    "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
+                    "tool": MaintenanceTurnDecision.tool_name,
+                },
+                validate=lambda item: commit_maintenance_turn(maintainer, item),
+                prompt_tail_builder=lambda raw_prompt: attach_maintain_register_tail(
+                    maintainer,
+                    raw_prompt,
+                    repo_root=repo_root,
+                    step_name=MaintainStep.SETTLE_TURN.value,
+                    feedback=feedback,
+                    planned=planned_slices_final,
+                    completed=completed_ids,
+                    defects=final_defects,
+                    touched=final_touched,
+                ),
+                retry_prompt=f"Finalize this cycle via `{MaintenanceTurnDecision.tool_name}`.",
+            )
+            workflow.checkpoint.pending_cycle_state.clear()
+            return decision, None
+    finally:
+        maintainer.current_plan = None
+        maintainer.current_execution = None
+
+
 async def execute_maintenance_decision(
     workflow: ForersiMaintainWorkflow,
     revision: TaskRevision,
@@ -916,6 +643,7 @@ async def execute_maintenance_decision(
                 checker=checker,
             )
         except BaseException:
+            # Stage: restore prior status before propagating cancellation or fault.
             fallback_status = (
                 prior_status if prior_status != "pending_confirmation" else "exploring"
             )
@@ -1062,6 +790,143 @@ async def run_blind_maintenance_checker(
     )
 
 
+async def run_blind_check_passes(
+    checker: CheckerAgent,
+    revision: TaskRevision,
+    *,
+    decision: MaintenanceTurnDecision,
+    candidate: ExplorationItem | None,
+) -> MaintenanceCheckDecision:
+    """Execute a fresh-context zero-poisoning 2-pass blind review (`Pass 1` + `Pass 2`)."""
+    workflow = checker.workflow
+    await checker.reset_conversation()
+    checker.active_candidate_id = candidate.exploration_id if candidate is not None else None
+    try:
+        active_mode = workflow.checkpoint.active_mode
+        cand_wt = (
+            Path(candidate.code_workspace_path).resolve()
+            if (
+                candidate is not None
+                and candidate.code_workspace_path
+                and Path(candidate.code_workspace_path).is_dir()
+            )
+            else None
+        )
+        repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
+        audit_base = cand_wt or repo_root
+        intent_path, grad_paths, principle_paths = build_maintain_shared_context(
+            workflow,
+            audit_base,
+        )
+        base_rev, _, ledger = compute_candidate_change_ledger(workflow, audit_base, candidate)
+        orphans = (
+            scan_orphan_new_files(audit_base, git_base=base_rev) if active_mode == "evolve" else []
+        )
+        zero_code = bool(active_mode == "evolve" and not ledger.has_code_or_doc_changes)
+        disproof = (
+            workflow.checkpoint.zero_code_disproofs.get(candidate.exploration_id)
+            if candidate is not None and candidate.exploration_id
+            else None
+        )
+        blind_header = build_maintain_blind_check_header(
+            workflow,
+            change_ledger_headline=ledger.format_headline(),
+            candidate=candidate,
+            orphan_new_files=orphans,
+        )
+        common_ctx: dict[str, object] = {
+            "change_ledger_headline": ledger.format_headline(),
+            "is_zero_code_closure": zero_code,
+            "zero_code_disproof": disproof,
+            "maintenance_mode": active_mode,
+            "candidate": candidate,
+            "repository_root": str(repo_root),
+            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+            "confirmed_stop_condition": decision.confirmed_stop_condition,
+            "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
+        }
+        pass1_ctx: dict[str, object] = {
+            **common_ctx,
+            "revision": revision.revision_number,
+            "task_file": revision.revision_file_path.resolve(),
+            "operator_intent_path": intent_path if intent_path.is_file() else None,
+            "graduation_paths": grad_paths,
+            "coordinator_transcript_paths": coordinator_transcript_paths(
+                workflow.session_directory
+            ),
+            "principle_paths": principle_paths,
+            "is_finish": decision.action == "finish",
+            "report_path": (
+                decision.report_path if active_mode in ("audit", "review_pr") else None
+            ),
+            "orphan_new_files": orphans,
+            "planned_slices": workflow.checkpoint.planned_slices,
+            "completed_slice_ids": workflow.checkpoint.completed_slice_ids,
+            "external_primary_references": workflow.checkpoint.external_primary_references,
+            "readonly_prototype_path": workflow.checkpoint.readonly_prototype_path,
+            "step_tool": BlindTechnicalReview.tool_name,
+        }
+        user_header = workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": checker.workgroup.workgroup_name,
+                "viewer_member": checker.get_full_name(),
+                "include_shared_messages": False,
+            },
+        )
+        pass1_prompt = merge_prompts(
+            [
+                blind_header,
+                workflow.render_role_prompt("checker/pass1_technical.j2", pass1_ctx),
+                user_header,
+            ]
+        )
+        pass1 = await checker.ask(
+            pass1_prompt,
+            BlindTechnicalReview,
+            step="pass1_blind_technical_review",
+            validate=lambda item: validate_blind_technical_review(
+                workflow,
+                item,
+                base_directory=audit_base,
+            ),
+            retry_prompt=(
+                "Read complete modified/caller modules, reconcile target items and tests "
+                f"cleanly, then submit `{BlindTechnicalReview.tool_name}`."
+            ),
+        )
+        pass2_ctx: dict[str, object] = {
+            **common_ctx,
+            "pass1_blocking_defects": pass1.blocking_defects,
+            "pass1_followup_notes": pass1.followup_notes,
+            "tool": MaintenanceCheckDecision.tool_name,
+        }
+        return await checker.ask(
+            workflow.render_role_prompt("checker/pass2_verdict.j2", pass2_ctx),
+            MaintenanceCheckDecision,
+            step="pass2_craft_and_verdict",
+            validate=lambda item: validate_maintenance_check(
+                workflow,
+                item,
+                pass1=pass1,
+                base_directory=audit_base,
+                inspected_paths=pass1.complete_modules_read,
+                is_zero_code_closure=zero_code,
+            ),
+            retry_prompt=(
+                "Verify code quality, bilingual docs, real checks, and PR authorization via "
+                f"`{MaintenanceCheckDecision.tool_name}`."
+            ),
+        )
+    finally:
+        checker.active_candidate_id = None
+
+
+# ------------------------------------------------------------------
+# Read-only candidate resolution, working register, and line-footprint helpers
+# ------------------------------------------------------------------
+
+
 def resolve_finish_target_candidate(
     workflow: ForersiMaintainWorkflow,
     requested_candidate_id: str | None,
@@ -1080,3 +945,181 @@ def resolve_finish_target_candidate(
         if item.exploration_id != BASELINE_ID and item.status == "mature"
     ]
     return mature_candidates[-1] if mature_candidates else None
+
+
+def attach_maintain_register_tail(
+    maintainer: MaintainerAgent,
+    step_prompt: str,
+    *,
+    repo_root: Path,
+    step_name: str,
+    feedback: str | None = None,
+    planned: Sequence[PlannedMaintenanceSlice] = (),
+    completed: Sequence[str] = (),
+    defects: Sequence[str] = (),
+    touched: Sequence[str | Path] = (),
+) -> str:
+    """Update `working_register.md` in place and append the live working register reminder to `step_prompt`."""
+    workflow = maintainer.workflow
+    active_wt = (
+        resolve_active_maintainer_worktree(maintainer)
+        if maintainer.active_candidate_id
+        else repo_root
+    )
+    effective_touched: list[str | Path] = list(touched)
+    base_rev = (
+        resolve_worktree_base_revision(workflow, active_wt)
+        if active_wt.is_dir() and (active_wt / ".git").exists()
+        else None
+    )
+    if not effective_touched and active_wt.is_dir() and (active_wt / ".git").exists():
+        parent_wt = resolve_parent_worktree_path(workflow, active_wt)
+        effective_touched = list(
+            discover_git_changed_paths(
+                active_wt,
+                git_base=base_rev,
+                parent_directory=parent_wt,
+            )
+        )
+    planned_target_paths = [mod for slice_item in planned for mod in slice_item.target_modules]
+    footprint_rows = compute_maintain_module_footprint_rows(
+        active_wt,
+        base_rev=base_rev,
+        planned_slices=planned,
+        touched_paths=effective_touched,
+    )
+    steers = [feedback] if feedback else []
+    return append_working_register_reminder(
+        step_prompt,
+        workflow.session_directory,
+        active_step=step_name,
+        active_member=maintainer.get_full_name(),
+        compaction_events=maintainer.observed_compaction_events,
+        compaction_reanchor_due=(
+            maintainer.observed_compaction_events > 0 or step_name == MaintainStep.SETTLE_TURN.value
+        ),
+        latest_steers=steers,
+        dynamic_sections=build_maintain_register_sections(
+            workflow,
+            maintainer,
+            planned_slices=planned,
+            completed_slice_ids=completed,
+            unresolved_defects=defects,
+            footprint_rows=footprint_rows,
+        ),
+        touched_paths=effective_touched,
+        planned_paths=planned_target_paths,
+        active_workspace=active_wt,
+        repository_root=repo_root,
+        default_topics=("code_style", "code_review"),
+    )
+
+
+def build_maintain_register_sections(
+    workflow: ForersiMaintainWorkflow,
+    maintainer: MaintainerAgent,
+    *,
+    planned_slices: Sequence[PlannedMaintenanceSlice],
+    completed_slice_ids: Sequence[str],
+    unresolved_defects: Sequence[str] = (),
+    footprint_rows: Sequence[str] = (),
+) -> list[tuple[str, list[str]]]:
+    """Build non-compressed frozen-slice and worktree status sections for `working_register.md`."""
+    sections: list[tuple[str, list[str]]] = []
+    state_rows: list[str] = [
+        f"- Active mode: `{workflow.checkpoint.active_mode}` | scope: `{workflow.checkpoint.active_scope}`",
+        f"- Active candidate: `{maintainer.active_candidate_id or 'none'}` | remote PR actions authorized: `{workflow.checkpoint.allow_remote_pr_actions}`",
+    ]
+    if maintainer.active_candidate_id:
+        active_wt = resolve_active_maintainer_worktree(maintainer)
+        state_rows.append(f"- Active worktree checkout: `{active_wt}`")
+    sections.append(("Active Maintenance Worktree & Exclusive Scope", state_rows))
+
+    if planned_slices:
+        completed_set = set(completed_slice_ids)
+        slice_rows: list[str] = []
+        for item in planned_slices:
+            marker = "DONE" if item.slice_id in completed_set else "PENDING"
+            modules = ", ".join(f"`{mod}`" for mod in item.target_modules)
+            slice_rows.append(
+                f"- [{marker}] `{item.slice_id}` ({item.expected_net_direction}): "
+                f"modules={modules} | fast probe: `{item.fast_probe_command}`"
+            )
+        sections.append(("Frozen Maintenance Slices & Fast Probes", slice_rows))
+
+    if footprint_rows:
+        sections.append(
+            (
+                "Touched & Planned Module Line-Count Footprint (Base -> Current)",
+                list(footprint_rows),
+            )
+        )
+
+    clean_defects = [defect.strip() for defect in unresolved_defects if defect and defect.strip()]
+    if clean_defects:
+        sections.append(
+            (
+                "Unresolved Slice Defects / Carryover Pitfalls",
+                [f"- {defect}" for defect in clean_defects],
+            )
+        )
+    return sections
+
+
+def compute_maintain_module_footprint_rows(
+    worktree_root: Path,
+    *,
+    base_rev: str | None,
+    planned_slices: Sequence[PlannedMaintenanceSlice],
+    touched_paths: Sequence[str | Path],
+) -> list[str]:
+    """Build objective `base_lines -> current_lines (+delta)` footprint rows with zero magic thresholds."""
+    if not worktree_root.is_dir():
+        return []
+    candidate_rels: set[str] = set()
+    for slice_item in planned_slices:
+        for mod in slice_item.target_modules:
+            cleaned = mod.strip().lstrip("./")
+            if cleaned and (worktree_root / cleaned).is_file():
+                candidate_rels.add(cleaned)
+    for raw_p in touched_paths:
+        p = Path(raw_p)
+        resolved = p if p.is_absolute() else (worktree_root / p)
+        if resolved.is_file():
+            with suppress(ValueError):
+                candidate_rels.add(
+                    resolved.resolve().relative_to(worktree_root.resolve()).as_posix()
+                )
+
+    if not candidate_rels:
+        src_root = worktree_root / "src"
+        if not src_root.is_dir():
+            return []
+        sized: list[tuple[int, str]] = []
+        for py_file in src_root.rglob("*.py"):
+            with suppress(OSError, ValueError):
+                lines_now = py_file.read_bytes().count(b"\n")
+                rel = py_file.resolve().relative_to(worktree_root.resolve()).as_posix()
+                sized.append((lines_now, rel))
+        sized.sort(reverse=True)
+        return [
+            f"- `{rel}`: `{lines_now}` lines (repository largest modules reference)"
+            for lines_now, rel in sized[:8]
+        ]
+
+    rev = (base_rev or "HEAD").strip() or "HEAD"
+    deltas = compute_touched_file_line_deltas(
+        worktree_root,
+        diff_target=rev,
+        changed_rel_paths=sorted(candidate_rels),
+    )
+    rows: list[str] = []
+    for rel, base_lines, cur_lines, state_tag in deltas[:16]:
+        delta = cur_lines - base_lines
+        if state_tag == "new":
+            rows.append(f"- `{rel}`: `0 -> {cur_lines}` lines (`+{cur_lines}` new)")
+        elif state_tag == "deleted":
+            rows.append(f"- `{rel}`: `{base_lines} -> 0` lines (`{delta}` deleted)")
+        else:
+            rows.append(f"- `{rel}`: `{base_lines} -> {cur_lines}` lines (`{delta:+d}`)")
+    return rows
