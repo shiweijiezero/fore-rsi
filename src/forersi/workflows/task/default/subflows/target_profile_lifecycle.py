@@ -308,8 +308,6 @@ async def run_target_profile_study_once(
             if subflow.is_stopping():
                 return "stopped"
             subflow.workflow.reference_profile_needs_refresh = False
-            if hasattr(subflow.workflow, "experiments"):
-                subflow.workflow.experiments.dispatch_requested.set()
             subflow.workflow.save_checkpoint()
             subflow.workflow.maybe_request_foundation_watchdog_review()
         return "completed"

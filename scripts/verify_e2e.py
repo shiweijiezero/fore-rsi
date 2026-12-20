@@ -11108,27 +11108,42 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
                     )
-            for maint_mode, expected_marker in (
-                ("profile_alignment", "Wave-0 solver & reference alignment"),
-                ("inbox_request", "Targeted infrastructure maintenance turn"),
-                ("idle_hardening", "Bounded 1x-per-frontier-epoch idle hardening turn"),
-            ):
-                maint_rendered = wf.render_role_prompt(
-                    "experimenter/study_framework.j2",
-                    {
-                        "task_file": scratch / "task.md",
-                        "runbook_path": wf.runbook_path,
-                        "shared_cache": wf.shared_cache,
-                        "maintenance_mode": maint_mode,
-                        "active_items": [{"id": "1", "name": "Probe", "description": "Fast gate"}],
-                        "selecting_focuses": ["rust solver"],
-                        "resource_units": {"u0": "host-a", "u1": "host-b"},
-                    },
+            maint_rendered = wf.render_role_prompt(
+                "experimenter/study_framework.j2",
+                {
+                    "task_file": scratch / "task.md",
+                    "runbook_path": wf.runbook_path,
+                    "shared_cache": wf.shared_cache,
+                    "maintenance_mode": "inbox_request",
+                    "resource_units": {"u0": "host-a", "u1": "host-b"},
+                },
+            )
+            ext_explorer_sys = wf.render_role_prompt(
+                "explorer/system.j2", {"has_experimenter": False}
+            )
+            ext_explorer_study = wf.render_role_prompt(
+                "explorer/study_framework.j2",
+                {
+                    "task_file": scratch / "task.md",
+                    "refresh_existing": False,
+                    "baseline_workspace_path": None,
+                    "has_experimenter": False,
+                },
+            )
+            ext_explorer_impl = wf.render_role_prompt(
+                "explorer/exploration.j2", {**item_explorer_ctx, "has_experimenter": False}
+            )
+            if (
+                "Targeted infrastructure maintenance turn" not in maint_rendered
+                or "index.md" not in maint_rendered
+                or any(
+                    'target="experimenters"' in p or 'workgroup` `"experimenters"`' in p
+                    for p in (ext_explorer_sys, ext_explorer_study, ext_explorer_impl)
                 )
-                if expected_marker not in maint_rendered or "index.md" not in maint_rendered:
-                    raise AssertionError(
-                        f"{wf.workflow_name} `experimenter/study_framework` missing `{maint_mode}` branch."
-                    )
+            ):
+                raise AssertionError(
+                    f"{wf.workflow_name} missing `inbox_request` branch or leaked `experimenters` target when `has_experimenter=False`."
+                )
             if (
                 "Pending Candidate Menu" not in renders["experimenter/run_experiment_menu"]
                 or "claim_experiment" not in renders["experimenter/run_experiment_menu"]
@@ -39690,122 +39705,185 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"blocked={wave1_blocked_during_challenge}, calls={challenge_calls}, followups={runbook_followups}"
             )
 
-        # 6a-ii. `--reference` stale-banner fallback + Phase-0b `target_profile.md` alignment +
-        #        targeted `workgroup:experimenters` wakeup (with peer pruning) + 1x/epoch `idle_hardening`.
+        # 6a-ii. Lazy-resumed `workgroup:experimenters` reactive wakeup, surplus/quota guards,
+        #        `create_agent` quota failover cleanup, zero-unit `inbox_request`, and peer deduplication.
+        from forersi.workflows.task.default.checkpoint import TaskDefaultWorkflowCheckpoint
+
         peer_exp = ExperimenterAgent(
             "experimenter-2",
             exp_team_wg,
             AgentConfig(harness="codex", model="gpt-5.4"),
             workflow=wf,
         )
-        infra_turns: list[tuple[str, str]] = []
-
-        def bind_infra_stub(target_member: ExperimenterAgent) -> None:
-            async def record_infra_turn(prompt: str, *, step: str) -> None:
-                target_member.take_inbox()
-                infra_turns.append((f"{target_member.agent_name}:{step}", prompt))
-                if "removing any inherited reference banner" in prompt:
-                    write_private_text(wf.runbook_path, "# Refreshed Runbook\n")
-                    write_private_text(
-                        wf.target_profile_path, "# Target Profile: rustc + ortools\n"
-                    )
-                    wf.reference_profile_needs_refresh = False
-                    stagnant_slot.studying_target_profile = False
-                    wf.exploration.target_profile.release(study_completed=True, needs_study=False)
-                    wf.exploration.wake_dispatcher()
-
-            target_member.run_unstructured_turn = record_infra_turn  # type: ignore[method-assign]
-
-        bind_infra_stub(exp_member)
-        bind_infra_stub(peer_exp)
-        exp_team.members = [exp_member, peer_exp]
+        sent_prompts: list[str] = []
+        orig_rt_send = exp_member.agent_runtime.send_message
+        orig_rt_settle = exp_member.agent_runtime.wait_for_settle
+        orig_create_agent = wf.agent_scheduler.create_agent
         saved_units = dict(exp_team.resource_units)
-        saved_exp_running = exp_team.running
-        saved_slot_stage = stagnant_slot.stage
-        saved_driver_task = stagnant_slot.driver_task
-        hold_explorer_event = asyncio.Event()
         try:
-            write_private_text(
-                wf.runbook_path,
-                "# Heading\n> Inherited from reference session `old-sess`: isolate paths.\n\n# Legacy Runbook\n",
-            )
-            write_private_text(
-                wf.target_profile_path,
-                "> Inherited from reference session `old-sess`: refresh profile.\n\n# Legacy Profile\n",
-            )
-            wf.reference_runbook_needs_refresh = True
-            wf.reference_profile_needs_refresh = True
-            wf.exploration.target_profile.claim(has_profile=True)
-            assert wf.exploration.target_profile.done.is_set()
-            stagnant_slot.studying_target_profile = True
-            await asyncio.wait_for(
-                exp_member.study_framework(wf.task.current_revision_file), timeout=5.0
-            )
-            wf.reference_runbook_needs_refresh = False
-            if (
-                len(infra_turns) != 3
-                or "Inherited from reference session" in wf.runbook_path.read_text(encoding="utf-8")
-                or "Wave-0 solver & reference alignment" not in infra_turns[2][1]
-                or exp_team.needs_profile_alignment
-            ):
-                raise AssertionError(
-                    f"Expected initial turn + stale-ref fallback + Phase-0b profile alignment (3 turns): "
-                    f"count={len(infra_turns)}, needs_align={exp_team.needs_profile_alignment}"
-                )
-
-            async def run_one_idle_dispatch() -> None:
-                async with asyncio.TaskGroup() as tg:
-                    exp_team.dispatch_to_idle_experimenters(tg, refresh_pids=False)
-
-            # Deferred `quota == 1` / transient-failover alignment: Wave-0 finishes before profile starts,
-            # then blocks Wave-1 and dispatches `profile_alignment` once `target_profile.md` lands.
-            infra_turns.clear()
-            exp_team.resource_units = {"u0": "zxcpu6", "u1": "zxcpu1"}
-            exp_team.prepared_team_revision = wf.task.current_task
-            exp_team.pending_team_revision = None
-            wf.reference_profile_needs_refresh = True
-            await asyncio.wait_for(
-                exp_member.study_framework(wf.task.current_revision_file), timeout=5.0
-            )
-            if not exp_team.needs_profile_alignment or exp_team.is_wave0_runbook_blocking:
-                raise AssertionError(
-                    "Unfinished target_profile must not deadlock #0 before landing."
-                )
-            wf.reference_profile_needs_refresh = False
-            if not exp_team.is_wave0_runbook_blocking:
-                raise AssertionError("Finalized target_profile must hold Wave-1 until aligned.")
-            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
-            if (
-                exp_team.needs_profile_alignment
-                or exp_team.is_wave0_runbook_blocking
-                or "Wave-0 solver & reference alignment" not in infra_turns[-1][1]
-            ):
-                raise AssertionError(f"Expected deferred profile_alignment dispatch: {infra_turns}")
-
-            # Lazy-resumed `restore_from_checkpoint` (`members == []`) stashes `workgroup:experimenters`.
-            from forersi.workflows.task.default.checkpoint import TaskDefaultWorkflowCheckpoint
-
             exp_team.members = []
+            exp_team_wg.agents.clear()
             wf.workgroups.workgroups_by_name.pop("experimenters", None)
+            exp_team.restore_from_checkpoint(
+                TaskDefaultWorkflowCheckpoint(
+                    baseline_settled=True,
+                    experimenter_pool_agents=["experimenter-1", "experimenter-2"],
+                )
+            )
+            restored_wg = wf.workgroups.workgroups_by_name["experimenters"]
+            exp_team.dispatch_requested.clear()
+            lazy_delivery = await wf.send_team_message(
+                sender=ex_claude,
+                scope="workgroup",
+                target="experimenters",
+                message="Provision missing host runtime dependency across active units.",
+            )
+            delivered_lazy: Any = lazy_delivery["delivered_to"]
+            if (
+                "experimenters/experimenter-1" not in delivered_lazy
+                or not exp_team.dispatch_requested.is_set()
+                or not exp_team.has_runnable_team_work()
+            ):
+                raise AssertionError(f"Lazy workgroup:experimenters wakeup failed: {lazy_delivery}")
+
+            # Spawning `"experimenter-1"` when `"experimenter-2"` remains queued in
+            # `saved_experimenter_names` must NOT steal `"experimenter-1"`'s saved inbox.
+            async def create_noop_lazy_exp(**kw: Any) -> Any:
+                created_exp = ExperimenterAgent(
+                    str(kw["saved_agent_name"]),
+                    kw["workgroup"],
+                    AgentConfig(harness="codex", model="gpt-5.4"),
+                    workflow=wf,
+                )
+                kw["workgroup"].agents[created_exp.agent_name] = created_exp
+                return created_exp
+
+            exp_team.runbook_study_attempted = True
+            wf.agent_scheduler.create_agent = create_noop_lazy_exp  # type: ignore[method-assign]
+            try:
+                spawned_e1 = await asyncio.wait_for(exp_team.start_experimenter(), timeout=5.0)
+            finally:
+                wf.agent_scheduler.create_agent = orig_create_agent  # type: ignore[method-assign]
+            if (
+                spawned_e1 is None
+                or spawned_e1.agent_name != "experimenter-1"
+                or not spawned_e1.has_actionable_inbox_request()
+            ):
+                raise AssertionError(
+                    f"Expected lazy start_experimenter to preserve experimenter-1 inbox: {spawned_e1}"
+                )
+            restored_wg.agents.clear()
+            exp_team.restore_from_checkpoint(
+                TaskDefaultWorkflowCheckpoint(
+                    baseline_settled=True,
+                    experimenter_pool_agents=["experimenter-1", "experimenter-2"],
+                )
+            )
+
+            # Surplus slot `"experimenter-2"` (when quota=1) and exhausted quota must NOT hold runnable work.
+            restored_wg.saved_inboxes = {
+                "experimenter-2": [{"sender": "watchdog", "message": "[Watchdog #1] Check lock."}]
+            }
+            if exp_team.has_runnable_team_work():
+                raise AssertionError("Unspawnable surplus saved inbox must not mark runnable work.")
+            restored_wg.saved_inboxes = {
+                "experimenter-1": [
+                    {
+                        "sender": ex_claude.get_full_name(),
+                        "message": "[Team message · workgroup:experimenters from explorers/explorer-1]\nSync env",
+                    }
+                ]
+            }
+            wf.agent_scheduler.exhausted_models.add(("codex", "gpt-5.4"))
+            try:
+                if exp_team.has_runnable_team_work():
+                    raise AssertionError(
+                        "Exhausted Experimenter quota must not mark runnable work."
+                    )
+            finally:
+                wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+
+            # Single-slot `create_agent` quota exhaustion on lazy resume purges dead `"experimenter-1"`,
+            # advances `agent_name_counters["experimenter"] >= 1`, preserves rescued notices across
+            # `save_checkpoint` -> `restore_pending_inboxes` (no empty `"experimenters/"` key), and
+            # keeps `"experimenters"` deliverable for subsequent `send_team_message` calls.
+            exp_team.saved_experimenter_names.clear()
+            restored_wg.saved_member_names = ["experimenter-1"]
             exp_team.restore_from_checkpoint(
                 TaskDefaultWorkflowCheckpoint(
                     baseline_settled=True, experimenter_pool_agents=["experimenter-1"]
                 )
             )
-            lazy_delivery = await wf.send_team_message(
+            restored_wg.saved_inboxes = {
+                "experimenter-1": [
+                    {
+                        "sender": ex_claude.get_full_name(),
+                        "message": "[Team message · workgroup:experimenters from explorers/explorer-1]\nSync env",
+                    },
+                    {"sender": "watchdog", "message": "[Watchdog #2] Verify host parity."},
+                ]
+            }
+
+            async def fail_create_quota(**kw: Any) -> Any:
+                del kw
+                raise AgentQuotaExhaustedError("quota exhausted during lazy create_agent")
+
+            wf.agent_scheduler.create_agent = fail_create_quota  # type: ignore[method-assign]
+            quota_raised = False
+            try:
+                await asyncio.wait_for(exp_team.start_experimenter(), timeout=5.0)
+            except AgentQuotaExhaustedError:
+                quota_raised = True
+            finally:
+                wf.agent_scheduler.create_agent = orig_create_agent  # type: ignore[method-assign]
+            wf.save_checkpoint()
+            saved_pending = dict(wf.checkpoint.pending_agent_inboxes)
+            restored_wg.saved_inboxes.clear()
+            wf.workgroups.restore_pending_inboxes(saved_pending)
+            exp_team.dispatch_requested.clear()
+            post_purge_delivery = await wf.send_team_message(
+                sender=ex_claude,
                 scope="workgroup",
                 target="experimenters",
-                message="Need rustc on zxcpu6",
-                sender=ex_claude,
+                message="Provision fallback package after quota reset.",
             )
-            if not lazy_delivery.get("delivered_to") or not exp_team.has_runnable_team_work():
-                raise AssertionError(f"Lazy-resumed workgroup message dropped: {lazy_delivery}")
-            wf.workgroups.ensure("experimenters").saved_inboxes.clear()
+            if (
+                not quota_raised
+                or "experimenter-1" in exp_team.saved_experimenter_names
+                or "experimenter-1" in restored_wg.saved_member_names
+                or wf.agent_scheduler.agent_name_counters["experimenter"] < 1
+                or "experimenters/" in saved_pending
+                or len(restored_wg.saved_inboxes.get(restored_wg.saved_member_names[0], ())) != 3
+                or not post_purge_delivery["delivered_to"]
+                or not exp_team.dispatch_requested.is_set()
+                or not exp_team.has_runnable_team_work()
+            ):
+                raise AssertionError(
+                    f"Expected lossless single-slot quota purge + checkpoint round-trip + post-purge delivery: "
+                    f"saved_pending={saved_pending}, group_slots={restored_wg.saved_member_names}, "
+                    f"post_purge={post_purge_delivery}"
+                )
+            restored_wg.saved_inboxes.clear()
+            restored_wg.saved_member_names.clear()
             exp_team.saved_experimenter_names.clear()
+
+            # Real `ExperimenterAgent.send_message` with `resource_units={}` runs 1 `inbox_request` turn
+            # and deduplicates the consumed `workgroup:experimenters` notice across `peer_exp.inbox`.
+            async def capture_send(msg: str, mode: Any = "queue", *, sender: Any = None) -> None:
+                del mode, sender
+                sent_prompts.append(msg)
+
+            async def settle_ok() -> None:
+                exp_member.agent_runtime.last_prompt_accepted = True
+
+            exp_member.agent_runtime.send_message = capture_send  # type: ignore[method-assign]
+            exp_member.agent_runtime.wait_for_settle = settle_ok  # type: ignore[method-assign]
+            del exp_member.__dict__["run_unstructured_turn"]
+            exp_team_wg.agents["experimenter-1"] = exp_member
+            exp_team_wg.agents["experimenter-2"] = peer_exp
             wf.workgroups.workgroups_by_name["experimenters"] = exp_team_wg
             exp_team.members = [exp_member, peer_exp]
-
-            infra_turns.clear()
+            exp_team.resource_units = {}
             exp_team.dispatch_requested.clear()
             exp_member.add_to_inbox(
                 "[Team message · global from explorers/explorer-1]\nFYI", sender=ex_claude
@@ -39813,85 +39891,43 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             if exp_team.dispatch_requested.is_set() or exp_team.has_runnable_team_work():
                 raise AssertionError("Global chatter must not wake idle Experimenters.")
             exp_member.take_inbox()
-            wg_req = (
-                "[Team message · workgroup:experimenters from explorers/explorer-1 (`shared`)]\n"
-                "Install ortools across zxcpu6 and zxcpu1"
+            await wf.send_team_message(
+                sender=ex_claude,
+                scope="workgroup",
+                target="experimenters",
+                message="Install missing runtime package across active hosts.",
             )
-            exp_member.add_to_inbox(wg_req, sender=ex_claude)
-            peer_exp.add_to_inbox(wg_req, sender=ex_claude)
             if not exp_team.dispatch_requested.is_set() or not exp_team.has_runnable_team_work():
                 raise AssertionError(
-                    "Targeted workgroup:experimenters request must mark runnable team work."
+                    "Active workgroup:experimenters delivery must wake dispatcher."
                 )
-            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
+            async with asyncio.timeout(5.0), asyncio.TaskGroup() as tg:
+                exp_team.dispatch_to_idle_experimenters(tg, refresh_pids=False)
             if (
-                len(infra_turns) != 1
-                or "Targeted infrastructure maintenance turn" not in infra_turns[0][1]
-                or "Shared free pool:" not in infra_turns[0][1]
+                len(sent_prompts) != 1
+                or "Targeted infrastructure maintenance turn" not in sent_prompts[0]
                 or peer_exp.has_actionable_inbox_request()
                 or exp_team.has_runnable_team_work()
             ):
                 raise AssertionError(
-                    f"Expected 1 inbox_request turn with free-pool lease context and peer pruning: "
-                    f"turns={len(infra_turns)}, peer_pending={peer_exp.inbox}"
-                )
-
-            infra_turns.clear()
-            exp_team.last_hardened_frontier_key = None
-            exp_team.running = True
-            wf.exploration.baseline_settled = True
-            stagnant_slot.stage = "implement"
-            stagnant_slot.driver_task = asyncio.create_task(hold_explorer_event.wait())
-            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
-            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
-            first_epoch_key = exp_team.last_hardened_frontier_key
-            if (
-                len(infra_turns) != 1
-                or "Bounded 1x-per-frontier-epoch idle hardening turn" not in infra_turns[0][1]
-                or not first_epoch_key
-            ):
-                raise AssertionError(
-                    f"Expected exactly 1 non-polling idle_hardening turn per frontier epoch: "
-                    f"turns={len(infra_turns)}, key={first_epoch_key!r}"
-                )
-            epoch2_id = wf.exploration_pool.add(
-                ExplorationItem(
-                    name="Epoch2 Mature Milestone",
-                    description="New mature milestone unlocking next idle hardening epoch",
-                    parent_exploration_ids=[frontier_id],
-                    code_workspace_path=str(wf.workspaces_directory),
-                    status="mature",
-                ),
-                task_revision_number=1,
-            )
-            assert epoch2_id is not None
-            await asyncio.wait_for(run_one_idle_dispatch(), timeout=5.0)
-            if len(infra_turns) != 2 or exp_team.last_hardened_frontier_key == first_epoch_key:
-                raise AssertionError(
-                    f"Expected new mature node #{epoch2_id} to unlock 1 new idle_hardening epoch: "
-                    f"turns={len(infra_turns)}, key={exp_team.last_hardened_frontier_key!r}"
+                    f"Expected 1 zero-unit inbox_request turn + peer deduplication: "
+                    f"prompts={len(sent_prompts)}, peer_inbox={peer_exp.inbox}"
                 )
         finally:
-            hold_explorer_event.set()
-            if (
-                stagnant_slot.driver_task is not None
-                and stagnant_slot.driver_task is not saved_driver_task
-            ):
-                with suppress(BaseException):
-                    await asyncio.wait_for(stagnant_slot.driver_task, timeout=2.0)
-            stagnant_slot.driver_task = saved_driver_task
-            stagnant_slot.stage = saved_slot_stage
-            stagnant_slot.studying_target_profile = False
-            wf.reference_profile_needs_refresh = False
-            wf.reference_runbook_needs_refresh = False
-            wf.exploration.target_profile.done.set()
-            exp_team.running = saved_exp_running
-            exp_team.resource_units = saved_units
-            exp_team.members = [exp_member]
-            exp_team_wg.agents.pop("experimenter-2", None)
-            if "epoch2_id" in locals() and epoch2_id is not None:
-                wf.exploration_pool.update(epoch2_id, status="retired")
+            wf.agent_scheduler.create_agent = orig_create_agent  # type: ignore[method-assign]
+            exp_member.agent_runtime.send_message = orig_rt_send  # type: ignore[method-assign]
+            exp_member.agent_runtime.wait_for_settle = orig_rt_settle  # type: ignore[method-assign]
             exp_member.run_unstructured_turn = stub_unstructured_turn  # type: ignore[method-assign]
+            exp_member.state = AgentState.READY
+            exp_member.take_inbox()
+            exp_team.resource_units = saved_units
+            exp_team.saved_experimenter_names.clear()
+            exp_team_wg.saved_member_names.clear()
+            exp_team_wg.saved_inboxes.clear()
+            exp_team_wg.agents.clear()
+            exp_team_wg.agents["experimenter-1"] = exp_member
+            wf.workgroups.workgroups_by_name["experimenters"] = exp_team_wg
+            exp_team.members = [exp_member]
 
         # 6b. Experimenter unilateral `return_queued_experiment(disposition='retire')` triggers Socratic
         #     challenge on first call (preventing premature kill) and succeeds on second call.
@@ -39981,20 +40017,23 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"Expected transient startup failure to back off (~15s) instead of 0ms retry loop: "
                 f"failures={exp_team.consecutive_team_failures}, not_before={exp_team.team_recovery_not_before}"
             )
-        # Also verify `recover_transient_experimenter` sets exponential backoff on FAILED member.
-        failing_exp = ExperimenterAgent(
-            "experimenter-9",
-            exp_team_wg,
-            AgentConfig(harness="codex", model="gpt-5.4"),
-            workflow=wf,
-        )
-        failing_exp.state = AgentState.FAILED
 
-        async def noop_close_exp(*args: Any, **kwargs: Any) -> None:
+        # Also verify `recover_transient_experimenter` sets exponential backoff on FAILED member,
+        # `prepare_experiment_team` preserves `consecutive_team_failures` until an LLM turn succeeds,
+        # and repeated crash-after-restart hits `max_attempts`.
+        async def noop_async_exp(*args: Any, **kwargs: Any) -> None:
             del args, kwargs
 
-        failing_exp.agent_runtime.close = noop_close_exp  # type: ignore[method-assign]
-        exp_team.members.append(failing_exp)
+        def make_failed_exp(name: str) -> ExperimenterAgent:
+            failed = ExperimenterAgent(
+                name, exp_team_wg, AgentConfig(harness="codex", model="gpt-5.4"), workflow=wf
+            )
+            failed.state = AgentState.FAILED
+            failed.agent_runtime.close = noop_async_exp  # type: ignore[method-assign]
+            exp_team.members.append(failed)
+            return failed
+
+        failing_exp = make_failed_exp("experimenter-9")
         await recover_transient_experimenter(
             exp_team, failing_exp, AgentTransientTurnError("transient CLI crash")
         )
@@ -40005,16 +40044,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             raise AssertionError(
                 f"Expected 2nd transient failure to back off 30s, got failures={exp_team.consecutive_team_failures}"
             )
-        # Verify clean subprocess startup (`prepare_experiment_team`) does NOT reset
-        # `consecutive_team_failures` before a real LLM turn succeeds, so crash-after-start
-        # loops continue escalating backoff and terminate at `max_attempts`.
         exp_team.team_recovery_not_before = 0.0
         exp_team.pending_team_revision = rev_now
-
-        async def noop_resize(*args: Any, **kwargs: Any) -> None:
-            del args, kwargs
-
-        exp_team.resize_team = noop_resize  # type: ignore[method-assign]
+        exp_team.resize_team = noop_async_exp  # type: ignore[method-assign]
         try:
             await exp_team.prepare_experiment_team(rev_now)
         finally:
@@ -40024,15 +40056,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"Expected `prepare_experiment_team` to keep consecutive_team_failures=2 until an LLM turn succeeds: "
                 f"failures={exp_team.consecutive_team_failures}, not_before={exp_team.team_recovery_not_before}"
             )
-        failing_exp_3 = ExperimenterAgent(
-            "experimenter-10",
-            exp_team_wg,
-            AgentConfig(harness="codex", model="gpt-5.4"),
-            workflow=wf,
-        )
-        failing_exp_3.state = AgentState.FAILED
-        failing_exp_3.agent_runtime.close = noop_close_exp  # type: ignore[method-assign]
-        exp_team.members.append(failing_exp_3)
+        failing_exp_3 = make_failed_exp("experimenter-10")
         saved_max_attempts = wf.config.max_attempts
         wf.config.max_attempts = 2
         hit_max_attempts = False
@@ -40174,71 +40198,71 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             )
 
         # 6d. Experimenter calibration computes `actual_vs_frontier_pct` against snapshotted
-        #     `assessed_frontier_value` (`200.0`, NOT `#0` baseline `100.0`!).
-        cal_ws = wf.workspaces_directory / "cal-cand"
-        write_private_text(cal_ws / "opt.py", "CAL = 1\n")
-        cal_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Calibrated Candidate",
-                description="Expected +10% over 200 tok/s frontier",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(cal_ws),
-                experiment_spec="bash bench.sh",
-                target_metrics=[
-                    MetricTarget(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                    )
-                ],
-                status="exploring",
-            ),
-            task_revision_number=1,
+        #     `assessed_frontier_value` (`200.0`, NOT `#0` baseline `100.0`!), normalizes legacy
+        #     checkpoint keys, and snapshots multi-metric guardrails alongside primary targets.
+        def run_calibrated_candidate(
+            slug: str,
+            targets: list[tuple[str, str, float]],
+            predicted_pct: float,
+        ) -> tuple[ExperimentQueueHint, dict[str, object]]:
+            cand_ws = wf.workspaces_directory / slug
+            write_private_text(cand_ws / "opt.py", "CAL = 1\n")
+            cid = wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Calibrated {slug}",
+                    description=f"Calibration check {slug}",
+                    parent_exploration_ids=[frontier_id],
+                    code_workspace_path=str(cand_ws),
+                    experiment_spec="bash bench.sh",
+                    target_metrics=[
+                        MetricTarget(condition="canonical", metric=m, unit=u, direction="higher")
+                        for m, u, _ in targets
+                    ],
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            assert cid is not None
+            exp_team.queue_exploration_item_for_experiment(cid)
+            exp_team.assess_member_queued_experiment(exp_member, cid, predicted_pct, slug)
+            hint_snap = exp_team.entries[cid].hint.model_copy(deep=True)
+            exp_team.finish_measurement(
+                cid,
+                ExperimentReport(
+                    text=slug,
+                    summary=slug,
+                    resources_released=True,
+                    experiment_commands=["bash bench.sh"],
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="canonical",
+                            metric=m,
+                            unit=u,
+                            direction="higher",
+                            status="valid",
+                            value=val,
+                            evidence=str(cand_ws / "opt.py"),
+                        )
+                        for m, u, val in targets
+                    ],
+                ),
+            )
+            return hint_snap, exp_team.calibration_history[-1]
+
+        exp_team.calibration_history.clear()
+        cal_hint, cal_row = run_calibrated_candidate(
+            "cal-cand", [("throughput", "tok/s", 220.0)], 10.0
         )
-        assert cal_id is not None
-        exp_team.queue_exploration_item_for_experiment(cal_id)
-        exp_team.assess_member_queued_experiment(
-            exp_member,
-            cal_id,
-            10.0,
-            "Removes 10% decode overhead over #1",
-        )
-        cal_hint = exp_team.entries[cal_id].hint
         if (
             cal_hint.assessed_frontier_value != 200.0
             or cal_hint.assessed_condition != "canonical"
             or cal_hint.assessed_metric != "throughput"
+            or ExperimentQueueHint.model_validate(
+                {"priority": "high", "assessed_gain_pct": 5.0}
+            ).assessed_frontier_value
+            is not None
         ):
             raise AssertionError(f"Expected snapshotted frontier value 200.0, got {cal_hint!r}")
-        # Old checkpoint compatibility (missing new optional fields).
-        legacy_hint = ExperimentQueueHint.model_validate(
-            {"priority": "high", "assessed_gain_pct": 5.0}
-        )
-        if legacy_hint.assessed_frontier_value is not None:
-            raise AssertionError(f"Expected legacy hint compat, got {legacy_hint!r}")
-        exp_team.calibration_history.clear()
-        exp_team.finish_measurement(
-            cal_id,
-            ExperimentReport(
-                text="Measured 220 tok/s",
-                summary="220 tok/s",
-                resources_released=True,
-                experiment_commands=["bash bench.sh"],
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=220.0,
-                        evidence=str(cal_ws / "opt.py"),
-                    )
-                ],
-            ),
-        )
-        cal_row = exp_team.calibration_history[-1]
         ledger_rows = build_experimenter_calibration_ledger(wf)
         if (
             cal_row.get("actual_vs_frontier_pct") != 10.0
@@ -40247,43 +40271,38 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             or "actual_vs_baseline_pct" in ledger_rows[-1]
         ):
             raise AssertionError(
-                f"Expected calibration vs frontier 200.0 (+10.0%, error 0.0%) without legacy alias shim, got row={cal_row!r}, ledger={ledger_rows!r}"
+                f"Expected calibration vs frontier 200.0 (+10.0%, error 0.0%), got row={cal_row!r}"
             )
-        # Verify legacy checkpoint calibration rows normalize once in `restore_from_checkpoint`
-        # and `run_experiment.j2` labels calibration against the snapshotted frontier.
         from forersi.workflows.task.default.subflows.experiment_recovery import (
             restore_from_checkpoint as restore_exp_checkpoint,
         )
 
-        legacy_ckpt = TaskDefaultWorkflowCheckpoint(
-            experiment_calibration_history=[
-                {
-                    "exploration_id": "99",
-                    "predicted_pct": 8.0,
-                    "actual_vs_baseline_pct": 6.0,
-                    "error_pct": 2.0,
-                    "assessor": "experimenter-1",
-                }
-            ]
-        )
         saved_cal_history = list(exp_team.calibration_history)
         try:
-            restore_exp_checkpoint(exp_team, legacy_ckpt)
+            restore_exp_checkpoint(
+                exp_team,
+                TaskDefaultWorkflowCheckpoint(
+                    experiment_calibration_history=[
+                        {
+                            "exploration_id": "99",
+                            "predicted_pct": 8.0,
+                            "actual_vs_baseline_pct": 6.0,
+                            "error_pct": 2.0,
+                            "assessor": "experimenter-1",
+                        }
+                    ]
+                ),
+            )
             restored_cal = build_experimenter_calibration_ledger(wf)
             if (
                 not restored_cal
                 or restored_cal[-1].get("actual_vs_frontier_pct") != 6.0
                 or "actual_vs_baseline_pct" in restored_cal[-1]
             ):
-                raise AssertionError(
-                    f"Expected legacy `actual_vs_baseline_pct` normalized to `actual_vs_frontier_pct` on restore: {restored_cal!r}"
-                )
+                raise AssertionError(f"Expected legacy calibration normalized: {restored_cal!r}")
         finally:
             exp_team.calibration_history = saved_cal_history
 
-        # Verify multi-metric guardrail + target calibration snapshots ALL matching metrics so
-        # holding a guardrail (`accuracy` at 0.0%) while improving `throughput` by +25% records
-        # `actual_vs_frontier_pct == 25.0` (not `0.0%`).
         wf.exploration_pool.update(
             frontier_id,
             measurements=[
@@ -40299,76 +40318,15 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 ),
             ],
         )
-        guard_ws = wf.workspaces_directory / "cal-guard-cand"
-        write_private_text(guard_ws / "opt.py", "GUARD = 1\n")
-        guard_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Multi-Metric Guardrail Candidate",
-                description="Hold accuracy at 0.90 while lifting throughput +25%",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(guard_ws),
-                experiment_spec="bash bench.sh",
-                target_metrics=[
-                    MetricTarget(
-                        condition="canonical",
-                        metric="accuracy",
-                        unit="ratio",
-                        direction="higher",
-                    ),
-                    MetricTarget(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                    ),
-                ],
-                status="exploring",
-            ),
-            task_revision_number=1,
-        )
-        assert guard_id is not None
-        exp_team.queue_exploration_item_for_experiment(guard_id)
-        exp_team.assess_member_queued_experiment(
-            exp_member,
-            guard_id,
+        guard_hint, guard_cal = run_calibrated_candidate(
+            "cal-guard-cand",
+            [("accuracy", "ratio", 0.90), ("throughput", "tok/s", 275.0)],
             25.0,
-            "Preserves accuracy while lifting throughput +25% over frontier",
         )
-        guard_hint = exp_team.entries[guard_id].hint
         if len(guard_hint.assessed_frontier_values) != 2:
             raise AssertionError(
                 f"Expected multi-metric frontier map with 2 entries, got {guard_hint.assessed_frontier_values!r}"
             )
-        exp_team.finish_measurement(
-            guard_id,
-            ExperimentReport(
-                text="Accuracy 0.90, throughput 275 tok/s",
-                summary="0.90 acc, 275 tok/s",
-                resources_released=True,
-                experiment_commands=["bash bench.sh"],
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="accuracy",
-                        unit="ratio",
-                        direction="higher",
-                        status="valid",
-                        value=0.90,
-                        evidence=str(guard_ws / "opt.py"),
-                    ),
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=275.0,
-                        evidence=str(guard_ws / "opt.py"),
-                    ),
-                ],
-            ),
-        )
-        guard_cal = exp_team.calibration_history[-1]
         rendered_exp_prompt = wf.render_role_prompt(
             "experimenter/run_experiment.j2",
             {

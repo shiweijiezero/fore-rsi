@@ -745,62 +745,45 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         for group in self.workgroups.values():
             for name, paths in group.retired_records.items():
                 if paths:
-                    existing_paths = retired_records.get(name, [])
                     retired_records[name] = list(
-                        dict.fromkeys((*existing_paths, *(str(path) for path in paths)))
+                        dict.fromkeys((*retired_records.get(name, ()), *(str(p) for p in paths)))
                     )
-
         pending_inboxes = self.workgroups.snapshot_pending_inboxes()
-        if not self.subflows_restored:
-            self.checkpoint = self.checkpoint.model_copy(
-                update={
-                    "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
-                    "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
-                        CoordinatorAgent.role_name, self.checkpoint.coordinator_name
-                    ),
-                    "reference_profile_needs_refresh": self.reference_profile_needs_refresh,
-                    "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
-                    "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
-                    "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
-                    "watchdog_last_review_elapsed_seconds": (
-                        self.watchdog_last_review_elapsed_seconds
-                    ),
-                    "watchdog_foundation_audited": self.watchdog_foundation_audited,
-                    "pending_agent_inboxes": pending_inboxes,
-                    "retired_records": retired_records,
-                }
-            )
-            save_checkpoint(self.session_directory, self.checkpoint)
-            return
-
-        self.checkpoint = TaskDefaultWorkflowCheckpoint(
-            agent_name_counters=dict(self.agent_scheduler.agent_name_counters),
-            coordinator_name=self.workgroups.global_workgroup.saved_agent_names.get(
+        shared_fields: dict[str, Any] = {
+            "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
+            "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
-            baseline_settled=self.exploration.baseline_settled,
-            baseline_attempts=self.exploration.baseline_attempts,
-            reference_profile_needs_refresh=self.reference_profile_needs_refresh,
-            reference_runbook_needs_refresh=self.reference_runbook_needs_refresh,
-            watchdog_next_interval_seconds=self.watchdog_next_interval_seconds,
-            watchdog_wake_settled_target=self.watchdog_wake_settled_target,
-            watchdog_last_review_elapsed_seconds=self.watchdog_last_review_elapsed_seconds,
-            watchdog_foundation_audited=self.watchdog_foundation_audited,
-            settled_since_watchdog=self.exploration.settled_since_watchdog,
-            experimenter_pool_agents=self.experiments.snapshot_agent_names(),
-            explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
-            pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
-            pending_baseline_publications=self.exploration.snapshot_pending_baseline_publications(),
-            pending_implementation_items=self.exploration.snapshot_pending_implementations(),
-            pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
-            pending_continuation_parents=list(self.exploration.pending_continuation_parents),
-            requested_directions=list(self.exploration.requested_directions),
-            experiment_queue_hints=self.experiments.snapshot_queue_hints(),
-            experiment_calibration_history=self.experiments.snapshot_calibration_history(),
-            interrupted_runs=self.experiments.snapshot_interrupted_runs(),
-            pending_agent_inboxes=pending_inboxes,
-            retired_records=retired_records,
-        )
+            "reference_profile_needs_refresh": self.reference_profile_needs_refresh,
+            "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
+            "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
+            "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
+            "watchdog_last_review_elapsed_seconds": self.watchdog_last_review_elapsed_seconds,
+            "watchdog_foundation_audited": self.watchdog_foundation_audited,
+            "pending_agent_inboxes": pending_inboxes,
+            "retired_records": retired_records,
+        }
+        if not self.subflows_restored:
+            self.checkpoint = self.checkpoint.model_copy(update=shared_fields)
+        else:
+            self.checkpoint = TaskDefaultWorkflowCheckpoint(
+                **shared_fields,
+                baseline_settled=self.exploration.baseline_settled,
+                baseline_attempts=self.exploration.baseline_attempts,
+                settled_since_watchdog=self.exploration.settled_since_watchdog,
+                experimenter_pool_agents=self.experiments.snapshot_agent_names(),
+                explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
+                pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
+                pending_baseline_publications=self.exploration.snapshot_pending_baseline_publications(),
+                pending_implementation_items=self.exploration.snapshot_pending_implementations(),
+                pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
+                pending_continuation_parents=list(self.exploration.pending_continuation_parents),
+                requested_directions=list(self.exploration.requested_directions),
+                experiment_queue_hints=self.experiments.snapshot_queue_hints(),
+                experiment_calibration_history=self.experiments.snapshot_calibration_history(),
+                interrupted_runs=self.experiments.snapshot_interrupted_runs(),
+            )
+        self.experiments.wake_if_lazy_work_pending()
         save_checkpoint(self.session_directory, self.checkpoint)
 
     async def close_workflow(self) -> None:

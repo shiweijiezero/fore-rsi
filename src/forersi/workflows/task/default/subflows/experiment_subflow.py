@@ -133,7 +133,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.parent_background_work_ids: set[str] = set()
         self.restored_pins: dict[str, InterruptedRunCheckpoint] = {}
         self.restored_hints: dict[str, ExperimentQueueHint] = {}
-
         self.resource_units: dict[str, str] = {}
         self.unit_warm_states: dict[str, UnitWarmState] = {}
         self.members: list[ExperimenterAgent] = []
@@ -151,6 +150,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.runbook_study_attempted = False
         self.runbook_study_in_progress = False
         self.runbook_challenged = False
+        self.infra_turn_in_progress = False
         self.cleanup_in_progress = False
         self.last_cleanup_attempt_at = 0.0
         self.consecutive_team_failures = 0

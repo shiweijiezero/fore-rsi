@@ -83,7 +83,6 @@ if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow
 
 __all__ = [
-    "REFERENCE_RUNBOOK_NOTE_RE",
     "PlannedReferenceNode",
     "ReferenceAdoptionPlan",
     "ReferenceAdoptionSubmission",
@@ -998,21 +997,8 @@ def copy_reference_shared_docs(
                                 f"/{ref_label}/{mutable_sub}",
                                 f"/{dest_name}/{mutable_sub}",
                             )
-                    ref_notes = {
-                        Path("experiment_runbook.md"): (
-                            f"before launching Wave 1, isolate all remote run/lock paths and `#0` "
-                            f"baseline mirror references under session `{dest_name}` (never writing "
-                            f"into read-only `{ref_label}` directories)."
-                        ),
-                        Path("target_profile.md"): (
-                            f"verify and refresh the active hot-path files and measured bottleneck "
-                            f"breakdown against session `{dest_name}`'s adopted `#0` checkout so "
-                            "stale assumptions from earlier generations do not mislead branches."
-                        ),
-                    }
-                    if guidance := ref_notes.get(rel):
-                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                        updated_text = f"> Inherited from reference session `{ref_label}`: {guidance}\n\n{stripped}"
+                    if rel in (Path("experiment_runbook.md"), Path("target_profile.md")):
+                        updated_text = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
                     write_private_text(target, updated_text)
                     with suppress(OSError):
                         shutil.copymode(resolved, target)

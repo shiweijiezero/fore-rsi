@@ -35,7 +35,6 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
-from ...reference_adoption import REFERENCE_RUNBOOK_NOTE_RE
 from .lineage import find_unmerged_component_leaders
 from .tools import (
     ConclusionDecision,
@@ -124,11 +123,29 @@ class ExplorerAgent(BaseAgent):
                     {
                         "exploration_database": self.workflow.exploration_pool.database_path.resolve(),
                         "shared_cache": self.workflow.shared_cache,
+                        "has_experimenter": self.has_experimenter_role(),
                     },
                 ),
             ]
         )
         self.update_system_prompt(rendered)
+
+    def has_experimenter_role(self) -> bool:
+        """Return True when `Experimenter` is active in this session's team configuration."""
+        from ..experimenter import ExperimenterAgent
+
+        return ExperimenterAgent in self.workflow.active_required_roles()
+
+    def compaction_reanchor_paths(self) -> tuple[Path, ...]:
+        """Append any in-progress step draft onto workflow-level reference files after compaction."""
+        paths = super().compaction_reanchor_paths()
+        if (
+            self.record_draft_path is not None
+            and self.record_draft_path.is_file()
+            and self.record_draft_path not in paths
+        ):
+            return (*paths, self.record_draft_path)
+        return paths
 
     # ------------------------------------------------------------------
     # Target-profile bootstrap and per-round exploration steps
@@ -148,8 +165,6 @@ class ExplorerAgent(BaseAgent):
         Called once via `target_profile_lifecycle.run_target_profile_study_once` when
         `target_profile.md` is absent or freshly inherited from an earlier `--reference` session.
         """
-        from ..experimenter import ExperimenterAgent
-
         previous_item_id = self.current_exploration_item_id
         self.current_exploration_item_id = None
         self.refresh_system_prompt()
@@ -161,7 +176,6 @@ class ExplorerAgent(BaseAgent):
                 baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
                 baseline_registered = True
                 baseline_workspace = baseline_item.code_workspace_path
-            has_experimenter = ExperimenterAgent in self.workflow.active_required_roles()
             prompt = self.render_user_prompt(
                 "explorer/study_framework.j2",
                 {
@@ -170,21 +184,17 @@ class ExplorerAgent(BaseAgent):
                     "refresh_existing": refresh_existing,
                     "baseline_registered": baseline_registered,
                     "baseline_workspace_path": baseline_workspace,
-                    "has_experimenter": has_experimenter,
+                    "has_experimenter": self.has_experimenter_role(),
                 },
             )
             await self.run_unstructured_turn(prompt, step="study_framework")
-            stale_ref = refresh_existing and bool(
-                self.workflow.has_target_profile()
-                and REFERENCE_RUNBOOK_NOTE_RE.search(
-                    self.workflow.target_profile_path.read_text(encoding="utf-8", errors="replace")
-                )
-            )
-            live = not (self.workflow.task.should_stop or self.workflow.stop_requested.is_set())
-            if live and (not self.workflow.has_target_profile() or stale_ref):
+            if (
+                not self.workflow.has_target_profile()
+                and not self.workflow.task.should_stop
+                and not self.workflow.stop_requested.is_set()
+            ):
                 await self.run_unstructured_turn(
-                    f"Write the refreshed target profile directly to `{self.workflow.target_profile_path}` "
-                    "(removing any inherited reference banner and stale prior-session assumptions) now.",
+                    f"Write the target profile directly to `{self.workflow.target_profile_path}` now.",
                     step="study_framework",
                 )
             if not (self.workflow.task.should_stop or self.workflow.stop_requested.is_set()):
@@ -374,6 +384,7 @@ class ExplorerAgent(BaseAgent):
             task_file=self.workflow.task.current_revision_file,
             workspaces_directory=self.workspaces_directory,
             shared_cache=self.workflow.shared_cache,
+            has_experimenter=self.has_experimenter_role(),
             tool=name,
             record_draft_path=record_draft_path,
             spec_draft_path=spec_draft_path,
@@ -451,17 +462,6 @@ class ExplorerAgent(BaseAgent):
                 f"explorer/{step}.j2", context, exploration_id=pinned_node_id
             )
         )
-        if self.consume_compaction_notice():
-            candidates = (
-                self.workflow.frontier_brief_path,
-                self.workflow.target_profile_path,
-                self.workflow.runbook_path,
-                record_draft_path,
-            )
-            reanchor_paths = [f"`{p}`" for p in candidates if p is not None and p.is_file()]
-            if reanchor_paths:
-                lead = "Context compaction detected in your active conversation. Re-read primary state directly before acting: "
-                prompt = merge_prompts([f"{lead}{', '.join(reanchor_paths)}.", prompt])
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path
