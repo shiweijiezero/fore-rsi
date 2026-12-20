@@ -16,8 +16,15 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
-from forersi.workflow_runtimes.turn1_briefing import Turn1Briefing, VerifiedFact
-from forersi.workflow_runtimes.working_register import working_register_path
+from forersi.workflow_runtimes.turn1_briefing import (
+    TURN1_DISK_VERIFICATION_CONTRACT,
+    Turn1Briefing,
+    VerifiedFact,
+)
+from forersi.workflow_runtimes.working_register import (
+    match_sensitive_principle_paths,
+    working_register_path,
+)
 from forersi.workflows.rsi.change_ledger import run_git_query
 
 from .tools import PlannedMaintenanceSlice
@@ -66,7 +73,7 @@ MAINTAIN_STATE_GRAPH: StateGraph[MaintainStep] = StateGraph(
             state=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
             purpose=(
                 "Implement frozen slices in isolated Git worktree with <=800-line full reads and "
-                "<3s probes, or submit checkpoint_slice_and_relay for clean fresh-session handoff."
+                "<3s probes; host automatically relays onto a fresh session at clean boundaries."
             ),
             template="maintainer/implement_slice.j2",
             exit_tools=frozenset({"submit_slice_execution"}),
@@ -247,14 +254,15 @@ def build_slice_relay_turn1_briefing(
     ]
     register_file = working_register_path(workflow.session_directory)
     if register_file.is_file():
-        register_body = register_file.read_text(encoding="utf-8", errors="replace").strip()
-        if register_body:
-            facts.append(
-                VerifiedFact(
-                    source=str(register_file),
-                    fact=f"Inherited live working register:\n{register_body}",
-                )
+        facts.append(
+            VerifiedFact(
+                source=str(register_file),
+                fact=(
+                    "Authoritative non-compressed live working register (appended intact in full "
+                    "below this briefing so zero active obligations or constraints are truncated)."
+                ),
             )
+        )
     plan_file = (
         workflow.workflow_runtime_directory / f"plan_cycle_{workflow.checkpoint.review_number}.json"
     )
@@ -265,7 +273,9 @@ def build_slice_relay_turn1_briefing(
                 fact="Frozen Stage-1 ScopeAndDesignPlan and slice checklist on disk.",
             )
         )
+    all_target_modules: list[str] = []
     for item in planned:
+        all_target_modules.extend(item.target_modules)
         if item.slice_id in completed_set:
             facts.append(
                 VerifiedFact(
@@ -280,8 +290,30 @@ def build_slice_relay_turn1_briefing(
                 fact="Verified read-only prototype script.",
             )
         )
-    for ref in workflow.checkpoint.external_primary_references[:4]:
+    for ref in workflow.checkpoint.external_primary_references[:6]:
         facts.append(VerifiedFact(source=ref, fact="External primary reference."))
+
+    matched_standards = match_sensitive_principle_paths(
+        planned_paths=all_target_modules,
+        repository_root=worktree_path if (worktree_path / "docs").is_dir() else None,
+        default_topics=("code_style", "code_review"),
+    )
+    principles = [
+        "Read complete modified and caller source modules (`<= 800` lines per read in one parallel "
+        "batch) and inspect `git log -S/-L` before editing; never micro-slice files or guess "
+        "contracts from summaries.",
+        "Keep modules cohesive and single-owner: decompose multi-responsibility files and delete "
+        "superseded branches, compatibility shims, and unused helpers in one cut without "
+        "compressing multi-line logic into unreadable single-line code-golf.",
+        "Run `<3s` targeted probes (`fast_probe_command`) per slice and apply equal test "
+        "subtraction (zero `read_text()` source/prompt regex tests and zero fake CLI/LLM stream "
+        "puppets); run full `scripts/verify_local.py` once when all frozen slices finish.",
+    ]
+    if matched_standards:
+        principles.append(
+            "Re-read full primary standards matched for active slice surfaces and reconcile "
+            "against live `git diff`: " + ", ".join(f"`{p}`" for p in matched_standards)
+        )
 
     invariants = [
         (
@@ -291,6 +323,7 @@ def build_slice_relay_turn1_briefing(
         for item in planned
         if item.slice_id not in completed_set
     ]
+    invariants.append(TURN1_DISK_VERIFICATION_CONTRACT)
     invariants.append(
         "Complete all remaining frozen slices, subtract dead code and tests cleanly, and pass "
         "`uv run --no-sync python scripts/verify_local.py` once before `action='ready_to_settle'`."
@@ -302,11 +335,7 @@ def build_slice_relay_turn1_briefing(
             f"(`{summary_of_evidence.strip()}`) and finish remaining frozen slices "
             "without re-doing completed work."
         ),
-        applicable_principles=(
-            "Read complete modified and caller modules (`<=800` lines in one parallel batch) before editing.",
-            "Run `<3s` targeted probes per slice; run `scripts/verify_local.py` once at final settlement.",
-            "Apply equal test subtraction: zero `read_text()` source-regex tests and zero fake-stream puppets.",
-        ),
+        applicable_principles=tuple(principles),
         verified_code_and_env_facts=tuple(facts),
         invariants_and_acceptance=tuple(invariants),
     )

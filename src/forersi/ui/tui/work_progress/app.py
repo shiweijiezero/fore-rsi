@@ -54,6 +54,7 @@ from forersi.utils.terminal import (
     report_terminal_metadata,
     run_terminal,
 )
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -88,8 +89,10 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .agent_team_graph import (
+    AgentMemberSnapshot,
     AgentTeamGraph,
     AgentTeamSnapshot,
+    CoordinatorRefreshModal,
     build_agent_team_snapshot,
 )
 from .brand_logo import EmptyBrandState
@@ -190,7 +193,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         Binding("escape", "return_parent_session", show=False),
         Binding("backspace", "return_parent_session", show=False),
         Binding("b", "open_budget_settings", show=False),
-        Binding("r", "resume_viewed_session", show=False),
+        Binding("r,R", "resume_viewed_session", show=False),
         Binding("1", "switch_upper_view('exploration')", show=False),
         Binding("2", "switch_upper_view('team')", show=False),
         Binding("3", "switch_upper_view('charts')", show=False),
@@ -2049,8 +2052,49 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             )
         self.set_timer(0.8, self.refresh_items)
 
+    def rotatable_coordinator_member(self) -> AgentMemberSnapshot | None:
+        """Return a live idle `Coordinator` member flagged with `rotation_recommended`, if any."""
+        if not self.show_live_progress:
+            return None
+        for member in self.team_snapshot.members:
+            if (
+                member.workgroup == "global"
+                and member.role == "Coordinator"
+                and member.rotation_recommended
+                and member.state not in ("running", "queued", "paused", "retired", "failed")
+            ):
+                return member
+        return None
+
     async def action_resume_viewed_session(self) -> None:
-        """Resume either the root interactive session or the currently viewed detached inner session."""
+        """Resume a stopped session, or confirm in-place Coordinator refresh when live and degraded."""
+        if not self.can_resume_session and (coord := self.rotatable_coordinator_member()) is not None:
+            compactions = max(2, coord.compaction_events)
+            modal = CoordinatorRefreshModal(
+                title_text=self.tr("Refresh {agent} conversation ({count} compactions)?").format(
+                    agent=coord.agent,
+                    count=compactions,
+                ),
+                body_text=self.tr(
+                    "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers."
+                ),
+                confirm_label=self.tr("Refresh now [R]"),
+                cancel_label=self.tr("Cancel [Esc]"),
+            )
+
+            def handle_decision(confirmed: bool | None) -> None:
+                if not confirmed:
+                    return
+                request_file = BaseWorkflow.coordinator_rotate_request_path(self.session_directory)
+                with suppress(OSError):
+                    request_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private_text(request_file, f"{coord.agent}\n")
+                self.notify(
+                    self.tr("Refreshing {agent} conversation in place…").format(agent=coord.agent)
+                )
+
+            self.push_screen(modal, handle_decision)
+            return
         await self.resume_target_session(self.session_directory)
 
     def effective_session_auto_resume(self, target_directory: Path) -> bool:

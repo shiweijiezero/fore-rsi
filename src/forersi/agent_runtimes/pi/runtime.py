@@ -376,11 +376,21 @@ class PiAgentRuntime(AgentRuntime):
 
     async def reset_conversation(self) -> bool:
         """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
-        async with self.lifecycle, self.message_lock:
-            await self.prepare_for_conversation_reset()
-            archived = await self.archive_active_record_file()
-            if self.workspace_id is not None and (archived or not self.dormant):
-                await self.suspend_to_dormant_pane()
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state != "paused"
+            )
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                archived = await self.archive_active_record_file()
+                if self.workspace_id is not None and (archived or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if was_live_entry and archived:
+                await self.rebind_live_entry_pane(focus=False)
             return archived
 
     async def archive_active_record_file(self) -> bool:

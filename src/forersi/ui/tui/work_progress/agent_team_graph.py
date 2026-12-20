@@ -18,11 +18,16 @@ without hardcoding workflow-specific role topologies:
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.text import Text
-from textual import events
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical
 from textual.geometry import Offset, Region
+from textual.screen import ModalScreen
+from textual.widgets import Button, Static
 
 from forersi.agent_runtimes.usage_store import infer_role_name
 
@@ -59,6 +64,7 @@ __all__ = [
     "AgentMemberSnapshot",
     "AgentTeamGraph",
     "AgentTeamSnapshot",
+    "CoordinatorRefreshModal",
     "build_agent_team_snapshot",
 ]
 
@@ -100,6 +106,8 @@ class AgentMemberSnapshot:
     monitoring_gpu: bool = False
     active_subagents: int = 0
     max_subagents: int | None = None
+    compaction_events: int = 0
+    rotation_recommended: bool = False
 
     @property
     def item_id(self) -> str | None:
@@ -603,12 +611,20 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         working = live and eff_state in ("running", "queued")
         auth_needed = eff_state == "auth_required"
         is_entry = member.workgroup == "global"
+        refresh_due = (
+            live
+            and is_entry
+            and member.rotation_recommended
+            and not working
+            and not auth_needed
+            and eff_state not in ("paused", "retired", "failed")
+        )
         color = (
             COLOR_ROSE
             if eff_state == "failed"
             else (
                 COLOR_AMBER
-                if auth_needed
+                if (auth_needed or refresh_due)
                 else (COLOR_LAVENDER if is_entry else (COLOR_SKY if working else "default"))
             )
         )
@@ -617,16 +633,21 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
             width,
         )
-        status_text = self.describe_member_activity(member, eff_state)
-        if review_count > 0 and not working and not auth_needed:
-            reviews_note = self.app.tr("{count} reviews").format(count=review_count)
-            status_text = f"{status_text} · {reviews_note}"
+        if refresh_due:
+            status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
+                count=max(2, member.compaction_events)
+            )
+        else:
+            status_text = self.describe_member_activity(member, eff_state)
+            if review_count > 0 and not working and not auth_needed:
+                reviews_note = self.app.tr("{count} reviews").format(count=review_count)
+                status_text = f"{status_text} · {reviews_note}"
         status_style = (
             "dim"
             if muted
             else (
                 f"bold {color}"
-                if (working or auth_needed) and color != "default"
+                if (working or auth_needed or refresh_due) and color != "default"
                 else (color if color != "default" else "")
             )
         )
@@ -1493,6 +1514,12 @@ def build_agent_team_snapshot(
                 max_subagents=(
                     int(raw["max_subagents"]) if isinstance(raw.get("max_subagents"), int) else None
                 ),
+                compaction_events=(
+                    max(0, int(raw["compaction_events"]))
+                    if isinstance(raw.get("compaction_events"), int)
+                    else 0
+                ),
+                rotation_recommended=bool(raw.get("rotation_recommended")),
             )
         )
 
@@ -1554,6 +1581,87 @@ def build_agent_team_snapshot(
         auth_required_harnesses=tuple(sorted(auth_harnesses)),
         quota_notices=tuple(quota_notices),
     )
+
+
+class CoordinatorRefreshModal(ModalScreen[bool]):
+    """Lightweight user-confirmation dialog for in-place lossless `Coordinator` session refresh."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", show=False),
+        Binding("enter,r", "confirm", show=False),
+    ]
+
+    CSS = """
+    CoordinatorRefreshModal {
+        align: center middle;
+        background: transparent;
+        #coord-refresh-dialog {
+            width: 72;
+            max-width: 94%;
+            height: auto;
+            background: $background;
+            color: $text;
+            border: round #c27803;
+            padding: 1 2;
+        }
+        #coord-refresh-title {
+            text-style: bold;
+            margin-bottom: 1;
+        }
+        #coord-refresh-body {
+            margin-bottom: 1;
+        }
+        #coord-refresh-actions {
+            height: 1;
+            align-horizontal: right;
+        }
+        #coord-refresh-actions > Button {
+            height: 1;
+            min-height: 1;
+            width: auto;
+            min-width: 0;
+            margin-left: 1;
+            padding: 0 1;
+            border: none !important;
+            text-style: bold;
+        }
+        #coord-refresh-confirm {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        #coord-refresh-cancel {
+            background: $panel !important;
+            color: $text !important;
+        }
+    }
+    """
+
+    def __init__(self, *, title_text: str, body_text: str, confirm_label: str, cancel_label: str) -> None:
+        """Bind localized dialog strings for operator confirmation."""
+        super().__init__()
+        self.title_text = title_text
+        self.body_text = body_text
+        self.confirm_label = confirm_label
+        self.cancel_label = cancel_label
+
+    def compose(self) -> ComposeResult:
+        """Compose title, Class-1 carry-over explanation, and Confirm / Cancel buttons."""
+        with Vertical(id="coord-refresh-dialog"):
+            yield Static(self.title_text, id="coord-refresh-title")
+            yield Static(self.body_text, id="coord-refresh-body")
+            with Horizontal(id="coord-refresh-actions"):
+                yield Button(self.cancel_label, id="coord-refresh-cancel")
+                yield Button(self.confirm_label, id="coord-refresh-confirm")
+
+    @on(Button.Pressed, "#coord-refresh-confirm")
+    def action_confirm(self) -> None:
+        """Confirm lossless in-place Coordinator rotation."""
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#coord-refresh-cancel")
+    def action_cancel(self) -> None:
+        """Cancel Coordinator rotation without touching the live terminal pane."""
+        self.dismiss(False)
 
 
 def infer_order_workgroup(

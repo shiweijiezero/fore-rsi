@@ -87,7 +87,13 @@ from forersi.workflow_runtimes.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.turn1_briefing import HandoffSection
+from forersi.workflow_runtimes.turn1_briefing import (
+    TURN1_DISK_VERIFICATION_CONTRACT,
+    HandoffSection,
+    Turn1Briefing,
+    VerifiedFact,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
@@ -1166,7 +1172,9 @@ class BaseCoordinatorAgent(BaseAgent):
     """Shared user-facing `Coordinator` entry agent for `TaskPoolWorkflow` subclasses."""
 
     role_name = "Coordinator"
+    operator_chat_owned = True
     parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
+    ROTATION_QUIET_SETTLE_SECONDS: ClassVar[float] = 1.2
 
     def participates_in_node_active_work(self) -> bool:
         """Operator intake and chat turns on `Coordinator` never bind or block exploration nodes."""
@@ -1181,10 +1189,15 @@ class BaseCoordinatorAgent(BaseAgent):
         workflow: TaskPoolWorkflow,
         coordinator_tools: Sequence[Callable[..., Awaitable[Any]]],
     ) -> None:
-        """Bind `coordinator_tools` onto `workflow` and render `common/system.j2` + `coordinator/system.j2`."""
+        """Bind `coordinator_tools` + `rotate_coordinator_session` and render Coordinator prompts."""
         self.workflow: Any = workflow
         self.task = workflow.task
+        self.operator_rotation_requested = False
+        self.operator_rotation_requested_at = 0.0
+        self.operator_rotation_in_flight = False
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
+        if not any(tool.__name__ == rotate_coordinator_session.__name__ for tool in tools):
+            tools.append(register_agent_tool(rotate_coordinator_session, coordinator=self))
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
@@ -1195,6 +1208,153 @@ class BaseCoordinatorAgent(BaseAgent):
                 ),
             ]
         )
+
+    def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
+        """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
+        self.operator_rotation_requested = True
+        self.operator_rotation_requested_at = time.monotonic()
+        if not from_ui:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(self.await_and_execute_operator_rotation())
+        return {
+            "scheduled": True,
+            "instruction": (
+                "Reply in one short plain sentence confirming that the Coordinator conversation is "
+                "refreshing now with full verbatim user history and live ledgers, and make no "
+                "further tool calls."
+            ),
+        }
+
+    async def await_and_execute_operator_rotation(self) -> None:
+        """Poll briefly after `rotate_coordinator_session` so the 1-line acknowledgment settles first."""
+        deadline = time.monotonic() + 30.0
+        while not self.workflow.shutting_down and time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            if not self.operator_rotation_requested:
+                return
+            if await self.poll_operator_confirmed_rotation():
+                return
+
+    def is_operator_rotation_busy(self) -> bool:
+        """Return whether an active turn or recent transcript write is still settling on Coordinator."""
+        if (
+            self.operator_rotation_in_flight
+            or self.foreground_turn_lock.locked()
+            or self.agent_runtime.is_operator_turn_busy()
+        ):
+            return True
+        now = time.monotonic()
+        if (now - self.operator_rotation_requested_at) < self.ROTATION_QUIET_SETTLE_SECONDS:
+            return True
+        if (
+            self.agent_runtime.last_stream_activity_at > 0.0
+            and (now - self.agent_runtime.last_stream_activity_at)
+            < self.ROTATION_QUIET_SETTLE_SECONDS
+        ):
+            return True
+        wall_now = time.time()
+        for path in self.agent_runtime.conversation_files():
+            with suppress(OSError):
+                if (wall_now - path.stat().st_mtime) < self.ROTATION_QUIET_SETTLE_SECONDS:
+                    return True
+        return False
+
+    async def poll_operator_confirmed_rotation(self) -> bool:
+        """Execute a pending operator-confirmed Coordinator refresh once the active turn is idle."""
+        if (
+            not self.operator_rotation_requested
+            or self.workflow.shutting_down
+            or self.is_operator_rotation_busy()
+        ):
+            return False
+        return await self.execute_operator_confirmed_rotation()
+
+    def build_coordinator_handoff_briefing(self) -> Turn1Briefing:
+        """Assemble Payload Class 1 on-disk state anchors alongside deterministic user dialogue heritage."""
+        shared_dir = self.workflow.shared_directory
+        verified: list[VerifiedFact] = []
+        intent_file = shared_dir / "operator_intent.md"
+        if intent_file.is_file():
+            verified.append(
+                VerifiedFact(
+                    source=str(intent_file),
+                    fact="Authoritative live operator charter and active task revisions.",
+                )
+            )
+        ledger_file = shared_dir / "decision_ledger.md"
+        if ledger_file.is_file():
+            verified.append(
+                VerifiedFact(
+                    source=str(ledger_file),
+                    fact="Durable task decisions, direction requests, and budget updates.",
+                )
+            )
+        return Turn1Briefing(
+            kind="boundary",
+            clarified_stage_goal=(
+                "Seamless operator-confirmed Coordinator session continuation. Use the verbatim "
+                "chronological user prompts, recent visible dialogue window, and live session "
+                "ledgers below as your authoritative state anchor so completed earlier requests "
+                "are distinguished from active open threads."
+            ),
+            applicable_principles=(
+                "Preserve natural partnership continuity and exact user preferences without "
+                "repeating already-answered setup questions.",
+                "Decode true user value into `shared/operator_intent.md` and answer status "
+                "questions directly from live session state without interrupting healthy workers.",
+            ),
+            verified_code_and_env_facts=tuple(verified),
+            invariants_and_acceptance=(
+                TURN1_DISK_VERIFICATION_CONTRACT,
+                "Greet the user in one concise natural sentence confirming the refreshed "
+                "Coordinator window is ready and aligned with the latest active thread.",
+            ),
+        )
+
+    async def execute_operator_confirmed_rotation(self) -> bool:
+        """Archive the degraded Coordinator transcript, rebind in place, and deliver Class-1 heritage.
+
+        Rotation flow:
+            flush turn usage --> reset_conversation(allow_operator_chat_reset=True)
+                             --> rebind_live_entry_pane(focus=False) on `forersi_entry`
+                             --> write_pending_turn1_briefing(kind="boundary", Class-1 heritage)
+                             --> run_unstructured_turn("coordinator_handoff") into fresh window
+        """
+        if self.operator_rotation_in_flight or self.workflow.shutting_down:
+            return False
+        self.operator_rotation_in_flight = True
+        self.operator_rotation_requested = False
+        try:
+            with suppress(Exception):
+                self.workflow.record_member_turn_usage(self)
+            briefing = self.build_coordinator_handoff_briefing()
+            reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
+            if not reset_ok:
+                return False
+            write_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                self.get_full_name(),
+                kind="boundary",
+                reason="operator_confirmed_coordinator_rotation",
+                role=self.role_name,
+                planned=True,
+                briefing=briefing,
+            )
+            await self.run_unstructured_turn(
+                "Your Coordinator conversation was refreshed on user confirmation. Inspect the "
+                "verbatim user input spine, recent visible dialogue, and live session ledgers "
+                "above, verify `shared/operator_intent.md` on disk if present, and post one short "
+                "natural sentence letting the user know the refreshed window is ready.",
+                step="coordinator_handoff",
+            )
+            self.workflow.publish_agent_states()
+            return True
+        finally:
+            self.operator_rotation_in_flight = False
 
     async def receive_task(self) -> None:
         """Parse `--task` once when configured; subsequent Coordinator turns are operator-driven."""
@@ -1283,6 +1443,11 @@ class BaseCoordinatorAgent(BaseAgent):
         ):
             return reconnected and not self.agent_runtime.profile_reload_pending
         return not self.agent_runtime.profile_reload_pending
+
+
+async def rotate_coordinator_session(*, coordinator: BaseCoordinatorAgent) -> dict[str, object]:
+    """Refresh this Coordinator conversation losslessly after explicit user confirmation."""
+    return coordinator.request_operator_confirmed_rotation()
 
 
 async def commit_coordinator_task_submission(

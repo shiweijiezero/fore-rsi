@@ -646,12 +646,22 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     async def reset_conversation(self) -> bool:
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
-        async with self.lifecycle, self.message_lock:
-            current_id = self.native_session_id()
-            await self.prepare_for_conversation_reset()
-            archived = self.archive_active_id_file(current_id)
-            if self.workspace_id is not None and (archived or not self.dormant):
-                await self.suspend_to_dormant_pane()
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state != "paused"
+            )
+            async with self.message_lock:
+                current_id = self.native_session_id()
+                await self.prepare_for_conversation_reset()
+                archived = self.archive_active_id_file(current_id)
+                if self.workspace_id is not None and (archived or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if was_live_entry and archived:
+                await self.rebind_live_entry_pane(focus=False)
             return archived
 
     def archive_active_id_file(self, current_id: str | None = None) -> bool:
@@ -780,6 +790,16 @@ class AntigravityAgentRuntime(AgentRuntime):
                 )
             ):
                 await self.changed.wait()
+
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether Antigravity is currently executing a workflow or interactive operator turn."""
+        return (
+            super().is_operator_turn_busy()
+            or self.active_turn
+            or self.awaiting_background_tasks
+            or self.agent_state in {"working", "tool_use", "reviewing"}
+            or self.pending_input_count > 0
+        )
 
     async def send_message(
         self,

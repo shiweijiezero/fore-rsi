@@ -23,12 +23,15 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.host_pulse import compute_touched_file_line_deltas
+from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     coordinator_transcript_paths,
     operator_intent_digest,
 )
+from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
@@ -78,6 +81,65 @@ __all__ = [
 ]
 
 
+def compute_maintain_module_footprint_rows(
+    worktree_root: Path,
+    *,
+    base_rev: str | None,
+    planned_slices: Sequence[PlannedMaintenanceSlice],
+    touched_paths: Sequence[str | Path],
+) -> list[str]:
+    """Build objective `base_lines -> current_lines (+delta)` footprint rows with zero magic thresholds."""
+    if not worktree_root.is_dir():
+        return []
+    candidate_rels: set[str] = set()
+    for slice_item in planned_slices:
+        for mod in slice_item.target_modules:
+            cleaned = mod.strip().lstrip("./")
+            if cleaned and (worktree_root / cleaned).is_file():
+                candidate_rels.add(cleaned)
+    for raw_p in touched_paths:
+        p = Path(raw_p)
+        resolved = p if p.is_absolute() else (worktree_root / p)
+        if resolved.is_file():
+            with suppress(ValueError):
+                candidate_rels.add(
+                    resolved.resolve().relative_to(worktree_root.resolve()).as_posix()
+                )
+
+    if not candidate_rels:
+        src_root = worktree_root / "src"
+        if not src_root.is_dir():
+            return []
+        sized: list[tuple[int, str]] = []
+        for py_file in src_root.rglob("*.py"):
+            with suppress(OSError, ValueError):
+                lines_now = py_file.read_bytes().count(b"\n")
+                rel = py_file.resolve().relative_to(worktree_root.resolve()).as_posix()
+                sized.append((lines_now, rel))
+        sized.sort(reverse=True)
+        return [
+            f"- `{rel}`: `{lines_now}` lines (repository largest modules reference)"
+            for lines_now, rel in sized[:8]
+        ]
+
+    rev = (base_rev or "HEAD").strip() or "HEAD"
+    deltas = compute_touched_file_line_deltas(
+        worktree_root,
+        diff_target=rev,
+        changed_rel_paths=sorted(candidate_rels),
+    )
+    rows: list[str] = []
+    for rel, base_lines, cur_lines, state_tag in deltas[:16]:
+        delta = cur_lines - base_lines
+        if state_tag == "new":
+            rows.append(f"- `{rel}`: `0 -> {cur_lines}` lines (`+{cur_lines}` new)")
+        elif state_tag == "deleted":
+            rows.append(f"- `{rel}`: `{base_lines} -> 0` lines (`{delta}` deleted)")
+        else:
+            rows.append(f"- `{rel}`: `{base_lines} -> {cur_lines}` lines (`{delta:+d}`)")
+    return rows
+
+
 def build_maintain_register_sections(
     workflow: ForersiMaintainWorkflow,
     maintainer: MaintainerAgent,
@@ -85,6 +147,7 @@ def build_maintain_register_sections(
     planned_slices: Sequence[PlannedMaintenanceSlice],
     completed_slice_ids: Sequence[str],
     unresolved_defects: Sequence[str] = (),
+    footprint_rows: Sequence[str] = (),
 ) -> list[tuple[str, list[str]]]:
     """Build non-compressed frozen-slice and worktree status sections for `working_register.md`."""
     sections: list[tuple[str, list[str]]] = []
@@ -108,6 +171,14 @@ def build_maintain_register_sections(
                 f"modules={modules} | fast probe: `{item.fast_probe_command}`"
             )
         sections.append(("Frozen Maintenance Slices & Fast Probes", slice_rows))
+
+    if footprint_rows:
+        sections.append(
+            (
+                "Touched & Planned Module Line-Count Footprint (Base -> Current)",
+                list(footprint_rows),
+            )
+        )
 
     clean_defects = [defect.strip() for defect in unresolved_defects if defect and defect.strip()]
     if clean_defects:
@@ -165,8 +236,12 @@ async def run_maintainer_graph_cycle(
             else repo_root
         )
         effective_touched: list[str | Path] = list(touched)
+        base_rev = (
+            resolve_worktree_base_revision(workflow, active_wt)
+            if active_wt.is_dir() and (active_wt / ".git").exists()
+            else None
+        )
         if not effective_touched and active_wt.is_dir() and (active_wt / ".git").exists():
-            base_rev = resolve_worktree_base_revision(workflow, active_wt)
             parent_wt = resolve_parent_worktree_path(workflow, active_wt)
             effective_touched = list(
                 discover_git_changed_paths(
@@ -175,6 +250,15 @@ async def run_maintainer_graph_cycle(
                     parent_directory=parent_wt,
                 )
             )
+        planned_target_paths = [
+            mod for slice_item in planned for mod in slice_item.target_modules
+        ]
+        footprint_rows = compute_maintain_module_footprint_rows(
+            active_wt,
+            base_rev=base_rev,
+            planned_slices=planned,
+            touched_paths=effective_touched,
+        )
         steers = [feedback] if feedback else []
         return append_working_register_reminder(
             step_prompt,
@@ -193,8 +277,10 @@ async def run_maintainer_graph_cycle(
                 planned_slices=planned,
                 completed_slice_ids=completed,
                 unresolved_defects=defects,
+                footprint_rows=footprint_rows,
             ),
             touched_paths=effective_touched,
+            planned_paths=planned_target_paths,
             active_workspace=active_wt,
             repository_root=repo_root,
             default_topics=("code_style", "code_review"),
@@ -312,7 +398,6 @@ async def run_maintainer_graph_cycle(
                             "operator_intent_path": str(intent_path)
                             if intent_path.is_file()
                             else None,
-                            "compaction_events": maintainer.observed_compaction_events,
                             "planned_slices": planned_slices,
                             "completed_slice_ids": completed_ids,
                             "remaining_slices": remaining_slices,
@@ -358,33 +443,48 @@ async def run_maintainer_graph_cycle(
                             MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
                             MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
                         )
+                        latest_planned = load_planned_slices(workflow)
+                        still_remaining = [
+                            s
+                            for s in latest_planned
+                            if s.slice_id not in workflow.checkpoint.completed_slice_ids
+                        ]
+                        rotation_reason = should_rotate_conversation(
+                            compaction_events=maintainer.observed_compaction_events,
+                            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
+                            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
+                            call_count=maintainer.observed_call_count,
+                        )
+                        if (
+                            rotation_reason is not None
+                            and still_remaining
+                            and not execution.unresolved_defects
+                        ):
+                            attach_register_tail(
+                                "",
+                                step_name=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
+                                planned=latest_planned,
+                                completed=workflow.checkpoint.completed_slice_ids,
+                                defects=execution.unresolved_defects,
+                                touched=execution.touched_or_reviewed_files,
+                            )
+                            cycle.saved_cycle.pop("execution", None)
+                            workflow.persist_cycle_step(
+                                cycle.saved_cycle,
+                                expected_steering_revision=started_steering_rev,
+                            )
+                            relay_decision = MaintenanceTurnDecision(
+                                action="continue_iteration",
+                                candidate_id=execution.candidate_id,
+                                analysis_summary=execution.summary_of_evidence,
+                            )
+                            return relay_decision, execution
                         cycle.saved_cycle.pop("execution", None)
                         workflow.persist_cycle_step(
                             cycle.saved_cycle,
                             expected_steering_revision=started_steering_rev,
                         )
                         continue
-                    if execution.action == "checkpoint_slice_and_relay":
-                        # Persist the updated working register before arming the fresh-session relay card.
-                        attach_register_tail(
-                            "",
-                            step_name=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
-                            planned=load_planned_slices(workflow),
-                            completed=workflow.checkpoint.completed_slice_ids,
-                            defects=execution.unresolved_defects,
-                            touched=execution.touched_or_reviewed_files,
-                        )
-                        cycle.saved_cycle.pop("execution", None)
-                        workflow.persist_cycle_step(
-                            cycle.saved_cycle,
-                            expected_steering_revision=started_steering_rev,
-                        )
-                        relay_decision = MaintenanceTurnDecision(
-                            action="continue_iteration",
-                            candidate_id=execution.candidate_id,
-                            analysis_summary=execution.summary_of_evidence,
-                        )
-                        return relay_decision, execution
                     break
 
             from_step = (
@@ -422,7 +522,6 @@ async def run_maintainer_graph_cycle(
                     ),
                     "completed_slice_ids": completed_ids,
                     "remaining_slice_ids": remaining_ids,
-                    "compaction_events": maintainer.observed_compaction_events,
                     "unresolved_defects": final_defects,
                     "review_path": maintainer.review_path,
                     "pool_items": workflow.exploration_pool.list(),
@@ -685,7 +784,28 @@ async def run_maintenance_subflow(
         workflow.request_report_refresh()
         if finished or workflow.shutting_down or workflow.task.should_stop:
             return
-        await workflow.rotate_lead_if_needed(maintainer, next_reasons=next_reasons)
+        active_wt_now = resolve_active_maintainer_worktree(maintainer)
+        can_relay_continue = (
+            "continue_iteration" in next_reasons
+            and bool(maintainer.active_candidate_id)
+            and not find_stray_build_artifacts(active_wt_now)
+        )
+        cont_briefing = (
+            build_slice_relay_turn1_briefing(
+                workflow,
+                candidate_id=maintainer.active_candidate_id or "1",
+                worktree_path=active_wt_now,
+                summary_of_evidence=decision.analysis_summary,
+            )
+            if can_relay_continue
+            else None
+        )
+        await workflow.rotate_lead_if_needed(
+            maintainer,
+            next_reasons=next_reasons,
+            allow_active_worktree_relay=can_relay_continue,
+            relay_briefing=cont_briefing,
+        )
         if next_reasons:
             wake_reasons = next_reasons
             continue

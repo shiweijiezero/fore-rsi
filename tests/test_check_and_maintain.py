@@ -110,7 +110,7 @@ def test_all_builtin_workflows_pass_zero_token_contract_check(
         assert bundle.package_dir != unrelated_cwd.resolve()
         for title, body in bundle.cross_sections.items():
             assert "... [truncated]" not in body, f"{wf_name}::{title} was truncated"
-            assert "sample" not in body.split(), f"{wf_name}::{title} leaked literal sample token"
+            assert "`sample`" not in body, f"{wf_name}::{title} leaked literal sample token"
 
     td = bundles["task-default"]
     assert td.companion_workflows == ("sidecar-checker", "sidecar-watchdog")
@@ -326,9 +326,9 @@ async def test_maintain_state_graph_slice_relay_and_orphan_scan(
     maintainer.active_candidate_id = cid
     wf.checkpoint.active_candidate_id = cid
 
-    # 3. Clean-slice checkpoint relay keeps #1 exploring intact and arms a 4-section Turn1Briefing.
+    # 3. Clean-slice `next_slice` keeps #1 exploring intact and arms a 4-section Turn1Briefing.
     relay_report = SliceExecutionReport(
-        action="checkpoint_slice_and_relay",
+        action="next_slice",
         candidate_id=cid,
         completed_slice_ids=["slice-1-core"],
         fast_probe_commands_executed=[
@@ -341,7 +341,7 @@ async def test_maintain_state_graph_slice_relay_and_orphan_scan(
         summary_of_evidence="Completed slice-1-core and passed fast probe.",
     )
     validated_relay = validate_slice_execution(maintainer, relay_report)
-    assert validated_relay.action == "checkpoint_slice_and_relay"
+    assert validated_relay.action == "next_slice"
     assert wf.checkpoint.completed_slice_ids == ["slice-1-core"]
 
     # Reject premature ready_to_settle while slice-2-follow remains uncompleted.

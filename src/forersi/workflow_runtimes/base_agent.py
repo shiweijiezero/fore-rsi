@@ -49,6 +49,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     consume_pending_turn1_briefing,
     observe_agent_prompt_tokens,
     rotate_agent_conversation,
+    should_rotate_conversation,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
@@ -308,6 +309,7 @@ class BaseAgent:
     """
 
     role_name: ClassVar[str]
+    operator_chat_owned: ClassVar[bool] = False
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
@@ -393,6 +395,7 @@ class BaseAgent:
             tools=self.core_observed_tools,
             extra_directories=self.extra_accessible_directories(),
         )
+        self.agent_runtime.operator_chat_owned = self.operator_chat_owned
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,
@@ -1002,13 +1005,13 @@ class BaseAgent:
         can_rotate = (
             recoveries < self.CONTEXT_OVERFLOW_RECOVERY_LIMIT
             and not self.base_workflow.shutting_down
-            and not self.agent_runtime.is_entry_pane
+            and (not self.agent_runtime.operator_chat_owned or self.active_step_name is not None)
             and self.state not in (AgentState.RETIRED, AgentState.FAILED)
         )
         if can_rotate:
             reset_ok = False
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                reset_ok = await self.reset_conversation()
+                reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             if reset_ok:
                 write_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -1444,8 +1447,8 @@ class BaseAgent:
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
-            if not self.agent_runtime.is_entry_pane:
-                pending_handoff = consume_pending_turn1_briefing(self)
+            pending_handoff = consume_pending_turn1_briefing(self)
+            if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
@@ -1459,7 +1462,7 @@ class BaseAgent:
                 reanchor_note = self.build_compaction_reanchor_note().strip()
                 if reanchor_note:
                     composed = f"{reanchor_note}\n\n{composed}"
-                if not self.agent_runtime.is_entry_pane and self.role_name not in (
+                if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                     "Coordinator",
                     "Checker",
                     "Watchdog",
@@ -1550,6 +1553,7 @@ class BaseAgent:
         """Refresh incremental token/USD billing mid-turn whenever live transcript bytes advance."""
         last_activity = 0.0
         last_mtime = 0.0
+        emergency_compaction_steered = False
         while not self.base_workflow.shutting_down:
             await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
             current_activity = self.agent_runtime.last_stream_activity_at
@@ -1566,6 +1570,21 @@ class BaseAgent:
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
+            if (
+                not emergency_compaction_steered
+                and not self.agent_runtime.operator_chat_owned
+                and self.observed_compaction_events >= 3
+                and not self.agent_runtime.step_completed
+            ):
+                emergency_compaction_steered = True
+                with suppress(Exception):
+                    await self.agent_runtime.send_message(
+                        "[Host context watermark notice] This turn has accumulated >= 3 context "
+                        "compactions. Stabilize your current edit, run its fast probe, and submit "
+                        "the active step tool cleanly so the host can rotate onto a fresh window.",
+                        mode="steer",
+                        sender="workflow",
+                    )
 
     def consume_pending_kick(self, generation: int) -> KickDirective | None:
         """Pop and return the `KickDirective` targeting `generation`, or `None`."""
@@ -1606,7 +1625,7 @@ class BaseAgent:
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
             notice = f"[Urgent factual update from {sender_label}]\n{cleaned}"
-            if not self.agent_runtime.is_entry_pane and self.role_name not in (
+            if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                 "Coordinator",
                 "Checker",
                 "Watchdog",
@@ -1638,7 +1657,7 @@ class BaseAgent:
         async with self.preempt_lock:
             if (
                 self.base_workflow.shutting_down
-                or self.agent_runtime.is_entry_pane
+                or self.agent_runtime.operator_chat_owned
                 or self.agent_runtime.closed
                 or self.state in (AgentState.RETIRED, AgentState.FAILED)
             ):
@@ -1725,12 +1744,12 @@ class BaseAgent:
             if self.on_entry_activated is not None:
                 self.on_entry_activated()
 
-    async def reset_conversation(self) -> bool:
+    async def reset_conversation(self, *, allow_operator_chat_reset: bool = False) -> bool:
         """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
         self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
+            or (self.agent_runtime.operator_chat_owned and not allow_operator_chat_reset)
             or self.agent_runtime.closed
         ):
             return False
@@ -2013,6 +2032,42 @@ class BaseAgent:
                     step=step_tool_calls.expected.step,
                     attempt=step_tool_calls.attempt_number,
                 )
+            if (
+                self.agent_runtime.operator_chat_owned
+                and isinstance(result, dict)
+                and tool.__name__ != "rotate_coordinator_session"
+            ):
+                with suppress(Exception):
+                    self.base_workflow.record_member_turn_usage(self)
+                rotation_reason = should_rotate_conversation(
+                    compaction_events=self.observed_compaction_events,
+                    latest_prompt_tokens=self.last_observed_prompt_tokens,
+                    auto_compact_tokens=self.agent_runtime.effective_auto_compact_tokens(),
+                    call_count=self.observed_call_count,
+                )
+                if rotation_reason is not None and not getattr(
+                    self, "operator_rotation_requested", False
+                ):
+                    result = {
+                        **result,
+                        "context_rotation_notice": (
+                            f"[CONTEXT ROTATION DUE ({rotation_reason})] Your Coordinator "
+                            "conversation has accumulated multiple context compactions. After "
+                            "answering the user's current request, ask in one plain sentence "
+                            "whether to refresh the Coordinator conversation now (preserving all "
+                            "verbatim user prompts, recent visible dialogue, and live ledgers), "
+                            "and call `rotate_coordinator_session` once the user agrees."
+                        ),
+                    }
+                elif self.consume_compaction_notice():
+                    result = {
+                        **result,
+                        "context_reanchor_notice": (
+                            "[CONTEXT RE-ANCHOR DUE] Context compaction occurred. Re-read "
+                            "`shared/operator_intent.md` and `shared/decision_ledger.md` before "
+                            "modifying task charters or steering workers."
+                        ),
+                    }
             return result
 
         return observed

@@ -426,16 +426,26 @@ class CodexAgentRuntime(AgentRuntime):
 
     async def reset_conversation(self) -> bool:
         """Archive the active Codex thread and reset so the next turn starts a fresh thread."""
-        async with self.lifecycle, self.message_lock:
-            await self.prepare_for_conversation_reset()
-            archived = archive_member_thread(
-                self.workflow_directory, self.get_agent_file_path(".id")
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state != "paused"
             )
-            self.thread = None
-            self.saved_thread_id = None
-            self.launched_auto_compact_tokens = None
-            if self.workspace_id is not None and (archived or not self.dormant):
-                await self.suspend_to_dormant_pane()
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                archived = archive_member_thread(
+                    self.workflow_directory, self.get_agent_file_path(".id")
+                )
+                self.thread = None
+                self.saved_thread_id = None
+                self.launched_auto_compact_tokens = None
+                if self.workspace_id is not None and (archived or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if was_live_entry and archived:
+                await self.rebind_live_entry_pane(focus=False)
             return archived
 
     async def preempt_and_steer(

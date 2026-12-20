@@ -13,7 +13,8 @@ Usage:
     uv run --no-sync python scripts/verify_local.py --full-terminal      # force 3-OS terminal clippy even when terminal/ is unchanged
     uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
     uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
-    uv run --no-sync python scripts/verify_local.py --pulse              # <2s live working register, diff footprint, orphan scan & matched standards
+    uv run --no-sync python scripts/verify_local.py --pulse              # <2s host watermark, live register, base->current footprint & standards
+    uv run --no-sync python scripts/verify_local.py --pulse --export-handoff /tmp/handoff.md
 """
 
 from __future__ import annotations
@@ -156,7 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--pulse",
         action="store_true",
-        help="Run a <2s zero-token pulse dump: live working register, git diff --stat, largest files, orphan new files, and matched topic standard paths.",
+        help="Run a <2s zero-token pulse dump: host context watermark, live working register, base->current file line counts, orphan new files, and matched topic standard paths.",
     )
     parser.add_argument(
         "--register-file",
@@ -164,10 +165,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Explicit working register Markdown path for --pulse (defaults to <git-dir>/forersi_register.md or runtime/working_register.md).",
     )
+    parser.add_argument(
+        "--export-handoff",
+        type=Path,
+        default=None,
+        help="Export a deterministic zero-LLM Turn-1 slice handoff Markdown bundle to this path.",
+    )
     parsed = parser.parse_args(raw_arguments)
     resolved_root = parsed.root.expanduser().resolve()
 
-    if parsed.pulse:
+    if parsed.pulse or parsed.export_handoff is not None:
         bootstrap_code = ensure_worktree_dependencies_installed(
             resolved_root,
             raw_arguments=raw_arguments,
@@ -177,6 +184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_fast_pulse_check(
             resolved_root,
             register_file=parsed.register_file,
+            export_handoff_path=parsed.export_handoff,
+            emit_pulse_stdout=parsed.pulse or parsed.export_handoff is None,
         )
 
     if parsed.hygiene_only:
@@ -299,68 +308,20 @@ def run_full_local_verification(
     return 0
 
 
-def resolve_worktree_git_dir(resolved_root: Path) -> Path:
-    """Resolve the active worktree Git metadata directory (supporting linked `.git` pointer files)."""
-    dot_git = resolved_root / ".git"
-    if dot_git.is_dir():
-        return dot_git
-    if dot_git.is_file():
-        with suppress(OSError, UnicodeDecodeError):
-            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-            if first_line.lower().startswith("gitdir:"):
-                raw_target = first_line.partition(":")[2].strip()
-                candidate = Path(raw_target)
-                if not candidate.is_absolute():
-                    candidate = (resolved_root / candidate).resolve()
-                if candidate.is_dir():
-                    return candidate
-    return dot_git
-
-
 def run_fast_pulse_check(
     resolved_root: Path,
     *,
     register_file: Path | None = None,
+    export_handoff_path: Path | None = None,
+    emit_pulse_stdout: bool = True,
 ) -> int:
-    """Print `<2s` zero-token live working register, diff footprint, orphan scan, and standard paths."""
+    """Print `<2s` zero-token host context watermark, register, `base -> current` footprint, and standards."""
     target_src_dir = resolved_root / "src"
     if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
         sys.path.insert(0, str(target_src_dir))
 
-    from forersi.workflow_runtimes.exploration_pool import collect_workspace_code_footprint
-    from forersi.workflow_runtimes.working_register import match_sensitive_principle_paths
+    from forersi.workflow_runtimes.host_pulse import run_host_fast_pulse
     from forersi.workflows.maintain.default.state_machine import scan_orphan_new_files
-
-    git_meta_dir = resolve_worktree_git_dir(resolved_root)
-    default_git_register = git_meta_dir / "forersi_register.md"
-    candidates = (
-        [register_file.expanduser().resolve()]
-        if register_file is not None
-        else [
-            default_git_register,
-            resolved_root / ".git" / "forersi_register.md",
-            resolved_root / "runtime" / "working_register.md",
-        ]
-    )
-    active_register = next((cand for cand in candidates if cand.is_file()), None)
-
-    out_lines: list[str] = [
-        f"=== ForeRSI Fast Pulse (`{resolved_root}`) ===",
-    ]
-    if active_register is not None:
-        reg_text = active_register.read_text(encoding="utf-8", errors="replace").strip()
-        out_lines.append(f"\n[1] Live Working Register (`{active_register}`):")
-        out_lines.append(reg_text if reg_text else "(empty register file)")
-    else:
-        target_hint = (
-            register_file.expanduser().resolve()
-            if register_file is not None
-            else default_git_register
-        )
-        out_lines.append(
-            f"\n[1] Live Working Register: none written yet (maintain in-place non-compressed "
-            f"register at `{target_hint}`)."
-        )
 
     base_ref = resolve_git_merge_base(resolved_root)
     diff_target = base_ref or "HEAD"
@@ -393,58 +354,17 @@ def run_fast_pulse_check(
         )
         changed_rel_paths = sorted({*diff_names, *untracked_names})
 
-    out_lines.append(
-        f"\n[2] Git Diff Stat (vs `{diff_target}`, {len(changed_rel_paths)} touched/untracked path(s)):"
-    )
-    out_lines.append(diff_stat if diff_stat else "(clean against base)")
-
-    footprint = collect_workspace_code_footprint(
-        resolved_root / "src" if (resolved_root / "src").is_dir() else resolved_root
-    )
-    raw_top = footprint.get("top_largest_files")
-    top_str = (
-        ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)
-        if isinstance(raw_top, list) and raw_top
-        else "none"
-    )
-    changed_line_counts: list[tuple[str, int]] = []
-    for rel_path in changed_rel_paths:
-        full_p = resolved_root / rel_path
-        if full_p.is_file():
-            with suppress(OSError):
-                if full_p.stat().st_size <= 2 * 1024 * 1024:
-                    changed_line_counts.append((rel_path, full_p.read_bytes().count(b"\n")))
-    changed_line_counts.sort(key=lambda pair: (-pair[1], pair[0]))
-    top_changed_str = (
-        ", ".join(f"`{name}` ({cnt}L)" for name, cnt in changed_line_counts[:5])
-        if changed_line_counts
-        else "none"
-    )
-    out_lines.append(
-        f"- Source footprint: {footprint['source_files']} files, {footprint['total_lines']} lines | "
-        f"Largest repo files: {top_str}"
-    )
-    out_lines.append(f"- Largest touched files: {top_changed_str}")
-
     orphans = scan_orphan_new_files(resolved_root, git_base=base_ref)
-    out_lines.append(
-        f"\n[3] Zero-Caller Orphan New Python Files: {orphans if orphans else 'none (0 orphans)'}"
+    return run_host_fast_pulse(
+        resolved_root,
+        base_ref=base_ref,
+        changed_rel_paths=changed_rel_paths,
+        diff_stat=diff_stat,
+        orphan_files=orphans,
+        register_file=register_file,
+        export_handoff_path=export_handoff_path,
+        emit_pulse_stdout=emit_pulse_stdout,
     )
-
-    matched_standards = match_sensitive_principle_paths(
-        changed_rel_paths,
-        repository_root=resolved_root,
-        default_topics=("code_style", "code_review"),
-    )
-    out_lines.append(
-        "\n[4] Mandatory Self-Read Topic Standards (`read_file` in full & reconcile vs `git diff`):"
-    )
-    for std_path in matched_standards:
-        out_lines.append(f"- `{std_path}`")
-
-    sys.stdout.write("\n".join(out_lines) + "\n")
-    sys.stdout.flush()
-    return 0
 
 
 def check_repo_hygiene(root_directory: Path) -> list[str]:

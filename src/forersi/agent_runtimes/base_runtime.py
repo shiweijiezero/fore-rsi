@@ -127,6 +127,7 @@ class AgentRuntime(ABC):
         self.pane_id: str | None = None
         self.workspace_id: str | None = None
         self.is_entry_pane = False
+        self.operator_chat_owned = False
         self.system_prompt_text: str | None = None
         self.message_lock = asyncio.Lock()
         self.pane_state_lock = asyncio.Lock()
@@ -461,6 +462,29 @@ class AgentRuntime(ABC):
             self.on_entry_pane_activated()
         get_pane_activation_manager(self.terminal_session_name).register(self)
 
+    async def rebind_live_entry_pane(self, *, focus: bool = False) -> None:
+        """Re-open a fresh native conversation in place on `self.pane_key` without stealing focus.
+
+        Called by `reset_conversation` while holding `self.lifecycle` after archiving the prior
+        session record for an active `is_entry_pane` member. Leaves the user's currently focused
+        sidebar pane untouched unless `focus=True` is explicitly requested.
+        """
+        if self.closed or not self.workspace_id or not self.is_entry_pane:
+            return
+        await self.attach_live_pane_runtime()
+        if focus and self.terminal_id is not None:
+            rpc_focused = await call_terminal_rpc(
+                self.terminal_session_name,
+                "agent.focus",
+                {"target": self.terminal_id},
+            )
+            if rpc_focused is None:
+                await run_terminal(
+                    ["agent", "focus", self.terminal_id],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+
     async def activate_for_viewer(self) -> None:
         """Wake the entry Coordinator CLI on focus, or refresh a background member's transcript pane."""
         if self.closed or self.workspace_id is None:
@@ -646,6 +670,10 @@ class AgentRuntime(ABC):
     def turn_active(self) -> bool:
         """Return whether a workflow or interactive operator turn is currently in flight."""
         return self.turn_in_progress or self.has_pending_prompt
+
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether an interactive operator turn or queued workflow dispatch is active."""
+        return self.turn_active
 
     @property
     def has_unsettled_steers(self) -> bool:

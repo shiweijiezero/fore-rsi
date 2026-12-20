@@ -6,7 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Stage 2 (`IMPLEMENT_SLICE_AND_VERIFY`): Isolated worktree slice execution, subtraction, and fast probes (`mode={{ mode | default("evolve") }}`, `scope={{ scope | default("major_structural") }}`).
 - Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
 {% if active_candidate_id is defined and active_candidate_id %}- Active candidate: `#{{ active_candidate_id }}` | worktree: `{{ active_worktree_path }}`
-{% endif %}{% if compaction_events is defined and compaction_events %}- Observed context compactions: `{{ compaction_events }}`
 {% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
 {% endif %}{% if plan_artifact_path is defined and plan_artifact_path %}- Frozen Stage-1 plan: `{{ plan_artifact_path }}`
 {% endif %}{% if planned_slices is defined and planned_slices %}- Frozen slice checklist ({{ (completed_slice_ids | default([])) | length }}/{{ planned_slices | length }} completed):
@@ -20,8 +19,8 @@ Stage 2 (`IMPLEMENT_SLICE_AND_VERIFY`): Isolated worktree slice execution, subtr
 
 Actions:
 - Allocate or reuse the candidate worktree via `{{ create_tool }}` and work slice by slice in `<=800`-line parallel full-module reads, untangling oversized multi-responsibility modules and deleting inherited dead branches or superseded paths in one cut instead of appending patches to crowded files.
-- During iteration, run only `<3s` targeted probes (`fast_probe_command`) per slice rather than running full `scripts/verify_local.py` after every small edit. Keep tests equally minimal: never add `read_text()` source-regex assertions or fake CLI/LLM stream puppets; merge assertions into real lifecycle/contract suites.
-- Guard against context rot: after the first compaction (once Turn-1 principles become summaries), between slice milestones, and before settling, re-read the primary standards (`docs/code-style.md`, `docs/code-review.md`, `workflows/principles/*.md`, and `operator_intent.md` if present) directly from disk and inspect current `git diff` against them for tunnel-vision patches or missed subtraction. When `>= 2` compactions have occurred and substantial pending slices remain, finish the active slice cleanly, pass its `<3s` probe, and submit `action="checkpoint_slice_and_relay"` to rotate to a clean Turn-1 session on the SAME intact worktree.
+- During iteration, run only `<3s` targeted probes (`fast_probe_command`) per slice and submit `action="next_slice"` as each clean slice settles (the Python host automatically relays onto a fresh zero-compaction session on the intact worktree whenever context watermarks are reached). Keep tests equally minimal: never add `read_text()` source-regex assertions or fake CLI/LLM stream puppets; merge assertions into real lifecycle/contract suites.
+- Before advancing slices or settling, inspect the live `Base -> Current` module line-count footprint and any `[SELF-READ REQUIRED]` standards in your working register against current `git diff` to eliminate multi-responsibility bloat, compatibility shims, or missed sibling surfaces early.
 - Once all pending slices are done, run `uv run --no-sync python scripts/verify_local.py` once (or attach `zero_code_repro_command` / `zero_code_disproof_log_evidence` for a zero-code closure) and submit `action="ready_to_settle"`. Never run `git push` or `gh pr` when `allow_remote_pr_actions` is `false`.
 
 {% include "principles/core_principles.j2" %}

@@ -38,9 +38,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.task_state import TaskStop
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 from forersi.workflow_runtimes.turn1_briefing import (
+    TURN1_DISK_VERIFICATION_CONTRACT,
     DeadEndAutopsy,
     KickDirective,
     Turn1Briefing,
+    VerifiedFact,
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflows.principles import resolve_principle_paths
@@ -304,6 +306,56 @@ async def run_blind_rsi_checker(
         return checker.pending_pass2
 
     return await workflow.run_resilient_checker_turn(workspace_id, invoke)
+
+
+def build_supervisor_observe_briefing(
+    workflow: RsiDefaultWorkflow,
+    *,
+    inner_dir: Path | None,
+) -> Turn1Briefing:
+    """Build a clean-boundary Turn-1 briefing preserving active `observing_candidate_id` and `first_lap_hypothesis`."""
+    facts: list[VerifiedFact] = []
+    if inner_dir is not None:
+        facts.append(
+            VerifiedFact(
+                source=str(inner_dir),
+                fact=f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`.",
+            )
+        )
+    obs_id = workflow.checkpoint.observing_candidate_id
+    if obs_id:
+        with suppress(FileNotFoundError):
+            cand = workflow.exploration_pool.get(obs_id)
+            if cand.code_workspace_path:
+                facts.append(
+                    VerifiedFact(
+                        source=str(cand.code_workspace_path),
+                        fact=f"In-flight observing workflow candidate `#{obs_id}` (`{cand.name}`).",
+                    )
+                )
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    invariants = [TURN1_DISK_VERIFICATION_CONTRACT]
+    if hyp is not None:
+        invariants.append(
+            f"Active First-Lap Hypothesis on `{hyp.switched_workflow_dir}`: "
+            f"mechanism=`{hyp.target_mechanism}`, expected_delta=`{hyp.expected_observable_delta}`, "
+            f"falsification_signal=`{hyp.falsification_signal}`. Do not prematurely roll back "
+            "this candidate without primary inner falsification evidence."
+        )
+    return Turn1Briefing(
+        kind="boundary",
+        clarified_stage_goal=(
+            "Resume Workflow-layer inner session supervision from a clean observation boundary "
+            "with all staged workflow overlays and first-lap verification hypotheses intact."
+        ),
+        applicable_principles=(
+            "Judge inner progress strictly from Zero-Prose Telemetry Header, raw SQLite lineage, "
+            "and primary inner transcripts before reading worker narratives.",
+            "Keep workflow overlays minimal, task-agnostic, and delta-only.",
+        ),
+        verified_code_and_env_facts=tuple(facts),
+        invariants_and_acceptance=tuple(invariants),
+    )
 
 
 def append_rsi_working_register(
@@ -626,7 +678,11 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
             workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(supervisor)
+            await workflow.rotate_lead_if_needed(
+                supervisor,
+                allow_active_worktree_relay=True,
+                relay_briefing=build_supervisor_observe_briefing(workflow, inner_dir=inner_dir),
+            )
             continue
 
         if decision.action == "retire_candidate":
@@ -649,6 +705,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
             workflow.save_checkpoint()
+            await workflow.rotate_lead_if_needed(supervisor)
             continue
 
         # `promote_candidate` or `finish` -> 2-pass blind `Checker` verification!

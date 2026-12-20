@@ -18,9 +18,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from pathlib import Path
 
+from forersi.agent_runtimes.transcript_heritage import normalize_path_key
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -45,6 +47,7 @@ __all__ = [
     "WORKING_REGISTER_NOTE_FILENAME",
     "append_working_register_reminder",
     "build_and_persist_working_register",
+    "filter_unread_principle_paths",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
     "read_working_register_text",
@@ -81,11 +84,12 @@ def read_working_register_text(session_directory: Path) -> str:
 def match_sensitive_principle_paths(
     touched_paths: Sequence[str | Path] = (),
     *,
+    planned_paths: Sequence[str | Path] = (),
     repository_root: Path | None = None,
     compacted: bool = False,
     default_topics: Sequence[PrincipleTopic] = (),
 ) -> tuple[Path, ...]:
-    """Resolve full on-disk topic principle files triggered by compaction or sensitive file surfaces."""
+    """Resolve full on-disk topic principle files triggered by compaction, planned, or touched surfaces."""
     topics: list[PrincipleTopic] = list(default_topics)
 
     def add_topic(topic: PrincipleTopic) -> None:
@@ -96,7 +100,7 @@ def match_sensitive_principle_paths(
         for base_topic in ("code_style", "code_review", "oversight", "eval"):
             add_topic(base_topic)
 
-    for raw_path in touched_paths:
+    for raw_path in (*touched_paths, *planned_paths):
         norm = str(raw_path).strip().replace("\\", "/").lower()
         if not norm:
             continue
@@ -118,6 +122,27 @@ def match_sensitive_principle_paths(
             add_topic("code_review")
 
     return resolve_principle_paths(topics, repository_root=repository_root)
+
+
+def filter_unread_principle_paths(
+    candidate_paths: Sequence[Path],
+    read_keys_since_compaction: AbstractSet[str],
+) -> tuple[Path, ...]:
+    """Return `candidate_paths` that have not yet been `read_file`d since the latest compaction."""
+    if not candidate_paths:
+        return ()
+    if not read_keys_since_compaction:
+        return tuple(candidate_paths)
+    unread: list[Path] = []
+    for path in candidate_paths:
+        norm = normalize_path_key(path)
+        basename = path.name.lower()
+        already_read = norm in read_keys_since_compaction or any(
+            entry.endswith(f"/{basename}") for entry in read_keys_since_compaction
+        )
+        if not already_read:
+            unread.append(path)
+    return tuple(unread)
 
 
 def extract_live_probe_commands(shared_dir: Path) -> list[str]:
@@ -195,7 +220,7 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
 
 
 def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
-    """Read active operator charter and latest steering intent without squeezing away constraints."""
+    """Read root operator charter plus all active steering constraints across revisions without dropping middle sections."""
     intent_path = shared_dir / "operator_intent.md"
     if not intent_path.is_file():
         return []
@@ -203,14 +228,36 @@ def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
         raw = intent_path.read_text(encoding="utf-8", errors="replace").strip()
         if not raw:
             return []
-        sections = re.split(r"\n(?=##\s+)", raw)
-        if len(sections) <= 3:
-            kept = raw
-        else:
-            # Keep the initial root charter plus the two most recent steering revisions in full,
-            # overwriting intermediate superseded chronological chatter.
-            kept = "\n\n".join([sections[0].strip(), sections[-2].strip(), sections[-1].strip()])
-        return [line.rstrip() for line in kept.splitlines() if line.strip()]
+        sections = [sec.strip() for sec in re.split(r"\n(?=##\s+)", raw) if sec.strip()]
+        kept_lines: list[str] = []
+        seen_directive_norms: set[str] = set()
+        for sec_idx, section in enumerate(sections):
+            sec_lines = [line.rstrip() for line in section.splitlines() if line.strip()]
+            if not sec_lines:
+                continue
+            if sec_idx == 0:
+                kept_lines.extend(sec_lines)
+                for ln in sec_lines:
+                    if not ln.lstrip().startswith("#"):
+                        seen_directive_norms.add(" ".join(ln.lstrip("-* ").split()).lower())
+                continue
+            sec_heading = sec_lines[0]
+            unique_body: list[str] = []
+            for ln in sec_lines[1:]:
+                stripped = ln.strip()
+                if stripped.startswith("###"):
+                    unique_body.append(ln)
+                    continue
+                norm = " ".join(stripped.lstrip("-* ").split()).lower()
+                if not norm or norm in seen_directive_norms:
+                    continue
+                seen_directive_norms.add(norm)
+                unique_body.append(ln)
+            non_subhead = [ln for ln in unique_body if not ln.strip().startswith("###")]
+            if non_subhead:
+                kept_lines.append(sec_heading)
+                kept_lines.extend(unique_body)
+        return kept_lines
     return []
 
 
@@ -315,6 +362,7 @@ def build_and_persist_working_register(
     latest_steers: Sequence[str] = (),
     dynamic_sections: Sequence[tuple[str, Sequence[str]]] = (),
     touched_paths: Sequence[str | Path] = (),
+    planned_paths: Sequence[str | Path] = (),
     active_workspace: Path | None = None,
     repository_root: Path | None = None,
     default_topics: Sequence[PrincipleTopic] = (),
@@ -371,6 +419,7 @@ def build_and_persist_working_register(
     )
     reanchor_paths = match_sensitive_principle_paths(
         touched_paths,
+        planned_paths=planned_paths,
         repository_root=effective_repo,
         compacted=(compaction_reanchor_due or compaction_events > 0),
         default_topics=default_topics,
@@ -489,6 +538,7 @@ def append_working_register_reminder(
     latest_steers: Sequence[str] = (),
     dynamic_sections: Sequence[tuple[str, Sequence[str]]] = (),
     touched_paths: Sequence[str | Path] = (),
+    planned_paths: Sequence[str | Path] = (),
     active_workspace: Path | None = None,
     repository_root: Path | None = None,
     default_topics: Sequence[PrincipleTopic] = (),
@@ -505,11 +555,14 @@ def append_working_register_reminder(
         latest_steers=latest_steers,
         dynamic_sections=dynamic_sections,
         touched_paths=touched_paths,
+        planned_paths=planned_paths,
         active_workspace=active_workspace,
         repository_root=repository_root,
         default_topics=default_topics,
     )
-    require_read = bool(compaction_reanchor_due or compaction_events > 0 or touched_paths)
+    require_read = bool(
+        compaction_reanchor_due or compaction_events > 0 or touched_paths or planned_paths
+    )
     reminder = format_working_register_reminder(
         register_md,
         reanchor_paths=reanchor_paths,

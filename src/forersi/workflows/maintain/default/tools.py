@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
+from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -122,7 +123,7 @@ type MaintenanceAction = Literal[
     "promote_candidate",
     "finish",
 ]
-type SliceExecutionAction = Literal["next_slice", "checkpoint_slice_and_relay", "ready_to_settle"]
+type SliceExecutionAction = Literal["next_slice", "ready_to_settle"]
 type MaintenanceRejectionKind = Literal["premise_or_bloat", "local_defect"]
 
 
@@ -742,36 +743,40 @@ def validate_slice_execution(
         else workflow.checkpoint.active_mode
     )
 
-    if report.action == "checkpoint_slice_and_relay":
-        if not slices:
-            raise ToolError(
-                "`action='checkpoint_slice_and_relay'` requires recording finished slice(s) in "
-                "`completed_slice_ids`."
-            )
-        has_verified_probe = any(
-            not NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
+    has_verified_probe = any(
+        not NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
+    )
+    rotation_due = (
+        should_rotate_conversation(
+            compaction_events=maintainer.observed_compaction_events,
+            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
+            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
+            call_count=maintainer.observed_call_count,
         )
-        if not has_verified_probe:
-            raise ToolError(
-                "`action='checkpoint_slice_and_relay'` requires a passed `<3s` probe in both "
-                "`fast_probe_commands_executed` and `commands_executed`."
-            )
-        if defects:
-            raise ToolError(
-                "Resolve or isolate defects in the active slice before requesting a clean-boundary relay."
-            )
+        is not None
+    )
+
+    if report.action == "next_slice":
         if planned_ids and not remaining_slices:
             raise ToolError(
-                "All frozen slices are complete; submit `action='ready_to_settle'` instead of relaying."
+                "All frozen slices are complete; submit `action='ready_to_settle'` instead of `next_slice`."
             )
-        if active_mode == "evolve":
-            enforce_evolve_worktree_cleanliness(
-                worktree_base,
-                target_paths=touched or modules,
-                expected_deleted=deleted,
-                check_hygiene=True,
-                check_stray=True,
-            )
+        if rotation_due:
+            if defects or not has_verified_probe:
+                raise ToolError(
+                    "Context rotation is due on this session, so do not expand into untouched "
+                    "slices while the active slice still has unresolved defects or lacks a passed "
+                    "`<3s` `fast_probe_command`. Stabilize the current slice and pass its fast "
+                    "probe first so the host can relay cleanly on the intact worktree."
+                )
+            if active_mode == "evolve":
+                enforce_evolve_worktree_cleanliness(
+                    worktree_base,
+                    target_paths=touched or modules,
+                    expected_deleted=deleted,
+                    check_hygiene=True,
+                    check_stray=True,
+                )
 
     clean_repro = (
         report.zero_code_repro_command.strip()

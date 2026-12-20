@@ -280,6 +280,7 @@ class WorkflowRunner:
         # host's identity, so a request written after publication is never discarded.
         self.resume_request_path(self.session_dir).unlink(missing_ok=True)
         self.stop_request_path(self.session_dir).unlink(missing_ok=True)
+        self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
         if self.workflow.standby and self.prior_state is not None:
             self.write_session_record(self.prior_state, process, standby=True)
         else:
@@ -1370,6 +1371,8 @@ class WorkflowRunner:
                         if not workflow.cancelling():
                             workflow.cancel()
                         return
+                    with suppress(Exception):
+                        await self.workflow.poll_operator_chat_lifecycle()
 
             watcher = tasks.create_task(watch_host_lifecycle())
             try:

@@ -6,8 +6,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Stage 3 (`SETTLE_TURN`): Cycle settlement (`mode={{ mode | default("evolve") }}`, `scope={{ scope | default("major_structural") }}`).
 - Active candidate: `{{ (active_candidate_id | default(none)) or "none" }}` | worktree: `{{ (active_worktree_path | default(none)) or "(none)" }}`
 - Completed slices: `{{ (completed_slice_ids | default([])) | join(", ") or "none" }}` | remaining: `{{ (remaining_slice_ids | default([])) | join(", ") or "none" }}`
-{% if compaction_events is defined and compaction_events %}- Observed context compactions: `{{ compaction_events }}` (re-read primary standards from disk vs `git diff` before promoting)
-{% endif %}- Local verification passed: `{{ local_verification_passed | default(false) }}` | unresolved defects: `{{ (unresolved_defects | default([])) | length }}`
+- Local verification passed: `{{ local_verification_passed | default(false) }}` | unresolved defects: `{{ (unresolved_defects | default([])) | length }}`
 - Optional review note path: `{{ review_path }}`
 {% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | join("`, `") }}`
 {% endif %}

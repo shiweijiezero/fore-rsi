@@ -40,13 +40,20 @@ from forersi.utils.paths import replace_path, write_private_text
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
-MAX_TURN1_BRIEFING_BYTES = 24_576
+MAX_TURN1_BRIEFING_BYTES = 32_768
 BRIEFINGS_DIR_NAME = "briefings"
 ROTATION_CALL_COUNT_LIMIT = 200
 ROTATION_PROMPT_BUDGET_RATIO = 0.85
 UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
+TURN1_DISK_VERIFICATION_CONTRACT = (
+    "Turn-1 disk reality check: before editing files, trusting inherited summaries, or "
+    "dispatching actions, run one parallel read-only batch checking live `git status`, "
+    "`git diff --stat`, `git log -n 5`, and full target source modules on disk; if any "
+    "inherited register claim diverges from live disk state, overwrite the register to "
+    "match physical disk truth first."
+)
 
 type HandoffSection = tuple[str, tuple[str, ...]]
 type BriefingKind = Literal["boundary", "overflow", "kick"]
@@ -61,6 +68,7 @@ __all__ = [
     "BRIEFINGS_DIR_NAME",
     "MAX_TURN1_BRIEFING_BYTES",
     "ROTATION_CALL_COUNT_LIMIT",
+    "TURN1_DISK_VERIFICATION_CONTRACT",
     "AttributionCategory",
     "BriefingKind",
     "DeadEndAutopsy",
@@ -70,8 +78,10 @@ __all__ = [
     "VerifiedFact",
     "build_agent_compaction_note",
     "build_agent_turn1_briefing",
+    "build_default_boundary_briefing",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",
+    "ensure_turn1_verification_contract",
     "observe_agent_prompt_tokens",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
@@ -350,19 +360,20 @@ def render_turn1_briefing_markdown(
     blocks = [clean_head]
     for (title, rows, body), size, cap in zip(active, sizes, caps, strict=True):
         if size > cap:
-            kept_rows: list[str] = []
+            logical_lines = [sub.rstrip() for row in rows for sub in row.splitlines() if sub.strip()]
+            kept_lines: list[str] = []
             used = 0
-            for row in rows:
-                encoded = row.encode("utf-8")
-                sep = 1 if kept_rows else 0
-                if used + sep + len(encoded) <= max(0, cap - 8):
-                    kept_rows.append(row)
+            for line in logical_lines:
+                encoded = line.encode("utf-8")
+                sep = 1 if kept_lines else 0
+                if used + sep + len(encoded) <= max(0, cap - 12):
+                    kept_lines.append(line)
                     used += sep + len(encoded)
                 else:
                     break
             body = (
-                utf8_clip("\n".join([*kept_rows, "- ..."]), cap)
-                if kept_rows
+                utf8_clip("\n".join([*kept_lines, "- ..."]), cap)
+                if kept_lines
                 else utf8_clip(body, cap)
             )
         blocks.append(f"### {title}\n{body}".rstrip())
@@ -429,27 +440,226 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
     return tuple(anchors)
 
 
+def ensure_turn1_verification_contract(briefing: Turn1Briefing) -> Turn1Briefing:
+    """Guarantee `TURN1_DISK_VERIFICATION_CONTRACT` is present in `briefing.invariants_and_acceptance`."""
+    if any("Turn-1 disk reality check:" in item for item in briefing.invariants_and_acceptance):
+        return briefing
+    return briefing.model_copy(
+        update={
+            "invariants_and_acceptance": (
+                *briefing.invariants_and_acceptance,
+                TURN1_DISK_VERIFICATION_CONTRACT,
+            )
+        }
+    )
+
+
+def build_default_boundary_briefing(
+    agent: BaseAgent,
+    *,
+    kind: BriefingKind = "boundary",
+) -> Turn1Briefing:
+    """Construct a structured `Turn1Briefing` from live on-disk stores for routine boundary rotations.
+
+    Eliminates cold-start codebase re-discovery when `rotate_agent_conversation` or
+    `try_recover_context_overflow` rotates a stateful member without an explicit caller briefing.
+    """
+    base = agent.base_workflow
+    session_dir = base.session_directory.expanduser().resolve()
+    task_store = getattr(base, "task", None)
+    current_rev = getattr(task_store, "current_task", None) if task_store is not None else None
+
+    goal_parts: list[str] = [f"Role `{agent.role_name}` continuing session `{session_dir.name}`"]
+    if agent.active_step_name:
+        goal_parts.append(f"at step `{agent.active_step_name}`")
+    bound_nodes = tuple(nid for nid in agent.active_usage_node_ids() if nid)
+    if bound_nodes:
+        goal_parts.append("on active candidate(s) " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
+    if current_rev is not None:
+        clean_goal = " ".join(current_rev.task_submission.goal.split())
+        goal_parts.append(f"for task revision r{current_rev.revision_number}: {clean_goal}")
+    clarified_goal = " ".join(goal_parts).strip()
+
+    facts: list[VerifiedFact] = []
+    shared_dir = getattr(base, "shared_directory", None)
+    if isinstance(shared_dir, Path) and shared_dir.is_dir():
+        for doc_name, desc in (
+            ("operator_intent.md", "Authoritative operator task charter and active steering revisions."),
+            ("decision_ledger.md", "Chronological frontier promotion, retirement, and direction ledger."),
+            ("target_profile.md", "Primary bottleneck diagnosis and quantitative ceiling profile."),
+            ("experiment_runbook.md", "Verified environment setup, warm caches, and fast probe commands."),
+            ("research_corpus.md", "Primary external papers, cloned open-source repos, and untested leads."),
+        ):
+            doc_path = shared_dir / doc_name
+            if doc_path.is_file():
+                facts.append(VerifiedFact(source=str(doc_path.resolve()), fact=desc))
+
+    frontier_brief = session_dir / "explorations" / "frontier_brief.md"
+    if frontier_brief.is_file():
+        facts.append(
+            VerifiedFact(
+                source=str(frontier_brief.resolve()),
+                fact="Deterministic frontier leaderboard, top node code footprints, and measurements.",
+            )
+        )
+
+    pool = getattr(base, "exploration_pool", None)
+    if pool is not None:
+        with suppress(Exception):
+            items = pool.list()
+            for item in reversed(items):
+                if (
+                    item.exploration_id
+                    and item.code_workspace_path
+                    and Path(item.code_workspace_path).is_dir()
+                    and (item.exploration_id in bound_nodes or item.status in ("exploring", "mature"))
+                ):
+                    facts.append(
+                        VerifiedFact(
+                            source=str(Path(item.code_workspace_path).resolve()),
+                            fact=(
+                                f"Candidate `#{item.exploration_id}` ({item.status}): "
+                                f"{' '.join(item.name.split())}"
+                            ),
+                        )
+                    )
+                    if len(facts) >= 10:
+                        break
+
+    for anchor in extract_probe_and_cache_anchors(agent):
+        facts.append(VerifiedFact(source=str(session_dir), fact=anchor.lstrip("- ").strip()))
+
+    reanchor_files = agent.compaction_reanchor_paths()
+    principles: list[str] = [
+        "Read complete target and caller source modules (`<= 800` lines per read in parallel batches) "
+        "and inspect `git log -S/-L` rather than guessing from partial excerpts.",
+        "Solve root causes at the single natural state owner without stacking compatibility shims, "
+        "parallel fallback dicts, hardcoded magic thresholds, or code-golf line compression.",
+        "Iterate with fast `<3s` targeted probes per slice and subtract superseded code, dead flags, "
+        "and brittle source-regex/mock-stream tests in the same cut.",
+    ]
+    if reanchor_files:
+        principles.append(
+            "Re-read primary on-disk standards before editing sensitive surfaces: "
+            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+        )
+
+    invariants: list[str] = []
+    if current_rev is not None:
+        for cond in current_rev.task_submission.constraints.stop_conditions:
+            cleaned_cond = " ".join(str(cond).split())
+            if cleaned_cond:
+                invariants.append(f"Declared stop condition: {cleaned_cond}")
+    invariants.append(TURN1_DISK_VERIFICATION_CONTRACT)
+
+    return Turn1Briefing(
+        kind=kind,
+        clarified_stage_goal=clarified_goal,
+        applicable_principles=tuple(principles),
+        verified_code_and_env_facts=tuple(facts),
+        invariants_and_acceptance=tuple(invariants),
+    )
+
+
 def build_agent_turn1_briefing(
     agent: BaseAgent,
     *,
     headline: str,
     briefing: Turn1Briefing | None = None,
+    kind: BriefingKind = "boundary",
 ) -> str:
-    """Assemble a full Turn-1 briefing for `agent` combining structured `briefing` and live stores."""
+    """Assemble a full Turn-1 briefing combining structured `briefing`, live stores, and noise-stripped heritage."""
     full_headline = format_agent_focus_headline(agent, headline)
     if agent.role_name == "Checker":
         return render_turn1_briefing_markdown(full_headline, (), (), briefing=briefing)
+
+    # Break import cycles with agent_runtimes.saved_transcript and workflow_runtimes.working_register.
+    from forersi.agent_runtimes.saved_transcript import (
+        extract_human_dialogue_heritage,
+        extract_settled_step_heritage,
+        list_saved_member_transcript_files,
+    )
+    from forersi.workflow_runtimes.working_register import (
+        format_working_register_reminder,
+        read_working_register_text,
+    )
+
+    session_dir = agent.base_workflow.session_directory.expanduser().resolve()
+    archived_transcripts = list_saved_member_transcript_files(
+        session_dir,
+        agent.workgroup.workgroup_name,
+        agent.agent_name,
+    )
+
+    effective_briefing = briefing
+    if kind in ("boundary", "overflow"):
+        if effective_briefing is None:
+            effective_briefing = build_default_boundary_briefing(agent, kind=kind)
+        else:
+            effective_briefing = ensure_turn1_verification_contract(effective_briefing)
+
     sections: list[HandoffSection] = list(agent.base_workflow.handoff_sections(agent))
     if role_lines := agent.handoff_state_lines():
         sections.append(("Live Role State", role_lines))
     if probe_anchors := extract_probe_and_cache_anchors(agent):
         sections.append(("Shared Probe & Cache Anchors", probe_anchors))
-    return render_turn1_briefing_markdown(
+
+    is_human_chat_role = (
+        agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator"
+    )
+    if kind in ("boundary", "overflow") and archived_transcripts:
+        if is_human_chat_role:
+            user_spine, recent_qa = extract_human_dialogue_heritage(archived_transcripts)
+            snapshot_fn = getattr(agent.base_workflow, "global_situation_snapshot", None)
+            if callable(snapshot_fn):
+                with suppress(Exception):
+                    snap = str(snapshot_fn())
+                    if snap.strip():
+                        sections.append(
+                            (
+                                "Live Global Situation Snapshot (Time & Status Anchor)",
+                                tuple(line for line in snap.splitlines() if line.strip()),
+                            )
+                        )
+            if user_spine:
+                sections.append(
+                    ("Complete Chronological User Input Spine (Verbatim)", user_spine)
+                )
+            if recent_qa:
+                sections.append(
+                    (
+                        "Recent Visible User-Assistant Dialogue (Verbatim, Tool Noise Stripped)",
+                        recent_qa,
+                    )
+                )
+        else:
+            step_heritage = extract_settled_step_heritage(archived_transcripts)
+            if step_heritage:
+                sections.append(
+                    (
+                        "Predecessor Recent Settled Step Conclusions & Submissions (Tool Noise Stripped)",
+                        step_heritage,
+                    )
+                )
+
+    ref_paths: list[Path] = list(agent.compaction_reanchor_paths())
+    for archived in reversed(archived_transcripts[-2:]):
+        if archived not in ref_paths:
+            ref_paths.append(archived)
+
+    rendered = render_turn1_briefing_markdown(
         full_headline,
         sections,
-        agent.compaction_reanchor_paths(),
-        briefing=briefing,
+        tuple(ref_paths),
+        briefing=effective_briefing,
     )
+    if kind in ("boundary", "overflow") and agent.role_name not in ("Checker", "Watchdog"):
+        register_md = read_working_register_text(session_dir)
+        if register_md:
+            reminder = format_working_register_reminder(register_md)
+            if reminder:
+                rendered = f"{rendered.rstrip()}\n\n{reminder}"
+    return rendered
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
@@ -523,7 +733,7 @@ def observe_agent_prompt_tokens(
 async def rotate_agent_conversation(agent: BaseAgent) -> bool:
     """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
     rt = agent.agent_runtime
-    blocked = (rt.is_entry_pane, rt.closed, agent.base_workflow.shutting_down)
+    blocked = (rt.operator_chat_owned, rt.closed, agent.base_workflow.shutting_down)
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
         return False
     if (
@@ -602,7 +812,7 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
         not marker.is_file()
         and briefings_dir.is_dir()
         and agent.role_name != "Checker"
-        and not agent.agent_runtime.is_entry_pane
+        and not agent.agent_runtime.operator_chat_owned
         and not agent.model_verified
         and agent.last_observed_prompt_tokens == 0
         and agent.observed_compaction_events == 0
@@ -613,7 +823,7 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
         not marker.is_file()
         and briefings_dir.is_dir()
         and agent.role_name != "Checker"
-        and not agent.agent_runtime.is_entry_pane
+        and not agent.agent_runtime.operator_chat_owned
         and not agent.model_verified
         and agent.last_observed_prompt_tokens == 0
         and agent.observed_compaction_events == 0
@@ -684,7 +894,12 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
             "started to prevent context degradation; treat the on-disk state below as authoritative."
         )
 
-    rendered = build_agent_turn1_briefing(agent, headline=headline, briefing=parsed_briefing)
+    rendered = build_agent_turn1_briefing(
+        agent,
+        headline=headline,
+        briefing=parsed_briefing,
+        kind=kind,
+    )
     with suppress(OSError):
         write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
         if kind == "kick":

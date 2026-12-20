@@ -20,6 +20,7 @@ from forersi.workflow_runtimes.knowledge_base import (
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 
 from .tools import (
     CurationTurnDecision,
@@ -130,17 +131,35 @@ class CuratorAgent(BaseAgent):
             "create_tool": create_knowledge_batch.__name__,
             "tool": CurationTurnDecision.tool_name,
         }
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/user.j2",
-                    {
-                        "viewer_workgroup": self.workgroup.workgroup_name,
-                        "viewer_member": self.get_full_name(),
-                    },
+        prompt = append_working_register_reminder(
+            merge_prompts(
+                [
+                    self.workflow.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": self.workgroup.workgroup_name,
+                            "viewer_member": self.get_full_name(),
+                        },
+                    ),
+                    self.workflow.render_role_prompt("curator/curate.j2", context),
+                ]
+            ),
+            self.workflow.session_directory,
+            active_step="curate_knowledge",
+            active_member=self.get_full_name(),
+            compaction_events=self.observed_compaction_events,
+            compaction_reanchor_due=self.observed_compaction_events > 0,
+            latest_steers=[feedback] if feedback else (),
+            dynamic_sections=(
+                (
+                    "Active Knowledge Curation State",
+                    [
+                        f"- Active batch candidate: `{self.workflow.checkpoint.active_candidate_id or 'none'}`",
+                        f"- Sync target directory: `{self.workflow.checkpoint.sync_target_dir or 'session knowledge_base/'}`",
+                    ],
                 ),
-                self.workflow.render_role_prompt("curator/curate.j2", context),
-            ]
+            ),
+            default_topics=("doc_style", "ui_copy"),
         )
         return await self.ask(
             prompt,

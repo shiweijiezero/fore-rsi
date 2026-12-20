@@ -32,6 +32,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
     save_session_usage,
 )
+from forersi.agent_runtimes.usage_store import stat_sig
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import (
     prune_covered_directories,
@@ -40,7 +41,7 @@ from forersi.utils.paths import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
-from forersi.workflow_runtimes.turn1_briefing import HandoffSection
+from forersi.workflow_runtimes.turn1_briefing import HandoffSection, should_rotate_conversation
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
@@ -202,6 +203,7 @@ class BaseWorkflow(ABC):
     supports_standby: ClassVar[bool] = False
     supports_progress_charts: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
+    COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"
 
     def __init__(
         self,
@@ -248,6 +250,7 @@ class BaseWorkflow(ABC):
         self.standby = False
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
+        self.operator_transcript_sigs: dict[str, tuple[tuple[str, int, int], ...]] = {}
         self.shutting_down = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
@@ -1085,9 +1088,8 @@ class BaseWorkflow(ABC):
 
         def is_entry_or_coordinator(candidate: BaseAgent) -> bool:
             return (
-                candidate.agent_runtime.is_entry_pane
+                candidate.agent_runtime.operator_chat_owned
                 or candidate.role_name == "Coordinator"
-                or type(candidate) in self.agent_scheduler.entry_roles
             )
 
         def is_eligible_recipient(candidate: BaseAgent) -> bool:
@@ -1374,6 +1376,15 @@ class BaseWorkflow(ABC):
                     if (paused_all and agent.state.value != "failed")
                     else self.effective_sidebar_state(agent)
                 )
+                rotation_due = (not paused_all) and (
+                    should_rotate_conversation(
+                        compaction_events=agent.observed_compaction_events,
+                        latest_prompt_tokens=agent.last_observed_prompt_tokens,
+                        auto_compact_tokens=runtime.effective_auto_compact_tokens(),
+                        call_count=agent.observed_call_count,
+                    )
+                    is not None
+                )
                 members.append(
                     {
                         "workgroup": group.workgroup_name,
@@ -1389,6 +1400,8 @@ class BaseWorkflow(ABC):
                         "max_subagents": agent.effective_max_subagents(),
                         "native_session_id": runtime.native_session_id(),
                         "transcript_path": str(files[-1]) if files else None,
+                        "compaction_events": agent.observed_compaction_events,
+                        "rotation_recommended": rotation_due,
                     }
                 )
         if self.standby and states_file.is_file():
@@ -1586,6 +1599,60 @@ class BaseWorkflow(ABC):
             if not updated.is_empty:
                 self.persist_usage_coalesced(updated)
             self.notify_usage_listeners(updated)
+
+    @staticmethod
+    def coordinator_rotate_request_path(session_directory: Path) -> Path:
+        """Return `<session>/runtime/workflow/coordinator_rotate.request` written by TUI refresh."""
+        return (
+            session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME
+        )
+
+    async def poll_operator_chat_lifecycle(self) -> None:
+        """Sync `operator_chat_owned` transcript watermarks (<5ms) and fulfill confirmed rotations."""
+        if self.storage_abandoned or self.standby or self.shutting_down:
+            return
+        rotate_req = self.coordinator_rotate_request_path(self.session_directory)
+        ui_requested = rotate_req.is_file()
+        states_dirty = False
+        for group in tuple(self.workgroups.values()):
+            for agent in tuple(group.agents.values()):
+                if not agent.agent_runtime.operator_chat_owned or agent.agent_runtime.closed:
+                    continue
+                files = agent.agent_runtime.conversation_files()
+                sig = tuple(
+                    (str(path), st[0], st[1])
+                    for path in files
+                    if (st := stat_sig(path)) is not None
+                )
+                member_key = agent.get_full_name()
+                if sig and sig != self.operator_transcript_sigs.get(member_key):
+                    self.operator_transcript_sigs[member_key] = sig
+                    prior_compactions = agent.observed_compaction_events
+                    prior_tokens = agent.last_observed_prompt_tokens
+                    prior_calls = agent.observed_call_count
+                    with suppress(Exception):
+                        self.record_member_turn_usage(agent)
+                    if (
+                        agent.observed_compaction_events != prior_compactions
+                        or agent.last_observed_prompt_tokens != prior_tokens
+                        or agent.observed_call_count != prior_calls
+                    ):
+                        states_dirty = True
+                execute_rot = getattr(agent, "poll_operator_confirmed_rotation", None)
+                if callable(execute_rot):
+                    if ui_requested:
+                        request_fn = getattr(agent, "request_operator_confirmed_rotation", None)
+                        if callable(request_fn):
+                            request_fn(from_ui=True)
+                        with suppress(OSError):
+                            rotate_req.unlink(missing_ok=True)
+                        ui_requested = False
+                    await execute_rot()
+        if states_dirty:
+            self.publish_agent_states()
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""

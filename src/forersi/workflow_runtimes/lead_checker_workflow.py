@@ -60,6 +60,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
     Turn1Briefing,
+    should_rotate_conversation,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -735,25 +736,44 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
                         for item in self.exploration_pool.list()
                     ):
                         return False
-        if force_relay:
-            reset_ok = False
-            with suppress(Exception):
-                reset_ok = await agent.reset_conversation()
-            if not reset_ok and not agent.agent_runtime.has_saved_conversation():
-                reset_ok = True
-            if not reset_ok:
-                return False
-            write_pending_turn1_briefing(
-                self.workflow_runtime_directory,
-                agent.get_full_name(),
-                kind="boundary",
-                reason=relay_reason or f"compactions={agent.observed_compaction_events}",
-                role=agent.role_name,
-                planned=True,
-                briefing=relay_briefing,
+        effective_reason = relay_reason
+        if not force_relay:
+            if (
+                agent.last_observed_prompt_tokens == 0
+                and agent.observed_compaction_events == 0
+                and agent.observed_call_count == 0
+                and agent.agent_runtime.has_saved_conversation()
+            ):
+                self.hydrate_member_prompt_trace(agent)
+            detected_reason = should_rotate_conversation(
+                compaction_events=agent.observed_compaction_events,
+                latest_prompt_tokens=agent.last_observed_prompt_tokens,
+                auto_compact_tokens=agent.agent_runtime.effective_auto_compact_tokens(),
+                call_count=agent.observed_call_count,
             )
-            return True
-        return await agent.rotate_conversation_if_needed()
+            if detected_reason is None:
+                return False
+            effective_reason = effective_reason or detected_reason
+            if relay_briefing is None:
+                return await agent.rotate_conversation_if_needed()
+
+        reset_ok = False
+        with suppress(Exception):
+            reset_ok = await agent.reset_conversation()
+        if not reset_ok and (force_relay and not agent.agent_runtime.has_saved_conversation()):
+            reset_ok = True
+        if not reset_ok:
+            return False
+        write_pending_turn1_briefing(
+            self.workflow_runtime_directory,
+            agent.get_full_name(),
+            kind="boundary",
+            reason=effective_reason or f"compactions={agent.observed_compaction_events}",
+            role=agent.role_name,
+            planned=True,
+            briefing=relay_briefing,
+        )
+        return True
 
     async def activate_from_coordinator(self) -> None:
         """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""

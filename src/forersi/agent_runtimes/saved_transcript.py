@@ -26,6 +26,13 @@ from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
     member_pane_key,
 )
+from forersi.agent_runtimes.transcript_heritage import (
+    TranscriptTurnRecord,
+    extract_human_dialogue_heritage,
+    extract_settled_step_heritage,
+    inspect_transcript_principle_reads,
+    parse_transcript_turn_records,
+)
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
     BUILTIN_ROLE_NAMES,
@@ -46,17 +53,22 @@ from forersi.utils.terminal import ensure_terminal_pane
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 
 __all__ = [
+    "TranscriptTurnRecord",
     "collect_mirrored_codex_thread_ids",
     "discover_saved_members",
     "encode_dormant_fold_marker",
+    "extract_human_dialogue_heritage",
+    "extract_settled_step_heritage",
     "format_dormant_member_transcript",
     "format_jsonl_sequence",
     "format_prose_block",
     "infer_member_role_name",
+    "inspect_transcript_principle_reads",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
     "normalize_model_and_effort",
     "normalize_transcript_model_label",
+    "parse_transcript_turn_records",
     "read_tail_lines",
     "render_saved_member_transcript",
     "resolve_external_session_member_roster",
