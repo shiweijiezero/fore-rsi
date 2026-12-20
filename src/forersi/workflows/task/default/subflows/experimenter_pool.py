@@ -52,6 +52,7 @@ from .experiment_recovery import (
     failover_exhausted_experimenter,
     has_spawnable_saved_inbox,
     purge_exhausted_saved_experimenter,
+    reactivatable_dormant_experimenters,
     recover_transient_experimenter,
     requeue_saved_experiment,
     restore_from_checkpoint,
@@ -190,9 +191,7 @@ class ExperimenterPoolBase:
             return
         self.sync_resource_units(revision)
 
-        if self.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-            ExperimenterAgent.role_name
-        ):
+        if self.workflow.has_team_experimenter(revision):
             for entry in self.entries.values():
                 if entry.mode == "external" and entry.phase == "queued":
                     entry.mode = "team"
@@ -213,16 +212,10 @@ class ExperimenterPoolBase:
                 if member.state == AgentState.FAILED and member not in self.busy_members:
                     settle_failed_member_runs(subflow, member)
             if self.pending_team_revision is revision:
-                has_failed_member = any(
-                    member.state == AgentState.FAILED for member in self.members
-                )
-                if (
-                    has_failed_member
-                    and self.consecutive_team_failures < self.workflow.config.max_attempts
-                ):
-                    self.record_startup_backoff("Experimenter startup left FAILED member(s)")
-                    return
-                if has_failed_member:
+                if any(member.state == AgentState.FAILED for member in self.members):
+                    if self.consecutive_team_failures < self.workflow.config.max_attempts:
+                        self.record_startup_backoff("Experimenter startup left FAILED member(s)")
+                        return
                     raise AgentTransientTurnError("Experimenter startup failed repeatedly.")
                 # Only clear startup retry wait here; `consecutive_team_failures` resets only after
                 # an actual Experimenter LLM turn succeeds so crash-after-start loops escalate backoff.
@@ -256,9 +249,7 @@ class ExperimenterPoolBase:
 
     def target_team_size_for(self, revision: TaskRevision) -> int:
         """Return the desired resident Experimenter pool size for `revision`."""
-        if not self.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-            ExperimenterAgent.role_name
-        ):
+        if not self.workflow.has_team_experimenter(revision):
             return 0
         scheduler = self.workflow.agent_scheduler
         quota = scheduler.max_concurrent_workgroups((ExperimenterAgent,))
@@ -373,9 +364,7 @@ class ExperimenterPoolBase:
         """Park idle surplus Experimenters dormant, discard failed/removed ones, and scale up to `team_size`."""
         subflow = cast("Any", self)
         scheduler = self.workflow.agent_scheduler
-        role_removed = not self.workflow.effective_team_roles(
-            revision.task_submission.agent_team.roles
-        ).get(ExperimenterAgent.role_name)
+        role_removed = not self.workflow.has_team_experimenter(revision)
         while self.pending_team_revision is revision and not self.is_stopping():
             retirable = [m for m in self.members if self.is_member_retirable(m)]
             idle_capacity = max(0, len(retirable) - max(0, len(self.members) - team_size))
@@ -471,6 +460,13 @@ class ExperimenterPoolBase:
     ) -> None:
         """Schedule team resizing and pool refresh when `submit_task` changes quotas or `experiment_resources`."""
         sync_experimenter_workgroup(cast("Any", self), EXPERIMENTERS_WORKGROUP_NAME)
+        revisions = self.workflow.task.task_revisions
+        prior = previous or (
+            revisions[-2] if len(revisions) >= 2 and revisions[-1] is revision else None
+        )
+        has_team = self.workflow.has_team_experimenter
+        if prior is None or has_team(prior) != has_team(revision):
+            self.workflow.refresh_unbound_explorer_prompts()
         submission = revision.task_submission
         has_failed = any(member.state == AgentState.FAILED for member in self.members)
         role = ExperimenterAgent.role_name
@@ -502,10 +498,10 @@ class ExperimenterPoolBase:
 
     def validate_execution_mode(self, submission: TaskSubmission) -> None:
         """Reject removing `Experimenter` from `agent_team.roles` while team entries remain unsettled."""
-        team_measures = self.workflow.effective_team_roles(submission.agent_team.roles).get(
-            ExperimenterAgent.role_name
-        )
-        if not team_measures and any(e.mode == "team" for e in self.entries.values()):
+        roles = self.workflow.effective_team_roles(submission.agent_team.roles)
+        if not roles.get(ExperimenterAgent.role_name) and any(
+            entry.mode == "team" for entry in self.entries.values()
+        ):
             raise ValueError(
                 "Finish the team measurements before switching to external execution. "
                 "Set the Experimenter quota to zero to pause new starts."
@@ -647,19 +643,21 @@ class ExperimenterPoolBase:
 
         def maybe_dispatch_inbox_request() -> bool:
             if (
-                self.active_menu_members
-                or self.infra_turn_in_progress
+                self.infra_turn_in_progress
                 or not can_claim
                 or not available_members
                 or self.is_stopping()
             ):
                 return False
-            eligible = [m for m in available_members if m.has_actionable_inbox_request()]
+            eligible = [
+                member for member in available_members if member.has_actionable_inbox_request()
+            ]
             if not eligible:
                 return False
-            target = min(eligible, key=lambda m: self.member_capacity.get(m) == "paused")
+            target = min(eligible, key=lambda member: self.member_capacity.get(member) == "paused")
             self.infra_turn_in_progress = True
             self.busy_members.add(target)
+            available_members.remove(target)
             tasks.create_task(self.run_member_infrastructure_turn(target))
             return True
 
@@ -817,6 +815,7 @@ class ExperimenterPoolBase:
                         member.turn_claimed_ids.clear()
                         self.busy_members.add(member)
                         self.active_menu_members.add(member)
+                        available_members.remove(member)
                         peers = tuple(
                             peer.get_full_name() for peer in all_wave_members if peer is not member
                         )
@@ -863,6 +862,7 @@ class ExperimenterPoolBase:
                 triage_member.turn_assessed_ids.clear()
                 self.busy_members.add(triage_member)
                 self.active_menu_members.add(triage_member)
+                available_members.remove(triage_member)
                 tasks.create_task(
                     self.select_and_measure_menu(
                         triage_member, tuple(waiting_candidates), triage_only=True
@@ -870,8 +870,8 @@ class ExperimenterPoolBase:
                 )
                 woke_menu = True
 
-        if not woke_menu:
-            woke_menu = maybe_dispatch_inbox_request()
+        if available_members:
+            woke_menu = maybe_dispatch_inbox_request() or woke_menu
         if (pinned_batches or woke_menu) and hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
 
@@ -964,10 +964,10 @@ class ExperimenterPoolBase:
         ]
         if not waiting:
             return False
-        free, has_coal = self.usable_menu_free_units()
+        free, has_coalescing = self.usable_menu_free_units()
         return bool(
             self.actionable_menu_ids(
-                member, waiting, usable_free=free, has_coalescing_hold=has_coal
+                member, waiting, usable_free=free, has_coalescing_hold=has_coalescing
             )
         )
 
@@ -989,11 +989,8 @@ class ExperimenterPoolBase:
             item_id: hint.model_copy(deep=True) for item_id, hint in self.restored_hints.items()
         }
         for item_id, entry in self.entries.items():
-            if (
-                entry.mode == "team"
-                and entry.phase != "cleanup_pending"
-                and entry.hint.is_non_default
-            ):
+            is_saved_hint = entry.mode == "team" and entry.phase != "cleanup_pending"
+            if is_saved_hint and entry.hint.is_non_default:
                 snapshots[item_id] = entry.hint.model_copy(deep=True)
         return snapshots
 
@@ -1017,12 +1014,15 @@ class ExperimenterPoolBase:
         ):
             return False
         retiring = self.planned_retiring_members()
-        if any(m not in retiring and m.has_actionable_inbox_request() for m in self.members):
+        if any(
+            member not in retiring and member.has_actionable_inbox_request()
+            for member in self.members
+        ):
             return True
         if (open_slots := team_size - len(self.members)) <= 0:
             return False
-        reactivatable = [d for d in self.dormant_members if not self.is_member_unusable(d)]
-        if any(d.has_actionable_inbox_request() for d in reactivatable[:open_slots]):
+        reactivatable = reactivatable_dormant_experimenters(cast("Any", self))
+        if any(dormant.has_actionable_inbox_request() for dormant in reactivatable[:open_slots]):
             return True
         return has_spawnable_saved_inbox(cast("Any", self), open_slots - len(reactivatable))
 
@@ -1178,8 +1178,7 @@ class ExperimenterPoolBase:
             lag = max(0.0, monotonic() - float(ended_at))
             ended_at_elapsed = max(0.0, ended_at_elapsed - lag)
         self.exploration_pool.end_active_work_span(
-            exploration_id,
-            ended_at_elapsed=ended_at_elapsed,
+            exploration_id, ended_at_elapsed=ended_at_elapsed
         )
 
     def ensure_experimenter_workgroup(
@@ -1201,24 +1200,23 @@ class ExperimenterPoolBase:
 
     def prune_empty_workgroup(self, group: Workgroup | None) -> None:
         """Retain retired records and unregister `group` when inactive and no live/saved members remain."""
+        keep_experimenters = (
+            group is not None
+            and group.workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+            and self.workflow.has_team_experimenter()
+        )
         if (
             group is None
-            or group.agents
-            or group.saved_member_names
-            or group.saved_inboxes
+            or keep_experimenters
+            or bool(group.agents or group.saved_member_names or group.saved_inboxes)
             or group.workgroup_name == self.workflow.config.GLOBAL_WORKGROUP_NAME
-            or (
-                group.workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
-                and ExperimenterAgent in self.workflow.active_required_roles()
-            )
         ):
             return
         global_retired = self.workflow.workgroups.global_workgroup.retired_records
         for name, paths in group.retired_records.items():
             if paths:
-                global_retired[name] = tuple(
-                    dict.fromkeys((*(global_retired.get(name, ())), *paths))
-                )
+                merged = dict.fromkeys((*(global_retired.get(name, ())), *paths))
+                global_retired[name] = tuple(merged)
         self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
 
     async def start_experimenter(self) -> ExperimenterAgent | None:
@@ -1235,8 +1233,8 @@ class ExperimenterPoolBase:
         active_names = {member.agent_name for member in (*self.members, *self.dormant_members)}
         saved_member_name: str | None = None
         while self.saved_experimenter_names and saved_member_name is None:
-            if (cand := self.saved_experimenter_names.popleft()) not in active_names:
-                saved_member_name = cand
+            if (candidate_name := self.saved_experimenter_names.popleft()) not in active_names:
+                saved_member_name = candidate_name
         created_group: Workgroup | None = None
         spawned_member_name: str | None = None
         persisted_member_name: str | None = None
@@ -1275,13 +1273,9 @@ class ExperimenterPoolBase:
                 self.runbook_study_in_progress = True
                 runbook_study_completed = False
                 try:
+                    revision_file = self.workflow.task.current_revision_file
                     for run_step, reset_on_stop in (
-                        (
-                            lambda: member.study_framework(
-                                self.workflow.task.current_revision_file
-                            ),
-                            True,
-                        ),
+                        (lambda: member.study_framework(revision_file), True),
                         (lambda: self.maybe_challenge_wave0_runbook(member), False),
                     ):
                         if not self.is_stopping():
@@ -1357,13 +1351,15 @@ class ExperimenterPoolBase:
                     else persisted_member_name
                 )
                 if failed_by_quota and created_group is not None:
-                    dead_names = {
+                    exhausted_agents = (
+                        err.agent.agent_name for err in quota_errs if err.agent is not None
+                    )
+                    for dead_name in {
                         saved_member_name,
                         spawned_member_name,
                         restore_name,
-                        *(q.agent.agent_name for q in quota_errs if q.agent is not None),
-                    }
-                    for dead_name in dead_names:
+                        *exhausted_agents,
+                    }:
                         purge_exhausted_saved_experimenter(
                             cast("Any", self), created_group, dead_name
                         )
@@ -1386,9 +1382,9 @@ class ExperimenterPoolBase:
         artifact_paths: list[Path | str] = [self.workflow.runbook_path]
         if self.workflow.shared_directory.is_dir():
             artifact_paths.extend(
-                c
-                for c in sorted(self.workflow.shared_directory.iterdir())
-                if c.is_file() and c != self.workflow.runbook_path
+                path
+                for path in sorted(self.workflow.shared_directory.iterdir())
+                if path.is_file() and path != self.workflow.runbook_path
             )
         with suppress(FileNotFoundError, KeyError):
             if base_ws := self.exploration_pool.get(BASELINE_ID).code_workspace_path:

@@ -43,10 +43,7 @@ from forersi.workflow_runtimes.experiment_report import (
     ExperimentReport,
     ExperimentReportSubmission,
 )
-from forersi.workflow_runtimes.exploration_pool import (
-    format_seconds,
-    read_submission,
-)
+from forersi.workflow_runtimes.exploration_pool import format_seconds, read_submission
 from forersi.workflow_runtimes.task_pool_workflow import append_decision_ledger_entry
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -83,6 +80,7 @@ from .experiment_recovery import (
     record_fast_shutdown_interruption,
     recover_transient_experimenter,
     settle_failed_member_runs,
+    sync_experimenter_workgroup,
 )
 from .experiment_tracking import (
     AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS,
@@ -183,6 +181,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         """
         preparation: asyncio.Task[None] | None = None
         self.running = True
+        sync_experimenter_workgroup(self)
         try:
             async with asyncio.TaskGroup() as tasks:
                 watcher = tasks.create_task(self.watch_running_experiments())

@@ -60,6 +60,15 @@ ACTIONABLE_INBOX_PREFIXES = (
 )
 
 
+def is_external_workgroup_request(entry: Mapping[str, object]) -> bool:
+    """Return True when `entry` is a non-peer `workgroup:experimenters` request claimed by one member."""
+    message = str(entry.get("message", ""))
+    sender = str(entry.get("sender", ""))
+    return not sender.startswith(("workflow", "experimenters/")) and message.startswith(
+        WORKGROUP_EXPERIMENTERS_PREFIX
+    )
+
+
 def is_actionable_experimenter_notice(entry: Mapping[str, object]) -> bool:
     """Return True when `entry` is a non-peer Watchdog nudge or targeted `experimenters` request."""
     message = str(entry.get("message", ""))
@@ -131,8 +140,12 @@ class ExperimenterAgent(BaseAgent):
         self.turn_assessed_ids: set[str] = set()
         self.triage_only_turn: bool = False
         self.tracking_experiment_turn: bool = False
+        self.workgroup_claim_armed: bool = False
+        self.initial_prompt_sent: bool = False
+        self.initial_prompt_accepted: bool = False
         self.accepting_workgroup_notices: bool = False
         self.in_flight_workgroup_notices: list[InboxMessage] = []
+        self.deferred_workgroup_notices: list[InboxMessage] = []
         self.turn_initial_target_ids: tuple[str, ...] = ()
         self.current_usage_node_ids: tuple[str, ...] = ()
         tools = [
@@ -201,9 +214,13 @@ class ExperimenterAgent(BaseAgent):
                 "allocations": resource_assignments(team),
             },
         )
-        claim_wg = bool(maintenance_mode) or self.should_piggyback_workgroup_notices()
-        with self.claim_workgroup_notices(enabled=claim_wg):
+        claim_workgroup_requests = (
+            bool(maintenance_mode) or self.should_piggyback_workgroup_notices()
+        )
+        with self.claim_workgroup_notices(enabled=claim_workgroup_requests):
             await self.run_unstructured_turn(prompt, step="study_framework")
+            self.workgroup_claim_armed = False
+            self.accepting_workgroup_notices = False
             if (
                 not self.is_workflow_stopping()
                 and not maintenance_mode
@@ -505,28 +522,28 @@ class ExperimenterAgent(BaseAgent):
                 f"`{report_tool}(exploration_id=...)`. Set resources_released only if reuse is confirmed safe."
             )
 
-        claim_wg = not triage_only and self.should_piggyback_workgroup_notices()
+        claim_workgroup_requests = not triage_only and self.should_piggyback_workgroup_notices()
         with (
             self.track_turn_targets((eid for eid, _ in assignments), preserve_claims=True),
-            self.claim_workgroup_notices(enabled=claim_wg),
+            self.claim_workgroup_notices(enabled=claim_workgroup_requests),
         ):
             settled = await self.submit_until_settled(
                 current_prompt,
                 unsettled_ids,
                 build_settle_prompt,
-                select_expected=lambda first, rem: (
+                select_expected=lambda first_attempt, remaining: (
                     self.triage_tools
-                    if (triage_only and not rem)
+                    if (triage_only and not remaining)
                     else (
                         self.dispatch_tools
-                        if (first or (menu_mode and not rem))
+                        if (first_attempt or (menu_mode and not remaining))
                         else self.settle_tools
                     )
                 ),
                 is_complete=is_turn_complete,
-                extra_progress=lambda prev_s, prev_a: (
-                    len(self.turn_settled_ids) > prev_s
-                    or (triage_only and len(self.turn_assessed_ids) > prev_a)
+                extra_progress=lambda prior_settled, prior_assessed: (
+                    len(self.turn_settled_ids) > prior_settled
+                    or (triage_only and len(self.turn_assessed_ids) > prior_assessed)
                 ),
             )
         return None if settled else "Report or tracking submission attempts exhausted."
@@ -613,8 +630,8 @@ class ExperimenterAgent(BaseAgent):
                     f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 ),
-                select_expected=lambda first, _rem: (
-                    self.check_tools if first else self.settle_tools
+                select_expected=lambda first_attempt, remaining: (
+                    self.check_tools if first_attempt else self.settle_tools
                 ),
             )
         return None if settled else "Experiment status-check attempts exhausted."
@@ -665,7 +682,7 @@ class ExperimenterAgent(BaseAgent):
                     f"Call `{cleanup_tool}(exploration_id=..., evidence=...)` for each verified clean item "
                     f"among {still_pending} after confirming its processes and resources are released."
                 ),
-                select_expected=lambda _first, _rem: self.cleanup_tools,
+                select_expected=lambda first_attempt, remaining: self.cleanup_tools,
             )
 
     # ------------------------------------------------------------------
@@ -722,7 +739,7 @@ class ExperimenterAgent(BaseAgent):
         return any(
             is_actionable_experimenter_notice(entry)
             and str(entry.get("message", "")) not in claimed_by_peers
-            for entry in self.inbox
+            for entry in (*self.deferred_workgroup_notices, *self.inbox)
         )
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
@@ -736,14 +753,28 @@ class ExperimenterAgent(BaseAgent):
 
     @contextmanager
     def claim_workgroup_notices(self, *, enabled: bool = True) -> Generator[None]:
-        """Claim `workgroup:experimenters` notices for this turn, pruning peers only after clean settle."""
-        prior, self.accepting_workgroup_notices = self.accepting_workgroup_notices, enabled
+        """Claim external `workgroup:experimenters` requests on initial dispatch and prune peers on settle."""
+        prior_state = (
+            self.workgroup_claim_armed,
+            self.initial_prompt_sent,
+            self.initial_prompt_accepted,
+            self.accepting_workgroup_notices,
+        )
+        self.workgroup_claim_armed = enabled
+        self.initial_prompt_sent = False
+        self.initial_prompt_accepted = False
+        self.accepting_workgroup_notices = enabled
         settled_cleanly = False
         try:
             yield
             settled_cleanly = not self.is_workflow_stopping()
         finally:
-            self.accepting_workgroup_notices = prior
+            (
+                self.workgroup_claim_armed,
+                self.initial_prompt_sent,
+                self.initial_prompt_accepted,
+                self.accepting_workgroup_notices,
+            ) = prior_state
             if claimed := tuple(self.in_flight_workgroup_notices):
                 self.in_flight_workgroup_notices.clear()
                 if settled_cleanly:
@@ -752,6 +783,15 @@ class ExperimenterAgent(BaseAgent):
                     self.inbox = coalesce_inbox_messages(
                         [*claimed, *self.inbox], max_messages=self.MAX_INBOX_MESSAGES
                     )
+
+    async def reset_conversation(self) -> bool:
+        """Reset native conversation and re-enable initial-turn workgroup claiming on overflow rotation."""
+        reset = await super().reset_conversation()
+        if reset and self.workgroup_claim_armed:
+            self.initial_prompt_sent = False
+            self.initial_prompt_accepted = False
+            self.accepting_workgroup_notices = True
+        return reset
 
     async def send_message(
         self,
@@ -762,23 +802,40 @@ class ExperimenterAgent(BaseAgent):
         expected_tool_calls: ExpectedToolCalls | None = None,
         completion_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Defer `workgroup:experimenters` notices on narrow/peer-claimed turns and reserve active claims."""
-        deferred_wg: list[InboxMessage] = []
+        """Defer external `workgroup:experimenters` requests on narrow/peer-claimed turns and reserve claims."""
+        deferred_requests: list[InboxMessage] = []
         claiming_now: list[InboxMessage] = []
-        if mode == "queue" and self.inbox:
-            peer_claimed = self.sibling_in_flight_workgroup_messages()
-            kept_now: list[InboxMessage] = []
-            for entry in self.inbox:
-                msg = str(entry.get("message", ""))
-                if msg.startswith(WORKGROUP_EXPERIMENTERS_PREFIX):
-                    if not self.accepting_workgroup_notices or msg in peer_claimed:
-                        deferred_wg.append(entry)
-                        continue
-                    claiming_now.append(entry)
-                kept_now.append(entry)
-            if deferred_wg:
-                self.inbox = kept_now
-        prev_len = len(self.in_flight_workgroup_notices)
+        if mode == "queue":
+            self.sync_accessible_directories()
+            await self.refresh_tools_if_needed()
+            await self.agent_runtime.wait_for_operator_turn()
+            if self.agent_runtime.has_pending_prompt:
+                await self.agent_runtime.wait_for_settle()
+            if self.initial_prompt_sent:
+                if self.agent_runtime.last_prompt_accepted:
+                    self.initial_prompt_accepted = True
+                elif self.workgroup_claim_armed and not self.initial_prompt_accepted:
+                    self.accepting_workgroup_notices = True
+            self.collect_undelivered_messages()
+            if self.inbox:
+                peer_claimed = self.sibling_in_flight_workgroup_messages()
+                self_claimed = {
+                    str(item.get("message", "")) for item in self.in_flight_workgroup_notices
+                }
+                kept_now: list[InboxMessage] = []
+                for entry in self.inbox:
+                    message_text = str(entry.get("message", ""))
+                    if is_external_workgroup_request(entry):
+                        if not self.accepting_workgroup_notices or message_text in peer_claimed:
+                            deferred_requests.append(entry)
+                            continue
+                        if message_text not in self_claimed:
+                            claiming_now.append(entry)
+                    kept_now.append(entry)
+                if deferred_requests:
+                    self.deferred_workgroup_notices.extend(deferred_requests)
+                    self.inbox = kept_now
+        prior_claim_count = len(self.in_flight_workgroup_notices)
         if claiming_now:
             self.in_flight_workgroup_notices.extend(claiming_now)
         accepted = False
@@ -790,39 +847,59 @@ class ExperimenterAgent(BaseAgent):
                 expected_tool_calls=expected_tool_calls,
                 completion_check=completion_check,
             )
+            if accepted and mode == "queue":
+                self.initial_prompt_sent = True
+                self.accepting_workgroup_notices = False
         finally:
             if claiming_now and not accepted:
-                del self.in_flight_workgroup_notices[prev_len:]
-            if deferred_wg:
+                del self.in_flight_workgroup_notices[prior_claim_count:]
+            if self.deferred_workgroup_notices:
+                restored_requests = list(self.deferred_workgroup_notices)
+                self.deferred_workgroup_notices.clear()
                 self.inbox = coalesce_inbox_messages(
-                    [*deferred_wg, *self.inbox], max_messages=self.MAX_INBOX_MESSAGES
+                    [*restored_requests, *self.inbox], max_messages=self.MAX_INBOX_MESSAGES
                 )
         return accepted
 
     def deduplicate_workgroup_notices(self, dispatched: Sequence[InboxMessage]) -> None:
-        """Prune `workgroup:experimenters` notices consumed by `self` from sibling and saved inboxes."""
+        """Prune external `workgroup:experimenters` requests consumed by `self` from sibling and saved inboxes."""
         consumed = {
-            msg
+            str(entry.get("message", ""))
             for entry in dispatched
-            if (msg := str(entry.get("message", ""))).startswith(WORKGROUP_EXPERIMENTERS_PREFIX)
+            if is_external_workgroup_request(entry) and entry.get("message")
         }
         if not consumed:
             return
+
+        def keep_unconsumed(entries: Sequence[InboxMessage]) -> list[InboxMessage]:
+            return [
+                entry
+                for entry in entries
+                if not (
+                    is_external_workgroup_request(entry)
+                    and str(entry.get("message", "")) in consumed
+                )
+            ]
+
         changed = False
         for peer in tuple(self.workgroup.agents.values()):
             if peer is not self and isinstance(peer, ExperimenterAgent):
-                kept = [entry for entry in peer.inbox if entry.get("message") not in consumed]
+                kept = keep_unconsumed(peer.inbox)
                 if len(kept) != len(peer.inbox):
                     peer.inbox = kept
                     changed = True
-        for name, saved in tuple(self.workgroup.saved_inboxes.items()):
-            kept = [entry for entry in saved if entry.get("message") not in consumed]
-            if len(kept) != len(saved):
+                if peer.deferred_workgroup_notices:
+                    peer.deferred_workgroup_notices = keep_unconsumed(
+                        peer.deferred_workgroup_notices
+                    )
+        for slot_name, saved_entries in tuple(self.workgroup.saved_inboxes.items()):
+            kept = keep_unconsumed(saved_entries)
+            if len(kept) != len(saved_entries):
                 changed = True
                 if kept:
-                    self.workgroup.saved_inboxes[name] = kept
+                    self.workgroup.saved_inboxes[slot_name] = kept
                 else:
-                    self.workgroup.saved_inboxes.pop(name, None)
+                    self.workgroup.saved_inboxes.pop(slot_name, None)
         if changed:
             self.workflow.save_checkpoint()
 
@@ -876,7 +953,8 @@ class ExperimenterAgent(BaseAgent):
             if done():
                 return True
             remaining = remaining_ids()
-            prev_settled, prev_assessed = len(self.turn_settled_ids), len(self.turn_assessed_ids)
+            prior_settled, prior_assessed = len(self.turn_settled_ids), len(self.turn_assessed_ids)
+            was_first_turn = first_turn
             expected = select_expected(first_turn, remaining)
             first_turn = False
             retry_prompt = build_retry_prompt(remaining)
@@ -887,11 +965,14 @@ class ExperimenterAgent(BaseAgent):
                 retry_prompt=retry_prompt,
                 is_step_complete=done,
             )
+            if was_first_turn:
+                self.workgroup_claim_armed = False
+                self.accepting_workgroup_notices = False
             if done():
                 return True
             after = remaining_ids()
             made_progress = (bool(remaining) and len(after) < len(remaining)) or (
-                extra_progress is not None and extra_progress(prev_settled, prev_assessed)
+                extra_progress is not None and extra_progress(prior_settled, prior_assessed)
             )
             if made_progress:
                 attempts_used = 0

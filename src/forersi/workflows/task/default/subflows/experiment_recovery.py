@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from time import monotonic, time
 from typing import TYPE_CHECKING
 
@@ -61,6 +61,7 @@ __all__ = [
     "failover_exhausted_experimenter",
     "has_spawnable_saved_inbox",
     "purge_exhausted_saved_experimenter",
+    "reactivatable_dormant_experimenters",
     "reconcile_experiment_ownership",
     "reconcile_experiment_ownership_async",
     "record_fast_shutdown_interruption",
@@ -799,17 +800,19 @@ def sync_experimenter_workgroup(
     subflow: ExperimentSubflow,
     workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME,
 ) -> Workgroup | None:
-    """Sync `experimenters` saved slots when active, or clear saved slots when disabled."""
+    """Sync `experimenters` saved slots when configured, or clear saved slots in external mode."""
     if (
         workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
-        and ExperimenterAgent not in subflow.workflow.active_required_roles()
+        and not subflow.workflow.has_team_experimenter()
     ):
         if existing := subflow.workflow.workgroups.workgroups_by_name.get(workgroup_name):
             existing.saved_member_names.clear()
             subflow.prune_empty_workgroup(existing)
         return subflow.workflow.workgroups.workgroups_by_name.get(workgroup_name)
-    active_names = {m.agent_name for m in (*subflow.members, *subflow.dormant_members)}
-    saved_names = [n for n in subflow.saved_experimenter_names if n not in active_names]
+    active_names = {member.agent_name for member in (*subflow.members, *subflow.dormant_members)}
+    saved_names = [
+        slot_name for slot_name in subflow.saved_experimenter_names if slot_name not in active_names
+    ]
     group = subflow.workflow.workgroups.ensure(workgroup_name, saved_member_names=saved_names)
     if (
         workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
@@ -818,10 +821,34 @@ def sync_experimenter_workgroup(
         and not active_names
         and not group.saved_member_names
     ):
-        reusable = next((k for k in group.saved_inboxes if is_experimenter_slot_name(k)), None)
-        next_idx = subflow.workflow.agent_scheduler.agent_name_counters["experimenter"] + 1
-        group.saved_member_names.append(reusable or f"experimenter-{next_idx}")
+        reusable_slot = next(
+            (
+                slot_name
+                for slot_name in group.saved_inboxes
+                if is_experimenter_slot_name(slot_name)
+            ),
+            None,
+        )
+        next_index = subflow.workflow.agent_scheduler.agent_name_counters["experimenter"] + 1
+        group.saved_member_names.append(reusable_slot or f"experimenter-{next_index}")
     return group
+
+
+def reactivatable_dormant_experimenters(subflow: ExperimentSubflow) -> list[ExperimenterAgent]:
+    """Return parked `dormant_members` currently eligible for in-place `reactivate_agent`."""
+    scheduler = subflow.workflow.agent_scheduler
+    occupied = Counter(scheduler.active_agents.values())
+    eligible: list[ExperimenterAgent] = []
+    for dormant in subflow.dormant_members:
+        if dormant.agent_runtime.closed or subflow.is_member_unusable(dormant):
+            continue
+        if (slot := scheduler.dormant_agents.get(dormant)) is None:
+            continue
+        limit = scheduler.quotas.get(slot[0], {}).get(slot[1], 0)
+        if limit == "unlimited" or occupied[slot] < int(limit):
+            occupied[slot] += 1
+            eligible.append(dormant)
+    return eligible
 
 
 def has_spawnable_saved_inbox(subflow: ExperimentSubflow, remaining_slots: int) -> bool:
@@ -829,19 +856,30 @@ def has_spawnable_saved_inbox(subflow: ExperimentSubflow, remaining_slots: int) 
     group = subflow.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
     if remaining_slots <= 0 or group is None or not group.saved_inboxes:
         return False
-    active_names = {m.agent_name for m in (*subflow.members, *subflow.dormant_members)}
+    active_names = {member.agent_name for member in (*subflow.members, *subflow.dormant_members)}
     role_saved = group.saved_agent_names.get(ExperimenterAgent.role_name, "")
     candidates = (*subflow.saved_experimenter_names, *group.saved_member_names, role_saved)
-    ordered = list(dict.fromkeys(n for n in candidates if n and n not in active_names))
+    ordered = list(
+        dict.fromkeys(
+            slot_name for slot_name in candidates if slot_name and slot_name not in active_names
+        )
+    )
     reserved = {*active_names, *ordered}
     orphaned = [
-        n for n in group.saved_inboxes if n not in reserved and is_experimenter_slot_name(n)
+        slot_name
+        for slot_name in group.saved_inboxes
+        if slot_name not in reserved and is_experimenter_slot_name(slot_name)
     ]
     direct_targets = ordered[:remaining_slots]
-    orphan_slots = remaining_slots - sum(1 for n in direct_targets if group.saved_inboxes.get(n))
+    orphan_slots = remaining_slots - sum(
+        1 for slot_name in direct_targets if group.saved_inboxes.get(slot_name)
+    )
     return any(
-        any(is_actionable_experimenter_notice(e) for e in group.saved_inboxes.get(name, ()))
-        for name in (*direct_targets, *orphaned[: max(0, orphan_slots)])
+        any(
+            is_actionable_experimenter_notice(inbox_entry)
+            for inbox_entry in group.saved_inboxes.get(slot_name, ())
+        )
+        for slot_name in (*direct_targets, *orphaned[: max(0, orphan_slots)])
     )
 
 
@@ -871,27 +909,53 @@ def purge_exhausted_saved_experimenter(
     sync_experimenter_workgroup(subflow, group.workgroup_name)
     if not dead_entries:
         return
-    live_peer = next(
+    active_candidates = (
+        *subflow.members,
+        *(agent for agent in group.agents.values() if isinstance(agent, ExperimenterAgent)),
+    )
+    active_peer = next(
         (
-            p
-            for p in group.agents.values()
-            if isinstance(p, ExperimenterAgent)
-            and p.state not in (AgentState.RETIRED, AgentState.FAILED)
-            and not subflow.is_member_unusable(p)
+            candidate
+            for candidate in dict.fromkeys(active_candidates)
+            if candidate.workgroup is group
+            and candidate.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and not subflow.is_member_unusable(candidate)
         ),
         None,
     )
-    if live_peer is not None:
+    dormant_peer = next(
+        (
+            candidate
+            for candidate in reactivatable_dormant_experimenters(subflow)
+            if candidate.workgroup is group
+        ),
+        None,
+    )
+    recipient_peer = active_peer or dormant_peer
+    if recipient_peer is not None:
         for entry in dead_entries:
             raw_key = entry.get("coalesce_key")
-            live_peer.add_to_inbox(
+            recipient_peer.add_to_inbox(
                 str(entry["message"]),
                 sender=str(entry.get("sender", "workflow")),
                 coalesce_key=raw_key if isinstance(raw_key, str) else None,
             )
-    else:
-        target = group.saved_member_names[0] if group.saved_member_names else dead_name
-        group.stash_saved_inbox(target, dead_entries)
+        return
+    failover_slot = next(
+        (
+            slot_name
+            for slot_name in (*group.saved_member_names, *subflow.saved_experimenter_names)
+            if slot_name and slot_name != dead_name
+        ),
+        f"experimenter-{counters['experimenter'] + 1}",
+    )
+    if (
+        subflow.workflow.has_team_experimenter()
+        and failover_slot not in group.saved_member_names
+        and failover_slot not in group.agents
+    ):
+        group.saved_member_names.append(failover_slot)
+    group.stash_saved_inbox(failover_slot, dead_entries)
 
 
 async def discard_experimenter_member(
