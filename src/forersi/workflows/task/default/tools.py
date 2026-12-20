@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from contextlib import suppress
 from pathlib import Path
@@ -17,6 +18,10 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.research_fetch import (
+    build_research_mcp_tools,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -301,6 +306,10 @@ class ExplorerAgent(BaseAgent):
             register_agent_tool(self.switch_primary_parent),
             register_agent_tool(self.submit_next_action),
             register_agent_tool(self.send_team_message),
+            *build_research_mcp_tools(
+                literature_dir=workflow.shared_cache.literature_dir,
+                repos_dir=workflow.shared_cache.repos_dir,
+            ),
             *workflow.extra_role_tools(self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
@@ -384,14 +393,50 @@ class ExplorerAgent(BaseAgent):
         study_mode: TargetProfileStudyMode = "cold_start",
         orthogonal_parallel_tracks: int | None = None,
         summary: str = "",
+        continue_study: bool = False,
     ) -> dict[str, object]:
-        """Complete `STUDY_PRIMARY` after writing or calibrating `shared/target_profile.md`."""
+        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md` and `target_profile.md`."""
         self.require_tool_submission("complete_primary_study")
-        if not self.workflow.target_profile_path.is_file():
+        if not continue_study and not self.workflow.target_profile_path.is_file():
             raise ToolError(
-                f"Write `{self.workflow.target_profile_path}` on disk before calling `complete_primary_study`."
+                f"Write `{self.workflow.target_profile_path}` on disk before finishing `complete_primary_study(continue_study=False)`."
             )
+        cleaned_summary = summary.strip()
+        if not self.workflow.checkpoint.network_reachability:
+            self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
+                probe_network_reachability
+            )
+        next_round = self.workflow.checkpoint.study_rounds + 1
+        self.workflow.checkpoint.study_rounds = next_round
+        if cleaned_summary:
+            existing_corpus = (
+                self.workflow.research_corpus_path.read_text(encoding="utf-8", errors="replace").strip()
+                if self.workflow.research_corpus_path.is_file()
+                else "# Shared Cross-Disciplinary Research Corpus"
+            )
+            block = f"\n\n## Study Round {next_round} ({study_mode})\n\n{cleaned_summary}\n"
+            write_private_text(self.workflow.research_corpus_path, existing_corpus + block)
+
+        if continue_study:
+            if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
+                self.workflow.checkpoint.suggested_orthogonal_tracks = int(
+                    orthogonal_parallel_tracks
+                )
+            self.step_next_state = ExplorerStep.STUDY_PRIMARY
+            self.workflow.save_checkpoint()
+            return {
+                "completed_study_mode": study_mode,
+                "continue_study": True,
+                "study_rounds": next_round,
+                "next_step": str(ExplorerStep.STUDY_PRIMARY),
+                "summary": cleaned_summary,
+            }
+
         if study_mode == "calibrate_baseline":
+            self.workflow.checkpoint.target_profile_baseline_calibrated = True
+        elif study_mode == "refresh_reference_ceiling":
+            self.workflow.reference_profile_needs_refresh = False
+            self.workflow.checkpoint.reference_profile_needs_refresh = False
             self.workflow.checkpoint.target_profile_baseline_calibrated = True
         elif study_mode == "restudy_impasse":
             self.workflow.checkpoint.impasse_restudy_pending = False
@@ -410,23 +455,41 @@ class ExplorerAgent(BaseAgent):
         else:
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
             self.workflow.wake_explorers()
+        self.workflow.save_checkpoint()
         return {
             "completed_study_mode": study_mode,
+            "continue_study": False,
+            "study_rounds": next_round,
             "next_step": str(self.step_next_state),
-            "summary": summary.strip(),
+            "summary": cleaned_summary,
         }
 
     async def request_primary_study(self, knowledge_gap: str) -> dict[str, object]:
-        """Self-select transition from `SELECT_DIRECTION` into `STUDY_PRIMARY` to fill a primary-source gap."""
+        """Claim single-writer `STUDY_PRIMARY` from `SELECT_DIRECTION` when another slot does not hold it."""
         self.require_tool_submission("request_primary_study")
         cleaned = knowledge_gap.strip()
         if not cleaned:
             raise ToolError("`knowledge_gap` must describe what primary paper or repo to study.")
+        owner = self.workflow.explorers.primary_study_owner_slot
+        if self.bound_slot is not None and owner not in (None, self.bound_slot.slot_index):
+            self.step_next_state = ExplorerStep.SELECT_DIRECTION
+            return {
+                "acquired": False,
+                "owner_slot": owner,
+                "next_step": str(ExplorerStep.SELECT_DIRECTION),
+                "knowledge_gap": cleaned,
+                "message": "Another slot already holds single-writer STUDY_PRIMARY; choose an orthogonal mechanism instead.",
+            }
         if self.bound_slot is not None:
+            self.workflow.explorers.primary_study_owner_slot = self.bound_slot.slot_index
             self.bound_slot.study_mode = "self_requested"
             self.bound_slot.feedback = cleaned
         self.step_next_state = ExplorerStep.STUDY_PRIMARY
-        return {"next_step": str(ExplorerStep.STUDY_PRIMARY), "knowledge_gap": cleaned}
+        return {
+            "acquired": True,
+            "next_step": str(ExplorerStep.STUDY_PRIMARY),
+            "knowledge_gap": cleaned,
+        }
 
     async def report_no_viable_direction(self, reason: str) -> dict[str, object]:
         """Park this Explorer slot at 0 tokens until the frontier or requested directions change."""
@@ -484,10 +547,18 @@ class ExplorerAgent(BaseAgent):
         self.workflow.experiments.notify_queue()
         if committed_ids:
             self.workflow.checkpoint.baseline_settled = True
-            if self.workflow.target_profile_path.is_file():
-                self.workflow.checkpoint.target_profile_baseline_calibrated = True
-            self.step_next_state = ExplorerStep.SELECT_DIRECTION
-            self.workflow.wake_explorers()
+            if self.workflow.reference_profile_needs_refresh:
+                self.workflow.checkpoint.reference_profile_needs_refresh = True
+                self.workflow.checkpoint.target_profile_baseline_calibrated = False
+                if self.bound_slot is not None:
+                    self.bound_slot.study_mode = "refresh_reference_ceiling"
+                    self.workflow.explorers.primary_study_owner_slot = self.bound_slot.slot_index
+                self.step_next_state = ExplorerStep.STUDY_PRIMARY
+            else:
+                if self.workflow.target_profile_path.is_file():
+                    self.workflow.checkpoint.target_profile_baseline_calibrated = True
+                self.step_next_state = ExplorerStep.SELECT_DIRECTION
+                self.workflow.wake_explorers()
         else:
             self.step_next_state = ExplorerStep.PREPARE_BASELINE
         return {"adopted_ids": committed_ids, "checker": checker_name}
@@ -502,6 +573,8 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None = None,
         primary_parent_id: str | None = None,
         orthogonal_parallel_tracks: int | None = None,
+        mechanism_family: str = "",
+        external_refs: list[str] | None = None,
     ) -> dict[str, object]:
         """Register `#0` baseline (`PREPARE_BASELINE`) or a new candidate `#k` (`SELECT_DIRECTION`)."""
         self.require_tool_submission("submit_exploration_item")
@@ -519,6 +592,8 @@ class ExplorerAgent(BaseAgent):
         record_md = self.read_draft_text(self.record_draft_path) or description.strip()
         spec_md = self.read_draft_text(self.spec_draft_path) or None
 
+        clean_family = " ".join(mechanism_family.split())[:120]
+        clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
         try:
             sub = ExplorationSubmission(
                 name=name.strip(),
@@ -527,6 +602,8 @@ class ExplorerAgent(BaseAgent):
                 code_workspace_path=code_workspace_path,
                 required_units=max(1, int(required_units)),
                 target_metrics=target_metrics or [],
+                mechanism_family=clean_family,
+                external_refs=clean_refs,
             )
             if not is_baseline:
                 self.workflow.validate_direction_submission(sub, record_md)
@@ -559,6 +636,8 @@ class ExplorerAgent(BaseAgent):
                     experiment_spec=spec_md,
                     required_units=sub.required_units,
                     target_metrics=sub.target_metrics,
+                    mechanism_family=sub.mechanism_family,
+                    external_refs=sub.external_refs,
                     status=initial_status,
                     workgroup_name=self.workgroup.workgroup_name,
                     explorer_name=self.agent_name,
@@ -605,6 +684,8 @@ class ExplorerAgent(BaseAgent):
                 provisioned_from_parent_id=chosen_parent,
                 required_units=sub.required_units,
                 target_metrics=sub.target_metrics,
+                mechanism_family=sub.mechanism_family,
+                external_refs=sub.external_refs,
                 status="exploring",
                 workgroup_name=self.workgroup.workgroup_name,
                 explorer_name=self.agent_name,
@@ -674,7 +755,7 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(f"Failed to switch primary parent checkout: {error}") from error
         finally:
             shutil.rmtree(backup, ignore_errors=True)
-        updates: dict[str, object] = {"provisioned_from_parent_id": primary_parent_id.strip()}
+        updates: dict[str, Any] = {"provisioned_from_parent_id": primary_parent_id.strip()}
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
         self.workflow.exploration_pool.update(exploration_id.strip(), updates)
@@ -692,6 +773,8 @@ class ExplorerAgent(BaseAgent):
         parent_exploration_ids: list[str] | None = None,
         continue_exploring: bool = False,
         disproof_summary: str | None = None,
+        mechanism_family: str | None = None,
+        external_refs: list[str] | None = None,
     ) -> dict[str, object]:
         """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, checkpointing, or retiring on local probe disproof."""
         self.require_tool_submission("submit_exploration_update")
@@ -726,6 +809,12 @@ class ExplorerAgent(BaseAgent):
         updates: dict[str, Any] = {"required_units": max(1, int(required_units))}
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
+        if mechanism_family is not None:
+            updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
+        if external_refs is not None:
+            updates["external_refs"] = [
+                " ".join(r.split()) for r in external_refs if str(r).strip()
+            ]
         if parent_exploration_ids is not None and eid != BASELINE_ID:
             updates["parent_exploration_ids"] = [
                 p.strip() for p in parent_exploration_ids if p.strip()

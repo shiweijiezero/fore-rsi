@@ -18,7 +18,9 @@ Supervision Step 1/2 (Primary Evidence, Maturity & Bottleneck Scope) for task re
 Operator or `Checker` notice:
 {{ feedback }}
 {% endif %}
-Workflow pool:
+{% if first_lap_hypothesis is defined and first_lap_hypothesis %}- Active first-lap switch check: `mechanism={{ first_lap_hypothesis.target_mechanism }}`, `expected={{ first_lap_hypothesis.expected_observable_delta }}`, `falsification={{ first_lap_hypothesis.falsification_signal }}`, `slots_on_active={{ first_lap_hypothesis.slots_on_active_workflow }}`, `slots_on_legacy={{ first_lap_hypothesis.slots_pinned_to_legacy_workflow }}`
+{% endif %}{% if principle_reanchor_due | default(false) %}- [PRINCIPLE RE-ANCHOR DUE]: re-read full primary standards ({% for p in principle_reanchor_paths | default([]) %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}) and diff active candidate overlays against them before editing.
+{% endif %}Workflow pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
 {% endfor %}
 

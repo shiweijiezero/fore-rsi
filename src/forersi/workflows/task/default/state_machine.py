@@ -68,6 +68,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"complete_primary_study"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
                     ExplorerStep.ADOPT_REFERENCE,
                     ExplorerStep.PREPARE_BASELINE,
                     ExplorerStep.SELECT_DIRECTION,

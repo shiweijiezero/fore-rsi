@@ -18,12 +18,14 @@ from forersi.agent_runtimes.usage import (
     normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
+from forersi.utils.research_fetch import extract_untested_corpus_leads
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_RECORD_FILENAME,
     ExplorationItem,
     ExplorationPool,
+    collect_workspace_code_footprint,
     format_seconds,
 )
 from forersi.workflow_runtimes.knowledge_base import (
@@ -248,6 +250,11 @@ def write_frontier_brief(
         reference_leader_ids=reference_leader_ids,
         ancestors_by_id=ancestors_by_id,
         pool=pool,
+        is_zh=is_zh,
+    )
+    full_mechanism_lines = render_mechanism_and_corpus_lines(
+        resolved_items,
+        session_directory=directory,
         is_zh=is_zh,
     )
     full_shared_lines = render_shared_infrastructure_lines(
@@ -645,6 +652,8 @@ def write_frontier_brief(
 
         if full_synthesis_lines and profile.include_synthesis:
             lines.extend(full_synthesis_lines)
+        if full_mechanism_lines and profile.include_synthesis:
+            lines.extend(full_mechanism_lines)
         if full_shared_lines:
             if profile.include_shared:
                 lines.extend(full_shared_lines)
@@ -1572,6 +1581,149 @@ def render_synthesis_reference_lines(
             )
             out.append(
                 f"  - `#{eid}` ({parents}, `{item.status}`{fallback_tag}): {compact_report_cell(note, max_chars=140)}"
+            )
+    out.append("")
+    return out
+
+
+def render_mechanism_and_corpus_lines(
+    resolved_items: Sequence[ExplorationItem],
+    *,
+    session_directory: Path,
+    is_zh: bool,
+) -> list[str]:
+    """Summarize mechanism-family node distribution and untested external leads from `research_corpus.md`."""
+    family_buckets: dict[str, list[ExplorationItem]] = {}
+    tested_refs: list[str] = []
+    for item in resolved_items:
+        if item.exploration_id == BASELINE_ID or item.status == "rejected":
+            continue
+        if item.mechanism_family:
+            family_buckets.setdefault(item.mechanism_family, []).append(item)
+        tested_refs.extend(item.external_refs)
+        tested_refs.append(item.description)
+        if item.analysis_summary:
+            tested_refs.append(item.analysis_summary)
+
+    corpus_path = session_directory / "shared" / "research_corpus.md"
+    corpus_text = ""
+    if corpus_path.is_file():
+        try:
+            corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            corpus_text = ""
+    untested_leads = extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
+
+    baseline_item = next((it for it in resolved_items if it.exploration_id == BASELINE_ID), None)
+    base_ws_lines: int | None = None
+    if baseline_item and baseline_item.code_workspace_path:
+        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
+        raw_base_files = base_fp["source_files"]
+        if isinstance(raw_base_files, int) and raw_base_files > 0:
+            raw_base_lines = base_fp["total_lines"]
+            base_ws_lines = int(raw_base_lines) if isinstance(raw_base_lines, int) else None
+
+    lead_item = next(
+        (
+            it
+            for it in reversed(resolved_items)
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "exploring", "queued_for_experiment")
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
+        ),
+        baseline_item,
+    )
+    shared_dir = session_directory / "shared"
+    fp_line = ""
+    if lead_item is not None and lead_item.code_workspace_path:
+        fp = collect_workspace_code_footprint(
+            Path(lead_item.code_workspace_path),
+            shared_directory=shared_dir,
+            baseline_total_lines=base_ws_lines,
+        )
+        raw_top = fp["top_largest_files"]
+        top_txt = (
+            ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)  # type: ignore[union-attr]
+            if isinstance(raw_top, list) and raw_top
+            else ("无" if is_zh else "none")
+        )
+        delta_val = fp["delta_vs_baseline_lines"]
+        delta_txt = (
+            f"（较 #0 {'+' if delta_val >= 0 else ''}{delta_val}L）"
+            if (is_zh and isinstance(delta_val, int))
+            else (
+                f" (vs #0 {'+' if delta_val >= 0 else ''}{delta_val}L)"
+                if isinstance(delta_val, int)
+                else ""
+            )
+        )
+        if is_zh:
+            fp_line = (
+                f"- 主干工作区体量（`#{lead_item.exploration_id}`）："
+                f"{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{delta_txt}；"
+                f"最大文件 Top-3: {top_txt}；`shared/` {fp['shared_files']} 个文件（{fp['shared_total_lines']} 行）"
+            )
+        else:
+            fp_line = (
+                f"- Trunk footprint (`#{lead_item.exploration_id}`): "
+                f"{fp['source_files']} source file(s), {fp['total_lines']} lines{delta_txt}; "
+                f"largest Top-3: {top_txt}; `shared/`: {fp['shared_files']} file(s) ({fp['shared_total_lines']} lines)"
+            )
+
+    if not family_buckets and not untested_leads and not fp_line:
+        return []
+
+    out: list[str] = [
+        "## 机制家族、代码体量与待实验外部线索"
+        if is_zh
+        else "## Mechanism Families, Code Footprint & Untested Leads",
+        "",
+    ]
+    if fp_line:
+        out.append(fp_line)
+    if family_buckets:
+        ordered_families = sorted(
+            family_buckets.items(),
+            key=lambda kv: (-len(kv[1]), kv[0].lower()),
+        )
+        for fam, fam_items in ordered_families[:10]:
+            mat_ids = [f"#{it.exploration_id}" for it in fam_items if it.status == "mature"]
+            act_ids = [
+                f"#{it.exploration_id}"
+                for it in fam_items
+                if it.status in ACTIVE_EXPLORATION_STATUSES
+            ]
+            ret_count = sum(1 for it in fam_items if it.status == "retired")
+            if is_zh:
+                detail = (
+                    f"共 {len(fam_items)} 个节点（成熟: {', '.join(mat_ids) or '无'}；"
+                    f"在途: {', '.join(act_ids) or '无'}；淘汰: {ret_count}）"
+                )
+            else:
+                detail = (
+                    f"{len(fam_items)} node(s) (mature: {', '.join(mat_ids) or 'none'}; "
+                    f"active: {', '.join(act_ids) or 'none'}; retired: {ret_count})"
+                )
+            out.append(f"- `{fam}`: {detail}")
+    if untested_leads:
+        shown_leads = ", ".join(f"`{lead}`" for lead in untested_leads[:8])
+        more_leads = (
+            (
+                f" 等另 {len(untested_leads) - 8} 条"
+                if is_zh
+                else f" (+{len(untested_leads) - 8} more)"
+            )
+            if len(untested_leads) > 8
+            else ""
+        )
+        if is_zh:
+            out.append(
+                f"- `shared/research_corpus.md` 中尚未绑定节点验证的外部线索：{shown_leads}{more_leads}"
+            )
+        else:
+            out.append(
+                f"- Untested external leads in `shared/research_corpus.md`: {shown_leads}{more_leads}"
             )
     out.append("")
     return out

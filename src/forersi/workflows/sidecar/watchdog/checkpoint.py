@@ -39,6 +39,14 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     review_number: int = 0
     observed_node_ids: list[str] = Field(default_factory=list)
     seen_retired_streak_watermark: int = 0
+    initial_checkin_done: bool = False
+    cold_start_checkin_seconds: int = 360
+    next_check_after_seconds: int = 600
+    next_check_at_epoch: float | None = None
+    expected_delta_evidence: str = ""
+    horizon_mode: str = "normal"
+    prior_due_reason: str = ""
+    last_checkin_metrics: dict[str, int | float | str] = Field(default_factory=dict)
 
 
 def watchdog_checkpoint_path(session_directory: Path) -> Path:

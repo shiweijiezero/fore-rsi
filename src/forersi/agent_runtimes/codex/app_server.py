@@ -290,7 +290,12 @@ class CodexAppServer:
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
         if self.writable_roots:
-            overrides["sandbox_workspace_write"] = {"writable_roots": list(self.writable_roots)}
+            native_sandbox_write = native.get("sandbox_workspace_write")
+            workspace_write = (
+                dict(native_sandbox_write) if isinstance(native_sandbox_write, dict) else {}
+            )
+            workspace_write["writable_roots"] = list(self.writable_roots)
+            overrides["sandbox_workspace_write"] = workspace_write
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         if thread_id is not None:

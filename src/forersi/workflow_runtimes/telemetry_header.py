@@ -17,10 +17,13 @@ Eliminates sycophancy bias and information blind spots with zero LLM token overh
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.usage import collect_session_usage, format_token_count, format_usd
@@ -34,6 +37,11 @@ from forersi.reporting import (
     improvement_percent,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.research_fetch import (
+    NETWORK_REACHABILITY_ENV_VAR,
+    count_cached_corpus_entries,
+    extract_session_untested_leads,
+)
 from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -41,9 +49,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
+    collect_workspace_code_footprint,
+    compute_settled_since_primary_advance,
 )
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task_state import read_task_budgets, read_task_stop
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
@@ -53,8 +64,222 @@ if TYPE_CHECKING:
 __all__ = [
     "build_global_situation_snapshot",
     "build_zero_prose_telemetry_header",
+    "collect_session_telemetry_metrics",
+    "collect_workspace_code_footprint",
     "collect_workspace_numstat_lines",
 ]
+
+PROFILE_URL_OR_ARXIV_RE = re.compile(
+    r"(?:https?://[^\s<>()\[\]\"'`,;]+|arXiv:\d{4}\.\d{4,5})",
+    re.IGNORECASE,
+)
+
+
+def resolve_cache_subdirs(session_dir: Path) -> tuple[Path, Path]:
+    """Resolve `cache/literature` and `cache/repos` from `workflow.json` or standard project layout."""
+    record_candidates = [
+        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME,
+    ]
+    if session_dir.parent.name == "subworkflows":
+        record_candidates.append(
+            session_dir.parent.parent
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+    for rec_file in record_candidates:
+        if not rec_file.is_file():
+            continue
+        with suppress(OSError, json.JSONDecodeError):
+            record = json.loads(rec_file.read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                saved_cache = record.get("cache_dir")
+                if isinstance(saved_cache, str) and saved_cache.strip():
+                    cache_root = Path(saved_cache.strip()).expanduser().resolve()
+                    return cache_root / "literature", cache_root / "repos"
+
+    project_sibling_cache = session_dir.parent.parent / "cache"
+    parent_cache = session_dir.parent / "cache"
+    local_cache = session_dir / "cache"
+    for candidate in (project_sibling_cache, parent_cache, local_cache):
+        if candidate.is_dir():
+            return candidate / "literature", candidate / "repos"
+    return project_sibling_cache / "literature", project_sibling_cache / "repos"
+
+
+def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
+    """Read `<session>/runtime/workflow/checkpoint.json` if present without mutating state."""
+    ckpt = (
+        session_dir
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if not ckpt.is_file():
+        return {}
+    with suppress(OSError, json.JSONDecodeError):
+        raw = json.loads(ckpt.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): v for k, v in raw.items()}
+    return {}
+
+
+def coerce_int(raw: object) -> int:
+    """Convert numeric JSON values safely to integers."""
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw)
+    if isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
+        return int(raw.strip())
+    return 0
+
+
+def collect_session_telemetry_metrics(
+    session_directory: Path,
+    *,
+    pulses: Sequence[MemberInFlightPulse] = (),
+    network_reachability: str | None = None,
+) -> dict[str, int | float | str]:
+    """Collect deterministic numeric telemetry metrics for pacing, research hygiene, and delta diffs."""
+    resolved = session_directory.expanduser().resolve()
+    db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    items: list[ExplorationItem] = []
+    if db_path.is_file():
+        with suppress(Exception):
+            items = ExplorationPool(resolved, read_only=True).list()
+    usage = collect_session_usage(resolved, items=items)
+    budgets = read_task_budgets(resolved)
+    ckpt = read_checkpoint_json(resolved)
+
+    elapsed = int(usage.active_seconds or 0)
+    settled = [
+        it
+        for it in items
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    ]
+    mature_non_baseline = sum(1 for it in settled if it.status == "mature")
+    stagnant = compute_settled_since_primary_advance(items)
+    families = {it.mechanism_family.strip().lower() for it in items if it.mechanism_family.strip()}
+
+    corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
+    untested_leads = len(extract_session_untested_leads(corpus_path, items))
+
+    profile_path = resolved / SHARED_DIR_NAME / "target_profile.md"
+    profile_urls = 0
+    if profile_path.is_file():
+        with suppress(OSError, UnicodeError):
+            profile_urls = len(
+                {m.lower() for m in PROFILE_URL_OR_ARXIV_RE.findall(profile_path.read_text("utf-8"))}
+            )
+
+    literature_dir, repos_dir = resolve_cache_subdirs(resolved)
+    cached_papers, cached_repos = count_cached_corpus_entries(
+        literature_dir=literature_dir,
+        repos_dir=repos_dir,
+    )
+
+    ext_research = sum(p.external_research_calls for p in pulses)
+    ext_fetch = sum(p.external_fetch_commands for p in pulses)
+    file_slices = sum(p.file_slice_reads for p in pulses)
+    micro_slices = sum(p.micro_slice_reads for p in pulses)
+    vis_generated = sum(p.visual_assets_generated for p in pulses)
+    vis_reads = sum(p.visual_asset_reads for p in pulses)
+    compactions = sum(p.compaction_events for p in pulses)
+    compactions_since_principle = max(
+        (p.compactions_since_principle_read for p in pulses),
+        default=0,
+    )
+    max_calls_since_principle = max(
+        (p.calls_since_principle_read for p in pulses),
+        default=0,
+    )
+    durations = [
+        d
+        for it in settled
+        if (d := it.node_duration_seconds(usage.active_seconds)) is not None and d >= 0
+    ]
+    node_p50 = round(float(median(durations)), 1) if durations else 0.0
+    pace_per_min = round(len(settled) / max(elapsed / 60.0, 1.0), 3) if elapsed > 0 else 0.0
+
+    env_net = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+    net_state = (
+        network_reachability
+        or env_net
+        or str(ckpt.get("network_reachability") or "").strip()
+        or "unknown"
+    )
+    time_left = (
+        max(0, int(budgets.time_budget - elapsed))
+        if budgets.time_budget is not None
+        else -1
+    )
+
+    return {
+        "elapsed_seconds": elapsed,
+        "budget_remaining_seconds": time_left,
+        "nodes_total": len(items),
+        "settled_nodes": len(settled),
+        "mature_non_baseline": mature_non_baseline,
+        "settled_since_primary_advance": stagnant,
+        "distinct_mechanism_families": len(families),
+        "untested_corpus_leads": untested_leads,
+        "study_rounds": coerce_int(ckpt.get("study_rounds")),
+        "network_reachability": net_state,
+        "cached_fulltext_papers": cached_papers,
+        "cached_external_repos": cached_repos,
+        "profile_external_urls": profile_urls,
+        "external_research_calls": ext_research,
+        "external_fetch_commands": ext_fetch,
+        "file_slice_reads": file_slices,
+        "micro_slice_reads": micro_slices,
+        "micro_slice_ratio": round(micro_slices / file_slices, 3) if file_slices else 0.0,
+        "visual_assets_generated": vis_generated,
+        "visual_asset_reads": vis_reads,
+        "compactions": compactions,
+        "compactions_since_principle_read": compactions_since_principle,
+        "max_calls_since_principle_read": max_calls_since_principle,
+        "node_duration_p50_sec": node_p50,
+        "pace_settled_per_min": pace_per_min,
+        "total_tokens": usage.total.total_tokens,
+        "total_cost_usd": round(usage.total.cost_usd, 4),
+    }
+
+
+def format_checkin_reconciliation_lines(
+    metrics: Mapping[str, int | float | str],
+    prior_expectation: Mapping[str, object],
+) -> list[str]:
+    """Render side-by-side prior check-in expectation vs actual elapsed physical deltas."""
+    expected_text = str(prior_expectation.get("expected_delta_evidence") or "").strip() or "(none recorded)"
+    prior_reason = str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
+    prev_raw = prior_expectation.get("last_checkin_metrics")
+    prev = prev_raw if isinstance(prev_raw, Mapping) else {}
+
+    def int_delta(key: str) -> str:
+        cur = coerce_int(metrics.get(key))
+        old = coerce_int(prev.get(key))
+        diff = cur - old
+        sign = "+" if diff >= 0 else ""
+        return f"{sign}{diff} (now {cur})"
+
+    lines = [
+        "### [CHECK-IN RECONCILIATION] (Prior Expectation vs Actual Physical Delta)",
+        f"- Prior wake trigger: `{prior_reason}` | Prior expected delta: {expected_text}",
+        "- Observed delta: "
+        f"elapsed={int_delta('elapsed_seconds')}s | "
+        f"nodes={int_delta('nodes_total')} | "
+        f"settled={int_delta('settled_nodes')} | "
+        f"mature={int_delta('mature_non_baseline')} | "
+        f"ext_research={int_delta('external_research_calls')} | "
+        f"ext_fetch={int_delta('external_fetch_commands')} | "
+        f"cached_papers={int_delta('cached_fulltext_papers')} | "
+        f"cached_repos={int_delta('cached_external_repos')} | "
+        f"vis_reads={int_delta('visual_asset_reads')} | "
+        f"compactions={int_delta('compactions')}",
+    ]
+    return lines
 
 
 def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16) -> list[str]:
@@ -191,6 +416,10 @@ def build_zero_prose_telemetry_header(
     candidate_ids: Sequence[str] = (),
     pulses: Sequence[MemberInFlightPulse] = (),
     wake_reasons: Sequence[str] = (),
+    prior_expectation: Mapping[str, object] | None = None,
+    first_lap_summary: Mapping[str, object] | None = None,
+    network_reachability: str | None = None,
+    principle_reanchor_paths: Sequence[str] = (),
 ) -> str:
     """Render an objective, prose-free physical telemetry header for blind review and oversight."""
     resolved = session_directory.expanduser().resolve()
@@ -202,6 +431,11 @@ def build_zero_prose_telemetry_header(
             pool = ExplorationPool(resolved, read_only=True)
             items = pool.list()
     usage = collect_session_usage(resolved, items=items)
+    metrics = collect_session_telemetry_metrics(
+        resolved,
+        pulses=pulses,
+        network_reachability=network_reachability,
+    )
     frontier_rows, gain_by_item = summarize_frontier_ledger(items)
 
     settled_candidates = [
@@ -222,6 +456,100 @@ def build_zero_prose_telemetry_header(
     ]
     if wake_reasons:
         lines.append("- Trigger signals: " + ", ".join(f"`{r}`" for r in wake_reasons))
+
+    if prior_expectation:
+        lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
+
+    budget_left = coerce_int(metrics["budget_remaining_seconds"])
+    budget_left_txt = f"{budget_left}s" if budget_left >= 0 else "unbounded"
+    slot_comp = ", ".join(
+        f"{p.member}={p.compaction_events}" for p in pulses if p.compaction_events > 0
+    ) or "none"
+    lines.extend(
+        [
+            "### [PACE & BUDGET] / [RESEARCH & READ HYGIENE] / [FRONTIER DIVERSITY]",
+            f"- [PACE & BUDGET] elapsed={metrics['elapsed_seconds']}s | budget_remaining={budget_left_txt} | "
+            f"pace={metrics['pace_settled_per_min']}/min | settled_node_p50={metrics['node_duration_p50_sec']}s | "
+            f"slot_compactions=[{slot_comp}]",
+            f"- [RESEARCH & READ HYGIENE] network=`{metrics['network_reachability']}` | "
+            f"study_rounds={metrics['study_rounds']} | cached_fulltext_papers={metrics['cached_fulltext_papers']} | "
+            f"cached_repos={metrics['cached_external_repos']} | profile_external_urls={metrics['profile_external_urls']} | "
+            f"ext_research_calls={metrics['external_research_calls']} | ext_fetch_cmds={metrics['external_fetch_commands']} | "
+            f"micro_slice_ratio={metrics['micro_slice_ratio']} ({metrics['micro_slice_reads']}/{metrics['file_slice_reads']}) | "
+            f"visual_asset_reads={metrics['visual_asset_reads']}/{metrics['visual_assets_generated']} | "
+            f"compactions_since_principle_read={metrics['compactions_since_principle_read']} | "
+            f"calls_since_principle_read={metrics['max_calls_since_principle_read']}",
+            f"- [FRONTIER DIVERSITY & STAGNATION] distinct_mechanism_families={metrics['distinct_mechanism_families']} | "
+            f"untested_corpus_leads={metrics['untested_corpus_leads']} | "
+            f"settled_since_primary_advance={metrics['settled_since_primary_advance']} | "
+            f"mature_non_baseline={metrics['mature_non_baseline']}",
+        ]
+    )
+    baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    base_ws_lines: int | None = None
+    if baseline_item and baseline_item.code_workspace_path:
+        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
+        if coerce_int(base_fp["source_files"]) > 0:
+            base_ws_lines = coerce_int(base_fp["total_lines"])
+    lead_item = next(
+        (
+            it
+            for it in reversed(items)
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "exploring", "queued_for_experiment")
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
+        ),
+        baseline_item,
+    )
+    shared_dir = resolved / SHARED_DIR_NAME
+    if lead_item is not None and lead_item.code_workspace_path:
+        fp = collect_workspace_code_footprint(
+            Path(lead_item.code_workspace_path),
+            shared_directory=shared_dir,
+            baseline_total_lines=base_ws_lines,
+        )
+        raw_top = fp["top_largest_files"]
+        top_txt = (
+            ", ".join(f"{name}:{cnt}L" for name, cnt in raw_top)
+            if isinstance(raw_top, list) and raw_top
+            else "none"
+        )
+        delta_val = fp["delta_vs_baseline_lines"]
+        delta_txt = (
+            f" (vs_#0={'+' if int(delta_val) >= 0 else ''}{delta_val}L)"
+            if isinstance(delta_val, int)
+            else ""
+        )
+        lines.append(
+            f"- [WORKSPACE CODE FOOTPRINT] node=`#{lead_item.exploration_id}` | "
+            f"source_files={fp['source_files']} | total_lines={fp['total_lines']}{delta_txt} | "
+            f"largest_files=[{top_txt}] | shared_files={fp['shared_files']} ({fp['shared_total_lines']}L)"
+        )
+    elif shared_dir.is_dir():
+        fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
+        lines.append(
+            f"- [WORKSPACE CODE FOOTPRINT] shared_files={fp['shared_files']} ({fp['shared_total_lines']}L)"
+        )
+    reanchor_members = [
+        p.member for p in pulses if p.compactions_since_principle_read >= 1
+    ]
+    if reanchor_members:
+        paths_txt = ", ".join(f"`{p}`" for p in principle_reanchor_paths) or "primary principles & `shared/operator_intent.md`"
+        lines.append(
+            f"- [PRINCIPLE RE-ANCHOR DUE] members={reanchor_members} compacted without re-reading {paths_txt}"
+        )
+    if first_lap_summary:
+        lines.append(
+            "- [FIRST-LAP HYPOTHESIS] "
+            f"workflow=`{first_lap_summary.get('switched_workflow_dir', '')}` | "
+            f"target_mechanism={first_lap_summary.get('target_mechanism', '')} | "
+            f"expected={first_lap_summary.get('expected_observable_delta', '')} | "
+            f"falsification={first_lap_summary.get('falsification_signal', '')} | "
+            f"horizon={first_lap_summary.get('verification_horizon_sec', 0)}s | "
+            f"slots_on_active_workflow={first_lap_summary.get('slots_on_active_workflow', 0)} | "
+            f"slots_pinned_to_legacy_workflow={first_lap_summary.get('slots_pinned_to_legacy_workflow', 0)}"
+        )
 
     lines.append("### Frontier vs `#0` Baseline Ledger")
     lines.extend(frontier_rows)
@@ -272,7 +600,10 @@ def build_zero_prose_telemetry_header(
             lines.append(
                 f"- `{pulse.member}` (`state={pulse.state}`, `step={pulse.step}`, `items={list(pulse.item_ids)}`){degraded_tag}: "
                 f"tokens={format_token_count(pulse.active_tokens)}, calls={pulse.call_count}, compactions={pulse.compaction_events}, "
-                f"tools(read={pulse.read_calls}, write={pulse.write_calls}, exec={pulse.exec_calls}, mcp={pulse.mcp_calls}), "
+                f"tools(read={pulse.read_calls}, write={pulse.write_calls}, exec={pulse.exec_calls}, mcp={pulse.mcp_calls}, "
+                f"ext_research={pulse.external_research_calls}, ext_fetch={pulse.external_fetch_commands}, "
+                f"micro_slice={pulse.micro_slice_reads}/{pulse.file_slice_reads}, vis_reads={pulse.visual_asset_reads}/{pulse.visual_assets_generated}, "
+                f"comp_since_principle={pulse.compactions_since_principle_read}), "
                 f"unprobed_writes={pulse.writes_since_last_exec}, error_streak={pulse.consecutive_tool_error_streak}, "
                 f"diff=+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} across {pulse.workspace_files_changed} file(s) "
                 f"(+{pulse.workspace_untracked_files} untracked)"

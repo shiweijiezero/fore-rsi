@@ -13,6 +13,10 @@ from typing import TYPE_CHECKING, Any
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.research_fetch import (
+    extract_session_untested_leads,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.base_agent import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
@@ -22,10 +26,14 @@ from forersi.workflow_runtimes.base_agent import (
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    compute_settled_since_primary_advance,
+)
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
+    operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import TaskStop
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -33,6 +41,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
 )
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
     KnowledgeNoteProposal,
     PublicationCandidateSpec,
@@ -290,7 +299,17 @@ class ExplorerPoolDriver:
         if not self.workflow.checkpoint.baseline_settled:
             return False
 
-        # 3. Post-`#0` empirical calibration or impasse restudy of single-writer `target_profile.md`.
+        # 3. Reference ceiling refresh, `#0` calibration, or impasse restudy of single-writer `target_profile.md`.
+        if (
+            self.workflow.reference_profile_needs_refresh
+            or self.workflow.checkpoint.reference_profile_needs_refresh
+        ):
+            if self.primary_study_owner_slot in (None, slot.slot_index):
+                self.primary_study_owner_slot = slot.slot_index
+                slot.state = ExplorerStep.STUDY_PRIMARY
+                slot.study_mode = "refresh_reference_ceiling"
+                return True
+            return False
         if not self.workflow.checkpoint.target_profile_baseline_calibrated:
             if self.primary_study_owner_slot in (None, slot.slot_index):
                 self.primary_study_owner_slot = slot.slot_index
@@ -417,7 +436,11 @@ class ExplorerPoolDriver:
                 slot.state = next_state
                 if next_state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
                     self.baseline_claim_owner_slot = slot.slot_index
-                if was_study and self.primary_study_owner_slot == slot.slot_index:
+                if (
+                    was_study
+                    and next_state != ExplorerStep.STUDY_PRIMARY
+                    and self.primary_study_owner_slot == slot.slot_index
+                ):
                     self.primary_study_owner_slot = None
                     self.wake_all()
                 self.workflow.save_checkpoint()
@@ -674,12 +697,27 @@ class ExplorerPoolDriver:
             "spec_draft_path": spec_draft,
             "feedback": slot.feedback,
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
+            "principle_reanchor_due": (
+                (slot.agent is not None and slot.agent.observed_compaction_events > 0)
+                or slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                or slot.study_mode in ("refresh_reference_ceiling", "restudy_impasse")
+            ),
+            "principle_reanchor_paths": [
+                operator_intent_file_path(self.workflow.session_directory),
+                *resolve_principle_paths(("eval", "oversight", "code_style")),
+            ],
         }
 
         if slot.state == ExplorerStep.STUDY_PRIMARY:
+            reachability = self.workflow.checkpoint.network_reachability or probe_network_reachability()
+            self.workflow.checkpoint.network_reachability = reachability
             ctx.update(
                 {
                     "study_mode": slot.study_mode or "cold_start",
+                    "study_rounds": self.workflow.checkpoint.study_rounds,
+                    "research_corpus_path": self.workflow.research_corpus_path,
+                    "literature_dir": self.workflow.shared_cache.literature_dir,
+                    "network_reachability": reachability,
                     "tool": "complete_primary_study",
                 }
             )
@@ -696,13 +734,12 @@ class ExplorerPoolDriver:
         elif slot.state == ExplorerStep.SELECT_DIRECTION:
             if slot.suggested_direction is None and self.workflow.checkpoint.requested_directions:
                 slot.suggested_direction = self.workflow.checkpoint.requested_directions.pop(0)
+            pool_items = self.workflow.exploration_pool.list()
             parent_item: ExplorationItem | None = None
             if slot.continuation_parent_id:
                 with suppress(FileNotFoundError):
                     parent_item = self.workflow.exploration_pool.get(slot.continuation_parent_id)
-            elif mature_items := [
-                it for it in self.workflow.exploration_pool.list() if it.status == "mature"
-            ]:
+            elif mature_items := [it for it in pool_items if it.status == "mature"]:
                 parent_item = mature_items[-1]
             if parent_item is not None and parent_item.exploration_id:
                 pdir = self.workflow.exploration_pool.item_directory(
@@ -713,6 +750,14 @@ class ExplorerPoolDriver:
             ctx.update(
                 {
                     "suggested_direction": slot.suggested_direction,
+                    "research_corpus_path": self.workflow.research_corpus_path,
+                    "untested_corpus_leads": extract_session_untested_leads(
+                        self.workflow.research_corpus_path,
+                        pool_items,
+                    )[:8],
+                    "settled_since_primary_advance": compute_settled_since_primary_advance(
+                        pool_items
+                    ),
                     "tool": "submit_exploration_item",
                     "study_tool": "request_primary_study",
                 }
@@ -734,6 +779,10 @@ class ExplorerPoolDriver:
                     "artifacts_directory": item_dir / ARTIFACTS_DIR_NAME,
                     "experiment_report_markdown_path": item_dir
                     / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+                    "research_corpus_path": self.workflow.research_corpus_path,
+                    "network_reachability": (
+                        self.workflow.checkpoint.network_reachability or probe_network_reachability()
+                    ),
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
                     "provisioned_from_parent_id": item.provisioned_from_parent_id,

@@ -9,17 +9,19 @@ Focused Step: `SELECT_DIRECTION` — Choose your next branch in the declarative 
 {% endif %}{% if exploration_item is defined %}- Reference parent `#{{ exploration_item.exploration_id }}` ({{ exploration_item.name }}, `{{ exploration_item.status }}`, workspace `{{ exploration_item.code_workspace_path }}`, record `{{ exploration_record_path }}`).
 {% endif %}{% if comparison_catalog %}- Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}- Session resource telemetry: {{ pace_telemetry | tojson }}
-{% endif %}Frontier brief: `{{ frontier_brief_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}`
-
+{% endif %}Frontier brief: `{{ frontier_brief_path }}` | Target profile: `{{ target_profile_path }}` | Research corpus: `{{ research_corpus_path }}` | Runbook: `{{ runbook_path }}`
+{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary corpus leads (`settled_since_primary_advance={{ settled_since_primary_advance | default(0) }}`): {{ untested_corpus_leads | tojson }}
+{% endif %}
 {% include "principles/core_principles.j2" %}
-
+{% if principle_reanchor_due | default(false) %}- [PRINCIPLE RE-ANCHOR DUE]: re-read full primary standards on disk ({% for p in principle_reanchor_paths | default([]) %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}) before committing a new direction after compaction or plateau.
+{% endif %}
 Direction selection rules:
-- Mandatory working-mode self-check before registering a node: ask yourself *(1) Does my next move target the dominant bottleneck governing the ceiling for real user value, rather than low-ceiling micro-tuning or gaming? (2) Is our iteration mode fast and grounded—do I have primary-source clarity and a `<5-15s` discriminating probe, or should I first enter `STUDY_PRIMARY` / build a fast probe stepping stone (`adopted_conditions=[]`) so we stop burning blind compute?*
-- {% block direction_strategy %}Study primary external papers, PRs, and repos directly (`{{ frontier_brief_path }}`, `{{ target_profile_path }}`), never snippets: stage reusable repos once in `{{ shared_cache.repos_dir.resolve() }}` (temp sibling `.<repo>.tmp-<pid>` then atomic rename if absent) when shell networking is open, or read raw sources, `.diff` pages, and HTML papers via read-only web fetch/open tools when restricted. Check licenses and leakage rules, recording URL, commit/paper ID, and cache path in `record.md`.{% endblock %}
+- Mandatory working-mode self-check: before registering a node, verify *(1) it targets the dominant bottleneck ceiling (not low-ceiling tuning or gaming), and (2) you have primary-source clarity plus a `<5-15s` discriminating probe, rather than blind guesses*.
+- {% block direction_strategy %}Check `{{ frontier_brief_path }}` and `{{ research_corpus_path }}` for untested mechanism families, cumulative workspace/shared footprint bloat (Top-3 largest files), and high-leverage external leads (`untested_corpus_leads`). Prioritize pure metric-parity **Subtractive Consolidation** branches (decomposing overgrown monoliths, merging duplicate passes, pruning `shared/` clutter at 100% parity -> `adopted_conditions=[]`) alongside structural external-floor algorithms (`research_search` / `research_fetch_fulltext`); check licenses and leakage rules, and record exact refs in `external_refs`.{% endblock %}
 - Choose your outgoing state branch causally:
-  1. Need deeper primary literature or upstream codebase study first -> call `{{ study_tool | default("request_primary_study") }}(knowledge_gap=...)` to enter `STUDY_PRIMARY`.
+  1. Need deeper cross-disciplinary literature or upstream codebase study first -> call `{{ study_tool | default("request_primary_study") }}(knowledge_gap=...)` (returns cleanly to `SELECT_DIRECTION` if another slot already owns single-writer study).
   2. Ready to register one controlled single-variable hypothesis, `<5-15s` discriminating probe, clean external-floor reproduction, architectural stepping stone (`adopted_conditions=[]`), or multi-parent orthogonal synthesis ->
      - Call `announce_exploration_focus(focus=...)` with a 1-line summary.
      - Write a concise brief to `{{ record_draft_path }}` covering {% block proposal_record_template %}headroom & elasticity, core mechanism/invariants, and intermediate diagnostic observable + progressive verification plan{% endblock %}.
-     - Call `{{ tool | default("submit_exploration_item") }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=null, required_units=..., target_metrics=[...], orthogonal_parallel_tracks=...)` (pass `orthogonal_parallel_tracks` reflecting how many genuinely orthogonal tracks currently merit concurrent slots).
+     - Call `{{ tool | default("submit_exploration_item") }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=null, required_units=..., target_metrics=[...], orthogonal_parallel_tracks=..., mechanism_family=..., external_refs=[...])`.
   3. All viable non-duplicate routes are already active or exhausted -> call `report_no_viable_direction(reason=...)` to sleep at 0 tokens until the frontier advances.

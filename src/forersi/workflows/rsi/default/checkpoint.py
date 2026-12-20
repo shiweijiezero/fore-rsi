@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -27,6 +27,7 @@ __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "SUPERVISORS_WORKGROUP_NAME",
+    "FirstLapHypothesis",
     "RsiCheckpoint",
     "load_rsi_checkpoint",
     "rsi_checkpoint_path",
@@ -34,6 +35,19 @@ __all__ = [
 ]
 
 SUPERVISORS_WORKGROUP_NAME = "supervisors"
+
+
+class FirstLapHypothesis(BaseModel):
+    """Structured mechanism verification contract attached upon live `.workflow-switch` deployment."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    switched_workflow_dir: str
+    target_mechanism: str = ""
+    expected_observable_delta: str = ""
+    falsification_signal: str = ""
+    verification_horizon_sec: int = Field(default=480, ge=30)
+    switched_at_elapsed: float | None = None
 
 
 class RsiCheckpoint(LeadCheckerCheckpoint):
@@ -52,6 +66,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     current_stage: str = "diagnose_inner"
     next_check_after_seconds: int = 1800
     wake_after_inner_events: int = 4
+    first_lap_hypothesis: FirstLapHypothesis | None = None
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
 
 

@@ -40,10 +40,13 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
+from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.sidecar.watchdog.watchdog_loop import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
+
+from .checkpoint import FirstLapHypothesis
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
@@ -116,6 +119,7 @@ class SupervisionTurnDecision(BaseModel):
     inspected_candidate_modules: list[str] = Field(default_factory=list)
     next_check_after_seconds: int = Field(default=1800, ge=10)
     wake_after_inner_events: int = Field(default=4, ge=1)
+    first_lap_hypothesis: FirstLapHypothesis | None = None
     active_inner_session: str | None = None
     observing_candidate_id: str | None = None
     candidate_id: str | None = None
@@ -473,8 +477,12 @@ class SupervisorAgent(BaseAgent):
         self,
         candidate_id: str,
         target_inner_session: str | None = None,
+        target_mechanism: str = "",
+        expected_observable_delta: str = "",
+        falsification_signal: str = "",
+        verification_horizon_sec: int = 480,
     ) -> dict[str, object]:
-        """Verify candidate workflow hygiene/loadability and write `<inner>/runtime/.workflow-switch`."""
+        """Verify candidate workflow hygiene/loadability, write `.workflow-switch`, and record a `FirstLapHypothesis`."""
         cid = candidate_id.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(cid)
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
@@ -505,8 +513,32 @@ class SupervisorAgent(BaseAgent):
         self.workflow.register_managed_inner_session(inner_ref, make_active=True)
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
         self.workflow.checkpoint.observing_candidate_id = cid
+
+        bounded_horizon = max(30, int(verification_horizon_sec))
+        raw_elapsed = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
+        elapsed_at_switch = float(raw_elapsed) if isinstance(raw_elapsed, (int, float)) else 0.0
+        hyp = FirstLapHypothesis(
+            switched_workflow_dir=str(cand_dir),
+            target_mechanism=target_mechanism.strip() or item.name,
+            expected_observable_delta=expected_observable_delta.strip()
+            or (item.description or "")[:240],
+            falsification_signal=falsification_signal.strip()
+            or "No new slot adopts the deployed workflow or expected mechanism stalls past horizon.",
+            verification_horizon_sec=bounded_horizon,
+            switched_at_elapsed=elapsed_at_switch,
+        )
+        self.workflow.checkpoint.first_lap_hypothesis = hyp
+        self.workflow.checkpoint.next_check_after_seconds = min(
+            self.workflow.checkpoint.next_check_after_seconds,
+            bounded_horizon,
+        )
+        self.workflow.checkpoint.wake_after_inner_events = 1
         self.workflow.save_checkpoint()
-        return {"switched_inner_session": inner_dir.name, "candidate_dir": str(cand_dir)}
+        return {
+            "switched_inner_session": inner_dir.name,
+            "candidate_dir": str(cand_dir),
+            "first_lap_hypothesis": hyp.model_dump(mode="json"),
+        }
 
     async def replace_inner_watchdog(
         self,
@@ -545,6 +577,7 @@ class SupervisorAgent(BaseAgent):
         continue_immediately: bool = False,
         next_check_after_seconds: int = 1800,
         wake_after_inner_events: int = 4,
+        first_lap_hypothesis: FirstLapHypothesis | None = None,
     ) -> dict[str, object]:
         """Submit Step-2 workflow supervision decision."""
         self.require_tool_submission("submit_supervision_turn")
@@ -568,6 +601,7 @@ class SupervisorAgent(BaseAgent):
                 continue_immediately=continue_immediately,
                 next_check_after_seconds=next_check_after_seconds,
                 wake_after_inner_events=wake_after_inner_events,
+                first_lap_hypothesis=first_lap_hypothesis,
             )
         except ValidationError as error:
             raise ToolError(str(error)) from error

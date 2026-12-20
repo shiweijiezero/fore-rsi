@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.research_fetch import build_research_mcp_tools
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_trees import KnowledgeTreeDiff
@@ -57,7 +58,13 @@ class CheckerAgent(BaseAgent):
         """Register `KnowledgeCheckDecision` MCP submission and render Checker instructions."""
         self.workflow = workflow
         self.active_candidate_id: str | None = None
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
+        tools = list(
+            build_research_mcp_tools(
+                literature_dir=workflow.shared_cache.literature_dir,
+                repos_dir=workflow.shared_cache.repos_dir,
+            )
+        )
+        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
                 workflow.render_role_prompt("common/system.j2"),
