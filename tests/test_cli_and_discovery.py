@@ -8,8 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import tomllib
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.metadata import distribution
 from pathlib import Path
 
 import psutil
@@ -41,11 +40,7 @@ __all__ = [
 
 def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSandbox) -> None:
     """Verify `forersi`, `fore-rsi`, and `frsi` scripts match package metadata version and `--help`."""
-    try:
-        dist_version = distribution("forersi").version
-    except PackageNotFoundError:
-        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
-        dist_version = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"]
+    dist_version = distribution("forersi").version
     if expected_version := os.environ.get("FORERSI_EXPECT_VERSION", "").strip():
         assert dist_version == expected_version
     version_res = isolated_forersi_sandbox.run_cli(["--version"])
@@ -59,18 +54,19 @@ def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSa
     scripts_dir = Path(sys.executable).parent
     for cli_name in ("forersi", "fore-rsi", "frsi"):
         exe_path = scripts_dir / (f"{cli_name}.exe" if os.name == "nt" else cli_name)
-        if exe_path.is_file():
-            proc = subprocess.run(
-                [str(exe_path), "--version"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=15.0,
-                check=False,
-            )
-            assert proc.returncode == 0
-            assert proc.stdout.strip() == f"forersi {dist_version}"
+        assert exe_path.is_file(), f"Missing installed CLI entrypoint: {exe_path}"
+        proc = subprocess.run(
+            [str(exe_path), "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15.0,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        assert proc.returncode == 0
+        assert proc.stdout.strip() == f"forersi {dist_version}"
 
 
 @pytest.mark.parametrize(

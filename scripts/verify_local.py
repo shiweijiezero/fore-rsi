@@ -770,9 +770,11 @@ for root, dirs, files in os.walk(".", topdown=True):
         if rel not in keep:
             Path(rel).unlink(missing_ok=True)
 for root, dirs, _ in os.walk(".", topdown=False):
-    if root in (".", "./.git", "./.venv") or root.startswith(("./.git/", "./.venv/")):
+    if root in ("./.git", "./.venv") or root.startswith(("./.git/", "./.venv/")):
         continue
     for d in dirs:
+        if root == "." and d in (".git", ".venv"):
+            continue
         dp = Path(root) / d
         try:
             dp.rmdir()

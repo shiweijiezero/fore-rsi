@@ -8,9 +8,8 @@ boundary (`PiAgentRuntime` and `ClaudeCodeAgentRuntime`) without monkey-patching
 production workflow or runtime class:
 - Honors directory-isolated multi-account profile variables (`PI_CODING_AGENT_DIR`,
   `CLAUDE_CONFIG_DIR`) and verifies ambient API-key stripping on non-default profiles.
-- Speaks both headless (`pi --mode rpc` / `claude -p --output-format stream-json`) and live
-  `forersi-terminal` PTY pane (`ipc.sock` + `pane.report_agent_session` / `GET /inputs` +
-  `POST /turn`) protocols.
+- Speaks headless (`pi --mode rpc`, `claude -p --output-format stream-json`) and live
+  `forersi-terminal` PTY pane (`ipc.sock` + cross-platform `pane.report_agent_session`) protocols.
 - Writes native Pi and Claude JSONL session transcripts with realistic token usage and programmable
   prompt-token watermarks so `collect_session_usage` and clean context-handoff rotation execute
   unmodified.
@@ -19,25 +18,36 @@ production workflow or runtime class:
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import io
 import json
 import os
 import random
+import shutil
 import socket
 import stat
+import subprocess
 import sys
 import time
 import traceback
+import zipfile
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
+
+from forersi.utils.terminal import terminal_executable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tests.wind_tunnel_playbook import TurnOutcome, execute_wind_tunnel_turn  # noqa: E402
+from tests.wind_tunnel_playbook import (  # noqa: E402
+    SCENARIO_ENV,
+    TurnOutcome,
+    execute_wind_tunnel_turn,
+)
 
 __all__ = [
     "SCENARIO_ENV",
@@ -45,7 +55,6 @@ __all__ = [
     "provision_wind_tunnel_harnesses",
 ]
 
-SCENARIO_ENV = "FORERSI_WIND_TUNNEL_SCENARIO"
 PI_AMBIENT_KEYS = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -135,8 +144,16 @@ def provision_wind_tunnel_harnesses(
 
 
 def write_cli_launcher(target: Path, script_path: Path, subcommand: str) -> None:
-    """Create a direct `#!` Python script named `pi` or `claude` for exact OS process detection."""
-    if os.name == "nt":
+    """Create a direct `#!` script (POSIX) or native `.exe` wrapper (Windows) named `pi` or `claude`."""
+    entry_source = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {json.dumps(str(script_path.parents[1]))})\n"
+        f"sys.argv = [{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]\n"
+        f"runpy.run_path({json.dumps(str(script_path))}, run_name='__main__')\n"
+    )
+    if sys.platform == "win32":
+        if write_windows_cli_exe(target.with_suffix(".exe"), entry_source):
+            return
         cmd_target = target.with_suffix(".cmd")
         cmd_target.write_text(
             f'@echo off\r\n"{sys.executable}" -u "{script_path}" {subcommand} %*\r\n',
@@ -146,15 +163,96 @@ def write_cli_launcher(target: Path, script_path: Path, subcommand: str) -> None
     # A direct `#!<python>` shebang gives `/proc/<pid>/cmdline` = `[python, "<dir>/pi", ...]`
     # without intermediate `sh`/`python -c` hops, so `forersi-terminal`'s `script_arg_agent_name`
     # identifies `Agent::Pi` / `Agent::Claude` on Linux, macOS, and BSD immediately.
-    target.write_text(
-        f"#!{sys.executable}\n"
-        f"import runpy, sys\n"
-        f"sys.path.insert(0, {json.dumps(str(script_path.parents[1]))})\n"
-        f"sys.argv = [{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]\n"
-        f"runpy.run_path({json.dumps(str(script_path))}, run_name='__main__')\n",
-        encoding="utf-8",
-    )
+    target.write_text(f"#!{sys.executable}\n{entry_source}", encoding="utf-8")
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def write_windows_cli_exe(exe_target: Path, entry_source: str) -> bool:
+    """Materialize a native Win32 console `.exe` launcher avoiding `cmd.exe` `%*` newline splitting."""
+    if sys.platform != "win32":
+        return False
+    scripts_dir = Path(sys.executable).parent
+    stub_exe = next(
+        (
+            candidate
+            for name in ("forersi.exe", "pytest.exe", "fore-rsi.exe")
+            if (candidate := scripts_dir / name).is_file()
+        ),
+        None,
+    )
+    if stub_exe is None:
+        return False
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("__main__.py", entry_source.encode("utf-8"))
+    zip_payload = zip_buffer.getvalue()
+    python_path_bytes = str(Path(sys.executable).resolve()).encode("utf-8")
+
+    from ctypes import wintypes
+
+    kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LoadLibraryExW.argtypes = (wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD)
+    kernel32.LoadLibraryExW.restype = wintypes.HMODULE
+    kernel32.FindResourceW.argtypes = (wintypes.HMODULE, wintypes.LPCWSTR, ctypes.c_void_p)
+    kernel32.FindResourceW.restype = wintypes.HRSRC
+    kernel32.FreeLibrary.argtypes = (wintypes.HMODULE,)
+    kernel32.FreeLibrary.restype = wintypes.BOOL
+    kernel32.BeginUpdateResourceW.argtypes = (wintypes.LPCWSTR, wintypes.BOOL)
+    kernel32.BeginUpdateResourceW.restype = wintypes.HANDLE
+    kernel32.UpdateResourceW.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        wintypes.WORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    )
+    kernel32.UpdateResourceW.restype = wintypes.BOOL
+    kernel32.EndUpdateResourceW.argtypes = (wintypes.HANDLE, wintypes.BOOL)
+    kernel32.EndUpdateResourceW.restype = wintypes.BOOL
+
+    rt_rcdata = ctypes.c_void_p(10)
+    shutil.copyfile(stub_exe, exe_target)
+    module = kernel32.LoadLibraryExW(str(exe_target), None, 0x00000002)
+    is_uv_trampoline = False
+    if module:
+        try:
+            is_uv_trampoline = bool(
+                kernel32.FindResourceW(module, "UV_TRAMPOLINE_KIND", rt_rcdata)
+            )
+        finally:
+            kernel32.FreeLibrary(module)
+
+    if is_uv_trampoline:
+        update = kernel32.BeginUpdateResourceW(str(exe_target), False)
+        if not update:
+            exe_target.unlink(missing_ok=True)
+            return False
+        kind_buf = ctypes.create_string_buffer(b"\x01", 1)
+        py_buf = ctypes.create_string_buffer(python_path_bytes, len(python_path_bytes))
+        empty_buf = ctypes.create_string_buffer(b"\x00", 1)
+        ok = bool(
+            kernel32.UpdateResourceW(update, rt_rcdata, "UV_TRAMPOLINE_KIND", 0, kind_buf, 1)
+            and kernel32.UpdateResourceW(
+                update, rt_rcdata, "UV_PYTHON_PATH", 0, py_buf, len(python_path_bytes)
+            )
+            and kernel32.UpdateResourceW(update, rt_rcdata, "UV_SCRIPT_DATA", 0, empty_buf, 1)
+        )
+        if not kernel32.EndUpdateResourceW(update, not ok) or not ok:
+            exe_target.unlink(missing_ok=True)
+            return False
+        with exe_target.open("ab") as handle:
+            handle.write(zip_payload)
+        return True
+
+    raw = stub_exe.read_bytes()
+    pk_idx = raw.find(b"PK\x03\x04")
+    shebang_idx = raw.rfind(b"#!", 0, pk_idx) if pk_idx != -1 else -1
+    pe_stub = raw[:shebang_idx].rstrip(b"\r\n") if shebang_idx != -1 else raw
+    shebang = f'\r\n#!"{Path(sys.executable).resolve()}"\r\n'.encode()
+    exe_target.write_bytes(pe_stub + shebang + zip_payload)
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,10 +279,8 @@ def parse_flag(args: list[str], name: str) -> str | None:
     return None
 
 
-def send_herdr_rpc(method: str, params: dict[str, object]) -> None:
-    """Send one JSON-RPC line to `HERDR_SOCKET_PATH` when running inside a `forersi-terminal` pane."""
-    if os.environ.get("HERDR_ENV") != "1":
-        return
+def send_herdr_unix_rpc(method: str, params: dict[str, object]) -> None:
+    """Send one JSON-RPC line to `HERDR_SOCKET_PATH` on POSIX `forersi-terminal` hosts."""
     socket_path = os.environ.get("HERDR_SOCKET_PATH", "").strip()
     if not socket_path or not hasattr(socket, "AF_UNIX"):
         return
@@ -203,70 +299,110 @@ def send_herdr_rpc(method: str, params: dict[str, object]) -> None:
         client.close()
 
 
-def report_herdr_agent_session(
-    agent: str,
-    *,
-    session_id: str | None = None,
-    session_path: Path | None = None,
-) -> None:
-    """Report official `herdr:<agent>` session identity and interactive readiness to `forersi-terminal`."""
+def run_herdr_cli_report(cli_args: list[str]) -> None:
+    """Report `pane` agent session/state via `forersi-terminal` CLI over Windows named pipes."""
+    herdr_bin = os.environ.get("HERDR_BIN_PATH", "").strip()
+    if not herdr_bin:
+        with suppress(Exception):
+            herdr_bin = str(terminal_executable())
+    if not herdr_bin:
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [herdr_bin, "pane", *cli_args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+
+
+def report_herdr_pi_session(*, session_path: Path) -> None:
+    """Report `herdr:pi` session identity and interactive readiness across POSIX and Windows."""
+    if os.environ.get("HERDR_ENV") != "1":
+        return
     pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
     if not pane_id:
         return
     base_seq = int(time.time() * 1_000_000)
-    session_ref: dict[str, object] = {}
-    if session_path is not None and agent == "pi":
-        session_ref["agent_session_path"] = str(session_path.resolve())
-    elif session_id:
-        session_ref["agent_session_id"] = session_id
-    send_herdr_rpc(
-        "pane.report_agent_session",
-        {
-            "pane_id": pane_id,
-            "source": f"herdr:{agent}",
-            "agent": agent,
-            "seq": base_seq,
-            "session_start_source": "startup",
-            **session_ref,
-        },
-    )
-    report_herdr_agent_state(
-        agent,
-        "idle",
-        session_id=session_id,
-        session_path=session_path,
-        seq=base_seq + 1,
-    )
+    resolved_session = str(session_path.resolve())
+    if os.name == "nt":
+        run_herdr_cli_report(
+            [
+                "report-agent-session",
+                pane_id,
+                "--source",
+                "herdr:pi",
+                "--agent",
+                "pi",
+                "--seq",
+                str(base_seq),
+                "--session-start-source",
+                "startup",
+                "--agent-session-path",
+                resolved_session,
+            ]
+        )
+    else:
+        send_herdr_unix_rpc(
+            "pane.report_agent_session",
+            {
+                "pane_id": pane_id,
+                "source": "herdr:pi",
+                "agent": "pi",
+                "seq": base_seq,
+                "session_start_source": "startup",
+                "agent_session_path": resolved_session,
+            },
+        )
+    report_herdr_pi_state("idle", session_path=session_path, seq=base_seq + 1)
 
 
-def report_herdr_agent_state(
-    agent: str,
+def report_herdr_pi_state(
     state: str,
     *,
-    session_id: str | None = None,
-    session_path: Path | None = None,
+    session_path: Path,
     seq: int | None = None,
 ) -> None:
-    """Publish live `working` or `idle` transitions via `pane.report_agent` and OSC terminal titles."""
-    if sys.stdout.isatty() and agent == "claude":
-        marker = "\u280b" if state == "working" else "\u2733"
-        sys.stdout.write(f"\x1b]0;{marker} Claude Code\x07")
-        sys.stdout.flush()
+    """Publish live `working` or `idle` `herdr:pi` transitions across POSIX and Windows."""
+    if os.environ.get("HERDR_ENV") != "1":
+        return
     pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
     if not pane_id:
         return
-    params: dict[str, object] = {
-        "pane_id": pane_id,
-        "source": f"herdr:{agent}",
-        "agent": agent,
-        "state": state,
-        "seq": seq if seq is not None else int(time.time() * 1_000_000),
-    }
-    if session_path is not None and agent == "pi":
-        params["agent_session_path"] = str(session_path.resolve())
-    elif session_id:
-        params["agent_session_id"] = session_id
-    send_herdr_rpc("pane.report_agent", params)
+    effective_seq = seq if seq is not None else int(time.time() * 1_000_000)
+    resolved_session = str(session_path.resolve())
+    if os.name == "nt":
+        run_herdr_cli_report(
+            [
+                "report-agent",
+                pane_id,
+                "--source",
+                "herdr:pi",
+                "--agent",
+                "pi",
+                "--state",
+                state,
+                "--seq",
+                str(effective_seq),
+                "--agent-session-path",
+                resolved_session,
+            ]
+        )
+        return
+    send_herdr_unix_rpc(
+        "pane.report_agent",
+        {
+            "pane_id": pane_id,
+            "source": "herdr:pi",
+            "agent": "pi",
+            "state": state,
+            "seq": effective_seq,
+            "agent_session_path": resolved_session,
+        },
+    )
 
 
 # ------------------------------------------------------------------
@@ -351,7 +487,7 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
     record_file = Path(record_raw).resolve()
     record_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     session_id = ensure_pi_session_header(record_file)
-    report_herdr_agent_session("pi", session_id=session_id, session_path=record_file)
+    report_herdr_pi_session(session_path=record_file)
 
     settled_seq = 0
     running_turn = False
@@ -363,7 +499,7 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
     async def run_turn(prompt_text: str) -> None:
         nonlocal settled_seq, running_turn, last_error
         err: str | None = None
-        report_herdr_agent_state("pi", "working", session_id=session_id, session_path=record_file)
+        report_herdr_pi_state("working", session_path=record_file)
         try:
             turn_outcome = await execute_wind_tunnel_turn(
                 harness="pi",
@@ -378,7 +514,7 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
         except Exception as exc:
             err = f"Wind-tunnel Pi turn error: {exc}\n{traceback.format_exc()}"
         finally:
-            report_herdr_agent_state("pi", "idle", session_id=session_id, session_path=record_file)
+            report_herdr_pi_state("idle", session_path=record_file)
             async with condition:
                 running_turn = False
                 last_error = err
@@ -462,7 +598,7 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
 
     async def watch_parent_stdin() -> None:
         loop = asyncio.get_running_loop()
-        if not sys.stdin.isatty():
+        if "--mode" in args and not sys.stdin.isatty():
             await loop.run_in_executor(None, sys.stdin.read)
             stop_event.set()
 
@@ -534,7 +670,7 @@ async def send_http_json(
 
 
 def run_claude_cli(args: list[str]) -> int:
-    """Emulate `claude auth status`, headless `-p --output-format stream-json`, and interactive PTY."""
+    """Emulate `claude --version`, `claude auth status`, and headless `-p --output-format stream-json`."""
     if "--version" in args:
         print("claude 1.0.0-windtunnel")
         return 0
@@ -618,113 +754,7 @@ def run_claude_cli(args: list[str]) -> int:
         )
         return 0
 
-    return asyncio.run(
-        run_interactive_claude_stream(
-            config_dir=config_dir,
-            conv_id=conv_id,
-            model=model,
-            display_name=display_name,
-            addr_file=addr_file,
-            transcript=transcript,
-        )
-    )
-
-
-async def run_interactive_claude_stream(
-    *,
-    config_dir: Path,
-    conv_id: str,
-    model: str,
-    display_name: str,
-    addr_file: Path | None,
-    transcript: Path,
-) -> int:
-    """Connect to `ClaudeCodeAgentRuntime` `/inputs` and `/turn` inside a `forersi-terminal` pane."""
-    if addr_file is None:
-        return 2
-    deadline = time.monotonic() + 15.0
-    while not addr_file.is_file() and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-    if not addr_file.is_file():
-        return 2
-
-    transcript.touch(exist_ok=True)
-    report_herdr_agent_session("claude", session_id=conv_id, session_path=transcript)
-    mcp_url = addr_file.read_text(encoding="utf-8").strip()
-    parsed = urlsplit(mcp_url)
-    cap_root = parsed.path.rsplit("/", 1)[0]
-    base_http = f"http://127.0.0.1:{parsed.port}{cap_root}"
-    opener = build_opener(ProxyHandler({}))
-
-    def post_turn(payload: dict[str, object]) -> None:
-        req = Request(
-            f"{base_http}/turn",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with opener.open(req, timeout=10.0) as resp:
-            resp.read()
-
-    await asyncio.to_thread(
-        post_turn,
-        {"session_id": conv_id, "event": "session", "transcript": str(transcript.resolve())},
-    )
-    await asyncio.to_thread(post_turn, {"session_id": conv_id, "event": "model", "model": model})
-
-    loop = asyncio.get_running_loop()
-    stream = await asyncio.to_thread(opener.open, f"{base_http}/inputs")
-    try:
-        while True:
-            raw_line = await loop.run_in_executor(None, stream.readline)
-            if not raw_line:
-                break
-            decoded = raw_line.decode("utf-8", errors="replace").strip()
-            if not decoded:
-                continue
-            item = json.loads(decoded)
-            if item.get("mode") == "complete_step":
-                continue
-            turn_id = f"turn-{uuid4().hex[:10]}"
-            report_herdr_agent_state("claude", "working", session_id=conv_id, session_path=transcript)
-            await asyncio.to_thread(
-                post_turn,
-                {"session_id": conv_id, "event": "start", "turnId": turn_id, "workflow": True},
-            )
-            outcome = await execute_wind_tunnel_turn(
-                harness="claude",
-                profile_dir=config_dir,
-                member_label=display_name,
-                model=model,
-                prompt=str(item.get("text") or ""),
-                mcp_address_file=addr_file,
-            )
-            append_claude_usage_row(transcript, model=model, prompt_tokens=outcome.prompt_tokens)
-            report_herdr_agent_state("claude", "idle", session_id=conv_id, session_path=transcript)
-            if outcome.error is not None:
-                await asyncio.to_thread(
-                    post_turn,
-                    {
-                        "session_id": conv_id,
-                        "event": "failed",
-                        "turnId": turn_id,
-                        "error": outcome.error,
-                    },
-                )
-            else:
-                await asyncio.to_thread(
-                    post_turn,
-                    {
-                        "session_id": conv_id,
-                        "event": "complete",
-                        "turnId": turn_id,
-                        "reason": "answer",
-                    },
-                )
-    finally:
-        with suppress(OSError):
-            stream.close()
-    return 0
+    return 2
 
 
 def append_claude_usage_row(transcript: Path, *, model: str, prompt_tokens: int) -> None:

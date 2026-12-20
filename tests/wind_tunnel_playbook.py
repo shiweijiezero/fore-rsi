@@ -13,7 +13,6 @@ and artifacts inside CoW Git worktrees, and drives unmodified `TaskDefaultWorkfl
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 import re
@@ -30,12 +29,8 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
-REPO_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if importlib.util.find_spec("forersi") is None and REPO_SRC_DIR.is_dir() and str(REPO_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(REPO_SRC_DIR))
-
-import forersi.agent_runtimes.tool_stdio as tool_stdio_module  # noqa: E402
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool  # noqa: E402
+import forersi.agent_runtimes.tool_stdio as tool_stdio_module
+from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 
 __all__ = [
     "SCENARIO_ENV",
@@ -1204,8 +1199,7 @@ async def handle_rsi_step2_turn(
             ws0 / "README.md",
             "# Task Default Baseline Overlay\n\nDelta-only baseline snapshot for RSI supervision.\n",
         )
-        # Touch a fresh inner runtime marker right after Turn 1 settles so SessionMonitor wakes
-        # immediately on real filesystem activity instead of idling for 10 seconds.
+        # Sleep on SessionMonitor (minimum 10s check window) before Turn 2 evolves #1.
         await call_mcp_tool(
             client,
             tool_map,

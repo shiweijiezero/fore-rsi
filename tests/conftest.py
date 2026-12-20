@@ -23,7 +23,6 @@ import time
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -36,13 +35,11 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 __all__ = [
     "SANDBOX_ID_ENV",
     "ForersiSandbox",
-    "MockClock",
     "reap_sandbox_processes",
     "wait_until_async",
 ]
 
 SANDBOX_ID_ENV = "FORERSI_TEST_SANDBOX_ID"
-REPO_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 
 
 @dataclass(frozen=True)
@@ -77,27 +74,6 @@ class ForersiSandbox:
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-
-
-@dataclass
-class MockClock:
-    """Deterministic virtual monotonic and UTC wall clock eliminating real sleep waits."""
-
-    current_dt: datetime = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
-    monotonic_seconds: float = 1_000.0
-
-    def advance(self, seconds: float) -> None:
-        """Advance both virtual monotonic and wall-clock time by `seconds`."""
-        self.monotonic_seconds += seconds
-        self.current_dt += timedelta(seconds=seconds)
-
-    def monotonic(self) -> float:
-        """Return current virtual monotonic timestamp."""
-        return self.monotonic_seconds
-
-    def time(self) -> float:
-        """Return current virtual POSIX epoch timestamp."""
-        return self.current_dt.timestamp()
 
 
 async def wait_until_async(
@@ -188,12 +164,6 @@ def isolated_forersi_sandbox(monkeypatch: pytest.MonkeyPatch) -> Generator[Forer
     finally:
         reap_sandbox_processes(sandbox_id)
         remove_directory_tree(short_root, ignore_errors=True)
-
-
-@pytest.fixture
-def mock_clock() -> MockClock:
-    """Return a deterministic virtual clock for timeout, pacing, and backoff tests."""
-    return MockClock()
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

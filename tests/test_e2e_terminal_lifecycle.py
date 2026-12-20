@@ -42,7 +42,11 @@ from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
 from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission
 from .wind_tunnel_cli import provision_wind_tunnel_harnesses
-from .wind_tunnel_playbook import read_wind_tunnel_state, write_wind_tunnel_scenario
+from .wind_tunnel_playbook import (
+    SCENARIO_ENV,
+    read_wind_tunnel_state,
+    write_wind_tunnel_scenario,
+)
 
 __all__ = [
     "test_unlinked_terminal_server_socket_exits_cleanly",
@@ -378,7 +382,7 @@ async def test_wind_tunnel_stop_resume_and_reference_adoption(
                 "hold_candidate_conclusion_for_stop": True,
             },
         )
-        ref_env = {**cli_env, "FORERSI_WIND_TUNNEL_SCENARIO": str(ref_scenario)}
+        ref_env = {**cli_env, SCENARIO_ENV: str(ref_scenario)}
         ref_launch = sandbox.run_cli(
             [
                 "run",

@@ -151,7 +151,7 @@ def seed_measured_pool(
 def test_reporting_markdown_frontier_brief_and_progress_charts(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Render `report.md`, `frontier_brief.md`, and SVG milestone/search charts without errors."""
+    """Render `report.md`, `frontier_brief.md`, and paired PNG/SVG milestone/search charts."""
     assert format_improvement_percent(48.0) == "+48%"
     assert localize_metric_identifier("ttft_mean", is_zh=True) == "平均首字延迟 TTFT"
     assert localize_metric_identifier("p95_itl_ms", is_zh=True) == "P95 逐字延迟 ITL"
@@ -177,8 +177,8 @@ def test_reporting_markdown_frontier_brief_and_progress_charts(
     assert "explorer-2: quantized KV paging" in brief_text
 
     assets_dir = pool.workspace / "report_assets"
-    pngs = list(assets_dir.glob("*.png"))
-    assert len(pngs) >= 2
+    assert len(list(assets_dir.glob("*.png"))) >= 2
+    assert len(list(assets_dir.glob("*.svg"))) >= 2
 
 
 @pytest.mark.asyncio

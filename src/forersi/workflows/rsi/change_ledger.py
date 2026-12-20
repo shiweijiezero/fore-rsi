@@ -87,7 +87,7 @@ def compute_workspace_change_ledger(
     git_base: str | None = None,
     effective_j2_delta_bytes: int | None = None,
 ) -> WorkspaceChangeLedger:
-    """Compute whole-workspace line, new-file, AST-branch, `.j2`-byte, and E2E-line deltas."""
+    """Compute whole-workspace line, new-file, AST-branch, `.j2`-byte, and test-line deltas."""
     if candidate_directory is None or not candidate_directory.is_dir():
         return WorkspaceChangeLedger()
     candidate_root = candidate_directory.expanduser().resolve()
