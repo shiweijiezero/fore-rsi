@@ -23,11 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_BASE_DIR_NAME,
-    validate_knowledge_tree,
-)
-
 __all__ = [
     "EXCLUDED_WALK_DIRECTORIES",
     "WorkflowHygieneReport",
@@ -38,6 +33,7 @@ __all__ = [
     "has_excluded_directory",
 ]
 
+KNOWLEDGE_BASE_DIR_NAME = "knowledge_base"
 EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     {
         ".git",
@@ -111,16 +107,19 @@ def check_workflow_hygiene(
         target_paths=target_paths,
         files=files,
     )
-    for kb_root in checked_kb_roots:
-        rel_kb = (
-            kb_root.relative_to(resolved_root).as_posix()
-            if kb_root.is_relative_to(resolved_root)
-            else str(kb_root)
-        )
-        try:
-            validate_knowledge_tree(kb_root, source=knowledge_source)
-        except Exception as error:
-            violations.append(f"Invalid knowledge tree `{rel_kb}`: {error}")
+    if checked_kb_roots:
+        from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+
+        for kb_root in checked_kb_roots:
+            rel_kb = (
+                kb_root.relative_to(resolved_root).as_posix()
+                if kb_root.is_relative_to(resolved_root)
+                else str(kb_root)
+            )
+            try:
+                validate_knowledge_tree(kb_root, source=knowledge_source)
+            except Exception as error:
+                violations.append(f"Invalid knowledge tree `{rel_kb}`: {error}")
 
     import jinja2
 
