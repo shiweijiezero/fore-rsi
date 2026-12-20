@@ -899,7 +899,10 @@ class ExperimenterPoolBase:
         finally:
             self.infra_turn_in_progress = False
             self.busy_members.discard(member)
-            self.wake_dispatchers()
+            settle_failed_member_runs(subflow, member)
+            self.workflow.save_checkpoint()
+            if not self.workflow.shutting_down:
+                self.wake_dispatchers()
 
     def usable_menu_free_units(self) -> tuple[tuple[str, ...], bool]:
         """Return `(free_units, has_coalescing_hold)` without freezing free units away from 1-unit menu items."""

@@ -39597,6 +39597,26 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 raise AssertionError(f"Lazy multi-slot wakeup/spawn failed: {lazy_delivery}")
 
             restored_wg.agents.clear()
+            wf.workgroups.workgroups_by_name.pop("experimenters", None)
+            inboxes_raw = {
+                "experimenters/experimenter-1": [{"sender": "x", "message": "[Global] Hi"}],
+                "experimenters/experimenter-2": [{"sender": "w", "message": "[Watchdog #0] Fix."}],
+            }
+            orphan_cp = TaskDefaultWorkflowCheckpoint.model_validate(
+                {
+                    "baseline_settled": True,
+                    "experimenter_pool_agents": ["experimenter-1"],
+                    "pending_agent_inboxes": inboxes_raw,
+                }
+            )
+            wf.workgroups.restore_pending_inboxes(orphan_cp.pending_agent_inboxes)
+            exp_team.restore_from_checkpoint(orphan_cp)
+            restored_wg = wf.workgroups.workgroups_by_name["experimenters"]
+            orphan_merged = (
+                "experimenter-2" not in restored_wg.saved_inboxes
+                and exp_team.has_runnable_team_work()
+            )
+            restored_wg.saved_inboxes.clear()
             exp_team.restore_from_checkpoint(two_cp)
             restored_wg.saved_inboxes = {
                 "experimenter-2": [{"sender": "watchdog", "message": "[Watchdog #1] Check lock."}]
@@ -39618,10 +39638,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             }
             await publish_team_roles(paused_roles)
             paused_delivery = await wf.send_team_message(
-                sender=ex_claude,
-                scope="workgroup",
-                target="experimenters",
-                message="Paused quota req",
+                sender=ex_claude, scope="workgroup", target="experimenters", message="Paused req"
             )
             paused_ok = (
                 wf.has_team_experimenter()
@@ -39647,14 +39664,15 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             )
             await publish_team_roles(roles)
             if (
-                surplus_runnable
+                not orphan_merged
+                or surplus_runnable
                 or exhausted_runnable
                 or not paused_ok
                 or not ext_ok
                 or 'target="experimenters"' not in (ex_claude.system_prompt or "")
             ):
                 raise AssertionError(
-                    "Expected surplus/exhausted/quota=0/external prompt sync guards."
+                    "Expected orphan-merge/surplus/exhausted/quota=0/external prompt sync guards."
                 )
 
             dual_exp_roles = {
@@ -39770,13 +39788,22 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
 
             exp_team_wg.agents = {"experimenter-1": exp_member, "experimenter-2": peer_exp}
             exp_team.members, exp_team.resource_units = [exp_member, peer_exp], {}
+            exp_member.state = AgentState.RUNNING
             await wf.send_team_message(
-                sender=ex_claude, scope="workgroup", target="experimenters", message="Req initial"
+                sender=ex_claude,
+                scope="workgroup",
+                target="experimenters",
+                message="Req initial",
+                urgent=True,
             )
+            exp_member.state = AgentState.READY
+            peer_exp.add_to_inbox("[Watchdog #8] Narrow hold + crash check.", sender="watchdog")
             await exp_member.run_unstructured_turn("Socratic follow-up", step="study_framework")
+            await peer_exp.run_unstructured_turn("Narrow follow-up", step="study_framework")
             held_after_narrow = (
                 exp_member.has_actionable_inbox_request()
                 and peer_exp.has_actionable_inbox_request()
+                and any("[Watchdog #8]" in str(i.get("message", "")) for i in peer_exp.inbox)
             )
             fail_mid_settle = True
             with suppress(AgentQuotaExhaustedError):
@@ -39788,7 +39815,11 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             preserved_after_crash = (
                 peer_exp.has_actionable_inbox_request()
                 and exp_member.has_actionable_inbox_request()
+                and any("[Watchdog #8]" in str(i.get("message", "")) for i in peer_exp.inbox)
             )
+            peer_exp.inbox = [
+                i for i in peer_exp.inbox if "[Watchdog #8]" not in str(i.get("message", ""))
+            ]
 
             wf.runbook_path.unlink(missing_ok=True)
             exp_team.busy_members.add(peer_exp)
@@ -39848,23 +39879,29 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                     exp_team.busy_members.discard(member)
 
             exp_team.select_and_measure_menu = stub_wave_menu  # type: ignore[method-assign]
+            peer_exp.add_to_inbox("[Watchdog #11] Checkpoint clear check.", sender="watchdog")
+            wf.save_checkpoint()
             sent_prompts.clear()
             async with asyncio.timeout(5.0), asyncio.TaskGroup() as tg:
                 exp_team.dispatch_to_idle_experimenters(tg, refresh_pids=False)
+            exp_team.members = [peer_exp]
+            peer_exp.add_to_inbox("[Watchdog #12] Solo ckpt clear.", sender="watchdog")
+            wf.save_checkpoint()
+            await exp_team.run_member_infrastructure_turn(peer_exp)
             if (
-                len(sent_prompts) != 2
+                len(sent_prompts) != 3
                 or not any(
-                    "Targeted infrastructure maintenance turn" in prompt for prompt in sent_prompts
+                    "Targeted infrastructure maintenance turn" in p for p in sent_prompts[:2]
                 )
-                or any(
-                    "Menu wave" in prompt and "Req mid-step" in prompt for prompt in sent_prompts
-                )
+                or any("Menu wave" in p and "Req mid-step" in p for p in sent_prompts)
                 or exp_member.has_actionable_inbox_request()
                 or peer_exp.has_actionable_inbox_request()
-            ):
-                raise AssertionError(
-                    f"Wave_size=1 + idle peer inbox_request failed: {sent_prompts}"
+                or any(
+                    k.startswith("experimenters/")
+                    for k in load_checkpoint(wf.session_directory).pending_agent_inboxes
                 )
+            ):
+                raise AssertionError(f"Wave_size=1 + inbox_request/ckpt failed: {sent_prompts}")
         finally:
             settle_hook = None
             wf.agent_scheduler.create_agent = orig_create_agent  # type: ignore[method-assign]
@@ -39928,20 +39965,15 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         if exp_team.background_io_tasks:
             await asyncio.gather(*tuple(exp_team.background_io_tasks), return_exceptions=True)
 
-        # 6c. Experimenter transient startup error backs off exponentially (`15s -> 30s -> 60s -> 120s`)
-        #     instead of dying in 0ms, and resets count on recovery.
-        exp_team.consecutive_team_failures = 0
-        exp_team.team_recovery_not_before = 0.0
-        observed_backoffs: list[float] = []
+        # 6c. Experimenter transient startup error backs off exponentially (`15s -> 30s -> 60s -> 120s`).
+        exp_team.consecutive_team_failures, exp_team.team_recovery_not_before = 0, 0.0
+        observed_backoffs = []
         for idx in range(1, 5):
             exp_team.consecutive_team_failures = idx
             observed_backoffs.append(exp_team.next_team_recovery_backoff())
         if observed_backoffs != [15.0, 30.0, 60.0, 120.0]:
-            raise AssertionError(
-                f"Expected exponential backoff schedule [15, 30, 60, 120], got {observed_backoffs}"
-            )
-        exp_team.consecutive_team_failures = 0
-        exp_team.team_recovery_not_before = 0.0
+            raise AssertionError(f"Expected [15, 30, 60, 120], got {observed_backoffs}")
+        exp_team.consecutive_team_failures, exp_team.team_recovery_not_before = 0, 0.0
         rev_now = wf.task.current_task
         assert rev_now is not None
         exp_team.pending_team_revision = rev_now
@@ -40890,7 +40922,8 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         finally:
             ex_claude.request_submission = orig_req_sub  # type: ignore[method-assign]
         if (
-            len(captured_draft_paths) != 2
+            ex_claude.current_exploration_item_id is not None
+            or len(captured_draft_paths) != 2
             or any(path.exists() for path in captured_draft_paths)
             or not captured_explore_prompts
             or f'Parents: ["{frontier_id}"]' not in captured_explore_prompts[0]

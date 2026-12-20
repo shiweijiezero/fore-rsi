@@ -118,15 +118,38 @@ def restore_from_checkpoint(
     )
     subflow.saved_experimenter_names = deque(ordered_names)
     if existing := subflow.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME):
-        kept = [n for n in ordered_names if n not in existing.agents]
+        kept = [slot_name for slot_name in ordered_names if slot_name not in existing.agents]
         if kept:
-            for old in [
-                n for n in existing.saved_member_names if n not in kept and n not in existing.agents
+            orphan_candidates = dict.fromkeys(
+                (
+                    *existing.saved_member_names,
+                    *(
+                        slot_name
+                        for slot_name in existing.saved_inboxes
+                        if is_experimenter_slot_name(slot_name)
+                    ),
+                )
+            )
+            for old_slot in [
+                slot_name
+                for slot_name in orphan_candidates
+                if slot_name not in kept and slot_name not in existing.agents
             ]:
-                if old_entries := existing.saved_inboxes.pop(old, ()):
+                if old_entries := existing.saved_inboxes.pop(old_slot, ()):
                     existing.stash_saved_inbox(kept[0], old_entries)
         existing.saved_member_names = kept
-    sync_experimenter_workgroup(subflow)
+    group = sync_experimenter_workgroup(subflow)
+    if group is not None and len(group.saved_member_names) == 1 and not ordered_names:
+        primary_slot = group.saved_member_names[0]
+        for orphan_slot in [
+            slot_name
+            for slot_name in tuple(group.saved_inboxes)
+            if slot_name != primary_slot
+            and slot_name not in group.agents
+            and is_experimenter_slot_name(slot_name)
+        ]:
+            if orphan_entries := group.saved_inboxes.pop(orphan_slot, ()):
+                group.stash_saved_inbox(primary_slot, orphan_entries)
 
 
 def can_reconcile_team_ownership(subflow: ExperimentSubflow) -> bool:
@@ -138,9 +161,7 @@ def can_reconcile_team_ownership(subflow: ExperimentSubflow) -> bool:
         or workflow.task.should_stop
         or workflow.stop_requested.is_set()
         or revision is None
-        or not workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-            ExperimenterAgent.role_name
-        )
+        or not workflow.has_team_experimenter(revision)
     )
 
 
@@ -403,11 +424,7 @@ def requeue_saved_experiment(
     assert revision is not None
     if not subflow.resource_units:
         subflow.resource_units = derive_resource_units(revision.task_submission)
-    team_measures = bool(
-        subflow.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-            ExperimenterAgent.role_name
-        )
-    )
+    team_measures = subflow.workflow.has_team_experimenter(revision)
     completion: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     saved_pin = subflow.restored_pins.pop(exploration_item_id, None)
     saved_hint = subflow.restored_hints.pop(exploration_item_id, None) or ExperimentQueueHint()

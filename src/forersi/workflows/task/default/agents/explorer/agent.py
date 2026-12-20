@@ -111,23 +111,25 @@ class ExplorerAgent(BaseAgent):
         )
         self.refresh_system_prompt()
 
-    def refresh_system_prompt(self) -> None:
-        """Synchronize `system_prompt` with the active workflow or overlay when unbound to a node."""
-        if self.current_exploration_item_id is not None:
+    def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
+        """Synchronize `system_prompt` with the active or node-pinned workflow when idle or binding."""
+        if exploration_id is None and self.current_exploration_item_id is not None:
             return
         rendered = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2"),
+                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
                 self.workflow.render_role_prompt(
                     "explorer/system.j2",
                     {
                         "exploration_database": self.workflow.exploration_pool.database_path.resolve(),
                         "shared_cache": self.workflow.shared_cache,
                     },
+                    exploration_id=exploration_id,
                 ),
             ]
         )
-        self.update_system_prompt(rendered)
+        if rendered != self.system_prompt:
+            self.update_system_prompt(rendered)
 
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Append any in-progress step draft onto workflow-level reference files after compaction."""
@@ -211,17 +213,21 @@ class ExplorerAgent(BaseAgent):
         can_adopt = allow_reference_adoption and bool(self.workflow.reference_sessions)
         alternatives = (submit_reference_adoption,) if can_adopt else ()
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
-        if not await self.request_step(
-            "prepare_baseline",
-            submit_exploration_item,
-            *alternatives,
-            record_draft_path=self.drafts_directory / f"{prefix}-record.md",
-            spec_draft_path=self.drafts_directory / f"{prefix}-spec.md",
-            can_adopt_references=can_adopt,
-            adoption_tool=submit_reference_adoption.__name__,
-            feedback=feedback,
-        ):
-            raise RuntimeError(f"{self.agent_name} did not register the baseline.")
+        try:
+            if not await self.request_step(
+                "prepare_baseline",
+                submit_exploration_item,
+                *alternatives,
+                record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+                spec_draft_path=self.drafts_directory / f"{prefix}-spec.md",
+                can_adopt_references=can_adopt,
+                adoption_tool=submit_reference_adoption.__name__,
+                feedback=feedback,
+            ):
+                raise RuntimeError(f"{self.agent_name} did not register the baseline.")
+        finally:
+            self.current_exploration_item_id = None
+            self.refresh_system_prompt()
 
     async def propose_direction(
         self,
@@ -269,6 +275,7 @@ class ExplorerAgent(BaseAgent):
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
+        self.refresh_system_prompt(exploration_id=exploration_item_id)
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
         self.turn_continue_exploring = False
@@ -285,6 +292,8 @@ class ExplorerAgent(BaseAgent):
             # A tool request may still be provisioning a checkout after its native turn exits.
             # Disarm it before the subflow can retire, reclaim, or reassign this item.
             await self.drain_primary_parent_switch()
+            self.current_exploration_item_id = None
+            self.refresh_system_prompt()
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
@@ -295,16 +304,22 @@ class ExplorerAgent(BaseAgent):
         explicitly because a group resuming after a quota pause may have recreated its Explorer.
         """
         self.current_exploration_item_id = exploration_item_id
+        self.refresh_system_prompt(exploration_id=exploration_item_id)
         self.next_action = None
-        if await self.request_step(
-            "conclude_exploration",
-            submit_next_action,
-            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-conclusion.md",
-            exploration_item_id=exploration_item_id,
-            feedback=feedback,
-        ):
-            return self.next_action
-        return None
+        try:
+            if await self.request_step(
+                "conclude_exploration",
+                submit_next_action,
+                record_draft_path=self.drafts_directory
+                / f"item-{exploration_item_id}-conclusion.md",
+                exploration_item_id=exploration_item_id,
+                feedback=feedback,
+            ):
+                return self.next_action
+            return None
+        finally:
+            self.current_exploration_item_id = None
+            self.refresh_system_prompt()
 
     async def send_message(
         self,

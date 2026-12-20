@@ -976,11 +976,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         revision = self.workflow.task.current_task
         assert revision is not None
-        team_measures = bool(
-            self.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-                ExperimenterAgent.role_name
-            )
-        )
+        team_measures = self.workflow.has_team_experimenter(revision)
         owner_label = "Experimenter queue" if team_measures else "External operator"
         units_line = (
             f"Required resource units: {exploration_item.required_units}\n\n"

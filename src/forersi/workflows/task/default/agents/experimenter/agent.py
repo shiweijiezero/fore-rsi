@@ -710,13 +710,13 @@ class ExperimenterAgent(BaseAgent):
             self.current_usage_node_ids = (*self.current_usage_node_ids, exploration_id)
 
     def sibling_in_flight_workgroup_messages(self) -> set[str]:
-        """Return `workgroup:experimenters` message bodies currently claimed by an active peer."""
+        """Return external `workgroup:experimenters` message bodies currently claimed by an active peer."""
         return {
             str(entry.get("message", ""))
             for peer in self.workgroup.agents.values()
             if peer is not self and isinstance(peer, ExperimenterAgent)
             for entry in peer.in_flight_workgroup_notices
-            if entry.get("message")
+            if is_external_workgroup_request(entry) and entry.get("message")
         }
 
     def should_piggyback_workgroup_notices(self) -> bool:
@@ -738,7 +738,10 @@ class ExperimenterAgent(BaseAgent):
         claimed_by_peers = self.sibling_in_flight_workgroup_messages()
         return any(
             is_actionable_experimenter_notice(entry)
-            and str(entry.get("message", "")) not in claimed_by_peers
+            and not (
+                is_external_workgroup_request(entry)
+                and str(entry.get("message", "")) in claimed_by_peers
+            )
             for entry in (*self.deferred_workgroup_notices, *self.inbox)
         )
 
@@ -802,10 +805,18 @@ class ExperimenterAgent(BaseAgent):
         expected_tool_calls: ExpectedToolCalls | None = None,
         completion_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Defer external `workgroup:experimenters` requests on narrow/peer-claimed turns and reserve claims."""
+        """Defer actionable notices on narrow/peer-claimed turns and reserve active claims."""
         deferred_requests: list[InboxMessage] = []
         claiming_now: list[InboxMessage] = []
-        if mode == "queue":
+        if mode == "steer":
+            steer_entry: InboxMessage = {"sender": self.sender_label(sender), "message": message}
+            if is_external_workgroup_request(steer_entry) or (
+                not self.workgroup_claim_armed and is_actionable_experimenter_notice(steer_entry)
+            ):
+                return False
+            if self.workgroup_claim_armed and is_actionable_experimenter_notice(steer_entry):
+                claiming_now.append(steer_entry)
+        elif mode == "queue":
             self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
@@ -814,22 +825,28 @@ class ExperimenterAgent(BaseAgent):
             if self.initial_prompt_sent:
                 if self.agent_runtime.last_prompt_accepted:
                     self.initial_prompt_accepted = True
+                    self.workgroup_claim_armed = False
                 elif self.workgroup_claim_armed and not self.initial_prompt_accepted:
                     self.accepting_workgroup_notices = True
             self.collect_undelivered_messages()
             if self.inbox:
                 peer_claimed = self.sibling_in_flight_workgroup_messages()
                 self_claimed = {
-                    str(item.get("message", "")) for item in self.in_flight_workgroup_notices
+                    (str(item.get("sender", "")), str(item.get("message", "")))
+                    for item in self.in_flight_workgroup_notices
                 }
                 kept_now: list[InboxMessage] = []
                 for entry in self.inbox:
                     message_text = str(entry.get("message", ""))
-                    if is_external_workgroup_request(entry):
-                        if not self.accepting_workgroup_notices or message_text in peer_claimed:
+                    is_external_workgroup = is_external_workgroup_request(entry)
+                    if is_actionable_experimenter_notice(entry):
+                        if not self.accepting_workgroup_notices or (
+                            is_external_workgroup and message_text in peer_claimed
+                        ):
                             deferred_requests.append(entry)
                             continue
-                        if message_text not in self_claimed:
+                        entry_key = (str(entry.get("sender", "")), message_text)
+                        if entry_key not in self_claimed:
                             claiming_now.append(entry)
                     kept_now.append(entry)
                 if deferred_requests:
@@ -889,9 +906,10 @@ class ExperimenterAgent(BaseAgent):
                     peer.inbox = kept
                     changed = True
                 if peer.deferred_workgroup_notices:
-                    peer.deferred_workgroup_notices = keep_unconsumed(
-                        peer.deferred_workgroup_notices
-                    )
+                    kept_deferred = keep_unconsumed(peer.deferred_workgroup_notices)
+                    if len(kept_deferred) != len(peer.deferred_workgroup_notices):
+                        peer.deferred_workgroup_notices = kept_deferred
+                        changed = True
         for slot_name, saved_entries in tuple(self.workgroup.saved_inboxes.items()):
             kept = keep_unconsumed(saved_entries)
             if len(kept) != len(saved_entries):
