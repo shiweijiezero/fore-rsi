@@ -26,9 +26,7 @@ from typing import Literal
 __all__ = [
     "EXCLUDED_WALK_DIRECTORIES",
     "WorkflowHygieneReport",
-    "check_module_dunder_all_exports",
     "check_workflow_hygiene",
-    "find_pycache_ghost_directories",
     "find_stray_build_artifacts",
     "has_excluded_directory",
 ]
@@ -58,15 +56,6 @@ class WorkflowHygieneReport:
     root_directory: str
     inspected_paths: tuple[str, ...]
     violations: tuple[str, ...]
-
-    def format_summary(self) -> str:
-        """Render a concise multi-line summary of mechanical hygiene violations."""
-        lines = [
-            f"Inspected files: {len(self.inspected_paths)} | Violations: {len(self.violations)}"
-        ]
-        for violation in self.violations[:30]:
-            lines.append(f"  - {violation}")
-        return "\n".join(lines)
 
 
 def check_workflow_hygiene(
@@ -118,7 +107,7 @@ def check_workflow_hygiene(
             )
             try:
                 validate_knowledge_tree(kb_root, source=knowledge_source)
-            except Exception as error:
+            except (OSError, UnicodeError, ValueError) as error:
                 violations.append(f"Invalid knowledge tree `{rel_kb}`: {error}")
 
     import jinja2

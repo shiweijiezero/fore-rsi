@@ -332,8 +332,98 @@ class WorkflowRunner:
                 stop_request.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
-    # Cross-process session observation, stop, and deletion
+    # Canonical session directory, process identity, and read-only queries
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def session_directory(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` as a single path component and return `<output_dir>/<session_name>`."""
+        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
+            raise ValueError("Workflow session name must be a single directory name.")
+        return output_dir / session_name
+
+    @staticmethod
+    def runtime_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime` holding host, harness, task, and workflow internals."""
+        return session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+
+    @staticmethod
+    def harnesses_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HARNESSES_DIR_NAME
+        )
+
+    @staticmethod
+    def session_record_path(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` and return `<output_dir>/<session_name>/runtime/workflow.json`."""
+        return (
+            WorkflowRunner.runtime_directory(
+                WorkflowRunner.session_directory(output_dir, session_name)
+            )
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+
+    @staticmethod
+    def host_log_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/workflow.log` for detached host diagnostics."""
+        return WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HOST_LOG_NAME
+
+    @staticmethod
+    def resume_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.RESUME_REQUEST_NAME
+        )
+
+    @staticmethod
+    def stop_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.STOP_REQUEST_NAME
+        )
+
+    @staticmethod
+    def has_valid_process_identity(pid: object, process_created_at: object) -> bool:
+        """Return whether `(pid, process_created_at)` holds a positive integer PID and finite timestamp."""
+        if type(pid) is not int or pid <= 0 or type(process_created_at) not in (int, float):
+            return False
+        assert isinstance(process_created_at, int | float)
+        return math.isfinite(process_created_at)
+
+    @staticmethod
+    def observe_workflow_state(
+        state: WorkflowState,
+        pid: object,
+        process_created_at: object,
+    ) -> WorkflowState:
+        """Resolve a recorded `RUNNING` state to `RUNNING`, `INTERRUPTED`, or `UNKNOWN` via PID check."""
+        if state != WorkflowState.RUNNING:
+            return state
+        if not WorkflowRunner.has_valid_process_identity(pid, process_created_at):
+            return WorkflowState.UNKNOWN
+        try:
+            process = WorkflowRunner.matching_workflow_process(
+                cast(int, pid), cast(float, process_created_at)
+            )
+        except psutil.AccessDenied:
+            return WorkflowState.UNKNOWN
+        return WorkflowState.RUNNING if process is not None else WorkflowState.INTERRUPTED
+
+    @staticmethod
+    def matching_workflow_process(pid: int, process_created_at: float) -> psutil.Process | None:
+        """Return the live non-zombie `psutil.Process` matching `(pid, process_created_at)`, or `None`."""
+        try:
+            process = psutil.Process(pid)
+            if (
+                process_create_time(process) == process_created_at
+                and process.is_running()
+                and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+            ):
+                return process
+        except psutil.NoSuchProcess:
+            pass
+        return None
 
     @staticmethod
     def list_workflow_sessions(output_dir: Path) -> list[dict[str, object]]:
@@ -1220,37 +1310,8 @@ class WorkflowRunner:
             SharedCache(cache_root).prune_worktrees()
 
     # ------------------------------------------------------------------
-    # Canonical session directory and process identity helpers
+    # Session record mutations and host lifecycle supervision
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def session_directory(output_dir: Path, session_name: str) -> Path:
-        """Validate `session_name` as a single path component and return `<output_dir>/<session_name>`."""
-        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
-            raise ValueError("Workflow session name must be a single directory name.")
-        return output_dir / session_name
-
-    @staticmethod
-    def runtime_directory(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime` holding host, harness, task, and workflow internals."""
-        return session_directory / WorkflowConfig.RUNTIME_DIR_NAME
-
-    @staticmethod
-    def harnesses_directory(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
-        return (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HARNESSES_DIR_NAME
-        )
-
-    @staticmethod
-    def session_record_path(output_dir: Path, session_name: str) -> Path:
-        """Validate `session_name` and return `<output_dir>/<session_name>/runtime/workflow.json`."""
-        return (
-            WorkflowRunner.runtime_directory(
-                WorkflowRunner.session_directory(output_dir, session_name)
-            )
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
 
     @staticmethod
     def update_session_record_fields(
@@ -1302,25 +1363,6 @@ class WorkflowRunner:
             except (OSError, ValueError):
                 continue
 
-    @staticmethod
-    def host_log_path(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/workflow.log` for detached host diagnostics."""
-        return WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HOST_LOG_NAME
-
-    @staticmethod
-    def resume_request_path(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
-        return (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.RESUME_REQUEST_NAME
-        )
-
-    @staticmethod
-    def stop_request_path(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
-        return (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.STOP_REQUEST_NAME
-        )
-
     async def run_supervised_workflow(
         self,
         workspace_id: str,
@@ -1371,7 +1413,7 @@ class WorkflowRunner:
                         if not workflow.cancelling():
                             workflow.cancel()
                         return
-                    with suppress(Exception):
+                    with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
                         await self.workflow.poll_operator_chat_lifecycle()
 
             watcher = tasks.create_task(watch_host_lifecycle())
@@ -1397,48 +1439,6 @@ class WorkflowRunner:
         if not isinstance(data, dict):
             return False
         return data.get("pid") == host_pid or data.get("standby_pid") == host_pid
-
-    @staticmethod
-    def has_valid_process_identity(pid: object, process_created_at: object) -> bool:
-        """Return whether `(pid, process_created_at)` holds a positive integer PID and finite timestamp."""
-        if type(pid) is not int or pid <= 0 or type(process_created_at) not in (int, float):
-            return False
-        assert isinstance(process_created_at, int | float)
-        return math.isfinite(process_created_at)
-
-    @staticmethod
-    def observe_workflow_state(
-        state: WorkflowState,
-        pid: object,
-        process_created_at: object,
-    ) -> WorkflowState:
-        """Resolve a recorded `RUNNING` state to `RUNNING`, `INTERRUPTED`, or `UNKNOWN` via PID check."""
-        if state != WorkflowState.RUNNING:
-            return state
-        if not WorkflowRunner.has_valid_process_identity(pid, process_created_at):
-            return WorkflowState.UNKNOWN
-        try:
-            process = WorkflowRunner.matching_workflow_process(
-                cast(int, pid), cast(float, process_created_at)
-            )
-        except psutil.AccessDenied:
-            return WorkflowState.UNKNOWN
-        return WorkflowState.RUNNING if process is not None else WorkflowState.INTERRUPTED
-
-    @staticmethod
-    def matching_workflow_process(pid: int, process_created_at: float) -> psutil.Process | None:
-        """Return the live non-zombie `psutil.Process` matching `(pid, process_created_at)`, or `None`."""
-        try:
-            process = psutil.Process(pid)
-            if (
-                process_create_time(process) == process_created_at
-                and process.is_running()
-                and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
-            ):
-                return process
-        except psutil.NoSuchProcess:
-            pass
-        return None
 
     def write_session_record(
         self,

@@ -26,7 +26,6 @@ __all__ = [
     "compute_cost_budget_remaining",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
-    "parse_reference_landmarks",
     "parse_task_budgets",
     "read_latest_task_revision",
     "read_reference_landmarks",

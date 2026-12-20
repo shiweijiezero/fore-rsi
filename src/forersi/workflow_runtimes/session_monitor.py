@@ -18,7 +18,7 @@ import shutil
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,9 +30,8 @@ from forersi.agent_runtimes.saved_transcript import (
 )
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
@@ -68,10 +67,8 @@ __all__ = [
     "collect_target_accessible_directories",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
-    "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
-    "write_and_summarize_monitored_context",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
@@ -562,7 +559,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
             completed_stages_count += len(item.prior_stage_durations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
-    except Exception:
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
         return PoolCounters()
 
     counters = PoolCounters(
@@ -667,7 +664,7 @@ def build_monitored_session_context(
     """Return objective ground-truth file paths, node velocity, usage, and transcript paths for `session_ref`."""
     if not session_ref or not session_ref.strip():
         return None
-    with suppress(Exception):
+    with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
         _, _, session_dir = resolve_monitored_session_target(
             default_output_dir,
             session_ref.strip(),
@@ -678,6 +675,7 @@ def build_monitored_session_context(
         db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         items = []
         metric_progress = []
+        target_pool: ExplorationPool | None = None
         if db_path.is_file():
             target_pool = ExplorationPool(session_dir, read_only=True)
             items = target_pool.list()
@@ -690,7 +688,7 @@ def build_monitored_session_context(
         configured_units = 0
         budget_status: dict[str, object] | None = None
         if (session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
-            with suppress(Exception):
+            with suppress(OSError, ValueError, KeyError, TypeError):
                 saved_task = Task(session_dir, auto_start_clock=False)
                 saved_task.base_elapsed_seconds = max(saved_task.base_elapsed_seconds, active_secs)
                 if live_task is not None:
@@ -721,16 +719,13 @@ def build_monitored_session_context(
         nodes_summary: list[dict[str, object]] = []
         explorations_dir = (session_dir / EXPLORATIONS_DIR_NAME).resolve()
         workspaces_dir = (session_dir / "workspaces").resolve()
-        target_pool_for_paths = (
-            ExplorationPool(session_dir, read_only=True) if db_path.is_file() else None
-        )
         for item in items:
             exploration_id = item.exploration_id or ""
             node_usage = usage.by_node.get(exploration_id)
             artifacts_dir: str | None = None
             patch_path: str | None = None
-            if target_pool_for_paths is not None and exploration_id:
-                item_dir = target_pool_for_paths.item_directory(exploration_id, item.name)
+            if target_pool is not None and exploration_id:
+                item_dir = target_pool.item_directory(exploration_id, item.name)
                 candidate_artifacts = (item_dir / "artifacts").resolve()
                 if candidate_artifacts.is_dir():
                     artifacts_dir = str(candidate_artifacts)
@@ -974,216 +969,3 @@ def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[
                             }
                         )
     return session_info, live_agents
-
-
-def write_and_summarize_monitored_context(
-    session_directory: Path,
-    full_context: Mapping[str, object] | None,
-    *,
-    coverage_cursor: Mapping[str, object] | None = None,
-    filename: str = "target_context_snapshot.json",
-    max_json_bytes: int = 3000,
-) -> tuple[Path | None, dict[str, object] | None]:
-    """Persist full monitored `target_context` on disk and return an `O(1)` `<=3 KB` prompt summary."""
-    if not full_context:
-        return None, None
-    snapshot_path = (
-        session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME / filename
-    )
-    snapshot_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        snapshot_path,
-        json.dumps(dict(full_context), ensure_ascii=False, indent=2, default=str) + "\n",
-    )
-
-    raw_nodes = full_context.get("nodes_summary")
-    nodes = (
-        [row for row in raw_nodes if isinstance(row, Mapping)]
-        if isinstance(raw_nodes, list)
-        else []
-    )
-    active_nodes = [
-        row for row in nodes if str(row.get("status") or "") in ACTIVE_EXPLORATION_STATUSES
-    ]
-    settled_nodes = [
-        row for row in nodes if str(row.get("status") or "") not in ACTIVE_EXPLORATION_STATUSES
-    ]
-    mature_count = sum(1 for row in nodes if row.get("status") == "mature")
-    retired_count = sum(1 for row in nodes if row.get("status") == "retired")
-
-    raw_transcripts = full_context.get("all_transcript_paths")
-    transcripts = (
-        [str(p) for p in raw_transcripts if isinstance(p, str)]
-        if isinstance(raw_transcripts, list)
-        else []
-    )
-    raw_reports = full_context.get("watchdog_report_paths")
-    watchdog_reports = (
-        [str(p) for p in raw_reports if isinstance(p, str)] if isinstance(raw_reports, list) else []
-    )
-    raw_metrics = full_context.get("metric_progress")
-    metric_rows = (
-        [row for row in raw_metrics if isinstance(row, Mapping)]
-        if isinstance(raw_metrics, list)
-        else []
-    )
-    raw_usage = full_context.get("usage")
-    usage_map = raw_usage if isinstance(raw_usage, Mapping) else {}
-    raw_budget_status = full_context.get("budget_status")
-    budget_status_map = (
-        dict(raw_budget_status)
-        if isinstance(raw_budget_status, Mapping) and raw_budget_status
-        else None
-    )
-    raw_resets = full_context.get("stateful_role_resets")
-    resets_map = raw_resets if isinstance(raw_resets, Mapping) else {}
-    raw_kicks = full_context.get("kick_respawns")
-    kicks_map = dict(raw_kicks) if isinstance(raw_kicks, Mapping) and raw_kicks else {}
-    raw_pulses = full_context.get("inflight_pulses")
-    pulse_rows = (
-        [row for row in raw_pulses if isinstance(row, Mapping)]
-        if isinstance(raw_pulses, list)
-        else []
-    )
-    disk_free = full_context.get("disk_free_gib")
-
-    anomalies: list[str] = []
-    if resets_map:
-        anomalies.append(f"stateful_role_resets={dict(resets_map)}")
-    if isinstance(disk_free, (int, float)) and float(disk_free) < 8.0:
-        anomalies.append(f"low_disk_free_gib={disk_free}")
-
-    def compact_node_row(row: Mapping[str, object], *, name_limit: int) -> dict[str, object]:
-        raw_parents = row.get("parents")
-        entry: dict[str, object] = {
-            "id": str(row.get("id") or ""),
-            "name": str(row.get("name") or "")[:name_limit],
-            "status": row.get("status"),
-            "parents": list(raw_parents) if isinstance(raw_parents, (list, tuple)) else [],
-        }
-        for key in ("turns", "cost_usd", "experiment_seconds"):
-            val = row.get(key)
-            if val:
-                entry[key] = val
-        return entry
-
-    def compact_leader_row(row: Mapping[str, object]) -> dict[str, object]:
-        return {
-            key: row.get(key)
-            for key in ("condition", "metric", "best_id", "best_value", "settled_since_best")
-            if row.get(key) is not None
-        }
-
-    def build_summary(
-        *,
-        node_limit: int,
-        name_limit: int,
-        leader_limit: int,
-        report_limit: int,
-        transcript_limit: int,
-        include_extra_paths: bool,
-    ) -> dict[str, object]:
-        selected_active = active_nodes[: min(6, node_limit)]
-        remaining_slots = max(0, node_limit - len(selected_active))
-        selected_settled = settled_nodes[-remaining_slots:] if remaining_slots > 0 else []
-        selected_nodes = [
-            compact_node_row(row, name_limit=name_limit)
-            for row in (*selected_active, *selected_settled)
-        ]
-        summary: dict[str, object] = {
-            "snapshot_path": str(snapshot_path),
-            "session_directory": full_context.get("session_directory"),
-            "database_path": full_context.get("database_path"),
-            "counts": {
-                "total_nodes": len(nodes),
-                "mature_nodes": mature_count,
-                "retired_nodes": retired_count,
-                "active_nodes": len(active_nodes),
-                "transcript_files": len(transcripts),
-                "watchdog_reports": len(watchdog_reports),
-            },
-            "active_or_recent_nodes": selected_nodes,
-            "frontier_leaders": [compact_leader_row(row) for row in metric_rows[:leader_limit]],
-            "usage": {
-                key: usage_map.get(key)
-                for key in (
-                    "active_seconds",
-                    "total_turns",
-                    "total_tokens",
-                    "cost_usd",
-                    "time_weighted_unit_utilization",
-                )
-                if usage_map.get(key) is not None
-            },
-            "disk_free_gib": disk_free,
-            "planned_context_rotations": full_context.get("planned_context_rotations") or {},
-            "kick_respawns": kicks_map,
-            "stateful_role_resets": full_context.get("stateful_role_resets") or {},
-            "active_anomalies": anomalies,
-            "recent_watchdog_reports": watchdog_reports[-report_limit:] if report_limit > 0 else [],
-            "all_transcript_paths": transcripts[-transcript_limit:] if transcript_limit > 0 else [],
-        }
-        if pulse_rows and include_extra_paths:
-            summary["inflight_pulses"] = [
-                {
-                    key: row.get(key)
-                    for key in (
-                        "member",
-                        "step",
-                        "item_ids",
-                        "tool_calls_total",
-                        "consecutive_tool_error_streak",
-                        "writes_since_last_exec",
-                        "workspace_added_lines",
-                        "compaction_events",
-                    )
-                    if row.get(key) not in (None, 0, (), [])
-                }
-                for row in pulse_rows[:4]
-            ]
-        if budget_status_map is not None:
-            summary["budget_status"] = budget_status_map
-        if include_extra_paths:
-            for key in (
-                "shared_directory",
-                "operator_intent_path",
-                "knowledge_base_directory",
-                "report_path",
-                "frontier_brief_path",
-            ):
-                if full_context.get(key) is not None:
-                    summary[key] = full_context.get(key)
-        if coverage_cursor:
-            summary["coverage_cursor"] = dict(coverage_cursor)
-        return summary
-
-    summary = build_summary(
-        node_limit=12,
-        name_limit=48,
-        leader_limit=4,
-        report_limit=5,
-        transcript_limit=4,
-        include_extra_paths=True,
-    )
-    budgets = (
-        (10, 36, 4, 3, 2, True),
-        (6, 28, 3, 2, 1, True),
-        (4, 24, 2, 1, 1, False),
-        (2, 20, 1, 0, 1, False),
-        (0, 16, 0, 0, 1, False),
-    )
-    for node_lim, name_lim, leader_lim, report_lim, tx_lim, extra_paths in budgets:
-        if (
-            len(json.dumps(summary, ensure_ascii=False, default=str).encode("utf-8"))
-            <= max_json_bytes
-        ):
-            break
-        summary = build_summary(
-            node_limit=node_lim,
-            name_limit=name_lim,
-            leader_limit=leader_lim,
-            report_limit=report_lim,
-            transcript_limit=tx_lim,
-            include_extra_paths=extra_paths,
-        )
-    return snapshot_path, summary

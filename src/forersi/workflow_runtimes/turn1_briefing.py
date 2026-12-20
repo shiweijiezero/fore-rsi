@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -65,7 +66,6 @@ type AttributionCategory = Literal[
 ]
 
 __all__ = [
-    "BRIEFINGS_DIR_NAME",
     "MAX_TURN1_BRIEFING_BYTES",
     "ROTATION_CALL_COUNT_LIMIT",
     "TURN1_DISK_VERIFICATION_CONTRACT",
@@ -77,11 +77,8 @@ __all__ = [
     "Turn1Briefing",
     "VerifiedFact",
     "build_agent_compaction_note",
-    "build_agent_turn1_briefing",
-    "build_default_boundary_briefing",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",
-    "ensure_turn1_verification_contract",
     "observe_agent_prompt_tokens",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
@@ -505,7 +502,7 @@ def build_default_boundary_briefing(
 
     pool = getattr(base, "exploration_pool", None)
     if pool is not None:
-        with suppress(Exception):
+        with suppress(OSError, sqlite3.Error, ValueError):
             items = pool.list()
             for item in reversed(items):
                 if (
@@ -612,7 +609,7 @@ def build_agent_turn1_briefing(
             user_spine, recent_qa = extract_human_dialogue_heritage(archived_transcripts)
             snapshot_fn = getattr(agent.base_workflow, "global_situation_snapshot", None)
             if callable(snapshot_fn):
-                with suppress(Exception):
+                with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
                     snap = str(snapshot_fn())
                     if snap.strip():
                         sections.append(
@@ -751,8 +748,10 @@ async def rotate_agent_conversation(agent: BaseAgent) -> bool:
     )
     if reason is None:
         return False
+    from forersi.workflow_runtimes.base_agent import TURN_RUNTIME_EXCEPTIONS
+
     reset_ok = False
-    with suppress(Exception):
+    with suppress(*TURN_RUNTIME_EXCEPTIONS):
         reset_ok = await agent.reset_conversation()
     if not reset_ok:
         return False

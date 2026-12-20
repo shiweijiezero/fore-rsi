@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -28,15 +29,6 @@ from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.usage import collect_session_usage, format_token_count, format_usd
 from forersi.config import WorkflowConfig
-from forersi.reporting import (
-    BASELINE_ID,
-    comparable_groups,
-    comparison_baseline,
-    format_improvement_percent,
-    group_measurements,
-    improvement_percent,
-)
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.research_fetch import (
     NETWORK_REACHABILITY_ENV_VAR,
     count_cached_corpus_entries,
@@ -54,9 +46,18 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.metric_comparisons import (
+    BASELINE_ID,
+    comparable_groups,
+    comparison_baseline,
+    format_improvement_percent,
+    group_measurements,
+    improvement_percent,
+)
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task_state import read_task_budgets, read_task_stop
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
@@ -147,7 +148,7 @@ def collect_session_telemetry_metrics(
     db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     items: list[ExplorationItem] = []
     if db_path.is_file():
-        with suppress(Exception):
+        with suppress(OSError, sqlite3.Error, ValueError):
             items = ExplorationPool(resolved, read_only=True).list()
     usage = collect_session_usage(resolved, items=items)
     budgets = read_task_budgets(resolved)
@@ -291,14 +292,7 @@ def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16
         return [f"- workspace `{workspace_path}`: (not present on disk)"]
     lines: list[str] = []
     try:
-        numstat = subprocess.run(
-            ["git", "-C", str(workspace_path), "diff", "--numstat", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=4.0,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        numstat = run_git(workspace_path, ["diff", "--numstat", "HEAD"], timeout=4.0)
         raw_rows = [row.strip() for row in numstat.stdout.splitlines() if row.strip()]
         total_added = 0
         total_deleted = 0
@@ -313,13 +307,8 @@ def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16
                 total_deleted += deleted
                 if len(file_summaries) < max_files:
                     file_summaries.append(f"`{rel_file}` (+{added}/-{deleted})")
-        untracked_proc = subprocess.run(
-            ["git", "-C", str(workspace_path), "ls-files", "--others", "--exclude-standard"],
-            capture_output=True,
-            text=True,
-            timeout=4.0,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
+        untracked_proc = run_git(
+            workspace_path, ["ls-files", "--others", "--exclude-standard"], timeout=4.0
         )
         untracked = [u.strip() for u in untracked_proc.stdout.splitlines() if u.strip()]
         lines.append(
@@ -447,7 +436,7 @@ def build_zero_prose_telemetry_header(
     items: list[ExplorationItem] = []
     pool: ExplorationPool | None = None
     if db_path.is_file():
-        with suppress(Exception):
+        with suppress(OSError, sqlite3.Error, ValueError):
             pool = ExplorationPool(resolved, read_only=True)
             items = pool.list()
     usage = collect_session_usage(resolved, items=items)
