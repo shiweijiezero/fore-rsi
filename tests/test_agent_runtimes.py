@@ -1194,7 +1194,7 @@ async def test_inflight_pulse_monitor_incremental_seek_git_numstat_and_wakeup(
 
 
 def test_agy_checkpoint_billing_compaction_tracking_and_call_count_rotation() -> None:
-    """Verify Antigravity `CHECKPOINT` billing/compaction tracking and `call_count >= 200` rotation."""
+    """Verify Antigravity `CHECKPOINT` billing/compaction tracking and `call_count >= 250` rotation."""
     from forersi.agent_runtimes.antigravity.usage import apply_agy_record
     from forersi.agent_runtimes.usage_store import IncrementalFileLedger
     from forersi.workflow_runtimes.turn1_briefing import (
@@ -1253,7 +1253,7 @@ def test_agy_checkpoint_billing_compaction_tracking_and_call_count_rotation() ->
     assert snap_post_ckpt.prompt_trace.compaction_events == 1
     assert snap_post_ckpt.prompt_trace.call_count == 2
 
-    # Second CHECKPOINT immediately reaches `compaction_events == 2` and triggers rotation.
+    # Second CHECKPOINT preserves the healthy post-compaction working window until 85% ceiling or 3rd CHECKPOINT.
     apply_agy_record(
         ledger,
         {
@@ -1274,8 +1274,53 @@ def test_agy_checkpoint_billing_compaction_tracking_and_call_count_rotation() ->
             auto_compact_tokens=160_000,
             call_count=snap_second_ckpt.prompt_trace.call_count,
         )
-        == "compactions=2"
+        is None
     )
+    assert (
+        should_rotate_conversation(
+            compaction_events=2,
+            latest_prompt_tokens=136_000,
+            auto_compact_tokens=160_000,
+            call_count=snap_second_ckpt.prompt_trace.call_count,
+        )
+        == "compactions=2,prompt_tokens=136000/160000"
+    )
+    apply_agy_record(
+        ledger,
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 5,
+            "created_at": "2026-12-20T00:00:05Z",
+            "model": "claude-opus-4-6",
+            "input_tokens": 22_000,
+            "cache_read_tokens": 12_000,
+            "cache_write_tokens": 0,
+            "output_tokens": 600,
+        },
+    )
+    apply_agy_record(
+        ledger,
+        {
+            "type": "CHECKPOINT",
+            "step_index": 6,
+            "created_at": "2026-12-20T00:00:06Z",
+            "input_tokens": 4_000,
+            "cache_read_tokens": 460_000,
+            "output_tokens": 1_500,
+        },
+    )
+    snap_third_ckpt = ledger.snapshot()
+    assert snap_third_ckpt.prompt_trace.compaction_events == 3
+    assert (
+        should_rotate_conversation(
+            compaction_events=snap_third_ckpt.prompt_trace.compaction_events,
+            latest_prompt_tokens=snap_third_ckpt.prompt_trace.latest_prompt_tokens,
+            auto_compact_tokens=160_000,
+            call_count=snap_third_ckpt.prompt_trace.call_count,
+        )
+        == "compactions=3"
+    )
+    assert ROTATION_CALL_COUNT_LIMIT == 250
     assert (
         should_rotate_conversation(
             compaction_events=0,

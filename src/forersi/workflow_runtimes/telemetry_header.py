@@ -625,7 +625,7 @@ def build_zero_prose_telemetry_header(
         )
         for pulse in pulses:
             degraded_tag = (
-                " [DEGRADED: multi-compaction context rot]" if pulse.compaction_events >= 2 else ""
+                " [DEGRADED: multi-compaction context rot]" if pulse.compaction_events >= 3 else ""
             )
             lines.append(
                 f"- `{pulse.member}` (`state={pulse.state}`, `step={pulse.step}`, `items={list(pulse.item_ids)}`){degraded_tag}: "

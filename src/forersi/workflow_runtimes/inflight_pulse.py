@@ -417,14 +417,16 @@ class InFlightPulseMonitor:
                     signals.append(
                         f"inflight_compaction_detected({pulse.member},compactions={pulse.compaction_events})"
                     )
-                if (
-                    not wm.degraded_compaction_alerted
-                    and pulse.compaction_events >= 2
-                    and (
-                        pulse.active_tokens >= 80_000
-                        or pulse.call_count >= 120
-                        or pulse.writes_since_last_exec >= 3
-                        or pulse.tool_error_count >= 2
+                if not wm.degraded_compaction_alerted and (
+                    pulse.compaction_events >= 3
+                    or (
+                        pulse.compaction_events >= 2
+                        and (
+                            pulse.active_tokens >= 136_000
+                            or pulse.call_count >= 200
+                            or pulse.writes_since_last_exec >= 3
+                            or pulse.tool_error_count >= 2
+                        )
                     )
                 ):
                     wm.degraded_compaction_alerted = True

@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
 MAX_TURN1_BRIEFING_BYTES = 32_768
 BRIEFINGS_DIR_NAME = "briefings"
-ROTATION_CALL_COUNT_LIMIT = 200
+ROTATION_CALL_COUNT_LIMIT = 250
 ROTATION_PROMPT_BUDGET_RATIO = 0.85
 UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -241,13 +241,13 @@ def should_rotate_conversation(
     call_count: int = 0,
 ) -> str | None:
     """Return a concise trigger label when physical context degradation or long-horizon step rot warrants rotation."""
-    if compaction_events >= 2:
+    if compaction_events >= 3:
         return f"compactions={compaction_events}"
     if call_count >= ROTATION_CALL_COUNT_LIMIT:
         return f"calls={call_count}"
     if auto_compact_tokens > 0:
         ceiling = max(1, int(auto_compact_tokens * ROTATION_PROMPT_BUDGET_RATIO))
-        if compaction_events >= 1 and latest_prompt_tokens >= ceiling:
+        if compaction_events >= 2 and latest_prompt_tokens >= ceiling:
             return (
                 f"compactions={compaction_events},"
                 f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
