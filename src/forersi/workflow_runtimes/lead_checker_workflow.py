@@ -57,7 +57,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     commit_coordinator_task_submission,
     record_operator_intent,
 )
-from forersi.workflow_runtimes.turn1_briefing import HandoffSection
+from forersi.workflow_runtimes.turn1_briefing import (
+    HandoffSection,
+    Turn1Briefing,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
@@ -702,26 +706,53 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         agent: BaseAgent | None,
         *,
         next_reasons: Sequence[str] = (),
+        allow_active_worktree_relay: bool = False,
+        force_relay: bool = False,
+        relay_reason: str = "",
+        relay_briefing: Turn1Briefing | None = None,
     ) -> bool:
-        """Rotate `agent` at a settled cycle boundary when no rework or mid-candidate state is open."""
+        """Rotate `agent` at a settled cycle boundary or clean active-worktree slice relay."""
         if (
             agent is None
             or self.shutting_down
-            or self.checkpoint.pending_cycle_state
             or bool(self.checkpoint.pending_feedback)
-            or any(reason.startswith(("checker_", "continue_")) for reason in next_reasons)
-            or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+            or any(reason.startswith("checker_") for reason in next_reasons)
         ):
             return False
-        if self.has_owned_exploration_pool():
-            with suppress(OSError, ValueError):
-                if any(
-                    item.exploration_id
-                    and item.exploration_id != BASELINE_ID
-                    and item.status in ACTIVE_EXPLORATION_STATUSES
-                    for item in self.exploration_pool.list()
-                ):
-                    return False
+        if not allow_active_worktree_relay:
+            if (
+                self.checkpoint.pending_cycle_state
+                or any(reason.startswith("continue_") for reason in next_reasons)
+                or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+            ):
+                return False
+            if self.has_owned_exploration_pool():
+                with suppress(OSError, ValueError):
+                    if any(
+                        item.exploration_id
+                        and item.exploration_id != BASELINE_ID
+                        and item.status in ACTIVE_EXPLORATION_STATUSES
+                        for item in self.exploration_pool.list()
+                    ):
+                        return False
+        if force_relay:
+            reset_ok = False
+            with suppress(Exception):
+                reset_ok = await agent.reset_conversation()
+            if not reset_ok and not agent.agent_runtime.has_saved_conversation():
+                reset_ok = True
+            if not reset_ok:
+                return False
+            write_pending_turn1_briefing(
+                self.workflow_runtime_directory,
+                agent.get_full_name(),
+                kind="boundary",
+                reason=relay_reason or f"compactions={agent.observed_compaction_events}",
+                role=agent.role_name,
+                planned=True,
+                briefing=relay_briefing,
+            )
+            return True
         return await agent.rotate_conversation_if_needed()
 
     async def activate_from_coordinator(self) -> None:

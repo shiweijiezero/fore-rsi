@@ -26,6 +26,7 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     Execution flow:
         parse_args --> config.ssh is set                       --> stream remote deltas & render locally --> END
+                   +-> session_action == "check"               --> dispatch_workflow_check --> END
                    +-> non-interactive session_action          --> dispatch_local_session_action --> END
                    +-> session route (`--detach` skips TTY & nested-pane checks)
                            +-- session_action == "resume"      --> resume_existing_workflow(standby=False)
@@ -54,6 +55,14 @@ async def main(args: Sequence[str] | None = None) -> None:
     supplied_options = supplied_option_names(arguments)
     explicit_output_dir = "--output-dir" in supplied_options
     explicit_cache_dir = config.cache_dir if "--cache-dir" in supplied_options else None
+
+    if config.session_action == "check":
+        await dispatch_workflow_check(
+            config,
+            explicit_output_dir=explicit_output_dir,
+            explicit_cache_dir=explicit_cache_dir,
+        )
+        return
 
     if config.session_action in ("list", "stop", "delete"):
         await dispatch_local_session_action(
@@ -194,6 +203,70 @@ async def main(args: Sequence[str] | None = None) -> None:
         except SystemExit:
             if stop_requested:
                 raise
+
+
+async def dispatch_workflow_check(
+    config: Config,
+    *,
+    explicit_output_dir: bool = False,
+    explicit_cache_dir: Path | None = None,
+) -> None:
+    """Execute `forersi check` (Layer-1 0-token static contract check + optional Layer-2 walkthrough)."""
+    from forersi.logging import setup_logging
+    from forersi.workflow_runtimes.workflow_check import (
+        run_workflow_cognitive_check,
+        verify_workflow_contracts,
+    )
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    setup_logging(config.logging)
+    reference_dirs: tuple[Path, ...] = ()
+    if config.workflow.references:
+        try:
+            resolved_refs = await asyncio.to_thread(
+                WorkflowRunner.resolve_reference_sessions,
+                config.workflow.references,
+                config.output_dir,
+                cache_dir=explicit_cache_dir,
+                explicit_output_dir=explicit_output_dir,
+            )
+            reference_dirs = tuple(ref.directory for ref in resolved_refs)
+        except (OSError, ValueError, RuntimeError) as error:
+            usage_error(str(error))
+
+    try:
+        bundle = await asyncio.to_thread(
+            verify_workflow_contracts,
+            config.workflow.workflow_name,
+            task_file=config.workflow.task,
+            reference_directories=reference_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
+
+    static_report = bundle.format_static_report()
+    if bundle.violations:
+        print(static_report, file=sys.stderr)
+        raise SystemExit(1)
+    print(static_report)
+    if config.static_only:
+        return
+
+    try:
+        cognitive = await run_workflow_cognitive_check(
+            bundle,
+            config=config,
+            reference_directories=reference_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
+
+    model_label = f"{cognitive.harness}/{cognitive.model}" if cognitive.model else cognitive.harness
+    print(
+        f"\nCognitive walkthrough, STPA & pre-mortem ({model_label}, "
+        f"in={cognitive.input_tokens}, out={cognitive.output_tokens} tokens):\n"
+        f"{cognitive.output}"
+    )
 
 
 async def dispatch_local_session_action(

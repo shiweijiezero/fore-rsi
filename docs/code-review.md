@@ -15,9 +15,9 @@ Every review runs top-down from problem scope to local tests so nobody spends an
 
 Before reading line-by-line diffs, answer three questions from primary code and session logs:
 
-1. Problem existence and layer: Check real code and run records rather than taking a draft or PR summary for granted. If the root cause sits upstream in a workflow prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop there and keep zero added code.
-2. Simplest state ownership: Compare three options before accepting new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and tools to judge directly instead of adding hardcoded thresholds, or writing deterministic code strictly for locks, persistence, auth, and exact syntax. Check two steps ahead across long unattended runs and unrelated task domains.
-3. Scope before line review: During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs. When reviewing a pull request whose scope or ownership is off, explain the simpler direction calmly upfront rather than leaving dozens of minor style nitpicks.
+1. Problem existence and layer: Check real code and run records rather than taking a draft or PR summary for granted, and verify whether the change physically blocks the primary failure mode without creating maintenance liability. If the root cause sits upstream in a workflow prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop there and keep zero added code.
+2. Simplest state ownership: Compare three options before accepting new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and tools to judge directly instead of adding hardcoded thresholds, or writing deterministic code strictly for locks, persistence, auth, and exact syntax. For major structural changes, study external primary specs/open-source references, evaluate bidirectional drawbacks and hedging per candidate route, and check two steps ahead across long unattended runs and unrelated task domains.
+3. Scope and frozen slices before line review: During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs, freezing per-module slices with `<3s` probes. When reviewing a pull request whose scope or ownership is off, explain the simpler direction calmly upfront rather than leaving dozens of minor style nitpicks.
 
 ## Four focused review passes
 
@@ -33,7 +33,8 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Check `git log -S/-L` and related GitHub Issues or PRs on touched files so previously fixed edge cases stay intact.
 - Confirm single-owner boundaries without parallel mutable dicts across files, one-line forwarding shims, silent fallback branches, or cross-module writes into another module's storage files.
-- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, and outdated prompt or doc lines in the same change. Fold new assertions into existing lifecycle tests instead of stacking isolated micro-mocks, and put an overall timeout on every wait loop.
+- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, zero-caller new modules, and outdated prompt or doc lines in the same change. When continuing a `--reference` worktree or modifying an already oversized multi-responsibility module, audit the whole module beyond the single-step delta, splitting bloated responsibilities and deleting inherited dead branches instead of appending patches to crowded files. Apply equal subtraction to `tests/`: never add or keep `read_text()` source/prompt regex assertions or fake CLI/LLM stream mock puppets; fold new assertions into existing lifecycle and contract tests, and put an overall timeout on every wait loop.
+- Reconcile the delivered diff 100% item-by-item against the original goal and frozen slices, rejecting any half-finished tail pushed off to "future work".
 
 ### Pass 3: readability, UI, and documentation
 
@@ -50,7 +51,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 ### Before opening or updating your PR
 
-- Review your full `git diff origin/main` from Pass 0 through Pass 4 as if reading an unfamiliar submission.
+- Re-read primary standards from disk against your full `git diff origin/main` after context compactions or long debugging stretches, then run Pass 0 through Pass 4 as if reading an unfamiliar submission.
 - Keep one coherent responsibility per pull request, deleting any older code path that your change replaces.
 - Record only verification commands and results that you actually ran.
 

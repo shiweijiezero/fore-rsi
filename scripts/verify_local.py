@@ -309,6 +309,11 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     violations.extend(check_spdx_headers(resolved_root))
     violations.extend(check_builtin_workflow_readmes(resolved_root))
     violations.extend(check_bilingual_counterparts(resolved_root))
+    if (resolved_root / "src" / "forersi" / "workflows").is_dir():
+        from forersi.workflow_runtimes.workflow_check import verify_all_builtin_workflows
+
+        for bundle in verify_all_builtin_workflows().values():
+            violations.extend(bundle.violations)
     return violations
 
 
@@ -919,7 +924,14 @@ def run_remote_verification(
         )
         sys.stdout.flush()
         process = subprocess.Popen(
-            ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(remote_command)}"],
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "--",
+                target.host,
+                f"sh -c {shlex.quote(remote_command)}",
+            ],
             stdin=subprocess.PIPE,
             creationflags=subprocess_background_flags(),
         )

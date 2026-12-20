@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Pure `MAINTAIN_STATE_GRAPH` state-driven execution loop, slice relay, and blind checker dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import suppress
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from loguru import logger
+
+from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
+from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes.base_agent import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.task import TaskRevision
+from forersi.workflow_runtimes.task_pool_workflow import (
+    append_decision_ledger_entry,
+    coordinator_transcript_paths,
+    operator_intent_digest,
+)
+from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
+
+from .state_machine import (
+    MAINTAIN_STATE_GRAPH,
+    MaintainStep,
+    build_maintain_blind_check_header,
+    build_slice_relay_turn1_briefing,
+    load_planned_slices,
+    scan_orphan_new_files,
+)
+from .tools import (
+    BlindTechnicalReview,
+    CheckerAgent,
+    MaintainerAgent,
+    MaintenanceCheckDecision,
+    MaintenanceTurnDecision,
+    ScopeAndDesignPlan,
+    SliceExecutionReport,
+    build_maintain_shared_context,
+    commit_maintenance_turn,
+    compute_candidate_change_ledger,
+    create_maintenance_candidate,
+    reset_maintenance_worktree_to_base,
+    resolve_active_maintainer_worktree,
+    resolve_parent_worktree_path,
+    resolve_worktree_base_revision,
+    validate_blind_technical_review,
+    validate_maintenance_check,
+    validate_scope_and_design_plan,
+    validate_slice_execution,
+)
+
+if TYPE_CHECKING:
+    from .workflow import ForersiMaintainWorkflow
+
+__all__ = [
+    "execute_maintenance_decision", "resolve_finish_target_candidate", "run_blind_check_passes",
+    "run_blind_maintenance_checker", "run_maintainer_graph_cycle", "run_maintenance_subflow",
+]
+
+
+async def run_maintainer_graph_cycle(maintainer: MaintainerAgent, revision: TaskRevision, *, wake_reasons: tuple[str, ...], feedback: str | None = None) -> tuple[MaintenanceTurnDecision, SliceExecutionReport | None]:
+    """Drive `SCOPE_AND_DESIGN` -> `IMPLEMENT_SLICE_AND_VERIFY` (or relay) -> `SETTLE_TURN`."""
+    workflow = maintainer.workflow
+    repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
+    intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, repo_root)
+    started_steering_rev = int(workflow.checkpoint.steering_revision)
+    cycle = workflow.start_resumable_cycle(
+        maintainer,
+        revision_number=int(revision.revision_number),
+        cycle_signature=[int(revision.revision_number), feedback or "", operator_intent_digest(intent_path), started_steering_rev],
+        next_review_number=len(maintainer.reports.published_names()) + 1,
+    )
+    maintainer.review_number, maintainer.review_path = cycle.review_number, cycle.review_path
+    maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
+    maintainer.current_plan, maintainer.current_execution = None, None
+    await workflow.ensure_fresh_report()
+
+    s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
+    assert s1_spec.template is not None
+    stage1_ctx: dict[str, object] = {
+        "revision": revision.revision_number, "task_file": revision.revision_file_path.resolve(),
+        "operator_intent_path": intent_path, "operator_intent_exists": intent_path.is_file(),
+        "coordinator_transcript_paths": coordinator_transcript_paths(workflow.session_directory),
+        "wake_reasons": wake_reasons, "feedback": feedback, "repository_root": str(repo_root),
+        "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+        "pool_items": workflow.exploration_pool.list(), "workspaces_directory": workflow.workspaces_directory,
+        "review_path": maintainer.review_path, "reference_sessions": workflow.reference_sessions,
+        "graduation_paths": grad_paths, "principle_paths": principle_paths,
+        "shared_directory": workflow.shared_directory, "step_tool": ScopeAndDesignPlan.tool_name,
+    }
+
+    def sync_restored_execution(item: SliceExecutionReport) -> None:
+        maintainer.active_candidate_id = item.candidate_id
+
+    try:
+        with maintainer.track_cycle_active_work():
+            workflow.checkpoint.current_stage = MaintainStep.SCOPE_AND_DESIGN.value
+            plan = await cycle.run_step(
+                "plan", ScopeAndDesignPlan, template=s1_spec.template, context=stage1_ctx, step=MaintainStep.SCOPE_AND_DESIGN.value,
+                validate=lambda item: validate_scope_and_design_plan(maintainer, item),
+                on_restored=lambda item: validate_scope_and_design_plan(maintainer, item),
+                retry_prompt=f"Complete causal/liability audit, primary sources, bidirectional tradeoffs, and frozen slices via `{ScopeAndDesignPlan.tool_name}`.",
+            )
+            maintainer.current_plan = plan
+            plan_path = workflow.workflow_runtime_directory / f"plan_cycle_{maintainer.review_number}.json"
+            plan_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(plan_path, json.dumps(plan.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n")
+            cycle.write_state_card([
+                f"# Infrastructure-Layer Cycle #{maintainer.review_number} State Card",
+                f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
+                f"- Plan artifact: `{plan_path}` | Frozen slices: {[s.slice_id for s in plan.planned_slices]}",
+            ])
+
+            if plan.requires_new_worktree_execution:
+                MAINTAIN_STATE_GRAPH.validate_transition(MaintainStep.SCOPE_AND_DESIGN, MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
+                workflow.checkpoint.current_stage = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
+                s2_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
+                assert s2_spec.template is not None
+                while True:
+                    planned_slices = load_planned_slices(workflow)
+                    completed_ids = list(workflow.checkpoint.completed_slice_ids)
+                    execution = await cycle.run_step(
+                        "execution", SliceExecutionReport, template=s2_spec.template, step=MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value,
+                        context={
+                            "mode": plan.mode, "scope": plan.scope, "repository_root": plan.repository_root,
+                            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+                            "active_candidate_id": maintainer.active_candidate_id,
+                            "active_worktree_path": str(resolve_active_maintainer_worktree(maintainer)) if maintainer.active_candidate_id else None,
+                            "plan_artifact_path": str(plan_path),
+                            "operator_intent_path": str(intent_path) if intent_path.is_file() else None,
+                            "compaction_events": maintainer.observed_compaction_events,
+                            "planned_slices": planned_slices, "completed_slice_ids": completed_ids,
+                            "remaining_slices": [s for s in planned_slices if s.slice_id not in completed_ids],
+                            "superseded_paths_to_delete": plan.superseded_paths_to_delete,
+                            "verification_plan": plan.verification_plan, "feedback": feedback, "principle_paths": principle_paths,
+                            "create_tool": create_maintenance_candidate.__name__, "step_tool": SliceExecutionReport.tool_name,
+                        },
+                        validate=lambda item: validate_slice_execution(maintainer, item),
+                        on_restored=sync_restored_execution,
+                        retry_prompt=f"Complete slice edits, subtraction, and probe/local checks, then submit `{SliceExecutionReport.tool_name}`.",
+                    )
+                    maintainer.current_execution = execution
+                    cycle.write_state_card(
+                        [
+                            f"# Infrastructure-Layer Cycle #{maintainer.review_number} State Card",
+                            f"- Candidate: `#{execution.candidate_id}` | completed_slices={workflow.checkpoint.completed_slice_ids} | verified={execution.local_verification_passed}",
+                            f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
+                        ],
+                        carryover_items=execution.unresolved_defects,
+                    )
+                    if execution.action == "next_slice":
+                        MAINTAIN_STATE_GRAPH.validate_transition(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY, MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
+                        cycle.saved_cycle.pop("execution", None)
+                        workflow.persist_cycle_step(cycle.saved_cycle, expected_steering_revision=started_steering_rev)
+                        continue
+                    if execution.action == "checkpoint_slice_and_relay":
+                        cycle.saved_cycle.pop("execution", None)
+                        workflow.persist_cycle_step(cycle.saved_cycle, expected_steering_revision=started_steering_rev)
+                        return MaintenanceTurnDecision(action="continue_iteration", candidate_id=execution.candidate_id, analysis_summary=execution.summary_of_evidence), execution
+                    break
+
+            from_step = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY if plan.requires_new_worktree_execution else MaintainStep.SCOPE_AND_DESIGN
+            MAINTAIN_STATE_GRAPH.validate_transition(from_step, MaintainStep.SETTLE_TURN)
+            workflow.checkpoint.current_stage = MaintainStep.SETTLE_TURN.value
+            s3_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SETTLE_TURN)
+            assert s3_spec.template is not None
+            planned_ids = [s.slice_id for s in load_planned_slices(workflow)]
+            completed_ids = list(workflow.checkpoint.completed_slice_ids)
+            ex = maintainer.current_execution
+            decision = await cycle.run_step(
+                None, MaintenanceTurnDecision, template=s3_spec.template, step=MaintainStep.SETTLE_TURN.value,
+                context={
+                    "mode": plan.mode, "scope": plan.scope,
+                    "active_candidate_id": ex.candidate_id if ex is not None else maintainer.active_candidate_id,
+                    "active_worktree_path": str(resolve_active_maintainer_worktree(maintainer)),
+                    "local_verification_passed": ex.local_verification_passed if ex is not None else None,
+                    "completed_slice_ids": completed_ids, "remaining_slice_ids": [sid for sid in planned_ids if sid not in completed_ids],
+                    "compaction_events": maintainer.observed_compaction_events,
+                    "unresolved_defects": ex.unresolved_defects if ex is not None else [],
+                    "review_path": maintainer.review_path, "pool_items": workflow.exploration_pool.list(),
+                    "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions), "tool": MaintenanceTurnDecision.tool_name,
+                },
+                validate=lambda item: commit_maintenance_turn(maintainer, item),
+                retry_prompt=f"Finalize this cycle via `{MaintenanceTurnDecision.tool_name}`.",
+            )
+            workflow.checkpoint.pending_cycle_state.clear()
+            return decision, None
+    finally:
+        maintainer.current_plan, maintainer.current_execution = None, None
+
+
+async def run_blind_check_passes(checker: CheckerAgent, revision: TaskRevision, *, decision: MaintenanceTurnDecision, candidate: ExplorationItem | None) -> MaintenanceCheckDecision:
+    """Execute a fresh-context zero-poisoning 2-pass blind review (`Pass 1` + `Pass 2`)."""
+    workflow = checker.workflow
+    await checker.reset_conversation()
+    checker.active_candidate_id = candidate.exploration_id if candidate is not None else None
+    try:
+        active_mode = workflow.checkpoint.active_mode
+        cand_wt = Path(candidate.code_workspace_path).resolve() if candidate and candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir() else None
+        repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
+        audit_base = cand_wt or repo_root
+        intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, audit_base)
+        base_rev, _, ledger = compute_candidate_change_ledger(workflow, audit_base, candidate)
+        orphans = scan_orphan_new_files(audit_base, git_base=base_rev) if active_mode == "evolve" else []
+        zero_code = bool(active_mode == "evolve" and not ledger.has_code_or_doc_changes)
+        disproof = workflow.checkpoint.zero_code_disproofs.get(candidate.exploration_id) if candidate and candidate.exploration_id else None
+        blind_header = build_maintain_blind_check_header(workflow, change_ledger_headline=ledger.format_headline(), candidate=candidate, orphan_new_files=orphans)
+        common_ctx: dict[str, object] = {
+            "change_ledger_headline": ledger.format_headline(), "is_zero_code_closure": zero_code, "zero_code_disproof": disproof,
+            "maintenance_mode": active_mode, "candidate": candidate, "repository_root": str(repo_root),
+            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+            "confirmed_stop_condition": decision.confirmed_stop_condition, "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
+        }
+        pass1_ctx = {
+            **common_ctx, "revision": revision.revision_number, "task_file": revision.revision_file_path.resolve(),
+            "operator_intent_path": intent_path if intent_path.is_file() else None, "graduation_paths": grad_paths,
+            "coordinator_transcript_paths": coordinator_transcript_paths(workflow.session_directory),
+            "principle_paths": principle_paths, "is_finish": decision.action == "finish",
+            "report_path": decision.report_path if active_mode in ("audit", "review_pr") else None,
+            "orphan_new_files": orphans, "planned_slices": workflow.checkpoint.planned_slices,
+            "completed_slice_ids": workflow.checkpoint.completed_slice_ids,
+            "external_primary_references": workflow.checkpoint.external_primary_references,
+            "readonly_prototype_path": workflow.checkpoint.readonly_prototype_path, "step_tool": BlindTechnicalReview.tool_name,
+        }
+        user_header = workflow.render_role_prompt("common/user.j2", {"viewer_workgroup": checker.workgroup.workgroup_name, "viewer_member": checker.get_full_name(), "include_shared_messages": False})
+        pass1 = await checker.ask(
+            merge_prompts([blind_header, workflow.render_role_prompt("checker/pass1_technical.j2", pass1_ctx), user_header]),
+            BlindTechnicalReview, step="pass1_blind_technical_review",
+            validate=lambda item: validate_blind_technical_review(workflow, item, base_directory=audit_base),
+            retry_prompt=f"Read complete modified/caller modules, reconcile target items and tests cleanly, then submit `{BlindTechnicalReview.tool_name}`.",
+        )
+        pass2_ctx = {**common_ctx, "pass1_blocking_defects": pass1.blocking_defects, "pass1_followup_notes": pass1.followup_notes, "tool": MaintenanceCheckDecision.tool_name}
+        return await checker.ask(
+            workflow.render_role_prompt("checker/pass2_verdict.j2", pass2_ctx), MaintenanceCheckDecision, step="pass2_craft_and_verdict",
+            validate=lambda item: validate_maintenance_check(workflow, item, pass1=pass1, base_directory=audit_base, inspected_paths=pass1.complete_modules_read, is_zero_code_closure=zero_code),
+            retry_prompt=f"Verify code quality, bilingual docs, real checks, and PR authorization via `{MaintenanceCheckDecision.tool_name}`.",
+        )
+    finally:
+        checker.active_candidate_id = None
+
+
+async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_id: str) -> None:
+    """Drive `MAINTAIN_STATE_GRAPH`, same-worktree clean slice relay, and 2-pass blind `Checker`."""
+    wake_reasons: tuple[str, ...] = ("session_resumed",) if workflow.resume else ("initial_intake",)
+    transient_failures = 0
+    while not workflow.shutting_down and not workflow.task.should_stop:
+        if (revision := workflow.task.current_task) is None:
+            break
+        maintainer = await workflow.ensure_maintainer_member(workspace_id)
+        if queued := tuple(workflow.checkpoint.pending_wake_reasons):
+            wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
+            workflow.checkpoint.pending_wake_reasons.clear()
+        feedback = workflow.checkpoint.pending_feedback
+        workflow.checkpoint.pending_feedback = None
+        workflow.operator_interrupt.clear()
+        completed_turn = False
+        try:
+            decision, relay_exec = await run_maintainer_graph_cycle(maintainer, revision, wake_reasons=wake_reasons, feedback=feedback)
+            transient_failures = 0
+            workflow.checkpoint.review_number = maintainer.review_number
+            workflow.save_checkpoint()
+            workflow.request_report_refresh()
+            if relay_exec is not None:
+                briefing = build_slice_relay_turn1_briefing(
+                    workflow, candidate_id=relay_exec.candidate_id, worktree_path=resolve_active_maintainer_worktree(maintainer), summary_of_evidence=relay_exec.summary_of_evidence,
+                )
+                workflow.checkpoint.slice_relay_count += 1
+                workflow.save_checkpoint()
+                await workflow.rotate_lead_if_needed(
+                    maintainer, next_reasons=("slice_checkpoint_relay",), allow_active_worktree_relay=True, force_relay=True,
+                    relay_reason=f"clean_slice_relay(completed={len(workflow.checkpoint.completed_slice_ids)},compactions={maintainer.observed_compaction_events})",
+                    relay_briefing=briefing,
+                )
+                completed_turn, wake_reasons = True, ("slice_checkpoint_relay",)
+                continue
+            finished, next_reasons = await execute_maintenance_decision(workflow, workflow.task.current_task or revision, decision, workspace_id=workspace_id, maintainer=maintainer)
+            completed_turn = True
+        except AgentKickedTurnError:
+            workflow.save_checkpoint()
+            wake_reasons = ("watchdog_kick_respawn",)
+            continue
+        except AgentTransientTurnError as transient_error:
+            transient_failures += 1
+            if transient_failures >= workflow.config.max_attempts:
+                raise
+            logger.warning("Maintainer cycle transient error ({}/{}); retrying in 20s: {}", transient_failures, workflow.config.max_attempts, transient_error)
+            await asyncio.sleep(20.0)
+            continue
+        except AgentQuotaExhaustedError as quota_error:
+            role_cls = CheckerAgent if isinstance(quota_error.agent, CheckerAgent) else MaintainerAgent
+            if await workflow.failover_exhausted_agent(quota_error, required_roles=(role_cls,)):
+                wake_reasons = ("quota_failover_retry",)
+                continue
+            workflow.stop_reason = workflow.operator_pause_reason = workflow.report_outcome = str(quota_error)
+            return
+        finally:
+            if not completed_turn and feedback:
+                workflow.checkpoint.pending_feedback = "\n\n".join(p for p in (feedback, workflow.checkpoint.pending_feedback) if p) or None
+                workflow.save_checkpoint()
+
+        workflow.save_checkpoint()
+        workflow.request_report_refresh()
+        if finished or workflow.shutting_down or workflow.task.should_stop:
+            return
+        await workflow.rotate_lead_if_needed(maintainer, next_reasons=next_reasons)
+        if next_reasons:
+            wake_reasons = next_reasons
+            continue
+        await workflow.wait_for_first_signal(workflow.operator_interrupt.wait(), workflow.stop_requested.wait(), workflow.task.wait_for_stop())
+        wake_reasons = tuple(workflow.checkpoint.pending_wake_reasons) or ("operator_steering",)
+        workflow.checkpoint.pending_wake_reasons.clear()
+
+
+async def execute_maintenance_decision(
+    workflow: ForersiMaintainWorkflow, revision: TaskRevision, decision: MaintenanceTurnDecision,
+    *, workspace_id: str = "forersi-maintain-workspace", maintainer: MaintainerAgent | None = None, checker: CheckerAgent | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Apply `Maintainer` decision and run 2-pass blind `Checker` verification on promotion/finish."""
+    if decision.action == "continue_iteration":
+        return False, ("continue_iteration",)
+    m_name = maintainer.agent_name if maintainer is not None else "maintainer"
+    m_model = maintainer.agent_runtime.agent_config.model if maintainer is not None else None
+    base_repo = Path(workflow.checkpoint.repository_root) if workflow.checkpoint.repository_root and Path(workflow.checkpoint.repository_root).is_dir() else None
+
+    if decision.action == "retire_candidate":
+        assert decision.candidate_id is not None
+        cand = workflow.exploration_pool.get(decision.candidate_id)
+        if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+            wt = Path(cand.code_workspace_path)
+            archive_retired_workspace(wt, workflow.exploration_pool.item_directory(decision.candidate_id, cand.name) / "workspace.patch", base_checkout=resolve_parent_worktree_path(workflow, wt, cand) or base_repo)
+            remove_provisioned_workspace(wt, base_repo)
+        workflow.exploration_pool.update(
+            decision.candidate_id, status="retired", checker_name=m_name, checker_model=m_model, experiment_result="failed",
+            experiment_summary=decision.experiment_summary or "Retired repository candidate.", analysis_summary=decision.analysis_summary,
+            record_entry=f"\n## Retired by Maintainer\n\n{decision.analysis_summary}\n",
+        )
+        append_decision_ledger_entry(workflow.session_directory, candidate_id=decision.candidate_id, title=cand.name, outcome="retired", rationale=decision.analysis_summary)
+        if workflow.checkpoint.active_candidate_id == decision.candidate_id:
+            workflow.checkpoint.active_candidate_id = None
+        if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
+            maintainer.active_candidate_id = None
+        return False, ("candidate_retired_continue",)
+
+    if decision.action == "promote_candidate":
+        assert decision.candidate_id is not None
+        cand = workflow.exploration_pool.get(decision.candidate_id)
+        prior_status = cand.status
+        wt = Path(cand.code_workspace_path) if cand.code_workspace_path else (base_repo or workflow.session_directory)
+        parent_wt = resolve_parent_worktree_path(workflow, wt, cand)
+        patch_path: Path | None = None
+        if cand.code_workspace_path and wt.is_dir():
+            patch_path = workflow.exploration_pool.item_directory(decision.candidate_id, cand.name) / "workspace.patch"
+            archive_retired_workspace(wt, patch_path, base_checkout=parent_wt or base_repo)
+        workflow.exploration_pool.update(decision.candidate_id, status="pending_confirmation")
+        try:
+            active_checker, verdict = await run_blind_maintenance_checker(workflow, revision, decision=decision, candidate=cand, workspace_id=workspace_id, checker=checker)
+        except BaseException:
+            workflow.exploration_pool.update(decision.candidate_id, status=prior_status if prior_status != "pending_confirmation" else "exploring")
+            raise
+        c_name, c_model = active_checker.agent_name, active_checker.agent_runtime.agent_config.model
+        if not verdict.approved:
+            workflow.checkpoint.zero_code_disproofs.pop(decision.candidate_id, None)
+            if verdict.rejection_kind == "premise_or_bloat":
+                if cand.code_workspace_path and wt.is_dir():
+                    reset_maintenance_worktree_to_base(wt.resolve(), parent_base=parent_wt, git_base=resolve_worktree_base_revision(workflow, wt.resolve(), cand))
+                workflow.checkpoint.pending_cycle_state.clear()
+                workflow.checkpoint.completed_slice_ids.clear()
+                workflow.exploration_pool.update(
+                    decision.candidate_id, status="exploring", checker_name=c_name, checker_model=c_model,
+                    record_entry=f"\n## Blind Checker Review (PREMISE/BLOAT RESET)\n\nArchived rejected diff, hard-reset candidate worktree, and rotated `Maintainer`.\n\n{verdict.reason}\n",
+                )
+                if maintainer is not None:
+                    await maintainer.reset_conversation()
+                lines = [ln.rstrip() for ln in verdict.reason.strip().splitlines() if ln.strip()][:16]
+                hint = f" (`{patch_path}`)" if patch_path and patch_path.is_file() else ""
+                workflow.checkpoint.pending_feedback = f"[Checker premise/bloat reset on #{decision.candidate_id}] Archived rejected diff{hint} and reset worktree. Re-derive from blank-slate primary evidence:\n" + "\n".join(lines)
+                return False, ("checker_premise_reset_requested",)
+            workflow.exploration_pool.update(decision.candidate_id, status="exploring", checker_name=c_name, checker_model=c_model, record_entry=f"\n## Blind Checker Review (REWORK REQUESTED)\n\n{verdict.reason}\n")
+            notice = f"[Checker requested rework on #{decision.candidate_id}] {verdict.reason}"
+            workflow.checkpoint.pending_feedback = f"{workflow.checkpoint.pending_feedback}\n\n{notice}" if workflow.checkpoint.pending_feedback else notice
+            return False, ("checker_rework_requested",)
+
+        notes_md = ("\n\n### Non-Blocking Follow-up Notes\n\n" + "\n".join(f"- {n}" for n in verdict.followup_notes)) if verdict.followup_notes else ""
+        workflow.exploration_pool.update(
+            decision.candidate_id, status="mature", experimenter_name=m_name, experimenter_model=m_model, checker_name=c_name, checker_model=c_model,
+            experiment_result="succeeded", experiment_summary=decision.experiment_summary or "Verified ForeRSI milestone.", analysis_summary=decision.analysis_summary,
+            record_entry=f"\n## Blind Checker Review (APPROVED)\n\n{verdict.reason}{notes_md}\n\n### Maintainer Summary\n\n{decision.analysis_summary}\n",
+        )
+        append_decision_ledger_entry(workflow.session_directory, candidate_id=decision.candidate_id, title=cand.name, outcome="promoted", rationale=decision.analysis_summary, invariant_note=verdict.reason)
+        if workflow.checkpoint.active_candidate_id == decision.candidate_id:
+            workflow.checkpoint.active_candidate_id = None
+        if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
+            maintainer.active_candidate_id = None
+        if stop_cond := verdict.confirmed_stop_condition or decision.confirmed_stop_condition:
+            workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
+            return True, ()
+        return (True, ()) if decision.finalize_session else (False, ("candidate_promoted_continue",))
+
+    _, verdict = await run_blind_maintenance_checker(workflow, revision, decision=decision, candidate=resolve_finish_target_candidate(workflow, decision.candidate_id), workspace_id=workspace_id, checker=checker)
+    if not verdict.approved:
+        notice = f"[Checker rejected session finish] {verdict.reason}"
+        workflow.checkpoint.pending_feedback = f"{workflow.checkpoint.pending_feedback}\n\n{notice}" if workflow.checkpoint.pending_feedback else notice
+        return False, ("checker_finish_rejected",)
+    if stop_cond := verdict.confirmed_stop_condition or decision.confirmed_stop_condition:
+        workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
+    return True, ()
+
+
+async def run_blind_maintenance_checker(
+    workflow: ForersiMaintainWorkflow, revision: TaskRevision, *, decision: MaintenanceTurnDecision,
+    candidate: ExplorationItem | None, workspace_id: str, checker: CheckerAgent | None = None,
+) -> tuple[CheckerAgent, MaintenanceCheckDecision]:
+    """Run `run_blind_check_passes` with transient retry and quota failover."""
+    return await workflow.run_resilient_checker_turn(
+        workspace_id, lambda ch: run_blind_check_passes(ch, revision, decision=decision, candidate=candidate), explicit_checker=checker, retry_delay_seconds=20.0,
+    )
+
+
+def resolve_finish_target_candidate(workflow: ForersiMaintainWorkflow, requested_candidate_id: str | None) -> ExplorationItem | None:
+    """Resolve the `mature` derived candidate worktree audited by `Checker` on `action='finish'`."""
+    if requested_candidate_id and (cid := requested_candidate_id.strip().lstrip("#")) and cid != BASELINE_ID:
+        with suppress(FileNotFoundError):
+            if (chosen := workflow.exploration_pool.get(cid)).status == "mature":
+                return chosen
+    mature = [i for i in workflow.exploration_pool.list() if i.exploration_id != BASELINE_ID and i.status == "mature"]
+    return mature[-1] if mature else None

@@ -32,6 +32,7 @@ __all__ = [
     "test_builtin_starter_tasks_and_hygiene",
     "test_builtin_workflow_ast_discovery_and_lazy_exports",
     "test_cli_boundary_validation_exit_code_two",
+    "test_cli_check_parsing_and_boundary_validation",
     "test_cli_console_entrypoints_and_version",
     "test_cli_reference_and_detach_parsing",
     "test_pydantic_text_constraints",
@@ -85,6 +86,11 @@ def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSa
         ["run", "--reference", "s1", "--reference"],
         ["run", "--reference", "--reference", "s2"],
         ["run", "--reference=s1", "--reference", " , "],
+        ["run", "--static-only"],
+        ["check", "--session", "s1"],
+        ["check", "--detach"],
+        ["check", "--ssh", "remote-box"],
+        ["check", "--max-attempts", "2"],
     ],
 )
 def test_cli_boundary_validation_exit_code_two(
@@ -117,6 +123,32 @@ def test_cli_reference_and_detach_parsing() -> None:
     assert detach_run.workflow.workflow_name == "rsi-default"
     assert detach_resume.detach is True
     assert detach_resume.session_action == "resume"
+
+
+def test_cli_check_parsing_and_boundary_validation(
+    isolated_forersi_sandbox: ForersiSandbox,
+) -> None:
+    """Parse `forersi check` options cleanly and run `--static-only` with exit code 0 and zero API spend."""
+    parsed = parse_args(
+        [
+            "check",
+            "--workflow",
+            "forersi-maintain",
+            "--task",
+            "house-prices-cpu",
+            "--static-only",
+        ]
+    )
+    assert parsed.session_action == "check"
+    assert parsed.workflow.workflow_name == "forersi-maintain"
+    assert parsed.static_only is True
+
+    cli_res = isolated_forersi_sandbox.run_cli(
+        ["check", "--workflow", "forersi-maintain", "--static-only"]
+    )
+    assert cli_res.returncode == 0
+    assert "PASSED" in cli_res.stdout
+    assert not list(isolated_forersi_sandbox.output_dir.iterdir())
 
 
 def test_builtin_workflow_ast_discovery_and_lazy_exports() -> None:

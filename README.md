@@ -170,6 +170,13 @@ Delete a session's outputs and agent logs while preserving your cross-session ca
 forersi delete --session house-prices
 ```
 
+Validate workflow contracts, state graphs, templates, and MCP schemas before launching a run (`--static-only` exits in `<1.5s` with 0 LLM tokens, or omit it for a single-turn cognitive walkthrough and pre-mortem check):
+
+```bash
+forersi check --workflow task-default --static-only
+forersi check --workflow task-default --task path/to/task.md
+```
+
 ## How ForeRSI works
 
 <p align="center">
@@ -209,7 +216,7 @@ Every built-in workflow runs on the same scheduler, pane manager, and lineage st
 | `task-default` | Task layer | Default multi-role workflow for software engineering, tabular ML, and open-ended research tasks |
 | `task-inference` | Task layer | Domain workflow for LLM inference optimization across kernels, scheduling, KV cache, weights, and multi-GPU concurrency |
 | `rsi-default` | Workflow layer | `Coordinator`, `Supervisor`, and `Checker` loop that audits real task traces and evolves a workflow directory into a reusable candidate |
-| `forersi-maintain` | Infrastructure layer | Repository maintenance workflow paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py` |
+| `forersi-maintain` | Infrastructure layer | Declarative `MAINTAIN_STATE_GRAPH` maintenance workflow with optional `Watchdog` and slice relay, paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py` |
 | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Reusable sidecars | Standalone or embedded subworkflows for blind review, single-session oversight, and knowledge curation; pair `checker` or `watchdog` with `--reference`, while `sidecar-knowledge` also runs standalone |
 | `<dir>` or `<file.py>` | Custom workflow | Custom Python workflow directory, script, or `module:ClassName` built on top-level `forersi` SDK exports |
 

@@ -40,10 +40,17 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     repository_root: str | None = None
     active_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
+    active_scope: Literal["small_local", "major_structural"] = "major_structural"
     allow_remote_pr_actions: bool = False
     current_stage: str = "scope_and_design"
     candidate_base_revisions: dict[str, str] = Field(default_factory=dict)
     zero_code_disproofs: dict[str, dict[str, str | None]] = Field(default_factory=dict)
+    planned_slices: list[dict[str, object]] = Field(default_factory=list)
+    completed_slice_ids: list[str] = Field(default_factory=list)
+    external_primary_references: list[str] = Field(default_factory=list)
+    readonly_prototype_path: str | None = None
+    slice_relay_count: int = 0
+    pending_slice_relay_summary: str | None = None
 
     @model_validator(mode="before")
     @classmethod

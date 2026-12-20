@@ -153,10 +153,10 @@ class Config:
     WORK_PROGRESS_PANE_KEY: ClassVar[str] = "forersi.work-progress"
     WORK_PROGRESS_LABEL: ClassVar[str] = "Work progress"
 
-    # Start or resume a workflow, open Work progress for an existing session, or manage sessions.
+    # Start or resume a workflow, run pre-flight workflow contract checks, or manage sessions.
     session_action: Positional[
         Annotated[
-            Literal["run", "resume", "list", "stop", "delete"] | None,
+            Literal["run", "resume", "check", "list", "stop", "delete"] | None,
             arg(help_behavior_hint=""),
         ]
     ] = None
@@ -172,6 +172,8 @@ class Config:
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
     # Start or resume the session in the background without attaching an interactive terminal client.
     detach: Annotated[bool, arg(prefix_name=False)] = False
+    # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
+    static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)

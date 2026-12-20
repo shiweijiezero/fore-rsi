@@ -21,7 +21,7 @@ ForeRSI separates self-improvement into three layers alongside reusable sidecars
 | --- | --- | --- |
 | Solve a concrete task | `task-default`, `task-inference` | Optimize code, ML models, benchmarks, or LLM inference throughput |
 | Improve a workflow package | `rsi-default` | Diagnose bottlenecks in a workflow's code or prompts across real runs |
-| Maintain ForeRSI itself | `forersi-maintain` | Evolve ForeRSI runtimes, CLI, TUI, terminal, built-in workflows, or docs |
+| Maintain ForeRSI itself | `forersi-maintain` | Evolve ForeRSI runtimes, CLI, TUI, terminal, built-in workflows, or docs via `MAINTAIN_STATE_GRAPH` |
 | Review, repair, or curate | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Inspect nodes, diagnose and repair a live session, or curate knowledge |
 
 Start from `task-default` for most engineering, benchmark, and Kaggle-style optimization tasks. Use `task-inference` when optimizing LLM serving latency, concurrency, or GPU memory where cluster profiling comes first.
@@ -84,9 +84,10 @@ Keep these principles in mind when defining teams and constraints:
 - Whole-task vs branch stops: Put overall end conditions in stop conditions, while time, token, USD, and per-backend limits belong in budgets so raising a limit later does not alter the scientific goal.
 - Evaluation isolation: Write predictions, logs, and temporary build files inside `ARTIFACTS_DIR` instead of the code checkout so `workspaces/` stay clean across candidate branches.
 
-Try the bundled CPU starter task to see this structure in action:
+Try the bundled CPU starter task to see this structure in action, or run `forersi check` first to verify templates, MCP schemas, and task risks before spending compute:
 
 ```bash
+forersi check --workflow task-default --task house-prices-cpu --static-only
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu

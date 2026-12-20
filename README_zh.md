@@ -170,6 +170,13 @@ forersi resume --session house-prices
 forersi delete --session house-prices
 ```
 
+正式启动前预检工作流状态图、模板语法、MCP 接口与任务书隐患（加 `--static-only` 在 1.5 秒内完成零开销静态契约校验；省略则运行单轮跨模型走查与事前验尸）：
+
+```bash
+forersi check --workflow task-default --static-only
+forersi check --workflow task-default --task path/to/task.md
+```
+
 ## 工作原理
 
 <p align="center">
@@ -209,7 +216,7 @@ forersi delete --session house-prices
 | `task-default` | 任务层 | 通用任务默认工作流，适合软件工程、表格建模与开放式研究课题 |
 | `task-inference` | 任务层 | 面向 LLM 推理优化的领域工作流，涵盖算子、调度、KV 缓存、量化权重与多卡并发 |
 | `rsi-default` | 工作流层 | 由 `Coordinator`、`Supervisor` 与 `Checker` 复盘任务运行记录并持续改进工作流目录 |
-| `forersi-maintain` | 基础设施层 | 仓库维护工作流，配套 `.agents/skills/forersi-maintain/SKILL.md` 与 `scripts/verify_local.py` |
+| `forersi-maintain` | 基础设施层 | 基于声明式 `MAINTAIN_STATE_GRAPH` 的仓库维护工作流（支持可选挂载 `Watchdog` 与切片白纸接力），配套 `.agents/skills/forersi-maintain/SKILL.md` 与 `scripts/verify_local.py` |
 | `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 通用子工作流 | 独立盲审、单场会话巡检纠偏与知识编纂子工作流，可内嵌挂载或单独启动；其中 `sidecar-checker` 与 `sidecar-watchdog` 搭配 `--reference`，`sidecar-knowledge` 可独立运行 |
 | `<dir>` 或 `<file.py>` | 自定义工作流 | 基于顶层 `forersi` SDK 编写的本地工作流目录、Python 脚本或 `module:ClassName` 目标 |
 
