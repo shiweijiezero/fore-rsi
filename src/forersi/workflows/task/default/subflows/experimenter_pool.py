@@ -55,6 +55,7 @@ from .experiment_recovery import (
     recover_transient_experimenter,
     requeue_saved_experiment,
     restore_from_checkpoint,
+    retire_removed_experimenter_role,
     settle_abandoned_member_affinities,
     settle_failed_member_runs,
     snapshot_interrupted_runs,
@@ -369,9 +370,12 @@ class ExperimenterPoolBase:
                 self.team_recovery_not_before = 0.0
 
     async def resize_team(self, revision: TaskRevision, team_size: int) -> None:
-        """Park idle surplus Experimenters dormant, discard failed ones, and scale up to `team_size`."""
+        """Park idle surplus Experimenters dormant, discard failed/removed ones, and scale up to `team_size`."""
         subflow = cast("Any", self)
         scheduler = self.workflow.agent_scheduler
+        role_removed = not self.workflow.effective_team_roles(
+            revision.task_submission.agent_team.roles
+        ).get(ExperimenterAgent.role_name)
         while self.pending_team_revision is revision and not self.is_stopping():
             retirable = [m for m in self.members if self.is_member_retirable(m)]
             idle_capacity = max(0, len(retirable) - max(0, len(self.members) - team_size))
@@ -380,8 +384,9 @@ class ExperimenterPoolBase:
                 break
             self.retiring_in_flight.add(retiring)
             try:
-                if self.is_member_unusable(retiring):
-                    await discard_experimenter_member(subflow, retiring)
+                unusable = self.is_member_unusable(retiring)
+                if unusable or role_removed:
+                    await discard_experimenter_member(subflow, retiring, clear_saved_name=unusable)
                 else:
                     await retiring.park_in_place()
                     if retiring not in self.dormant_members:
@@ -397,6 +402,8 @@ class ExperimenterPoolBase:
                 subflow, retiring, "Experimenter retired before resuming interrupted measurement."
             )
             self.workflow.save_checkpoint()
+        if role_removed and self.pending_team_revision is revision and not self.is_stopping():
+            await retire_removed_experimenter_role(subflow)
 
         while (
             len(self.members) < team_size
@@ -463,13 +470,7 @@ class ExperimenterPoolBase:
         revision: TaskRevision,
     ) -> None:
         """Schedule team resizing and pool refresh when `submit_task` changes quotas or `experiment_resources`."""
-        if ExperimenterAgent in self.workflow.active_required_roles():
-            self.ensure_experimenter_workgroup()
-        elif existing_group := self.workflow.workgroups.workgroups_by_name.get(
-            EXPERIMENTERS_WORKGROUP_NAME
-        ):
-            sync_experimenter_workgroup(cast("Any", self), EXPERIMENTERS_WORKGROUP_NAME)
-            self.prune_empty_workgroup(existing_group)
+        sync_experimenter_workgroup(cast("Any", self), EXPERIMENTERS_WORKGROUP_NAME)
         submission = revision.task_submission
         has_failed = any(member.state == AgentState.FAILED for member in self.members)
         role = ExperimenterAgent.role_name
@@ -869,7 +870,7 @@ class ExperimenterPoolBase:
                 )
                 woke_menu = True
 
-        if not pinned_batches and not woke_menu:
+        if not woke_menu:
             woke_menu = maybe_dispatch_inbox_request()
         if (pinned_batches or woke_menu) and hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
@@ -1185,7 +1186,10 @@ class ExperimenterPoolBase:
         self, workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME
     ) -> Workgroup:
         """Return or register the shared `experimenters` pool `Workgroup`."""
-        return sync_experimenter_workgroup(cast("Any", self), workgroup_name)
+        synced = sync_experimenter_workgroup(cast("Any", self), workgroup_name)
+        return synced or self.workflow.workgroups.ensure(
+            workgroup_name, saved_member_names=tuple(self.saved_experimenter_names)
+        )
 
     def snapshot_agent_names(self) -> list[str]:
         """Return active, dormant, starting, and saved `experimenters` member names for `checkpoint.json`."""
@@ -1226,7 +1230,7 @@ class ExperimenterPoolBase:
                 return dormant
             if self.is_member_unusable(dormant):
                 self.dormant_members.remove(dormant)
-                await dormant.workgroup.discard_member(dormant)
+                await discard_experimenter_member(cast("Any", self), dormant, clear_saved_name=True)
 
         active_names = {member.agent_name for member in (*self.members, *self.dormant_members)}
         saved_member_name: str | None = None

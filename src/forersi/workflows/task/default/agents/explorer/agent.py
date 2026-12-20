@@ -123,18 +123,11 @@ class ExplorerAgent(BaseAgent):
                     {
                         "exploration_database": self.workflow.exploration_pool.database_path.resolve(),
                         "shared_cache": self.workflow.shared_cache,
-                        "has_experimenter": self.has_experimenter_role(),
                     },
                 ),
             ]
         )
         self.update_system_prompt(rendered)
-
-    def has_experimenter_role(self) -> bool:
-        """Return True when `Experimenter` is active in this session's team configuration."""
-        from ..experimenter import ExperimenterAgent
-
-        return ExperimenterAgent in self.workflow.active_required_roles()
 
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Append any in-progress step draft onto workflow-level reference files after compaction."""
@@ -184,7 +177,6 @@ class ExplorerAgent(BaseAgent):
                     "refresh_existing": refresh_existing,
                     "baseline_registered": baseline_registered,
                     "baseline_workspace_path": baseline_workspace,
-                    "has_experimenter": self.has_experimenter_role(),
                 },
             )
             await self.run_unstructured_turn(prompt, step="study_framework")
@@ -384,7 +376,6 @@ class ExplorerAgent(BaseAgent):
             task_file=self.workflow.task.current_revision_file,
             workspaces_directory=self.workspaces_directory,
             shared_cache=self.workflow.shared_cache,
-            has_experimenter=self.has_experimenter_role(),
             tool=name,
             record_draft_path=record_draft_path,
             spec_draft_path=spec_draft_path,

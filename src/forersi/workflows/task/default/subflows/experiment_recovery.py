@@ -67,6 +67,7 @@ __all__ = [
     "recover_transient_experimenter",
     "requeue_saved_experiment",
     "restore_from_checkpoint",
+    "retire_removed_experimenter_role",
     "settle_abandoned_member_affinities",
     "settle_failed_member_runs",
     "snapshot_interrupted_runs",
@@ -124,8 +125,7 @@ def restore_from_checkpoint(
                 if old_entries := existing.saved_inboxes.pop(old, ()):
                     existing.stash_saved_inbox(kept[0], old_entries)
         existing.saved_member_names = kept
-    if ordered_names or ExperimenterAgent in subflow.workflow.active_required_roles():
-        subflow.ensure_experimenter_workgroup()
+    sync_experimenter_workgroup(subflow)
 
 
 def can_reconcile_team_ownership(subflow: ExperimentSubflow) -> bool:
@@ -798,16 +798,26 @@ def is_experimenter_slot_name(name: str) -> bool:
 def sync_experimenter_workgroup(
     subflow: ExperimentSubflow,
     workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME,
-) -> Workgroup:
-    """Sync `experimenters` saved slots and keep a recipient slot registered while `Experimenter` is active."""
+) -> Workgroup | None:
+    """Sync `experimenters` saved slots when active, or clear saved slots when disabled."""
+    if (
+        workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+        and ExperimenterAgent not in subflow.workflow.active_required_roles()
+    ):
+        if existing := subflow.workflow.workgroups.workgroups_by_name.get(workgroup_name):
+            existing.saved_member_names.clear()
+            subflow.prune_empty_workgroup(existing)
+        return subflow.workflow.workgroups.workgroups_by_name.get(workgroup_name)
     active_names = {m.agent_name for m in (*subflow.members, *subflow.dormant_members)}
     saved_names = [n for n in subflow.saved_experimenter_names if n not in active_names]
     group = subflow.workflow.workgroups.ensure(workgroup_name, saved_member_names=saved_names)
-    if workgroup_name != EXPERIMENTERS_WORKGROUP_NAME or saved_names:
-        return group
-    if ExperimenterAgent not in subflow.workflow.active_required_roles():
-        group.saved_member_names.clear()
-    elif not group.agents and not active_names and not group.saved_member_names:
+    if (
+        workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+        and not saved_names
+        and not group.agents
+        and not active_names
+        and not group.saved_member_names
+    ):
         reusable = next((k for k in group.saved_inboxes if is_experimenter_slot_name(k)), None)
         next_idx = subflow.workflow.agent_scheduler.agent_name_counters["experimenter"] + 1
         group.saved_member_names.append(reusable or f"experimenter-{next_idx}")
@@ -905,6 +915,21 @@ async def discard_experimenter_member(
     subflow.prune_empty_workgroup(group)
 
 
+async def retire_removed_experimenter_role(subflow: ExperimentSubflow) -> None:
+    """Discard parked Experimenters and unregister `experimenters` after switching to external mode."""
+    for dormant in tuple(subflow.dormant_members):
+        subflow.dormant_members.remove(dormant)
+        await discard_experimenter_member(
+            subflow, dormant, clear_saved_name=subflow.is_member_unusable(dormant)
+        )
+    subflow.saved_experimenter_names.clear()
+    if group := subflow.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME):
+        group.saved_member_names.clear()
+        group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
+        group.saved_inboxes.clear()
+        subflow.prune_empty_workgroup(group)
+
+
 async def failover_exhausted_experimenter(
     subflow: ExperimentSubflow,
     member: ExperimenterAgent,
@@ -972,7 +997,7 @@ async def recover_transient_experimenter(
         await discard_experimenter_member(subflow, member)
         if saved_name not in subflow.saved_experimenter_names:
             subflow.saved_experimenter_names.appendleft(saved_name)
-        subflow.ensure_experimenter_workgroup()
+        sync_experimenter_workgroup(subflow)
         subflow.schedule_team_recovery(backoff_seconds=backoff_seconds)
         action = "preserving active runs and reopening saved session"
     subflow.workflow.save_checkpoint()

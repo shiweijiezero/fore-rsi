@@ -2016,6 +2016,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
             "pace_telemetry": self.pace_telemetry(),
+            "has_experimenter": (
+                ExperimenterAgent in self.active_required_roles()
+                if self.task.current_task is not None
+                else True
+            ),
         }
 
     def extra_prompt_context(self) -> dict[str, object]:
