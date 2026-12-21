@@ -38,6 +38,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     compute_settled_since_primary_advance,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+from forersi.workflow_runtimes.session_monitor import (
+    count_settled_candidates_behind_external_reference,
+)
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     decision_ledger_file_path,
@@ -1034,9 +1037,15 @@ class ExplorerPoolDriver:
         ):
             return False
         stagnant_streak = compute_settled_since_primary_advance(items)
+        ref_lag = count_settled_candidates_behind_external_reference(
+            self.workflow.session_directory,
+            items,
+        )
         tail = settled[-IMPASSE_RESTUDY_STREAK:]
-        if stagnant_streak >= IMPASSE_RESTUDY_STREAK or (
-            len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail)
+        if (
+            stagnant_streak >= IMPASSE_RESTUDY_STREAK
+            or ref_lag >= IMPASSE_RESTUDY_STREAK
+            or (len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail))
         ):
             self.workflow.checkpoint.last_impasse_restudy_settled_count = len(settled)
             self.workflow.checkpoint.impasse_restudy_pending = True

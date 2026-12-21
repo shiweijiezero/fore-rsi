@@ -883,7 +883,13 @@ class CodexAgentRuntime(AgentRuntime):
         read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
-        _ = extra_directories
+        resolved_cwd = cwd.resolve()
+        add_dir_args: list[str] = []
+        for item in dict.fromkeys(
+            Path(d).expanduser().resolve() for d in extra_directories if Path(d).exists()
+        ):
+            if item != resolved_cwd:
+                add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
@@ -895,6 +901,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "--skip-git-repo-check",
                 "-C",
                 str(cwd),
+                *add_dir_args,
                 "-s",
                 sandbox_mode,
                 "-o",

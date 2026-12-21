@@ -2,7 +2,10 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
+{% if inner_telemetry_header is defined and inner_telemetry_header %}
+{{ inner_telemetry_header }}
 
+{% endif %}
 Supervision bootstrap for task revision {{ revision }} (`{{ task_file }}`).
 - Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
 {% if rsi_stage is defined and rsi_stage %}- Stage (`{{ rsi_stage.stage }}` from `{{ rsi_stage.prior_stage }}`): {{ rsi_stage.focus_objective }} | signals=`{{ rsi_stage | tojson }}`

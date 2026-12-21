@@ -516,6 +516,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 inner_target_dir,
                 pulses=inner_pulses,
             )
+        combined_spend: Mapping[str, object] | None = None
+        parent_spend_fn = getattr(workflow.attached_parent, "combined_spend_telemetry", None)
+        if callable(parent_spend_fn):
+            with suppress(Exception):
+                raw_parent_spend = parent_spend_fn()
+                if isinstance(raw_parent_spend, Mapping):
+                    combined_spend = dict(raw_parent_spend)
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
         )
@@ -526,6 +533,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 "target_session_directory": target_dir,
                 "inner_session_directory": inner_target_dir,
                 "inner_telemetry_header": inner_telemetry_header,
+                "combined_spend_telemetry": combined_spend,
                 "operator_intent_path": operator_intent_file_path(target_dir),
                 "wake_reasons": wake_reasons,
                 "prior_expectation": prior_expectation,
@@ -760,6 +768,11 @@ async def wait_for_watchdog_anomaly(
                 else:
                     for sig in pulse_monitor.evaluate_wakeup_signals(inner_key, inner_pulses):
                         reasons.append(f"[inner:{inner_dir.name}] {sig}")
+            inner_stall_step = (
+                FRONTIER_STALL_THRESHOLD * 2
+                if inner_has_own_watchdog
+                else FRONTIER_STALL_THRESHOLD
+            )
             inner_db = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
             if inner_db.is_file():
                 with suppress(OSError, ValueError, sqlite3.Error):
@@ -771,10 +784,10 @@ async def wait_for_watchdog_anomaly(
                     if inner_streak == 0:
                         workflow.checkpoint.seen_inner_retired_streak_watermark = 0
                     elif (
-                        inner_streak >= FRONTIER_STALL_THRESHOLD
+                        inner_streak >= inner_stall_step
                         and inner_streak
                         >= workflow.checkpoint.seen_inner_retired_streak_watermark
-                        + FRONTIER_STALL_THRESHOLD
+                        + inner_stall_step
                     ):
                         workflow.checkpoint.seen_inner_retired_streak_watermark = inner_streak
                         reasons.append(
@@ -786,10 +799,10 @@ async def wait_for_watchdog_anomaly(
                     if inner_ref_lag == 0:
                         workflow.checkpoint.seen_inner_reference_lag_watermark = 0
                     elif (
-                        inner_ref_lag >= FRONTIER_STALL_THRESHOLD
+                        inner_ref_lag >= inner_stall_step
                         and inner_ref_lag
                         >= workflow.checkpoint.seen_inner_reference_lag_watermark
-                        + FRONTIER_STALL_THRESHOLD
+                        + inner_stall_step
                     ):
                         workflow.checkpoint.seen_inner_reference_lag_watermark = inner_ref_lag
                         reasons.append(

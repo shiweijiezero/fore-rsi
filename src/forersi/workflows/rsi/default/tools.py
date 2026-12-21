@@ -653,7 +653,6 @@ class SupervisorAgent(BaseAgent):
             self.workflow.checkpoint.next_check_after_seconds,
             bounded_horizon,
         )
-        self.workflow.checkpoint.wake_after_inner_events = 1
         self.workflow.save_checkpoint()
         return {
             "switched_inner_session": inner_dir.name,

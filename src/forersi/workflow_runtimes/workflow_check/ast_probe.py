@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from jinja2 import meta
 from jinja2 import nodes as jnodes
 
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 
 from .schema_and_ast import collect_template_chain_asts
 
@@ -136,6 +138,26 @@ def render_ast_probed(
     else:
         submission_tool = fallback_submit
 
+    default_spend: dict[str, Any] = {"combined_cost_usd": 0.0, "combined_tokens": 0}
+    has_combined_spend = False
+    for spend_owner in (workflow_obj, getattr(workflow_obj, "attached_parent", None)):
+        spend_fn = getattr(spend_owner, "combined_spend_telemetry", None)
+        if callable(spend_fn):
+            with suppress(Exception):
+                raw_spend = spend_fn()
+                if isinstance(raw_spend, Mapping):
+                    default_spend = dict(raw_spend)
+                    has_combined_spend = True
+                    break
+
+    resolve_target_fn = getattr(workflow_obj, "resolve_target_session_dir", None)
+    raw_target_dir = resolve_target_fn() if callable(resolve_target_fn) else None
+    telemetry_target = (
+        raw_target_dir.resolve()
+        if isinstance(raw_target_dir, Path) and raw_target_dir.is_dir()
+        else workflow_obj.session_directory.resolve()
+    )
+
     defaults: dict[str, Any] = {
         "task_file": task_path,
         "startup_task_file": task_path,
@@ -143,7 +165,7 @@ def render_ast_probed(
         "review_number": 1,
         "repository_root": str(workflow_obj.session_directory),
         "session_directory": workflow_obj.session_directory,
-        "target_session_directory": workflow_obj.session_directory,
+        "target_session_directory": telemetry_target,
         "shared_directory": workflow_obj.shared_directory,
         "workspaces_directory": getattr(
             workflow_obj,
@@ -151,18 +173,49 @@ def render_ast_probed(
             workflow_obj.session_directory / "workspaces",
         ),
         "output_directory": workflow_obj.session_directory.parent,
-        "operator_intent_path": workflow_obj.shared_directory / "operator_intent.md",
+        "operator_intent_path": telemetry_target / "shared" / "operator_intent.md",
         "allow_remote_pr_actions": False,
         "auto_resume_on_quota_reset": False,
         "network_reachability": "open",
         "change_ledger_headline": "Objective change ledger: <computed diff vs #0/parent>",
         "stop_conditions": ["<declared_stop_condition>"],
-        "budget_status": {"combined_cost_usd": 0.0, "combined_tokens": 0},
-        "spend_telemetry": {"combined_cost_usd": 0.0, "combined_tokens": 0},
+        "budget_status": default_spend,
+        "spend_telemetry": default_spend,
+        "combined_spend_telemetry": default_spend if has_combined_spend else None,
         "tool": submission_tool,
         "step_tool": submission_tool,
         "exploration_id": "0",
     }
+    if "telemetry_header" in usage.undeclared:
+        defaults["telemetry_header"] = build_zero_prose_telemetry_header(
+            telemetry_target,
+            wake_reasons=("scheduled_adaptive_checkin",),
+        )
+    if "inner_telemetry_header" in usage.undeclared:
+        inner_target: Path | None = None
+        for hook_name in ("resolve_active_inner_directory", "resolve_managed_inner_session_dir"):
+            resolve_inner_fn = getattr(workflow_obj, hook_name, None)
+            if callable(resolve_inner_fn):
+                candidate_inner = resolve_inner_fn()
+                if isinstance(candidate_inner, Path) and candidate_inner.is_dir():
+                    inner_target = candidate_inner.resolve()
+                    break
+        if "telemetry_header" in usage.undeclared:
+            if inner_target is not None and inner_target != telemetry_target:
+                defaults["inner_telemetry_header"] = build_zero_prose_telemetry_header(
+                    inner_target,
+                    wake_reasons=("inner_progress_advanced",),
+                )
+                defaults["inner_session_directory"] = inner_target
+            else:
+                defaults["inner_telemetry_header"] = ""
+                defaults["inner_session_directory"] = None
+        else:
+            effective_inner = inner_target if inner_target is not None else telemetry_target
+            defaults["inner_telemetry_header"] = build_zero_prose_telemetry_header(
+                effective_inner,
+                wake_reasons=("inner_progress_advanced",),
+            )
 
     context: dict[str, Any] = {}
     for var_name in usage.undeclared:

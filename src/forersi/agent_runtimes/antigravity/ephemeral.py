@@ -63,6 +63,9 @@ READ_ONLY_DENIED_TOOLS: tuple[str, ...] = (
     "move_file",
     "notebook_edit",
     "call_mcp_tool",
+    "search_web",
+    "list_resources",
+    "read_resource",
     "bash",
     "sh",
     "exec",
@@ -112,6 +115,8 @@ async def run_agy_ephemeral_subagent(
             "ask_user_question",
             "invoke_subagent",
             "define_subagent",
+            "manage_subagents",
+            "send_message",
             "browser_subagent",
             "swarm",
             "run_workflow",
@@ -191,7 +196,7 @@ async def run_agy_ephemeral_subagent(
             str(settings_path),
             *model_args,
         ]
-        effective_cwd = ephemeral_ws.resolve() if (read_only and not resolved_extra_dirs) else cwd
+        effective_cwd = ephemeral_ws.resolve() if read_only else cwd
 
         effective_auth_wait = (
             min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))

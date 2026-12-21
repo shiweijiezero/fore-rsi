@@ -463,6 +463,14 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
                                     kwargs_repr={},
                                 )
                             )
+                        elif fname == "detect_inner_frontier_or_gap_stagnation":
+                            wakeup_events.append(
+                                IndexedWakeupCall(
+                                    kind="outer_frontier_or_gap_stagnation",
+                                    lineno=cur.lineno,
+                                    kwargs_repr={},
+                                )
+                            )
                 for child in ast.iter_child_nodes(cur):
                     stack.append(child)
 
@@ -521,7 +529,11 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
                     walk_expr(child, in_while=in_while, in_fault_guard=in_fault_guard)
 
         walk_stmts(fn_node.body, in_while=False, in_fault_guard=False)
-        if "watchdog_causal_reset_filename" in names_lower:
+        if (
+            "watchdog_causal_reset_filename" in names_lower
+            and "is_file" in called_methods
+            and "write_private_text" not in called_names
+        ):
             wakeup_events.append(
                 IndexedWakeupCall(
                     kind="causal_reset_marker",
@@ -1112,6 +1124,13 @@ def build_role_lifecycle_summary(
 # ------------------------------------------------------------------
 
 
+def format_controller_id(layer_label: str, workflow_name: str, role_name: str) -> str:
+    """Build a layer-disambiguated controller identifier across outer, companion, and inner units."""
+    if layer_label in ("outer", "companion", "inner"):
+        return f"[{layer_label}] {workflow_name}::{role_name}"
+    return f"{workflow_name}::{role_name}"
+
+
 def extract_controller_wakeups(
     *,
     unit: WorkflowIntrospectionUnit,
@@ -1123,7 +1142,7 @@ def extract_controller_wakeups(
     """Extract deterministic wakeup triggers subscribed by `unit::role_name`'s Python driver loop."""
     if role_name == "Coordinator":
         return []
-    controller_id = f"{unit.workflow_name}::{role_name}"
+    controller_id = format_controller_id(unit.layer_label, unit.workflow_name, role_name)
     peer_roles = set(unit.role_instances) - {role_name}
     role_fns = collect_role_functions(
         role_name=role_name,
@@ -1137,6 +1156,7 @@ def extract_controller_wakeups(
     wait_sig = inspect.signature(session_monitor.SessionMonitor.wait_for_wakeup)
     default_wake_pulses = bool(wait_sig.parameters["wake_on_inflight_pulses"].default)
     default_wake_watchdog = bool(wait_sig.parameters["wake_on_watchdog_reports"].default)
+    default_include_stage = bool(wait_sig.parameters["include_stage_delta"].default)
     session_mon_mod = load_parsed_module(Path(inspect.getfile(session_monitor)).resolve())
     pulse_mon_mod = load_parsed_module(Path(inspect.getfile(inflight_pulse)).resolve())
     default_criteria = inflight_pulse.InFlightWakeCriteria()
@@ -1170,6 +1190,7 @@ def extract_controller_wakeups(
                 wd_expr = ev.kwargs_repr.get(
                     "wake_on_watchdog_reports", repr(default_wake_watchdog)
                 )
+                stage_expr = ev.kwargs_repr.get("include_stage_delta", repr(default_include_stage))
 
                 facts.append(
                     WakeupSubscriptionFact(
@@ -1196,14 +1217,17 @@ def extract_controller_wakeups(
                     override_note = " [macro-filtered via filter_macro_outer_wake_reasons]"
                 else:
                     override_note = ""
+                progress_detail = (
+                    f"settled_delta + failed_delta >= event_target "
+                    f"(include_stage_delta=False; {eval_reasons_loc})"
+                    if stage_expr == "False"
+                    else f"settled_delta + failed_delta + stage_delta >= event_target ({eval_reasons_loc})"
+                )
                 facts.append(
                     WakeupSubscriptionFact(
                         controller_id=controller_id,
                         signal_family="pool_progress_delta",
-                        signal_detail=(
-                            "settled_delta + failed_delta + stage_delta >= event_target "
-                            f"({eval_reasons_loc})"
-                        ),
+                        signal_detail=progress_detail,
                         effective_gate_expr=f"wake_after_events={events_expr}{override_note}",
                         source_location=call_loc,
                     )
@@ -1235,12 +1259,18 @@ def extract_controller_wakeups(
                 )
 
             elif ev.kind == "method:evaluate_wakeup_signals":
+                pulse_gate = (
+                    f"{criteria_tag} [outer session only; inner pulses suppressed when inner_has_own_watchdog]"
+                    if unit.layer_label == "companion"
+                    and "inner_has_own_watchdog" in fn.names_lower
+                    else criteria_tag
+                )
                 facts.append(
                     WakeupSubscriptionFact(
                         controller_id=controller_id,
                         signal_family="inflight_pulse",
                         signal_detail=f"InFlightPulseMonitor.evaluate_wakeup_signals ({pulse_fn_loc})",
-                        effective_gate_expr=criteria_tag,
+                        effective_gate_expr=pulse_gate,
                         source_location=call_loc,
                     )
                 )
@@ -1255,24 +1285,52 @@ def extract_controller_wakeups(
                     )
                 )
             elif ev.kind == "stall_streak":
+                stall_gate = (
+                    "streak >= FRONTIER_STALL_THRESHOLD (outer session); inner session stepped at "
+                    "2 * FRONTIER_STALL_THRESHOLD when inner_has_own_watchdog"
+                    if unit.layer_label == "companion" and "inner_stall_step" in fn.names_lower
+                    else "streak >= FRONTIER_STALL_THRESHOLD (resets to 0 on any positive delta over #0/best)"
+                )
                 facts.append(
                     WakeupSubscriptionFact(
                         controller_id=controller_id,
                         signal_family="frontier_stall_streak",
                         signal_detail="max(trailing_non_mature_streak, compute_settled_since_primary_advance)",
-                        effective_gate_expr=(
-                            "streak >= FRONTIER_STALL_THRESHOLD (resets to 0 on any positive delta over #0/best)"
-                        ),
+                        effective_gate_expr=stall_gate,
                         source_location=call_loc,
                     )
                 )
             elif ev.kind == "external_ref_lag_streak":
+                ref_lag_gate = (
+                    "settled_behind_reference >= 2 * FRONTIER_STALL_THRESHOLD when inner_has_own_watchdog "
+                    "(else FRONTIER_STALL_THRESHOLD)"
+                    if unit.layer_label == "companion" and "inner_stall_step" in fn.names_lower
+                    else "settled_behind_reference >= FRONTIER_STALL_THRESHOLD"
+                )
                 facts.append(
                     WakeupSubscriptionFact(
                         controller_id=controller_id,
                         signal_family="frontier_stall_streak",
                         signal_detail="count_settled_candidates_behind_external_reference",
-                        effective_gate_expr="settled_behind_reference >= FRONTIER_STALL_THRESHOLD",
+                        effective_gate_expr=ref_lag_gate,
+                        source_location=call_loc,
+                    )
+                )
+            elif ev.kind == "outer_frontier_or_gap_stagnation":
+                outer_stag_gate = (
+                    "current_settled >= last_stagnation_settled_count + max(3, wave_target)"
+                    if "stagnation_wave_step" in fn.names_lower
+                    else "current_settled > last_stagnation_settled_count"
+                )
+                facts.append(
+                    WakeupSubscriptionFact(
+                        controller_id=controller_id,
+                        signal_family="frontier_stall_streak",
+                        signal_detail=(
+                            "detect_inner_frontier_or_gap_stagnation "
+                            "(last_3_settled_unadopted or inner_landmark_gap_stagnation)"
+                        ),
+                        effective_gate_expr=outer_stag_gate,
                         source_location=call_loc,
                     )
                 )
@@ -1331,7 +1389,8 @@ def compute_wakeup_overlaps(
     """Detect cross-controller pulse overlaps, cascading wakeups, and slow-loop 1-event clamping."""
     overlaps: list[str] = []
     layer_by_controller = {
-        f"{lc.workflow_name}::{lc.role_name}": lc.layer_label for lc in lifecycles
+        format_controller_id(lc.layer_label, lc.workflow_name, lc.role_name): lc.layer_label
+        for lc in lifecycles
     }
 
     pulse_subs = [
@@ -1339,6 +1398,7 @@ def compute_wakeup_overlaps(
         for sub in subscriptions
         if sub.signal_family == "inflight_pulse"
         and "InFlightPulseMonitor.evaluate_wakeup_signals" in sub.signal_detail
+        and "inner pulses suppressed when inner_has_own_watchdog" not in sub.effective_gate_expr
     ]
     distinct_pulse_controllers = list(dict.fromkeys(sub.controller_id for sub in pulse_subs))
     if len(distinct_pulse_controllers) >= 2:
@@ -1743,17 +1803,25 @@ def extract_artifact_dataflows(
             "by_role" in header_chain.attributes_lower
             or (header_chain.tokens & spend_breakdown_tokens)
         )
+        has_combined_spend = any(
+            "combined_spend_telemetry" in mod.functions_by_name
+            for mods in modules_by_unit.values()
+            for mod in mods
+        )
+        spend_consumers: list[str] = []
+        if projects_role_spend_split:
+            spend_consumers.append("Oversight::build_zero_prose_telemetry_header")
+        if has_combined_spend:
+            spend_consumers.append(
+                "Supervisor_and_Checker::combined_spend_telemetry(workers_vs_oversight)"
+            )
         edges.append(
             ArtifactDataflowEdge(
                 channel_name="supervisory_vs_worker_spend_split(usage.by_role)",
                 channel_kind="telemetry_projection",
                 producer_states=("SessionUsageSummary.by_role",),
                 validation_strength="typed_schema_and_value_check",
-                consumer_states=(
-                    ("Oversight::build_zero_prose_telemetry_header",)
-                    if projects_role_spend_split
-                    else ()
-                ),
+                consumer_states=tuple(spend_consumers),
                 omitted_gatekeepers=(
                     ()
                     if projects_role_spend_split
@@ -1819,7 +1887,7 @@ def synthesize_topological_advisories(
         subs_by_controller.setdefault(sub.controller_id, []).append(sub)
 
     for lc in lifecycles:
-        ctrl_id = f"{lc.workflow_name}::{lc.role_name}"
+        ctrl_id = format_controller_id(lc.layer_label, lc.workflow_name, lc.role_name)
         ctrl_subs = subs_by_controller.get(ctrl_id, ())
         has_periodic_or_pulse = any(
             s.signal_family in ("periodic_timer", "inflight_pulse") for s in ctrl_subs

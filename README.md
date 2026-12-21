@@ -172,7 +172,7 @@ Delete a session's outputs and agent logs while preserving your cross-session ca
 forersi delete --session house-prices
 ```
 
-Before launching a long run, use `forersi check` to inspect the workflow state graph, tool schemas, and full rendered prompts. By default it runs across `rsi-default` together with its coupled inner workflow (`task-default`) and sidecars in an interactive inspector with a background read-only walkthrough; add `--static-only` for a sub-second 0-token check, `--detach` for plain-text output, or `--workflow task-default` to check only the single task layer:
+Before launching a long run, use `forersi check` to inspect the workflow state graph, tool schemas, and full rendered prompts. By default it verifies `rsi-default` alongside its coupled inner task workflow and sidecars in an interactive inspector with a background read-only walkthrough. You can also run a sub-second 0-token static check, print plain-text output without opening the TUI, or target a single task workflow directly:
 
 ```bash
 forersi check --task house-prices-cpu

@@ -1232,6 +1232,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             add_dir_args.extend(["--add-dir", str(directory)])
         if read_only and not resolved_extra_dirs:
             tool_args = ["--tools", ""]
+        elif read_only:
+            disallowed.extend(READ_ONLY_WEB_TOOLS)
+            tool_args = [
+                *add_dir_args,
+                "--allowedTools=Read,Glob,Grep,LS",
+                f"--disallowedTools={','.join(disallowed)}",
+            ]
         else:
             tool_args = [
                 *add_dir_args,

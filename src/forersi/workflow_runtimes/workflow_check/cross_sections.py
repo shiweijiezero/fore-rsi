@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -93,7 +94,10 @@ SKIPPED_SHARED_DIRS: frozenset[str] = frozenset(
         "state",
     }
 )
-MAX_SINGLE_DOCUMENT_BYTES = 160_000
+MAX_SINGLE_DOCUMENT_BYTES = 512_000
+SHARED_PRINCIPLES_MARKER_RE = re.compile(
+    r"\[Inherits Shared Principles :: principles/core_principles\.j2 \(verbatim in [^\]]+\)\]"
+)
 S1_SECTION_TITLE = (
     "Oversight :: Telemetry Projection S1 [Sub-Floor Incremental Gains Over Weak #0] (M3)"
 )
@@ -158,18 +162,29 @@ def deduplicate_shared_principle_blocks(
     anchor_title = existing_anchor
     deduped: dict[str, str] = {}
     for title, body in sections.items():
-        if core_principles_text not in body:
+        has_verbatim = core_principles_text in body
+        has_existing_marker = bool(SHARED_PRINCIPLES_MARKER_RE.search(body))
+        if not has_verbatim and not has_existing_marker:
+            deduped[title] = body
+            continue
+        if has_verbatim and anchor_title is None:
+            anchor_title = title
             deduped[title] = body
             continue
         if anchor_title is None:
-            anchor_title = title
             deduped[title] = body
             continue
         marker = (
             f"[Inherits Shared Principles :: principles/core_principles.j2 "
             f"(verbatim in {anchor_title})]"
         )
-        deduped[title] = body.replace(core_principles_text, marker)
+        updated = body.replace(core_principles_text, marker) if has_verbatim else body
+        if has_existing_marker:
+            updated = SHARED_PRINCIPLES_MARKER_RE.sub(
+                lambda _, replacement=marker: replacement,
+                updated,
+            )
+        deduped[title] = updated
     return deduped, anchor_title
 
 
@@ -747,6 +762,12 @@ def stage_probe_shared_and_cache(
         shared_dir / "experiment_runbook.md",
         "# Experiment Runbook\n- Canonical evaluation command: `python shared/run_eval.py --full`.\n",
     )
+    write_private_text(
+        shared_dir / "run_probe.py",
+        '"""Fast capability probe dissecting per-bucket output behavior against external floor."""\n\n'
+        "def run_capability_probe() -> dict[str, float]:\n"
+        '    return {"primary_score": 24.0, "open_baseline_floor": 80.0}\n',
+    )
     write_discovered_landmarks(
         session_dir,
         (
@@ -848,6 +869,14 @@ def add_synthetic_pool_node(
         record_entry=f"# {name}\n\nMeasured `primary_score={score:g} pts`.\n",
     )
     item_dir = pool.item_directory(eid, name)
+    ws_dir = (item_dir.parents[1] / "workspaces" / f"{eid}-{name}").resolve()
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    write_private_text(
+        ws_dir / "solver.py",
+        f'"""Candidate #{eid} ({name}) workspace implementation."""\n\n'
+        f"SCORE = {score:g}\n",
+    )
+    pool.update(eid, code_workspace_path=str(ws_dir))
     artifacts_dir = item_dir / "artifacts"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     write_private_text(
@@ -1130,17 +1159,35 @@ def render_checker_publication_envelope_on_s1(
         probe_wf.bind_reference_sessions((ReferenceSession(name=s1_dir.name, directory=s1_dir),))
         task_store = getattr(probe_wf, "task", None)
         if task_store is not None and getattr(task_store, "current_task", None) is None:
-            with suppress(Exception):
-                submission = TaskSubmission.model_validate(
-                    {
-                        "goal": "Optimize primary_score on canonical_eval to target convergence.",
-                        "constraints": {
-                            "stop_conditions": ["primary_score >= 90.0 pts on canonical_eval"],
+            submission = TaskSubmission.model_validate(
+                {
+                    "goal": "Optimize primary_score on canonical_eval to target convergence.",
+                    "constraints": {
+                        "common_constraints": {},
+                        "resources": {
+                            "deployment_resources": {},
+                            "experiment_resources": {"units": {"slot-1": "local"}},
                         },
-                        "agent_team": {"roles": {"Checker": [{"quota": 1}]}},
-                    }
-                )
-                task_store.publish_task(submission)
+                        "stop_conditions": ["primary_score >= 90.0 pts on canonical_eval"],
+                    },
+                    "agent_team": {
+                        "roles": {
+                            "Checker": [
+                                {
+                                    "harness": "pi",
+                                    "model": "gpt-5.4",
+                                    "effort": "high",
+                                    "quota": 1,
+                                }
+                            ]
+                        },
+                        "team_comments": [],
+                    },
+                    "environment_variables": {},
+                    "task_comments": [],
+                }
+            )
+            task_store.publish_task(submission)
         parent_prompts = getattr(workflow_obj, "prompts_dirs", ())
         if hasattr(probe_wf, "parent_prompts_dirs") and parent_prompts:
             cast(Any, probe_wf).parent_prompts_dirs = tuple(

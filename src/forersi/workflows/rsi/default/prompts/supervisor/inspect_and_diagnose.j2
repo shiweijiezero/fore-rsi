@@ -2,7 +2,10 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
+{% if inner_telemetry_header is defined and inner_telemetry_header %}
+{{ inner_telemetry_header }}
 
+{% endif %}
 Supervision Step 1 (Full-Source & Raw-Artifact Audit, Principle Re-Read & Wave Scope) for task revision {{ revision }} (`{{ task_file }}`).
 - Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
 {% if rsi_stage is defined and rsi_stage %}- Advisory inner signals (`{{ rsi_stage.stage | default("unknown") }}`): `{{ rsi_stage | tojson }}`
@@ -11,6 +14,7 @@ Supervision Step 1 (Full-Source & Raw-Artifact Audit, Principle Re-Read & Wave S
 {% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Primary principles & code-style standards (re-read in full on stage transition & post-compaction): {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger (`exists={{ (operator_intent_exists | default(false)) | tojson }}`): `{{ operator_intent_path }}`
 {% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Decision rationale ledger: `{{ decision_ledger_path }}`
+{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Combined spend & workers-vs-oversight split: `{{ spend_telemetry | tojson }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: `{{ coordinator_transcript_paths | tojson }}`
 {% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner session snapshot: `{{ inner_snapshot | tojson }}`
 {% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Full inner context snapshot on disk: `{{ resolved_snapshot_path }}`

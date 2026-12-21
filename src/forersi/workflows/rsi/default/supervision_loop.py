@@ -140,7 +140,7 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
             allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.DIAGNOSE_INNER}),
         ),
     ),
-    reset_origins=frozenset({RsiStep.DIAGNOSE_INNER}),
+    reset_origins=frozenset({RsiStep.BOOTSTRAP_BASELINE, RsiStep.DIAGNOSE_INNER}),
 )
 
 
@@ -168,7 +168,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     """
     initial_inner_dir = resolve_active_inner_dir(workflow)
     last_reviewed_kicks = read_inner_kick_counts(initial_inner_dir)
-    last_stagnation_settled_count = -1
+    last_stagnation_settled_count = 0
     state = (
         RsiStep.BOOTSTRAP_BASELINE
         if workflow.exploration_pool.is_empty()
@@ -328,6 +328,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "operator_intent_path": intent_path,
             "operator_intent_exists": intent_path.is_file(),
             "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
+            "inner_telemetry_header": inner_header,
         }
 
         try:
@@ -344,7 +345,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 await supervisor.request_submission(
                     append_rsi_working_register(
-                        merge_prompts([user_hdr, inner_header, body]),
+                        merge_prompts([user_hdr, body]),
                         workflow=workflow,
                         supervisor=supervisor,
                         step_label=RsiStep.BOOTSTRAP_BASELINE.value,
@@ -371,7 +372,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 await supervisor.request_submission(
                     append_rsi_working_register(
-                        merge_prompts([user_hdr, inner_header, s1_body]),
+                        merge_prompts([user_hdr, s1_body]),
                         workflow=workflow,
                         supervisor=supervisor,
                         step_label=RsiStep.DIAGNOSE_INNER.value,
@@ -489,9 +490,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.checkpoint.next_check_after_seconds = min(
                 workflow.checkpoint.next_check_after_seconds,
                 active_hyp.verification_horizon_sec,
-            )
-            workflow.checkpoint.wake_after_inner_events = min(
-                workflow.checkpoint.wake_after_inner_events, 1
             )
         elif decision.action in ("retire_candidate", "promote_candidate", "finish"):
             workflow.checkpoint.first_lap_hypothesis = None
@@ -712,30 +710,26 @@ async def run_blind_rsi_checker(
             retry_prompt="Call `submit_workflow_code_and_craft_audit` now.",
         )
 
-        p2_body = merge_prompts(
-            [
-                inner_header,
-                workflow.render_role_prompt(
-                    "checker/pass2_evidence_and_verdict.j2",
-                    {
-                        "revision": rev.revision_number,
-                        "task_file": rev.revision_file_path.resolve(),
-                        "is_finish": decision.action == "finish",
-                        "candidate": candidate,
-                        "pass1": checker.pending_pass1,
-                        "active_inner_session": workflow.checkpoint.active_inner_session,
-                        "output_directory": workflow.session_directory.parent.resolve(),
-                        "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
-                        "candidate_inner_sessions": workflow.checkpoint.candidate_inner_sessions,
-                        "spend_telemetry": workflow.combined_spend_telemetry(),
-                        "inner_context": inner_ctx,
-                        "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
-                        "confirmed_stop_condition": decision.confirmed_stop_condition,
-                        "step_tool": "submit_workflow_check",
-                        "tool": "submit_workflow_check",
-                    },
-                ),
-            ]
+        p2_body = workflow.render_role_prompt(
+            "checker/pass2_evidence_and_verdict.j2",
+            {
+                "inner_telemetry_header": inner_header,
+                "revision": rev.revision_number,
+                "task_file": rev.revision_file_path.resolve(),
+                "is_finish": decision.action == "finish",
+                "candidate": candidate,
+                "pass1": checker.pending_pass1,
+                "active_inner_session": workflow.checkpoint.active_inner_session,
+                "output_directory": workflow.session_directory.parent.resolve(),
+                "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
+                "candidate_inner_sessions": workflow.checkpoint.candidate_inner_sessions,
+                "spend_telemetry": workflow.combined_spend_telemetry(),
+                "inner_context": inner_ctx,
+                "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
+                "confirmed_stop_condition": decision.confirmed_stop_condition,
+                "step_tool": "submit_workflow_check",
+                "tool": "submit_workflow_check",
+            },
         )
         await checker.request_submission(
             p2_body,
@@ -1075,8 +1069,9 @@ def filter_macro_outer_wake_reasons(
             continue
         macro.append(reason)
 
+    stagnation_wave_step = max(3, wave_target)
     next_stagnation_count = last_stagnation_settled_count
-    if current_settled > last_stagnation_settled_count and (
+    if current_settled >= last_stagnation_settled_count + stagnation_wave_step and (
         stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)
     ):
         next_stagnation_count = current_settled

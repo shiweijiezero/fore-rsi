@@ -722,47 +722,45 @@ class ExplorerAgent(BaseAgent):
             ws_path = Path(code_workspace_path).expanduser().resolve()
             fp = compute_workspace_fingerprint(ws_path)
             has_eval = spec_md is not None or bool(sub.target_metrics)
-            initial_status = (
-                "queued_for_experiment"
-                if (has_eval and self.workflow.has_team_experimenter())
-                else "exploring"
+            queues_experiment = has_eval and self.workflow.has_team_experimenter()
+            initial_status = "queued_for_experiment" if queues_experiment else "exploring"
+            baseline_candidate = ExplorationItem(
+                exploration_id=BASELINE_ID,
+                name=sub.name,
+                description=sub.description,
+                parent_exploration_ids=[],
+                code_workspace_path=str(ws_path),
+                experiment_spec=spec_md,
+                required_units=sub.required_units,
+                target_metrics=sub.target_metrics,
+                mechanism_family=sub.mechanism_family,
+                external_refs=sub.external_refs,
+                status=initial_status,
+                workgroup_name=self.workgroup.workgroup_name,
+                explorer_name=self.agent_name,
+                explorer_model=self.agent_runtime.agent_config.model,
+                workflow_source=self.workflow.active_workflow_source(),
+                submitted_workspace_fingerprint=fp,
             )
-            eid = self.workflow.exploration_pool.add(
-                ExplorationItem(
-                    name=sub.name,
-                    description=sub.description,
-                    parent_exploration_ids=[],
-                    code_workspace_path=str(ws_path),
-                    experiment_spec=spec_md,
-                    required_units=sub.required_units,
-                    target_metrics=sub.target_metrics,
-                    mechanism_family=sub.mechanism_family,
-                    external_refs=sub.external_refs,
-                    status=initial_status,
-                    workgroup_name=self.workgroup.workgroup_name,
-                    explorer_name=self.agent_name,
-                    explorer_model=self.agent_runtime.agent_config.model,
-                    workflow_source=self.workflow.active_workflow_source(),
-                    submitted_workspace_fingerprint=fp,
-                ),
-                task_revision_number=rev_num,
-                record_entry=record_md,
-            )
-            item = self.workflow.exploration_pool.get(eid)
             try:
                 self.workflow.validate_exploration_submission(
-                    item,
+                    baseline_candidate,
                     record_markdown=record_md,
-                    experiment_spec=spec_md,
-                    evaluation_mode="full",
+                    experiment_spec=spec_md if queues_experiment else None,
+                    evaluation_mode="full" if queues_experiment else None,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
+            eid = self.workflow.exploration_pool.add(
+                baseline_candidate,
+                task_revision_number=rev_num,
+                record_entry=record_md,
+            )
             slot.active_item_id = eid
             slot.prose_fix_used = False
             slot.live_focus = None
             self.workflow.experiments.reference_adoption_resolved = True
-            if initial_status == "queued_for_experiment":
+            if queues_experiment:
                 self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
                 self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             else:
@@ -911,17 +909,6 @@ class ExplorerAgent(BaseAgent):
                 )
         spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
 
-        if supersede_queued_ids:
-            for sup_id in supersede_queued_ids:
-                with suppress(FileNotFoundError):
-                    sup_item = self.workflow.exploration_pool.get(sup_id.strip())
-                    if sup_item.status == "queued_for_experiment":
-                        self.workflow.experiments.return_queued_item(
-                            sup_id.strip(),
-                            reason=f"Superseded by #{eid}",
-                            retire=True,
-                        )
-
         updates: dict[str, Any] = {"required_units": max(1, int(required_units))}
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
@@ -947,7 +934,24 @@ class ExplorerAgent(BaseAgent):
         if spec_md:
             updates["experiment_spec"] = spec_md
 
+        def retire_superseded_queued_siblings() -> None:
+            if not supersede_queued_ids:
+                return
+            for raw_sup_id in supersede_queued_ids:
+                clean_sup_id = raw_sup_id.strip()
+                if not clean_sup_id or clean_sup_id == eid:
+                    continue
+                with suppress(FileNotFoundError):
+                    sup_item = self.workflow.exploration_pool.get(clean_sup_id)
+                    if sup_item.status == "queued_for_experiment":
+                        self.workflow.experiments.return_queued_item(
+                            clean_sup_id,
+                            reason=f"Superseded by #{eid}",
+                            retire=True,
+                        )
+
         if continue_exploring and not has_experiment:
+            retire_superseded_queued_siblings()
             self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
             self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
             return {"exploration_id": eid, "status": "exploring", "checkpointed": True}
@@ -997,6 +1001,7 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
+        retire_superseded_queued_siblings()
         if has_experiment and self.workflow.has_team_experimenter():
             updates["status"] = "queued_for_experiment"
             self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
