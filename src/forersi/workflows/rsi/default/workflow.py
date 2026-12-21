@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
-from typing import ClassVar, cast
+from typing import ClassVar, Literal, cast
 
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
@@ -51,9 +51,12 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.task import AgentAllocation
 from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
+from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .checkpoint import (
@@ -85,6 +88,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         SupervisorAgent.role_name: SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
+    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
     checkpoint_cls = RsiCheckpoint
     coordinator_role_cls = CoordinatorAgent
     lead_role_cls = SupervisorAgent
@@ -107,13 +111,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
+        self.watchdog_sidecar_running = False
+        self.watchdog_wake = asyncio.Event()
+        self.watchdog_wake_reasons: list[str] = []
+        self.watchdog_accountability_queue: list[tuple[str, str]] = []
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry and teardown
     # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive the declarative `RSI_STATE_GRAPH` supervision and blind verification loop."""
+        """Drive `RSI_STATE_GRAPH` concurrently with optional attached `sidecar-watchdog`."""
         self.lead_subflow_concluded = False
         if (
             self.resume
@@ -123,7 +131,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             and not self.task.should_stop
         ):
             await self.resume_paused_managed_inner_sessions()
-        self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
+        watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
+        try:
+            self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
+        finally:
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watchdog_task
 
     async def after_lead_subflow(self) -> None:
         """Stop managed detached inner sessions on terminal conclusion and write graduation handoff."""
@@ -346,6 +361,23 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             return None
         if baseline.code_workspace_path and Path(baseline.code_workspace_path).is_dir():
             return Path(baseline.code_workspace_path).resolve()
+        return None
+
+    def resolve_active_inner_directory(self) -> Path | None:
+        """Return the active or first managed inner session directory on disk without mutating state."""
+        output_root = self.session_directory.parent.resolve()
+        for raw_ref in (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        ):
+            cleaned = raw_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+                resolved = inner_dir.resolve()
+                if resolved.is_dir() and resolved != self.session_directory.resolve():
+                    return resolved
         return None
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
@@ -700,3 +732,204 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     async def ensure_supervisor_member(self, workspace_id: str) -> SupervisorAgent:
         """Ensure one live quota-eligible `SupervisorAgent` in `supervisors`."""
         return cast("SupervisorAgent", await self.ensure_lead_member(workspace_id))
+
+    # ------------------------------------------------------------------
+    # Optional Layer-2 `sidecar-watchdog` host coordination hooks
+    # ------------------------------------------------------------------
+
+    def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
+        """Record whether the attached outer `sidecar-watchdog` subworkflow is active."""
+        self.watchdog_sidecar_running = running
+
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Wake attached outer `sidecar-watchdog` on a Checker rejection or accountability fault."""
+        _ = urgent
+        cleaned = reason.strip()
+        if cleaned and cleaned not in self.watchdog_wake_reasons:
+            self.watchdog_wake_reasons.append(cleaned)
+        self.watchdog_wake.set()
+
+    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
+        """Drain pending explicit anomaly wake reasons for outer `sidecar-watchdog`."""
+        self.watchdog_wake.clear()
+        reasons = tuple(self.watchdog_wake_reasons)
+        self.watchdog_wake_reasons.clear()
+        return reasons
+
+    def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
+        """Queue a `premise_or_bloat` Checker rejection for outer `Watchdog` missed-interception review."""
+        self.watchdog_accountability_queue.append((exploration_id, reason))
+        if self.watchdog_sidecar_running:
+            self.request_watchdog_review(
+                f"Outer Checker rejected workflow candidate #{exploration_id} on premise_or_bloat; check joint accountability.",
+                urgent=True,
+            )
+
+    def consume_watchdog_accountability_faults(
+        self,
+        observed_node_ids: Sequence[str],
+    ) -> list[tuple[str, str]]:
+        """Pop `(node_id, reason)` pairs where outer `Watchdog` previously passed `node_id` via `observe`."""
+        observed = set(observed_node_ids)
+        matched = [pair for pair in self.watchdog_accountability_queue if pair[0] in observed]
+        self.watchdog_accountability_queue.clear()
+        return matched
+
+    async def execute_watchdog_steers(
+        self,
+        steers: Mapping[str, str],
+        *,
+        sender: str,
+    ) -> list[str]:
+        """Deliver objective outer `Watchdog` preemption notices to live `Supervisor` members."""
+        delivered: list[str] = []
+        woke_sleeping_supervisor = False
+        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if group is None:
+            return delivered
+        for raw_target, text in steers.items():
+            target = raw_target.strip().strip("\"'`").strip()
+            member = next(
+                (
+                    m
+                    for m in group.members_of_role(SupervisorAgent)
+                    if target in (m.get_full_name(), m.agent_name)
+                ),
+                None,
+            )
+            if member is not None:
+                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                delivered.append(member.get_full_name())
+                if not steered_in_turn:
+                    woke_sleeping_supervisor = True
+        if woke_sleeping_supervisor:
+            self.operator_interrupt.set()
+        return delivered
+
+    async def execute_watchdog_kick(
+        self,
+        target_member: str,
+        *,
+        briefing: Turn1Briefing,
+        reason: str,
+        requires_restudy: bool,
+        sender: str,
+    ) -> bool:
+        """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
+        _ = requires_restudy
+        target = target_member.strip().strip("\"'`").strip()
+        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if group is None:
+            return False
+        member = next(
+            (
+                m
+                for m in group.members_of_role(SupervisorAgent)
+                if target in (m.get_full_name(), m.agent_name)
+            ),
+            None,
+        )
+        if member is None:
+            return False
+        kicked = await member.kick_and_respawn(
+            KickDirective(
+                reason=reason,
+                sender=sender,
+                briefing=briefing,
+            )
+        )
+        if kicked:
+            self.checkpoint.current_stage = "diagnose_inner"
+            self.checkpoint.pending_feedback = (
+                f"[Outer Watchdog anti-corruption reset from {sender}] {reason}"
+            )
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+        return kicked
+
+    async def execute_watchdog_pool_repair(
+        self,
+        *,
+        invalidate_node_ids: Sequence[str],
+        demote_mature_node_ids: Sequence[str],
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        reason: str,
+    ) -> dict[str, object]:
+        """Invalidate flawed outer workflow measurements, demote bad `mature` candidates, or update quotas."""
+        invalidated: list[str] = []
+        demoted: list[str] = []
+        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
+        for raw_id in invalidate_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    self.exploration_pool.update(eid, measurements=[])
+                    invalidated.append(eid)
+        for raw_id in demote_mature_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(eid)
+                    if item.status == "mature":
+                        self.exploration_pool.update(
+                            eid,
+                            status="retired",
+                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
+                        )
+                        demoted.append(eid)
+                        if self.checkpoint.observing_candidate_id == eid:
+                            self.checkpoint.observing_candidate_id = None
+        rev = self.task.current_task
+        if role_quotas and rev is not None:
+            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
+                CoordinatorAgent.role_name
+            }
+            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
+            for raw_role, raw_quota in role_quotas.items():
+                role_name = str(raw_role).strip()
+                if role_name not in allowed_roles:
+                    continue
+                min_quota = (
+                    1 if role_name in (SupervisorAgent.role_name, CheckerAgent.role_name) else 0
+                )
+                norm_quota: int | Literal["unlimited"] = (
+                    "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
+                )
+                existing = roles_map.get(role_name, [])
+                if existing:
+                    roles_map[role_name] = [
+                        existing[0].model_copy(update={"quota": norm_quota}),
+                        *existing[1:],
+                    ]
+                else:
+                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                updated_quotas[role_name] = norm_quota
+            if updated_quotas:
+                team = rev.task_submission.agent_team
+                effective = await self.with_standby_harness_allocations(
+                    roles_map,
+                    constraints=rev.task_submission.constraints,
+                )
+                async with self.agent_scheduler.role_quota_update(
+                    effective,
+                    context_window_tokens=team.effective_context_window_tokens,
+                    auto_compact_percent=team.effective_auto_compact_percent,
+                    elastic_slots=team.elastic_slots,
+                ):
+                    pass
+        if invalidated or demoted or updated_quotas:
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+        return {
+            "invalidated_node_ids": invalidated,
+            "demoted_mature_node_ids": demoted,
+            "updated_role_quotas": updated_quotas,
+        }
+
+    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
+        """Forward a non-blocking charter ambiguity note from outer `Watchdog` to `Coordinator`."""
+        if self.coordinator is not None:
+            self.coordinator.deliver_inbox_message(
+                f"[Watchdog intent ambiguity notice from {source}] {note}",
+                sender=source,
+            )

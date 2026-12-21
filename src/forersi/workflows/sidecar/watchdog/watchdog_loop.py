@@ -132,6 +132,17 @@ class WatchdogDecision(BaseModel):
             "verdict (spell out each principle in complete everyday sentences without shorthand slogans or patch recipes)."
         ),
     )
+    corruption_self_and_peer_check: RequiredText = Field(
+        description=(
+            "Explicit self-check and peer-check anti-corruption audit: (1) self-check whether your prior "
+            "`expected_delta_evidence` held, whether you inspected full raw code and `artifacts/` beyond diffs and "
+            "second-hand `record.md`, avoided rubber-stamp `observe` while behind floor/target, avoided missed "
+            "interceptions or nitpicking/patch recipes, and checked your own context compaction health; (2) peer-check "
+            "every role visible at your layer (Layer 1: `Explorer`/`Experimenter`/`Maintainer` plus `Checker`-approved "
+            "`mature` nodes via `repair_pool`; Layer 2: `Supervisor`, outer `Checker`, and managed Layer-1 workers, "
+            "inner `Watchdog`, and inner `Checker`)."
+        ),
+    )
     steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
         description="For `preempt_steer`: map `<workgroup>/<agent>` (or `<agent>`) to an objective factual update and stated principle reminder (healthy direction only, zero patch recipes).",
@@ -330,6 +341,7 @@ class AuditorAgent(BaseAgent):
         action: WatchdogActionKind,
         inspected_paths: list[str],
         summary: str,
+        corruption_self_and_peer_check: str,
         *,
         stated_principles: list[str] | None = None,
         steers: dict[str, str] | None = None,
@@ -351,6 +363,7 @@ class AuditorAgent(BaseAgent):
                 action=action,
                 inspected_paths=inspected_paths,
                 summary=summary,
+                corruption_self_and_peer_check=corruption_self_and_peer_check,
                 stated_principles=stated_principles or [],
                 steers=steers or {},
                 kick_target_member=kick_target_member,
@@ -474,8 +487,14 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             if workflow.checkpoint.initial_checkin_done and workflow.checkpoint.last_checkin_metrics
             else None
         )
+        inner_target_dir = workflow.resolve_managed_inner_session_dir(target_dir)
         reanchor_paths = [
             str(operator_intent_file_path(target_dir)),
+            *(
+                [str(operator_intent_file_path(inner_target_dir))]
+                if inner_target_dir is not None
+                else []
+            ),
             *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
         ]
         header = build_zero_prose_telemetry_header(
@@ -485,6 +504,16 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             prior_expectation=prior_expectation,
             principle_reanchor_paths=reanchor_paths,
         )
+        inner_telemetry_header = ""
+        if inner_target_dir is not None:
+            inner_pulses = await asyncio.to_thread(
+                workflow.target_monitor.pulse_monitor.sample_session,
+                inner_target_dir,
+            )
+            inner_telemetry_header = build_zero_prose_telemetry_header(
+                inner_target_dir,
+                pulses=inner_pulses,
+            )
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
         )
@@ -493,6 +522,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             {
                 "review_number": rev_num,
                 "target_session_directory": target_dir,
+                "inner_session_directory": inner_target_dir,
+                "inner_telemetry_header": inner_telemetry_header,
                 "operator_intent_path": operator_intent_file_path(target_dir),
                 "wake_reasons": wake_reasons,
                 "prior_expectation": prior_expectation,
@@ -512,7 +543,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             ok = await auditor.request_submission(
                 merge_prompts([user_hdr, review_body]),
                 auditor.audit_tools,
-                retry_prompt="Call `submit_watchdog_audit(action=..., inspected_paths=[...], summary=...)` now.",
+                retry_prompt=(
+                    "Call `submit_watchdog_audit(action=..., inspected_paths=[...], "
+                    "summary=..., corruption_self_and_peer_check=...)` now."
+                ),
             )
         except AgentKickedTurnError:
             workflow.checkpoint.pending_wake_reasons.extend(wake_reasons)
@@ -577,6 +611,15 @@ async def wait_for_watchdog_anomaly(
     session_key = str(target_dir.resolve())
     initial_pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
     pulse_monitor.seed_baseline(session_key, initial_pulses)
+    seeded_inner_keys: set[str] = set()
+    initial_inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
+    if initial_inner_dir is not None:
+        inner_key = str(initial_inner_dir.resolve())
+        initial_inner_pulses = await asyncio.to_thread(
+            pulse_monitor.sample_session, initial_inner_dir
+        )
+        pulse_monitor.seed_baseline(inner_key, initial_inner_pulses)
+        seeded_inner_keys.add(inner_key)
 
     while (
         not workflow.shutting_down
@@ -694,6 +737,56 @@ async def wait_for_watchdog_anomaly(
                 workflow.checkpoint.seen_reference_lag_watermark = ref_lag
                 reasons.append(f"external_reference_lag_streak(settled_behind_reference={ref_lag})")
 
+        # 2b. When mounted on Layer 2 (`rsi-default`), also monitor the managed Layer-1 inner session
+        #     for in-flight anomalies and floor/frontier stagnation so Layer-2 Watchdog stays awake
+        #     even if outer Supervisor is asleep or rubber-stamping.
+        inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
+        if inner_dir is not None:
+            inner_key = str(inner_dir.resolve())
+            inner_pulses = await asyncio.to_thread(pulse_monitor.sample_session, inner_dir)
+            if inner_key not in seeded_inner_keys:
+                pulse_monitor.seed_baseline(inner_key, inner_pulses)
+                seeded_inner_keys.add(inner_key)
+            else:
+                for sig in pulse_monitor.evaluate_wakeup_signals(inner_key, inner_pulses):
+                    reasons.append(f"[inner:{inner_dir.name}] {sig}")
+            inner_db = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+            if inner_db.is_file():
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    inner_items = ExplorationPool(inner_dir, read_only=True).list()
+                    inner_streak = max(
+                        count_trailing_non_mature_candidates(inner_items),
+                        compute_settled_since_primary_advance(inner_items),
+                    )
+                    if inner_streak == 0:
+                        workflow.checkpoint.seen_inner_retired_streak_watermark = 0
+                    elif (
+                        inner_streak >= FRONTIER_STALL_THRESHOLD
+                        and inner_streak
+                        >= workflow.checkpoint.seen_inner_retired_streak_watermark
+                        + FRONTIER_STALL_THRESHOLD
+                    ):
+                        workflow.checkpoint.seen_inner_retired_streak_watermark = inner_streak
+                        reasons.append(
+                            f"[inner:{inner_dir.name}] frontier_stall_streak(non_advancing={inner_streak})"
+                        )
+                    inner_ref_lag = count_settled_candidates_behind_external_reference(
+                        inner_dir, inner_items
+                    )
+                    if inner_ref_lag == 0:
+                        workflow.checkpoint.seen_inner_reference_lag_watermark = 0
+                    elif (
+                        inner_ref_lag >= FRONTIER_STALL_THRESHOLD
+                        and inner_ref_lag
+                        >= workflow.checkpoint.seen_inner_reference_lag_watermark
+                        + FRONTIER_STALL_THRESHOLD
+                    ):
+                        workflow.checkpoint.seen_inner_reference_lag_watermark = inner_ref_lag
+                        reasons.append(
+                            f"[inner:{inner_dir.name}] external_reference_lag_streak("
+                            f"settled_behind_reference={inner_ref_lag})"
+                        )
+
         # 3. Dynamic expected check-in point derived from live experiment estimates or node p50 (zero magic constants).
         if (
             workflow.checkpoint.initial_checkin_done
@@ -796,6 +889,7 @@ async def maybe_rotate_watchdog_causally(
             ),
             applicable_principles=(
                 "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `shared/` behavioral probes, and open raw `artifacts/` outputs and execution logs directly while re-reading `workflows/principles/` on every check-in.",
+                "Audit both yourself and visible roles against corruption: verify your own prior expectations and guard against rubber-stamp `observe`, missed interceptions, or nitpicking; cross-check `Checker`-approved `mature` nodes at Layer 1 (demoting/invalidating flawed promotions via `repair_pool`), and at Layer 2 audit both `Supervisor`/outer `Checker` and managed Layer-1 workers, inner `Watchdog`, and inner `Checker`.",
                 "Judge work by real user outcome per unit time and compute cost: stand on the strongest available open-source floor first, verify that the core mechanism genuinely fires by unpacking real output behavior distributions, and stay in tight tracking posture until training genuinely converges along its trajectory to the expected target level rather than relaxing after non-crashing smoke checks or mid-run plateaus.",
                 "Enforce clean single-owner deep modules with unabbreviated names, zero leading-underscore helper functions, plain everyday documentation free of insider buzzwords, real end-to-end verification with zero new isolated unit tests, and full principle-first `Turn1Briefing` handoffs with zero local code patch recipes.",
             ),
@@ -838,6 +932,7 @@ async def apply_watchdog_decision(
         f"# Watchdog Priority-0 Review #{review_number} (`{decision.action}`)",
         "",
         f"- Summary: {decision.summary}",
+        f"- Self & peer anti-corruption check: {decision.corruption_self_and_peer_check}",
         "- Inspected primary files: " + ", ".join(f"`{p}`" for p in decision.inspected_paths),
     ]
     if decision.stated_principles:

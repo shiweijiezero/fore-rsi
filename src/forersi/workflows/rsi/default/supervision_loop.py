@@ -460,6 +460,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 else RsiStep.DIAGNOSE_INNER
             )
             wake_reasons = ["supervisor_kicked_respawn"]
+            feedback = workflow.checkpoint.pending_feedback
+            workflow.checkpoint.pending_feedback = None
             workflow.save_checkpoint()
             continue
         except AgentQuotaExhaustedError as quota_error:
@@ -581,6 +583,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             continue
 
         if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":
+            workflow.record_checker_directional_rejection(cid, verdict.reason)
             cand_item = workflow.exploration_pool.get(cid)
             workflow.exploration_pool.update(
                 cid,

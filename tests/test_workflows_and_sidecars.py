@@ -166,6 +166,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                'action': 'observe',\n"
         "                'inspected_paths': [str(intent_file)],\n"
         "                'summary': 'Cold-start task charter and telemetry verified.',\n"
+        "                'corruption_self_and_peer_check': 'Self-check: read operator_intent.md directly with zero compaction drift; peer-check: Explorer/Experimenter startup aligned with target.',\n"
         "                'next_check_after_seconds': 900,\n"
         "                'expected_delta_evidence': '#0 and #1 settle cleanly.',\n"
         "                'horizon_mode': 'normal',\n"

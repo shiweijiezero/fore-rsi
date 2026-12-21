@@ -127,6 +127,18 @@ class EvidenceAndDynamicsReview(BaseModel):
 
     inspected_files: list[str] = Field(default_factory=list)
     reanchored_principles_and_raw_evidence: str = ""
+    corruption_self_and_inner_audit: RequiredText = Field(
+        description=(
+            "Explicit self-check and inner-team anti-corruption audit: (1) self-check whether you read complete "
+            "inner candidate source modules, `shared/` primary files, and raw `artifacts/` rather than "
+            "`checkpoint.json`/`record.md`/`watchdog/*.md` or diff snippets alone, and whether your prior "
+            "`.workflow-switch` candidate actually narrowed external-floor/target gaps without inflating oversight "
+            "spend or sneaking in magic constants/counters (retire cleanly if falsified); (2) cross-audit inner "
+            "workers, inner `Watchdog`, and inner `Checker` against raw artifacts and invoke "
+            "`replace_inner_watchdog` if inner `Watchdog` rubber-stamped weak floors, premature under-trained "
+            "handoffs, hollow smoke probes, or nitpicking."
+        ),
+    )
     evaluation_complete_and_accurate: bool = True
     inaccurate_node_ids: list[str] = Field(default_factory=list)
     prior_workflow_effect: RequiredText
@@ -160,7 +172,13 @@ class SupervisionTurnDecision(BaseModel):
     active_inner_session: str | None = None
     observing_candidate_id: str | None = None
     candidate_id: str | None = None
-    analysis_summary: str | None = None
+    analysis_summary: str | None = Field(
+        default=None,
+        description=(
+            "Explicit plain-language summary stating the governing principles re-read and applied, first-hand "
+            "raw inner/workflow source and `artifacts/` evidence verified, and self/inner anti-corruption findings."
+        ),
+    )
     experiment_summary: str | None = None
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
     confirmed_stop_condition: str | None = None
@@ -354,6 +372,7 @@ class SupervisorAgent(BaseAgent):
     async def submit_evidence_and_dynamics_review(
         self,
         prior_workflow_effect: str,
+        corruption_self_and_inner_audit: str,
         *,
         requires_workflow_change: bool,
         inspected_files: list[str] | None = None,
@@ -384,6 +403,7 @@ class SupervisorAgent(BaseAgent):
             review = EvidenceAndDynamicsReview(
                 inspected_files=inspected_files or [],
                 reanchored_principles_and_raw_evidence=reanchored_principles_and_raw_evidence.strip(),
+                corruption_self_and_inner_audit=corruption_self_and_inner_audit,
                 evaluation_complete_and_accurate=evaluation_complete_and_accurate,
                 inaccurate_node_ids=inaccurate_node_ids or [],
                 prior_workflow_effect=prior_workflow_effect,
@@ -945,6 +965,9 @@ def write_latest_rsi_review_ledger(
         "## Re-Read Governing Principles & Verified Raw Evidence",
         review.reanchored_principles_and_raw_evidence
         or "See `dynamics_and_imbalance_diagnosis` and `inspected_files` below.",
+        "",
+        "## Self & Inner-Oversight Anti-Corruption Audit",
+        review.corruption_self_and_inner_audit,
         "",
         "## Dynamics, Convergence & Oversight Diagnosis",
         review.dynamics_and_imbalance_diagnosis,

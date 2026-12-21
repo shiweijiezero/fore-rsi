@@ -20,9 +20,9 @@ forersi --session rsi-inference \
 
 | Path | Responsibility |
 | --- | --- |
-| `workflow.py` | `RsiDefaultWorkflow` host managing inner-session bindings, combined outer and inner budget accounting, and graduation handoff notes |
+| `workflow.py` | `RsiDefaultWorkflow` host managing inner-session bindings, optional outer `sidecar-watchdog` attachment (`Watchdog` quota), combined outer and inner budget accounting, and graduation handoff notes |
 | `supervision_loop.py` | Declarative supervision state graph, zero-prose physical telemetry headers, reactive inner-session wakeups, and two-pass blind `Checker` verification |
-| `tools.py` | `Coordinator`, `Supervisor`, and `Checker` roles, delta-only candidate scaffolding, live `.workflow-switch` staging, and causal inner Watchdog resets |
+| `tools.py` | `Coordinator`, `Supervisor`, and `Checker` roles, mutual self/inner anti-corruption audits, delta-only candidate scaffolding, live `.workflow-switch` staging, and causal inner Watchdog resets |
 | `checkpoint.py` | Durable checkpoint model tracking managed inner sessions, active first-lap hypotheses, and review schedules |
 | `prompts/` | Jinja2 templates for inner-run diagnosis, workflow overlay authoring, and two-pass blind verification |
 | `knowledge_base/` | Built-in Workflow-layer SDK and process-design knowledge articles |

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -123,26 +125,97 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
     # Read-only directory access, handoff, and prompt context queries
     # ------------------------------------------------------------------
 
-    def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Grant read access to `<session>`, `<target_session>`, and candidate checkouts."""
-        target_dirs = collect_target_accessible_directories(
-            self.resolve_target_session_dir(),
-            pool=self.attached_parent.exploration_pool
-            if self.attached_parent is not None
-            else None,
+    def resolve_managed_inner_session_dir(self, target_dir: Path | None = None) -> Path | None:
+        """Resolve an active inner session directory when supervising a Layer-2 `rsi-default` session.
+
+        Returns `None` for Layer-1 sessions (`task-default`, `task-inference`, `forersi-maintain`)
+        so Layer-1 `Watchdog` remains strictly scoped to Layer-1 artifacts.
+        """
+        resolved_target = target_dir or self.resolve_target_session_dir()
+        if resolved_target is None or not resolved_target.is_dir():
+            return None
+        resolved_target = resolved_target.resolve()
+
+        raw_candidates: list[str] = []
+        parent = self.attached_parent
+        if parent is not None:
+            inner_hook = getattr(parent, "resolve_active_inner_directory", None)
+            if callable(inner_hook):
+                hook_dir = inner_hook()
+                if isinstance(hook_dir, Path) and hook_dir.is_dir():
+                    resolved_inner = hook_dir.resolve()
+                    if resolved_inner != resolved_target:
+                        return resolved_inner
+            parent_ckpt = getattr(parent, "checkpoint", None)
+            active_inner = getattr(parent_ckpt, "active_inner_session", None)
+            if isinstance(active_inner, str) and active_inner.strip():
+                raw_candidates.append(active_inner.strip())
+
+        ckpt_file = (
+            resolved_target
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / CHECKPOINT_FILENAME
         )
-        return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
+        if ckpt_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                payload = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(payload, Mapping):
+                    active_raw = payload.get("active_inner_session")
+                    if isinstance(active_raw, str) and active_raw.strip():
+                        raw_candidates.append(active_raw.strip())
+                    managed_raw = payload.get("managed_inner_sessions")
+                    if isinstance(managed_raw, list):
+                        for entry in managed_raw:
+                            if isinstance(entry, str) and entry.strip():
+                                raw_candidates.append(entry.strip())
+
+        for raw_ref in raw_candidates:
+            with suppress(OSError, ValueError):
+                _, _, candidate_dir = resolve_monitored_session_target(
+                    resolved_target.parent, raw_ref
+                )
+                resolved_inner = candidate_dir.resolve()
+                if resolved_inner.is_dir() and resolved_inner != resolved_target:
+                    return resolved_inner
+        return None
+
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Grant read access to `<session>`, `<target_session>`, parent scope, and managed inner checkouts."""
+        target_dir = self.resolve_target_session_dir()
+        dirs: list[Path] = [*super().workflow_accessible_directories()]
+        if self.attached_parent is not None:
+            dirs.extend(self.attached_parent.workflow_accessible_directories())
+        dirs.extend(
+            collect_target_accessible_directories(
+                target_dir,
+                pool=self.attached_parent.exploration_pool
+                if self.attached_parent is not None
+                else None,
+            )
+        )
+        inner_dir = self.resolve_managed_inner_session_dir(target_dir)
+        if inner_dir is not None:
+            dirs.extend(collect_target_accessible_directories(inner_dir))
+        return prune_covered_directories(dirs)
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize monitored `<target_session>` charter and frontier brief files."""
+        """Prioritize monitored `<target_session>` (and managed inner) charter and frontier files."""
         base_paths = list(super().compaction_reanchor_paths(agent))
         priority: list[Path] = []
         target_dir = self.resolve_target_session_dir()
+        scan_roots: list[Path] = []
         if target_dir is not None:
+            scan_roots.append(target_dir)
+            inner_dir = self.resolve_managed_inner_session_dir(target_dir)
+            if inner_dir is not None and inner_dir != target_dir:
+                scan_roots.append(inner_dir)
+        for root_dir in scan_roots:
             for candidate in (
-                operator_intent_file_path(target_dir),
-                decision_ledger_file_path(target_dir),
-                (target_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
+                operator_intent_file_path(root_dir),
+                decision_ledger_file_path(root_dir),
+                (root_dir / "shared" / "target_profile.md").resolve(),
+                (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
             ):
                 if candidate.is_file() and candidate not in priority:
                     priority.append(candidate)
@@ -198,11 +271,13 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             if isinstance(raw, Mapping):
                 inherited.update(raw)
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
+        inner_dir = self.resolve_managed_inner_session_dir(target_root)
         return {
             **inherited,
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
             "target_session_directory": target_root,
+            "managed_inner_session_directory": inner_dir,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
             "knowledge_base": self.target_knowledge_base(),

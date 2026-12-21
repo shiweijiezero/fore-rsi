@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-watchdog`
 
-`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is a zero-idle-token oversight circuit breaker for live or saved sessions. `Watchdog` sleeps between adaptive check-in horizons and wakes immediately on physical progress anomalies to inspect raw workspace diffs and exit codes, steer healthy in-flight turns with new facts, terminate and respawn drifted turns with clean four-section Turn-1 briefings, or repair invalid pool measurements without editing workflow source or ghostwriting `knowledge_base/`. After each published verdict it resets to a thin conversation reconciled against its prior expectation ledger.
+`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is a zero-idle-token oversight circuit breaker for live or saved sessions. `Watchdog` maintains a continuous KV-cached conversation (rotating only on causal accountability resets, outer replacements, or context-watermark handoffs) across adaptive check-in horizons and immediate physical anomaly wakes, auditing both itself and every visible participant: Layer-1 `Watchdog` checks Layer-1 workers and `Checker`-approved `mature` nodes without seeing Layer 2, while a Layer-2 `Watchdog` sees both Layer 2 (`Supervisor`, outer `Checker`) and the managed Layer-1 session (`Explorer`/`Experimenter`, inner `Watchdog`, inner `Checker`). It steers healthy in-flight turns with objective facts, restarts drifted turns with clean four-section Turn-1 briefings, and repairs invalid pool measurements without editing workflow source or ghostwriting `knowledge_base/`.
 
 ## Run it
 
