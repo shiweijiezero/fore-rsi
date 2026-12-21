@@ -279,11 +279,15 @@ def match_active_landmarks_for_key(
     key: ComparisonKey,
     landmarks: Sequence[ReferenceLandmark],
 ) -> tuple[ReferenceLandmark, ...]:
-    """Return unfalsified, environment-eligible landmarks matching `key` across all three tiers."""
+    """Return unfalsified landmarks matching `key`, requiring floor reproducibility in env."""
     return tuple(
         landmark
         for landmark in match_landmarks_for_key(key, landmarks)
-        if not landmark.falsified_by_checker and landmark.reproducible_in_env is not False
+        if not landmark.falsified_by_checker
+        and (
+            landmark.kind not in ("oss_floor", "official_reference")
+            or landmark.reproducible_in_env is not False
+        )
     )
 
 
@@ -355,9 +359,10 @@ def evaluate_landmark_gaps(
 
     Floor selection picks the best landmark with `kind in ('oss_floor', 'official_reference')`,
     `reproducible_in_env is not False`, and `not falsified_by_checker`. Target selection picks the
-    best landmark with `kind in ('leaderboard_target', 'theoretical_bound')`. Relative percentage
-    gaps divide by `abs(anchor.value)` so trailing a fast anchor (such as `117,952 ms` vs
-    `97,072 ms`) reports an uncompressed deficit (`BEHIND by +20880 ms (-21.51% vs floor)`).
+    best landmark with `kind in ('leaderboard_target', 'theoretical_bound')` and
+    `not falsified_by_checker`. Relative percentage gaps divide by `abs(anchor.value)` so trailing
+    a fast anchor (such as `117,952 ms` vs `97,072 ms`) reports an uncompressed deficit
+    (`BEHIND by +20880 ms (-21.51% vs floor)`).
     """
     if not landmarks:
         return AnchorGapSummary(key=key)

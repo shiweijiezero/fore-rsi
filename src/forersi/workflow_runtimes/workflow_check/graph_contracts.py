@@ -12,13 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.state_graph import StateGraph, discover_workflow_state_graphs
+from forersi.workflow_runtimes.state_graph import StateGraph
 
 from .models import ConversationContinuityKind, StateGraphSummary, StateStepSummary
 
 __all__ = [
     "describe_companion_continuity",
-    "discover_workflow_state_graphs",
     "match_role_for_graph",
     "summarize_companion_turn_gates",
     "summarize_state_graph",

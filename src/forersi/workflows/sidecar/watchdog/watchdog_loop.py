@@ -664,6 +664,11 @@ async def wait_for_watchdog_anomaly(
         )
         pulse_monitor.seed_baseline(inner_key, initial_inner_pulses)
         seeded_inner_keys.add(inner_key)
+    target_reset_origins = (
+        resolve_target_reset_origin_steps(workflow, target_dir)
+        if parent is None
+        else frozenset()
+    )
 
     while (
         not workflow.shutting_down
@@ -920,19 +925,14 @@ async def wait_for_watchdog_anomaly(
             )
             if target_snap is not None:
                 turn_delta = target_snap.settled_worker_turns - ckpt.seen_target_settled_turns
-                origin_steps = (
-                    resolve_target_reset_origin_steps(workflow, target_dir)
-                    if turn_delta > 0 and target_snap.live_running_worker_agents > 0
-                    else frozenset()
-                )
                 at_cycle_boundary = (
                     target_snap.live_running_worker_agents == 0
                     or (
-                        bool(origin_steps)
+                        bool(target_reset_origins)
                         and bool(target_snap.active_worker_steps)
-                        and set(target_snap.active_worker_steps) <= origin_steps
+                        and set(target_snap.active_worker_steps) <= target_reset_origins
                     )
-                    or (not origin_steps and turn_delta >= FRONTIER_STALL_THRESHOLD)
+                    or (not target_reset_origins and turn_delta >= FRONTIER_STALL_THRESHOLD)
                 )
                 if turn_delta > 0 and at_cycle_boundary:
                     ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
@@ -1176,22 +1176,29 @@ def resolve_target_reset_origin_steps(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path | None,
 ) -> frozenset[str]:
-    """Collect declared `StateGraph.reset_origins` step names for the monitored target workflow."""
-    target_definition = resolve_target_workflow_definition(workflow, target_dir)
-    if target_definition is None:
+    """Return cached declared `StateGraph.reset_origins` step names for `target_dir`."""
+    if target_dir is None or not target_dir.is_dir():
         return frozenset()
-    target_cls = (
-        target_definition if isinstance(target_definition, type) else type(target_definition)
-    )
-    if not issubclass(target_cls, BaseWorkflow):
-        return frozenset()
-    module_file = inspect.getsourcefile(target_cls)
-    pkg_dir = Path(module_file).resolve().parent if module_file else None
-    return frozenset(
-        str(origin)
-        for graph in discover_workflow_state_graphs(target_cls, pkg_dir)
-        for origin in graph.reset_origins
-    )
+    resolved_target = target_dir.resolve()
+    cached = workflow.cached_target_reset_origins
+    if cached is not None and cached[0] == resolved_target:
+        return cached[1]
+    target_definition = resolve_target_workflow_definition(workflow, resolved_target)
+    origins: frozenset[str] = frozenset()
+    if target_definition is not None:
+        target_cls = (
+            target_definition if isinstance(target_definition, type) else type(target_definition)
+        )
+        if issubclass(target_cls, BaseWorkflow):
+            module_file = inspect.getsourcefile(target_cls)
+            pkg_dir = Path(module_file).resolve().parent if module_file else None
+            origins = frozenset(
+                str(origin)
+                for graph in discover_workflow_state_graphs(target_cls, pkg_dir)
+                for origin in graph.reset_origins
+            )
+    workflow.cached_target_reset_origins = (resolved_target, origins)
+    return origins
 
 
 def resolve_preemptable_target_roles(

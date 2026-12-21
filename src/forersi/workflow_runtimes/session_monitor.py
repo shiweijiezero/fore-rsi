@@ -956,11 +956,7 @@ def count_settled_candidates_behind_external_reference(
     ]
     if not settled_candidates:
         return 0
-    landmarks = [
-        landmark
-        for landmark in read_reference_landmarks(session_dir)
-        if landmark.reproducible_in_env is not False and not landmark.falsified_by_checker
-    ]
+    landmarks = read_reference_landmarks(session_dir)
     if not landmarks:
         return 0
     _, groups = group_measurements(item_list, include_stage_history=False)
