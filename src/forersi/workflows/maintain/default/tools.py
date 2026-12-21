@@ -124,7 +124,13 @@ class CausalAndAssetAudit(BaseModel):
     upstream_dissolution_checked: bool
     zero_code_closure_viable: bool = False
     maintenance_liability_risk: RequiredText
-    rationale: RequiredText
+    rationale: RequiredText = Field(
+        description=(
+            "Explicitly state the governing principles re-read and applied, the firsthand full "
+            "source modules/callers/consumers and raw logs/artifacts inspected directly, and why "
+            "the proposed design solves the causal failure mode without maintenance liability."
+        )
+    )
 
 
 class CandidateRouteTradeoff(BaseModel):
@@ -188,7 +194,15 @@ class SliceExecutionReport(BaseModel):
     unresolved_defects: list[str] = Field(default_factory=list)
     zero_code_repro_command: str | None = None
     zero_code_disproof_log_evidence: str | None = None
-    summary_of_evidence: RequiredText
+    summary_of_evidence: RequiredText = Field(
+        description=(
+            "Explicitly state: (1) the specific principles and code/doc standards re-read in full "
+            "and applied on this slice; (2) the complete post-edit source files plus upstream "
+            "callers/downstream consumers, complete rendered prompts/doc chapters, and `<3s` "
+            "real-data probe outputs/logs inspected directly (never from `git diff` hunks alone); "
+            "and (3) what changed and passed verification."
+        )
+    )
 
 
 class MaintenanceTurnDecision(BaseModel):
@@ -199,7 +213,14 @@ class MaintenanceTurnDecision(BaseModel):
     action: MaintenanceAction
     candidate_id: str | None = None
     report_path: str | None = None
-    analysis_summary: RequiredText
+    analysis_summary: RequiredText = Field(
+        description=(
+            "Explicitly state the governing principles re-read and applied, the complete post-edit "
+            "source modules plus upstream callers/downstream consumers, full rendered prompts/doc "
+            "chapters, and real verification/probe outputs inspected directly beyond `git diff`, "
+            "and why the candidate satisfies 100% of the charter scope."
+        )
+    )
     experiment_summary: str | None = None
     confirmed_stop_condition: str | None = None
     finalize_session: bool = False
@@ -214,7 +235,14 @@ class BlindTechnicalReview(BaseModel):
     zero_ceremony_ux: bool = True
     all_target_items_reconciled: bool = True
     tests_subtracted_cleanly: bool = True
-    independent_reconstruction: RequiredText
+    independent_reconstruction: RequiredText = Field(
+        description=(
+            "Explicitly state the governing review/code/doc principles applied, what changed "
+            "across complete post-edit source modules plus upstream callers/downstream consumers "
+            "and full rendered prompts/doc chapters (never from `git diff` hunks alone), and what "
+            "your firsthand probe/log inspection verified."
+        )
+    )
     adversarial_probe_attempted: RequiredText
     complete_modules_read: list[str] = Field(default_factory=list)
     historical_and_symmetry_verified: bool
@@ -235,7 +263,12 @@ class MaintenanceCheckDecision(BaseModel):
     blocking_defects: list[str] = Field(default_factory=list)
     rejection_kind: MaintenanceRejectionKind | None = None
     followup_notes: list[str] = Field(default_factory=list)
-    reason: RequiredText
+    reason: RequiredText = Field(
+        description=(
+            "Explicitly cite the governing principles applied, the firsthand raw files and local "
+            "verification outputs checked, and the concrete causal basis for approval or rejection."
+        )
+    )
     confirmed_stop_condition: str | None = None
 
 

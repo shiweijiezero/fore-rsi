@@ -13,13 +13,15 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 
 ## 内置工作流导航
 
+命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话并在遇到共性流程瓶颈时在线演进工作流。需要单层直接运行任务时，显式传入 `--workflow task-default` 或 `--workflow task-inference`。
+
 每个内置工作流都在它自己的 `workflow.py` 同目录下维护一份 `README.md`，说明角色分工、目录约定与扩展点：
 
 | 所属层 | `--workflow` 参数 | 作用 | 说明文档 |
 | --- | --- | --- | --- |
-| 任务层 | `task-default` | 多分支并行探索、实验评测与独立盲审晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
-| 任务层 | `task-inference` | 分析模型与显卡瓶颈，优化大模型推理服务 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
-| 工作流层 | `rsi-default` | 诊断真实任务运行记录，在线演进并热切换工作流 | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
+| 工作流层 | `rsi-default` | 默认入口工作流，托管并诊断真实任务运行记录，在线演进与热切换工作流 | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
+| 任务层 | `task-default` | 单层直接运行的多分支探索、实验评测与独立盲审晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
+| 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中盲审基线、历史导入与候选晋级 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | 通用子工作流 | `sidecar-watchdog` | 仅在物理异常脉冲时唤醒，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
@@ -183,7 +185,7 @@ super().__init__(
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
 - `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话目录，保留 `self.shared_cache`。
 
-跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。支持外部研究的工作流（`task-default`、`task-inference`、`sidecar-checker`、`sidecar-knowledge`）内置零密钥检索与全文工具 `research_search` 与 `research_fetch_fulltext`（`forersi.utils.research_fetch`），配合多轮 `complete_primary_study(..., continue_study=True)` 持续更新 `shared/research_corpus.md`。长跑循环中可通过上下文压缩后的 `[PRINCIPLE RE-ANCHOR DUE]` 自检一手原则，并在工作单元结清后调用 `await author.rotate_conversation_if_needed()` 平滑轮换会话。
+跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。支持外部研究的工作流内置零密钥检索与全文拉取工具 `research_search` 与 `research_fetch_fulltext`。调用 `complete_primary_study` 会将多轮调研记入 `shared/research_corpus.md`，同时把外部开源地板与目标锚点校准至 `shared/reference_landmarks.json`。长跑循环中可配合 `shared/` 下的瓶颈能力探针（检验真实收益上限与 `artifacts/` 原始输出行为，区分于基础连通自检）以及选方向与结项拐点的文字反思，并在工作单元结清后调用 `await author.rotate_conversation_if_needed()` 平滑轮换会话。
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
