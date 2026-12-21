@@ -52,6 +52,7 @@ __all__ = [
     "format_landmark_number",
     "group_measurements",
     "improvement_percent",
+    "match_active_landmarks_for_key",
     "match_landmarks_for_key",
     "node_references_token",
     "relative_improvement_percent",
@@ -274,6 +275,18 @@ def match_landmarks_for_key(
     return tuple(composite_scoped)
 
 
+def match_active_landmarks_for_key(
+    key: ComparisonKey,
+    landmarks: Sequence[ReferenceLandmark],
+) -> tuple[ReferenceLandmark, ...]:
+    """Return unfalsified, environment-eligible landmarks matching `key` across all three tiers."""
+    return tuple(
+        landmark
+        for landmark in match_landmarks_for_key(key, landmarks)
+        if not landmark.falsified_by_checker and landmark.reproducible_in_env is not False
+    )
+
+
 def build_reference_match_tokens(raw_reference: str) -> tuple[str, ...]:
     """Derive case-folded identifier tokens (`owner__repo`, `owner/repo`, `repo`) for citation checks."""
     cleaned = raw_reference.strip().strip("/").lower()
@@ -351,7 +364,7 @@ def evaluate_landmark_gaps(
 
     _, _, unit, direction = key
     higher_is_better = direction == "higher"
-    matched = match_landmarks_for_key(key, landmarks)
+    matched = match_active_landmarks_for_key(key, landmarks)
     if not matched:
         return AnchorGapSummary(key=key)
 
@@ -359,14 +372,11 @@ def evaluate_landmark_gaps(
         landmark
         for landmark in matched
         if landmark.kind in ("oss_floor", "official_reference")
-        and landmark.reproducible_in_env is not False
-        and not landmark.falsified_by_checker
     ]
     target_candidates = [
         landmark
         for landmark in matched
         if landmark.kind in ("leaderboard_target", "theoretical_bound")
-        and not landmark.falsified_by_checker
     ]
 
     def orient(landmark: ReferenceLandmark) -> float:

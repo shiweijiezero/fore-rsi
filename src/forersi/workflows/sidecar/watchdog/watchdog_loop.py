@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -21,6 +22,7 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -47,6 +49,7 @@ from forersi.workflow_runtimes.session_monitor import (
     read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -917,9 +920,21 @@ async def wait_for_watchdog_anomaly(
             )
             if target_snap is not None:
                 turn_delta = target_snap.settled_worker_turns - ckpt.seen_target_settled_turns
-                if turn_delta > 0 and (
-                    target_snap.live_running_worker_agents == 0 or turn_delta >= 4
-                ):
+                origin_steps = (
+                    resolve_target_reset_origin_steps(workflow, target_dir)
+                    if turn_delta > 0 and target_snap.live_running_worker_agents > 0
+                    else frozenset()
+                )
+                at_cycle_boundary = (
+                    target_snap.live_running_worker_agents == 0
+                    or (
+                        bool(origin_steps)
+                        and bool(target_snap.active_worker_steps)
+                        and set(target_snap.active_worker_steps) <= origin_steps
+                    )
+                    or (not origin_steps and turn_delta >= FRONTIER_STALL_THRESHOLD)
+                )
+                if turn_delta > 0 and at_cycle_boundary:
                     ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
                     reasons.append(f"outer_session_turn_settled(turns=+{turn_delta})")
                 elif reasons:
@@ -1155,6 +1170,28 @@ def resolve_target_workflow_definition(
     with suppress(Exception):
         return load_workflow_class(saved_name)
     return None
+
+
+def resolve_target_reset_origin_steps(
+    workflow: SidecarWatchdogWorkflow,
+    target_dir: Path | None,
+) -> frozenset[str]:
+    """Collect declared `StateGraph.reset_origins` step names for the monitored target workflow."""
+    target_definition = resolve_target_workflow_definition(workflow, target_dir)
+    if target_definition is None:
+        return frozenset()
+    target_cls = (
+        target_definition if isinstance(target_definition, type) else type(target_definition)
+    )
+    if not issubclass(target_cls, BaseWorkflow):
+        return frozenset()
+    module_file = inspect.getsourcefile(target_cls)
+    pkg_dir = Path(module_file).resolve().parent if module_file else None
+    return frozenset(
+        str(origin)
+        for graph in discover_workflow_state_graphs(target_cls, pkg_dir)
+        for origin in graph.reset_origins
+    )
 
 
 def resolve_preemptable_target_roles(

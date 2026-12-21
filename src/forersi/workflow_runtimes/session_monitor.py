@@ -152,6 +152,7 @@ class SessionSnapshot:
     experiment_blocker: str | None = None
     live_running_agents: int = 0
     live_running_worker_agents: int = 0
+    active_worker_steps: tuple[str, ...] = ()
     settled_worker_turns: int = 0
     target_profile_ready: bool = False
     experiment_runbook_ready: bool = False
@@ -636,6 +637,17 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         if row.get("state") in ("running", "queued")
         and not str(row.get("member") or "").startswith(global_prefix)
     )
+    active_worker_steps = tuple(
+        sorted(
+            {
+                step
+                for row in live_agents
+                if row.get("state") in ("running", "queued")
+                and not str(row.get("member") or "").startswith(global_prefix)
+                and (step := str(row.get("step") or "").strip())
+            }
+        )
+    )
     settled_worker_turns = read_cached_settled_worker_turns(session_dir)
 
     counters = read_cached_pool_counters(session_dir)
@@ -665,6 +677,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
         live_running_worker_agents=running_worker_agents,
+        active_worker_steps=active_worker_steps,
         settled_worker_turns=settled_worker_turns,
         target_profile_ready=target_profile_ready,
         experiment_runbook_ready=experiment_runbook_ready,
