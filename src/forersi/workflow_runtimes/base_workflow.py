@@ -471,6 +471,17 @@ class BaseWorkflow(ABC):
         return {}
 
     @classmethod
+    def resolve_coupled_inner_workflow_spec(
+        cls,
+        *,
+        task_text: str = "",
+        reference_workflow_specs: Sequence[str] = (),
+    ) -> str | None:
+        """Return the inner workflow spec supervised by an outer meta-workflow, or `None`."""
+        _ = task_text, reference_workflow_specs
+        return None
+
+    @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:
         """Verify persisted session stores in `session_directory` before reopening or resuming."""
         import sqlite3
@@ -1175,8 +1186,7 @@ class BaseWorkflow(ABC):
 
         def is_entry_or_coordinator(candidate: BaseAgent) -> bool:
             return (
-                candidate.agent_runtime.operator_chat_owned
-                or candidate.role_name == "Coordinator"
+                candidate.agent_runtime.operator_chat_owned or candidate.role_name == "Coordinator"
             )
 
         def is_eligible_recipient(candidate: BaseAgent) -> bool:

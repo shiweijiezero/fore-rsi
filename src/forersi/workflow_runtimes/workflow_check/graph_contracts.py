@@ -18,9 +18,10 @@ from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.state_graph import StateGraph
 
-from .models import StateGraphSummary, StateStepSummary
+from .models import ConversationContinuityKind, StateGraphSummary, StateStepSummary
 
 __all__ = [
+    "describe_companion_continuity",
     "discover_workflow_state_graphs",
     "match_role_for_graph",
     "summarize_companion_turn_gates",
@@ -206,6 +207,24 @@ def summarize_state_graph(
     )
 
 
+def describe_companion_continuity(
+    role_name: str,
+    continuity_kind: ConversationContinuityKind | None,
+) -> str:
+    """Describe a companion sidecar turn gate using its actual extracted Python continuity policy."""
+    if continuity_kind == "unconditional_per_turn_reset":
+        return (
+            f"Unconditional per-turn reset {role_name} loop (`reset_conversation` after every turn)"
+        )
+    if continuity_kind == "per_invocation_blind_reset":
+        return f"On-demand blind-reset {role_name} gate (`reset_conversation` per invocation)"
+    if continuity_kind == "continuous_watermark_rotated":
+        return f"Continuous watermark-rotated {role_name} supervision loop"
+    if continuity_kind == "conditional_fault_reset":
+        return f"Fault-reset {role_name} supervision turn"
+    return f"Companion {role_name} supervision turn"
+
+
 def summarize_companion_turn_gates(
     *,
     lead_cls: type[BaseAgent],
@@ -213,6 +232,7 @@ def summarize_companion_turn_gates(
     sidecar_name: str,
     only_sidecar_dirs: Sequence[Path],
     prefixes: Sequence[str],
+    continuity_kind: ConversationContinuityKind | None = None,
 ) -> StateGraphSummary | None:
     """Build a `StateGraphSummary` from `ExpectedToolCalls` gates declared on a companion role."""
     gates: list[ExpectedToolCalls] = []
@@ -234,19 +254,17 @@ def summarize_companion_turn_gates(
                     step_templates.append(j2_path.relative_to(root).as_posix())
 
     default_tpl = step_templates[0] if len(step_templates) == 1 else f"{prefixes[0]}/system.j2"
+    continuity_prefix = describe_companion_continuity(role_name, continuity_kind)
 
     steps = tuple(
         StateStepSummary(
             state=gate.step,
-            purpose=(
-                f"Fresh-context {role_name} supervision turn requiring "
-                f"`{', '.join(sorted(gate.tools))}`."
-            ),
+            purpose=f"{continuity_prefix} requiring `{', '.join(sorted(gate.tools))}`.",
             template=default_tpl,
             exit_tools=tuple(sorted(gate.tools)),
             allowed_next=(gate.step,),
             require_all_exit_tools=gate.require_all,
-            is_reset_origin=True,
+            is_reset_origin=(continuity_kind != "continuous_watermark_rotated"),
         )
         for gate in gates
     )

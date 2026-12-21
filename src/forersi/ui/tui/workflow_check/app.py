@@ -50,6 +50,7 @@ from .view_models import (
     build_context_banner,
     build_inspector_entries,
     build_masthead_badges,
+    combined_tool_count,
     find_entry_index_for_target,
     format_tab_label,
 )
@@ -295,7 +296,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
             tab_key,
             language=self.language,
             compact=self.compact_layout,
-            tool_count=self.bundle.mcp_tools_checked,
+            tool_count=combined_tool_count(self.bundle),
             entry_count=len(self.entries),
         )
 

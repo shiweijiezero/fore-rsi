@@ -24,8 +24,24 @@ __all__ = [
     "collect_schema_vocabulary",
     "collect_template_chain_asts",
     "extract_and_lint_mcp_schemas",
+    "get_cached_prompt_environment",
     "verify_workflow_templates_ast",
 ]
+
+PROMPT_ENV_CACHE: dict[tuple[Path, ...], Any] = {}
+TEMPLATE_CHAIN_AST_CACHE: dict[tuple[int, str], tuple[jnodes.Template, ...]] = {}
+SCHEMA_VOCAB_CACHE: dict[tuple[int, int], tuple[frozenset[str], frozenset[str]]] = {}
+
+
+def get_cached_prompt_environment(prompts_dirs: Sequence[Path]) -> Any:
+    """Return a cached Jinja2 `Environment` keyed by resolved `prompts_dirs`."""
+    key = tuple(Path(p).resolve() for p in prompts_dirs if Path(p).is_dir())
+    cached = PROMPT_ENV_CACHE.get(key)
+    if cached is None:
+        cached = build_prompt_environment(key)
+        PROMPT_ENV_CACHE[key] = cached
+    return cached
+
 
 TOOL_VERB_PATTERN = (
     r"(?:submit|complete|request|announce|switch|claim|set_experiment|"
@@ -146,6 +162,9 @@ def collect_schema_vocabulary(
     all_role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Collect parameter names and JSON Schema `enum`/`const` strings across MCP tool schemas."""
+    vocab_key = (id(role_schemas), id(all_role_schemas) if all_role_schemas is not None else 0)
+    if (cached_vocab := SCHEMA_VOCAB_CACHE.get(vocab_key)) is not None:
+        return set(cached_vocab[0]), set(cached_vocab[1])
     param_names: set[str] = set()
     enum_values: set[str] = set()
 
@@ -184,6 +203,7 @@ def collect_schema_vocabulary(
             if schema_map is role_schemas:
                 param_names.update(tool_meta.get("properties", ()))
             walk_schema(tool_meta.get("parameters"))
+    SCHEMA_VOCAB_CACHE[vocab_key] = (frozenset(param_names), frozenset(enum_values))
     return param_names, enum_values
 
 
@@ -193,6 +213,10 @@ def collect_template_chain_asts(
     visited: set[str] | None = None,
 ) -> list[jnodes.Template]:
     """Parse `template_name` plus transitive `{% extends %}` and `{% include %}` AST trees."""
+    top_level = visited is None
+    cache_key = (id(env), template_name)
+    if top_level and (cached_chain := TEMPLATE_CHAIN_AST_CACHE.get(cache_key)) is not None:
+        return list(cached_chain)
     seen = set() if visited is None else visited
     if template_name in seen or env.loader is None:
         return []
@@ -204,6 +228,8 @@ def collect_template_chain_asts(
         if isinstance(node.template, jnodes.Const) and isinstance(node.template.value, str):
             with suppress(TemplateError):
                 asts.extend(collect_template_chain_asts(env, node.template.value, seen))
+    if top_level:
+        TEMPLATE_CHAIN_AST_CACHE[cache_key] = tuple(asts)
     return asts
 
 
@@ -233,7 +259,7 @@ def verify_workflow_templates_ast(
             )
         )
     )
-    env = build_prompt_environment(search_dirs)
+    env = get_cached_prompt_environment(search_dirs)
     for root in resolved_dirs:
         for j2_path in sorted(root.rglob("*.j2")):
             rel_name = j2_path.relative_to(root).as_posix()

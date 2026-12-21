@@ -35,6 +35,7 @@ __all__ = [
     "TAB_DOM_IDS",
     "VIEW_PANE_DOM_IDS",
     "WIDE_CATALOG_MIN_COLUMNS",
+    "CheckEntryGroup",
     "CheckInspectorEntry",
     "CheckTabKey",
     "WalkthroughPhase",
@@ -42,6 +43,7 @@ __all__ = [
     "build_context_banner",
     "build_inspector_entries",
     "build_masthead_badges",
+    "combined_tool_count",
     "extract_bracket_section_hint",
     "find_entry_index_for_target",
     "format_tab_label",
@@ -52,6 +54,7 @@ __all__ = [
 
 type CheckTabKey = Literal["walkthrough", "contracts", "sections"]
 type WalkthroughPhase = Literal["skipped_violations", "running", "completed", "error"]
+type CheckEntryGroup = Literal["prompt", "inner_prompt", "context"]
 
 WIDE_CATALOG_MIN_COLUMNS = 112
 
@@ -69,9 +72,9 @@ VIEW_PANE_DOM_IDS: dict[CheckTabKey, str] = {
 
 @dataclass(frozen=True, slots=True)
 class CheckInspectorEntry:
-    """One 100% untruncated rendered prompt section or task/reference file in Tab 3."""
+    """One 100% untruncated rendered prompt section, S1/S2 telemetry view, or task/ref file."""
 
-    kind: Literal["prompt", "task", "reference"]
+    kind: Literal["prompt", "inner_prompt", "task", "reference"]
     title: str
     catalog_label: str
     subtitle: str
@@ -87,25 +90,70 @@ class CheckInspectorEntry:
 # ------------------------------------------------------------------
 
 
+def combined_tool_count(bundle: WorkflowCheckBundle) -> int:
+    """Return total FastMCP tools verified across primary and coupled inner workflows."""
+    inner_tools = (
+        bundle.coupled_inner_bundle.mcp_tools_checked
+        if bundle.coupled_inner_bundle is not None
+        else 0
+    )
+    return bundle.mcp_tools_checked + inner_tools
+
+
+def compact_section_catalog_label(title: str) -> str:
+    """Shorten verbose cross-section titles cleanly for the 42-column Tab 3 catalog."""
+    compact = title.replace(" [menu_mode=true]", " [menu]")
+    compact = compact.replace(
+        "Telemetry Projection S1 [Sub-Floor Incremental Gains Over Weak #0]",
+        "Telemetry S1 [Sub-Floor]",
+    )
+    compact = compact.replace(
+        "Telemetry Projection S2 [Process-Compliant Multi-Node Plateau]",
+        "Telemetry S2 [Plateau]",
+    )
+    compact = compact.replace(
+        "PUBLICATION_BATCH_ENVELOPE [Rendered on S1]",
+        "PUBLICATION_ENVELOPE [S1]",
+    )
+    return compact
+
+
 def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspectorEntry, ...]:
-    """Assemble ordered Tab 3 entries across all rendered `M0..M3` prompts and context files."""
+    """Assemble ordered Tab 3 entries across primary prompts, coupled inner prompts, and files."""
     entries: list[CheckInspectorEntry] = []
     for title, body in bundle.cross_sections.items():
         byte_size = len(body.encode("utf-8", errors="replace"))
         line_count = len(body.splitlines()) or 1
-        compact_prompt = title.replace(" [menu_mode=true]", " [menu]")
         entries.append(
             CheckInspectorEntry(
                 kind="prompt",
                 title=title,
-                catalog_label=compact_prompt,
-                subtitle="Rendered prompt",
+                catalog_label=compact_section_catalog_label(title),
+                subtitle=f"Rendered prompt ({bundle.workflow_name})",
                 content=body,
                 lexer="markdown",
                 line_count=line_count,
                 byte_size=byte_size,
             )
         )
+
+    inner = bundle.coupled_inner_bundle
+    if inner is not None:
+        for inner_title, inner_body in inner.cross_sections.items():
+            byte_size = len(inner_body.encode("utf-8", errors="replace"))
+            line_count = len(inner_body.splitlines()) or 1
+            entries.append(
+                CheckInspectorEntry(
+                    kind="inner_prompt",
+                    title=f"[Inner {inner.workflow_name}] {inner_title}",
+                    catalog_label=f"[inner] {compact_section_catalog_label(inner_title)}",
+                    subtitle=f"Coupled inner prompt ({inner.workflow_name})",
+                    content=inner_body,
+                    lexer="markdown",
+                    line_count=line_count,
+                    byte_size=byte_size,
+                )
+            )
 
     ref_prefixes = {
         doc.title.split(" :: ", 1)[0]
@@ -170,13 +218,13 @@ def format_tab_label(
     if compact and zh:
         return {
             "walkthrough": "1 走查",
-            "contracts": f"2 工具 ({tool_count})",
+            "contracts": f"2 状态与工具 ({tool_count})",
             "sections": f"3 截面 ({entry_count})",
         }[tab_key]
     if compact:
         return {
             "walkthrough": "1 Report",
-            "contracts": f"2 Tools ({tool_count})",
+            "contracts": f"2 IR & Tools ({tool_count})",
             "sections": f"3 Prompts ({entry_count})",
         }[tab_key]
     if zh:
@@ -220,9 +268,9 @@ def build_masthead_badges(
     elif phase == "running":
         secs_int = int(max(0.0, elapsed_seconds))
         if compact:
-            label = f"走查 {secs_int}s" if zh else f"Run {secs_int}s"
+            label = f"预演 {secs_int}s" if zh else f"Run {secs_int}s"
         else:
-            label = f"只读走查 {secs_int}s" if zh else f"Walkthrough {secs_int}s"
+            label = f"四轨迹预演 {secs_int}s" if zh else f"Pre-mortem {secs_int}s"
         status_text.append(label, style=f"bold {COLOR_AMBER}")
     elif phase == "completed" and cognitive_result is not None:
         secs = cognitive_result.elapsed_seconds or max(0.0, elapsed_seconds)
@@ -302,33 +350,43 @@ def build_context_banner(
     compact: bool,
     terminal_width: int,
 ) -> Group:
-    """Build the two-line workflow package, task, and `--reference` context banner."""
+    """Build the two-line workflow package, coupled inner layer, task, and reference banner."""
     zh = language == "zh"
     max_cols = max(50, (terminal_width or 144) - 6)
     wf_prefix = "工作流 " if zh else "Workflow "
-    companions_str = ""
-    companion_prefix = ""
-    if bundle.companion_workflows and not compact:
-        companions_str = ", ".join(bundle.companion_workflows)
-        companion_prefix = "  |  监督角色 " if zh else "  |  Companions "
+    inner = bundle.coupled_inner_bundle
+
+    coupled_prefix = ""
+    coupled_str = ""
+    if inner is not None:
+        coupled_prefix = "  + 内层 " if zh else "  + Inner "
+        if inner.companion_workflows and not compact:
+            coupled_str = f"{inner.workflow_name} ({', '.join(inner.companion_workflows)})"
+        else:
+            coupled_str = inner.workflow_name
+    elif bundle.companion_workflows and not compact:
+        coupled_prefix = "  |  伴随监督 " if zh else "  |  Companions "
+        coupled_str = ", ".join(bundle.companion_workflows)
 
     reserved_line1 = (
         display_cell_len(wf_prefix)
         + display_cell_len(bundle.workflow_name)
         + 2
-        + display_cell_len(companion_prefix)
-        + display_cell_len(companions_str)
+        + display_cell_len(coupled_prefix)
+        + display_cell_len(coupled_str)
     )
     raw_pkg = str(bundle.package_dir) if bundle.package_dir is not None else bundle.workflow_spec
-    pkg_display = shorten_path_middle(raw_pkg, max(18, max_cols - reserved_line1))
+    pkg_budget = max(0, max_cols - reserved_line1)
+    pkg_display = shorten_path_middle(raw_pkg, pkg_budget) if pkg_budget >= 18 else ""
 
     line1 = Text(no_wrap=True)
     line1.append(wf_prefix, style="dim")
     line1.append(bundle.workflow_name, style=f"bold {COLOR_BLUE}")
-    line1.append(f"  {pkg_display}", style="dim")
-    if companions_str:
-        line1.append(companion_prefix, style="dim")
-        line1.append(companions_str, style=COLOR_SKY)
+    if coupled_str:
+        line1.append(coupled_prefix, style="dim")
+        line1.append(coupled_str, style=f"bold {COLOR_SKY}")
+    if pkg_display:
+        line1.append(f"  {pkg_display}", style="dim")
 
     if config.workflow.task is not None:
         raw_task_name = config.workflow.task.name
@@ -336,12 +394,12 @@ def build_context_banner(
         raw_task_name = "(默认探针任务)"
     else:
         raw_task_name = "(default probe task)"
-    task_label = shorten_path_middle(raw_task_name, 30 if compact else 42)
+    task_label = shorten_path_middle(raw_task_name, 26 if compact else 42)
 
     ref_docs_count = sum(1 for doc in bundle.context_documents if doc.category == "reference")
     if reference_directories:
         ref_names = ", ".join(path.name for path in reference_directories)
-        short_refs = shorten_path_middle(ref_names, 20 if compact else 32)
+        short_refs = shorten_path_middle(ref_names, 18 if compact else 32)
         if zh:
             ref_summary = f"{short_refs} ({ref_docs_count} 文件)"
         else:
@@ -426,7 +484,7 @@ def extract_bracket_section_hint(violation_text: str) -> str:
     if "::" not in header:
         return ""
     rhs = header.split("::", 1)[1].strip()
-    if rhs == "hygiene":
+    if rhs in ("hygiene", "wakeup-overlap"):
         return ""
     if rhs.startswith("AST(") and rhs.endswith(")"):
         return rhs[4:-1]

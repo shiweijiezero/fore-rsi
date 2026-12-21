@@ -27,6 +27,16 @@ __all__ = [
 ]
 
 BACKTICK_CALL_NAME_RE = re.compile(r"`([a-z][a-z0-9_]{2,})\s*(?:\([^`]*\))?`")
+AST_USAGE_CACHE: dict[tuple[int, str], AstVariableUsage] = {}
+BOOLEAN_FLAGS_CACHE: dict[tuple[int, str], list[tuple[str, bool]]] = {}
+STANDARD_RENDER_METHOD_OWNERS: frozenset[str] = frozenset(
+    {
+        "TaskPoolWorkflow",
+        "TaskDefaultWorkflow",
+        "SidecarCheckerWorkflow",
+        "SidecarWatchdogWorkflow",
+    }
+)
 STRING_VAR_SUFFIXES: tuple[str, ...] = (
     "_path",
     "_headline",
@@ -99,8 +109,12 @@ def render_ast_probed(
           --> bind workflow directories, MCP tool names, and `<var_name>` placeholders
           --> apply explicit branch `context_overrides` --> render full template string
     """
-    chain = collect_template_chain_asts(env, template_rel)
-    usage = scan_ast_variable_usage(chain)
+    usage_key = (id(env), template_rel)
+    usage = AST_USAGE_CACHE.get(usage_key)
+    if usage is None:
+        chain = collect_template_chain_asts(env, template_rel)
+        usage = scan_ast_variable_usage(chain)
+        AST_USAGE_CACHE[usage_key] = usage
 
     sorted_tools = sorted(role_schemas)
     primary_preferred = next(
@@ -200,9 +214,45 @@ def render_ast_probed(
         context.update(context_overrides)
 
     render_fn = getattr(workflow_obj, "render_role_prompt", None)
-    if callable(render_fn):
+    render_owner = (
+        getattr(render_fn.__func__, "__qualname__", "").split(".", 1)[0]
+        if callable(render_fn) and hasattr(render_fn, "__func__")
+        else ""
+    )
+    if callable(render_fn) and render_owner not in STANDARD_RENDER_METHOD_OWNERS:
         return str(render_fn(template_rel, context))
-    return str(env.get_template(template_rel).render(context))
+
+    merged: dict[str, Any] = {
+        "session_directory": workflow_obj.session_directory,
+        "workspaces_directory": getattr(
+            workflow_obj,
+            "workspaces_directory",
+            workflow_obj.session_directory / "workspaces",
+        ),
+        "shared_directory": workflow_obj.shared_directory,
+        "shared_docs": workflow_obj.shared_docs,
+        "shared_cache": workflow_obj.shared_cache,
+        "reference_sessions": workflow_obj.reference_sessions,
+    }
+    for optional_attr in ("knowledge_base", "overview_report_path", "frontier_brief_path"):
+        if hasattr(workflow_obj, optional_attr):
+            merged[optional_attr] = getattr(workflow_obj, optional_attr)
+    active_ctx_fn = getattr(workflow_obj, "active_prompt_context", None)
+    extra_ctx_fn = getattr(workflow_obj, "extra_prompt_context", None)
+    if callable(active_ctx_fn):
+        raw_extra = active_ctx_fn()
+        if isinstance(raw_extra, Mapping):
+            merged.update(raw_extra)
+    elif callable(extra_ctx_fn):
+        raw_extra = extra_ctx_fn()
+        if isinstance(raw_extra, Mapping):
+            merged.update(raw_extra)
+    if template_rel.startswith("coordinator/"):
+        snap_fn = getattr(workflow_obj, "global_situation_snapshot", None)
+        if callable(snap_fn):
+            merged.setdefault("global_situation_snapshot", snap_fn())
+    merged.update(context)
+    return str(env.get_template(template_rel).render(merged))
 
 
 def scan_ast_variable_usage(chain: Sequence[jnodes.Template]) -> AstVariableUsage:
@@ -446,6 +496,10 @@ def discover_boolean_mode_flags(
     template_rel: str,
 ) -> list[tuple[str, bool]]:
     """Return `(var_name, default_bool)` mode flags declared via `| default(true/false)` in ASTs."""
+    cache_key = (id(env), template_rel)
+    cached_flags = BOOLEAN_FLAGS_CACHE.get(cache_key)
+    if cached_flags is not None:
+        return list(cached_flags)
     flags: dict[str, bool] = {}
     for tree in collect_template_chain_asts(env, template_rel):
         for node in tree.find_all(jnodes.Filter):
@@ -459,7 +513,9 @@ def discover_boolean_mode_flags(
                 var_name = node.node.name
                 if var_name != "allow_remote_pr_actions":
                     flags.setdefault(var_name, node.args[0].value)
-    return sorted(flags.items())
+    result = sorted(flags.items())
+    BOOLEAN_FLAGS_CACHE[cache_key] = result
+    return list(result)
 
 
 def is_distinct_branch_variant(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Sandbox workflow instantiation, companion sidecar mounting, and Layer-1 check orchestration."""
+"""Sandbox workflow instantiation, dual-layer outer/inner coupling, and Layer-1 check orchestration."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,6 +37,11 @@ from .graph_contracts import (
     verify_state_graph,
 )
 from .models import StateGraphSummary, WorkflowCheckBundle
+from .orchestration_ir import (
+    WorkflowIntrospectionUnit,
+    extract_orchestration_ir,
+    infer_role_continuity_policy,
+)
 from .schema_and_ast import (
     audit_rendered_prompt_tool_drift,
     extract_and_lint_mcp_schemas,
@@ -51,10 +57,31 @@ COMPANION_SIDECAR_MAP: Mapping[str, str] = {
     "Checker": "sidecar-checker",
     "Watchdog": "sidecar-watchdog",
 }
+META_SUPERVISION_TOOL_MARKERS: frozenset[str] = frozenset(
+    {
+        "attach_inner_session",
+        "replace_inner_watchdog",
+        "switch_inner_workflow",
+    }
+)
 MODEL_TOKEN_RE = re.compile(
     r"\b(gemini-[a-z0-9.-]+|claude-[a-z0-9.-]+|gpt-[a-z0-9.-]+|o[134]-[a-z0-9.-]+)\b",
     re.IGNORECASE,
 )
+TASK_WORKFLOW_SPEC_RE = re.compile(
+    r"(?:--workflow\s+|inner[ _-]workflow\s*[:=]\s*`?|`)(task-[a-z0-9_-]+|[A-Za-z0-9_./-]+/workflow\.py|[A-Za-z0-9_./-]+)",
+    re.IGNORECASE,
+)
+HYGIENE_VIOLATIONS_CACHE: dict[tuple[Path, int], tuple[str, ...]] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedWorkflowVerification:
+    """Internal result pairing a `WorkflowCheckBundle` with live sandbox introspection units."""
+
+    bundle: WorkflowCheckBundle
+    session_directory: Path
+    units: tuple[WorkflowIntrospectionUnit, ...]
 
 
 def verify_workflow_contracts(
@@ -62,17 +89,20 @@ def verify_workflow_contracts(
     *,
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
+    inner_workflow_spec: str | Path | None = None,
 ) -> WorkflowCheckBundle:
     """Verify any ForeRSI workflow package inside an isolated temporary sandbox (0 LLM tokens).
 
-    Called by `forersi check`, `WorkflowCheckApp`, and `scripts/verify_local.py`.
+    Called by `forersi check`, `WorkflowCheckApp`, `RsiDefaultWorkflow`, and `scripts/verify_local.py`.
 
     Verification flow:
         canonicalize spec & load workflow class --> resolve actual `package_dir`
           --> instantiate primary workflow + declared companion sidecars in temp sandbox
+          --> when outer meta-workflow supervises an inner workflow, instantiate coupled inner
+              workflow + inner `sidecar-checker` & `sidecar-watchdog` in the same temp sandbox
           --> extract & lint live FastMCP schemas --> verify `StateGraph` reachability & liveness
-          --> parse all `.j2` AST chains --> probe multi-branch cross-sections (`M0..M3`)
-          --> audit tool/parameter drift & load read-only `--task` / `--reference/shared/` docs
+          --> parse `.j2` AST chains --> render `M0..M3` + non-empty `S1/S2` telemetry cross-sections
+          --> extract zero-magic Python control-loop & cross-state Def-Use IR (`orchestration_ir`)
     """
     canonical_spec = loader.canonicalize_workflow_spec(str(workflow_spec).strip())
     prior_no_bytecode = sys.dont_write_bytecode
@@ -80,14 +110,18 @@ def verify_workflow_contracts(
     try:
         workflow_cls = loader.load_workflow_class(canonical_spec)
         with tempfile.TemporaryDirectory(prefix="frsi-wf-check-") as sandbox:
+            sandbox_path = Path(sandbox).resolve()
             return verify_loaded_workflow(
                 workflow_cls,
                 canonical_spec,
                 workflow_cls.workflow_name,
-                Path(sandbox).resolve(),
-                task_file,
-                reference_directories,
-            )
+                sandbox_path,
+                task_file=task_file,
+                reference_directories=reference_directories,
+                inner_workflow_spec=inner_workflow_spec,
+                telemetry_probe_root=sandbox_path / "_telemetry_probes",
+                allow_inner_coupling=True,
+            ).bundle
     finally:
         sys.dont_write_bytecode = prior_no_bytecode
 
@@ -95,18 +129,26 @@ def verify_workflow_contracts(
 def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
     """Verify every built-in workflow discovered by `discover_builtin_workflows()`."""
     results: dict[str, WorkflowCheckBundle] = {}
-    with tempfile.TemporaryDirectory(prefix="frsi-builtin-check-") as sandbox:
-        sandbox_root = Path(sandbox).resolve()
-        for workflow_name in sorted(loader.discover_builtin_workflows()):
-            workflow_sandbox = sandbox_root / workflow_name
-            workflow_sandbox.mkdir(parents=True, exist_ok=True)
-            workflow_cls = loader.load_workflow_class(workflow_name)
-            results[workflow_name] = verify_loaded_workflow(
-                workflow_cls,
-                workflow_name,
-                workflow_name,
-                workflow_sandbox,
-            )
+    prior_no_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        with tempfile.TemporaryDirectory(prefix="frsi-builtin-check-") as sandbox:
+            sandbox_root = Path(sandbox).resolve()
+            shared_probe_root = sandbox_root / "_telemetry_probes"
+            for workflow_name in sorted(loader.discover_builtin_workflows()):
+                workflow_sandbox = sandbox_root / workflow_name
+                workflow_sandbox.mkdir(parents=True, exist_ok=True)
+                workflow_cls = loader.load_workflow_class(workflow_name)
+                results[workflow_name] = verify_loaded_workflow(
+                    workflow_cls,
+                    workflow_name,
+                    workflow_name,
+                    workflow_sandbox,
+                    telemetry_probe_root=shared_probe_root,
+                    allow_inner_coupling=True,
+                ).bundle
+    finally:
+        sys.dont_write_bytecode = prior_no_bytecode
     return results
 
 
@@ -117,27 +159,49 @@ def verify_loaded_workflow(
     sandbox_root: Path,
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
-) -> WorkflowCheckBundle:
-    """Run workflow-neutral Layer-1 hygiene, schema lint, AST audit, `StateGraph`, and trial renders."""
+    *,
+    inner_workflow_spec: str | Path | None = None,
+    telemetry_probe_root: Path | None = None,
+    allow_inner_coupling: bool = True,
+    layer_prefix: str = "primary",
+) -> LoadedWorkflowVerification:
+    """Run workflow-neutral Layer-1 hygiene, schema lint, AST audit, IR extraction, and renders."""
     outputs_dir = sandbox_root / "outputs"
     cache_dir = sandbox_root / "cache"
     outputs_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    effective_probe_root = (
+        telemetry_probe_root.resolve()
+        if telemetry_probe_root is not None
+        else (sandbox_root / "_telemetry_probes").resolve()
+    )
 
     # Stage: synthesize sandbox-local stub reference sessions so `WorkflowRunner` never opens or
-    # mutates SQLite / `.host-location.json` files inside the caller's real `--reference` folders.
+    # mutates SQLite / `.host-location.json` files inside the caller's real `--reference` folders,
+    # while preserving each reference's recorded workflow spec for coupled outer/inner resolution.
     reference_names: list[str] = []
+    reference_workflow_specs: list[str] = []
     resolved_reference_sessions: list[ReferenceSession] = []
     for idx, ref_dir in enumerate(reference_directories, start=1):
         resolved_ref = ref_dir.expanduser().resolve()
         if not resolved_ref.is_dir():
             continue
+        recorded_spec = read_recorded_session_workflow_spec(resolved_ref)
+        if recorded_spec:
+            reference_workflow_specs.append(recorded_spec)
         stub_name = f"ref-{idx}"
         stub_dir = (outputs_dir / stub_name).resolve()
         stub_runtime = stub_dir / "runtime"
         stub_runtime.mkdir(parents=True, exist_ok=True)
         (stub_runtime / "workflow.json").write_text(
-            json.dumps({"session_name": stub_name, "workflow_name": "generic", "state": "stopped"})
+            json.dumps(
+                {
+                    "session_name": stub_name,
+                    "workflow_name": recorded_spec or "task-default",
+                    "workflow_spec": recorded_spec or "task-default",
+                    "state": "stopped",
+                }
+            )
             + "\n",
             encoding="utf-8",
         )
@@ -146,8 +210,10 @@ def verify_loaded_workflow(
             ReferenceSession(name=resolved_ref.name, directory=stub_dir)
         )
 
-    if task_file is not None:
+    task_text = ""
+    if task_file is not None and task_file.expanduser().is_file():
         task_path = task_file.expanduser().resolve()
+        task_text = task_path.read_text(encoding="utf-8", errors="replace")
     else:
         task_path = sandbox_root / "task.md"
         task_path.write_text("# Check Task\n\nVerify workflow contracts.\n", encoding="utf-8")
@@ -157,8 +223,15 @@ def verify_loaded_workflow(
     package_dir = resolve_workflow_package_dir(workflow_cls, workflow_spec)
 
     if package_dir is not None and package_dir.is_dir():
-        hygiene_report = check_workflow_hygiene(package_dir, knowledge_source="builtin")
-        for item in hygiene_report.violations:
+        pkg_mtime = package_dir.stat().st_mtime_ns
+        hygiene_key = (package_dir, pkg_mtime)
+        cached_hygiene = HYGIENE_VIOLATIONS_CACHE.get(hygiene_key)
+        if cached_hygiene is None:
+            cached_hygiene = tuple(
+                check_workflow_hygiene(package_dir, knowledge_source="builtin").violations
+            )
+            HYGIENE_VIOLATIONS_CACHE[hygiene_key] = cached_hygiene
+        for item in cached_hygiene:
             violations.append(f"[{workflow_name}::hygiene] {item}")
 
     workflow_obj = instantiate_sandbox_workflow(
@@ -175,6 +248,7 @@ def verify_loaded_workflow(
     probe_agent_config = AgentConfig(harness="pi", model="gpt-5.4")
     role_schemas: dict[str, dict[str, dict[str, Any]]] = {}
     role_instances: dict[str, BaseAgent] = {}
+    own_role_schemas: dict[str, dict[str, dict[str, Any]]] = {}
     mcp_tool_count = 0
 
     for role_name, role_cls in workflow_obj.agent_roles.items():
@@ -193,6 +267,7 @@ def verify_loaded_workflow(
         mcp_tool_count += len(schemas)
         violations.extend(schema_issues)
         role_schemas[role_name] = schemas
+        own_role_schemas[role_name] = schemas
 
     active_prompts_fn = getattr(workflow_obj, "active_prompts_dirs", None)
     raw_prompt_dirs = (
@@ -215,8 +290,7 @@ def verify_loaded_workflow(
     violations.extend(ast_violations)
     advisories.extend(ast_advisories)
 
-    # Stage: mount declared companion sidecars (`Checker`, `Watchdog`) so closed-loop oversight
-    # schemas, turn gates, and prompt cross-sections are verified alongside worker roles.
+    # Stage: mount declared companion sidecars (`Checker`, `Watchdog`) and bind honest continuity.
     companion_specs, sidecar_v, sidecar_a = mount_companion_sidecars(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
@@ -239,6 +313,70 @@ def verify_loaded_workflow(
         if spec.graph_summary is not None:
             graph_summaries.append(spec.graph_summary)
 
+    # Stage: when verifying an outer meta-workflow (e.g. `rsi-default`), assemble the coupled
+    # inner task workflow + inner `sidecar-checker` & `sidecar-watchdog` inside the same sandbox.
+    coupled_verification: LoadedWorkflowVerification | None = None
+    if allow_inner_coupling:
+        resolved_inner_spec = resolve_effective_inner_workflow_spec(
+            workflow_cls=workflow_cls,
+            workflow_obj=workflow_obj,
+            workflow_name=workflow_name,
+            role_schemas=role_schemas,
+            task_text=task_text,
+            reference_workflow_specs=tuple(reference_workflow_specs),
+            explicit_inner_spec=inner_workflow_spec,
+        )
+        if resolved_inner_spec is not None:
+            coupled_verification = instantiate_coupled_inner_verification(
+                inner_spec=resolved_inner_spec,
+                outer_workflow_name=workflow_name,
+                outer_workflow_obj=workflow_obj,
+                sandbox_root=sandbox_root,
+                task_file=task_file,
+                reference_directories=reference_directories,
+                has_explicit_references=bool(reference_names),
+                telemetry_probe_root=effective_probe_root,
+            )
+            if coupled_verification is not None:
+                violations.extend(
+                    f"[coupled-inner::{v}]" if not v.startswith("[") else v
+                    for v in coupled_verification.bundle.violations
+                )
+
+    effective_layer = "outer" if coupled_verification is not None else layer_prefix
+    companion_layer = "inner" if layer_prefix == "inner" else "companion"
+    own_units: list[WorkflowIntrospectionUnit] = [
+        WorkflowIntrospectionUnit(
+            layer_label=effective_layer,
+            workflow_name=workflow_name,
+            workflow_obj=workflow_obj,
+            package_dir=package_dir,
+            prompts_dirs=prompts_dirs,
+            state_graphs=state_graphs,
+            role_instances=role_instances,
+            role_schemas=own_role_schemas,
+        )
+    ]
+    for spec in companion_specs:
+        own_units.append(
+            WorkflowIntrospectionUnit(
+                layer_label=companion_layer,
+                workflow_name=spec.sidecar_name,
+                workflow_obj=spec.sidecar_obj,
+                package_dir=spec.package_dir,
+                prompts_dirs=tuple(Path(p).resolve() for p in spec.sidecar_obj.prompts_dirs),
+                state_graphs=(),
+                role_instances={spec.role_name: spec.agent_instance},
+                role_schemas={spec.role_name: role_schemas.get(spec.role_name, {})},
+            )
+        )
+
+    all_ir_units: tuple[WorkflowIntrospectionUnit, ...] = (
+        (*own_units, *coupled_verification.units)
+        if coupled_verification is not None
+        else tuple(own_units)
+    )
+
     cross_sections, render_v, render_a = render_neutral_cross_sections(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
@@ -250,25 +388,40 @@ def verify_loaded_workflow(
         companion_specs=companion_specs,
         has_explicit_references=bool(reference_names),
         drift_auditor=audit_rendered_prompt_tool_drift,
+        telemetry_probe_root=effective_probe_root,
     )
     violations.extend(render_v)
     advisories.extend(render_a)
 
-    if task_file is not None and task_file.is_file():
-        task_text = task_file.read_text(encoding="utf-8", errors="replace")
-        families = {
-            infer_model_family("", token) for token in MODEL_TOKEN_RE.findall(task_text)
-        } - {"unknown"}
-        if len(families) == 1 and re.search(r"\bchecker\b|盲审", task_text, re.IGNORECASE):
-            only_family = next(iter(families))
-            advisories.append(
-                f"[{task_file.name}] Blind Checker requested while models share `{only_family}`."
-            )
+    if layer_prefix == "inner":
+        role_lifecycles = ()
+        wakeup_subscriptions = ()
+        wakeup_overlaps = ()
+        artifact_dataflows = ()
+        context_documents = ()
+    else:
+        ir_report = extract_orchestration_ir(all_ir_units)
+        advisories.extend(ir_report.advisories)
+        role_lifecycles = ir_report.role_lifecycles
+        wakeup_subscriptions = ir_report.wakeup_subscriptions
+        wakeup_overlaps = ir_report.wakeup_overlaps
+        artifact_dataflows = ir_report.artifact_dataflows
 
-    active_task = task_file if (task_file is not None and task_file.is_file()) else None
-    context_documents = collect_check_context_documents(active_task, reference_directories)
+        if task_text:
+            families = {
+                infer_model_family("", token) for token in MODEL_TOKEN_RE.findall(task_text)
+            } - {"unknown"}
+            if len(families) == 1 and re.search(r"\bchecker\b|盲审", task_text, re.IGNORECASE):
+                only_family = next(iter(families))
+                task_label = task_file.name if task_file is not None else "task.md"
+                advisories.append(
+                    f"[{task_label}] Blind Checker requested while models share `{only_family}`."
+                )
 
-    return WorkflowCheckBundle(
+        active_task = task_file if (task_file is not None and task_file.is_file()) else None
+        context_documents = collect_check_context_documents(active_task, reference_directories)
+
+    bundle = WorkflowCheckBundle(
         workflow_name=workflow_name,
         workflow_spec=workflow_spec,
         templates_checked=templates_checked,
@@ -282,7 +435,187 @@ def verify_loaded_workflow(
         companion_workflows=tuple(companion_workflows),
         state_graphs=tuple(graph_summaries),
         context_documents=context_documents,
+        coupled_inner_bundle=(
+            coupled_verification.bundle if coupled_verification is not None else None
+        ),
+        role_lifecycles=role_lifecycles,
+        wakeup_subscriptions=wakeup_subscriptions,
+        wakeup_overlaps=wakeup_overlaps,
+        artifact_dataflows=artifact_dataflows,
     )
+    return LoadedWorkflowVerification(
+        bundle=bundle,
+        session_directory=workflow_obj.session_directory,
+        units=all_ir_units,
+    )
+
+
+# ------------------------------------------------------------------
+# Dual-layer inner workflow resolution & coupled sandbox mounting
+# ------------------------------------------------------------------
+
+
+def read_recorded_session_workflow_spec(session_dir: Path) -> str | None:
+    """Read active overlay directory or host workflow spec from `<session>/runtime/` without mutation."""
+    runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
+    active_wf_file = runtime_dir / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            payload = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and payload.get("status") == "active":
+                wf_dir = str(payload.get("workflow_dir") or "").strip()
+                if wf_dir and Path(wf_dir).expanduser().is_dir():
+                    return str(Path(wf_dir).expanduser().resolve())
+                host_spec = str(payload.get("host_workflow_spec") or "").strip()
+                if host_spec and host_spec != "generic":
+                    return host_spec
+
+    record_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+    if record_file.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            payload = json.loads(record_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping):
+                for key in ("workflow_spec", "workflow_name"):
+                    raw_val = str(payload.get(key) or "").strip()
+                    if raw_val and raw_val != "generic":
+                        return raw_val
+    return None
+
+
+def is_loadable_inner_candidate(spec: str, *, outer_workflow_name: str) -> str | None:
+    """Return canonicalized workflow spec if `spec` loads cleanly and differs from `outer_workflow_name`."""
+    cleaned = spec.strip().strip("`'\".,;:()")
+    if not cleaned or cleaned in ("generic", outer_workflow_name) or cleaned.startswith("sidecar-"):
+        return None
+    with suppress(Exception):
+        canonical = loader.canonicalize_workflow_spec(cleaned)
+        cls = loader.load_workflow_class(canonical)
+        if cls.workflow_name != outer_workflow_name and not cls.workflow_name.startswith(
+            "sidecar-"
+        ):
+            return canonical
+    return None
+
+
+def resolve_effective_inner_workflow_spec(
+    *,
+    workflow_cls: type[BaseWorkflow],
+    workflow_obj: BaseWorkflow,
+    workflow_name: str,
+    role_schemas: Mapping[str, Mapping[str, Any]],
+    task_text: str,
+    reference_workflow_specs: tuple[str, ...],
+    explicit_inner_spec: str | Path | None,
+) -> str | None:
+    """Resolve the coupled inner workflow spec via `BaseWorkflow` hook or meta-supervision signature."""
+    if explicit_inner_spec is not None and str(explicit_inner_spec).strip():
+        return is_loadable_inner_candidate(
+            str(explicit_inner_spec), outer_workflow_name=workflow_name
+        )
+
+    hook_fn = getattr(workflow_cls.resolve_coupled_inner_workflow_spec, "__func__", None)
+    base_fn = getattr(BaseWorkflow.resolve_coupled_inner_workflow_spec, "__func__", None)
+    if hook_fn is not None and hook_fn is not base_fn:
+        resolved = workflow_cls.resolve_coupled_inner_workflow_spec(
+            task_text=task_text,
+            reference_workflow_specs=reference_workflow_specs,
+        )
+        if not resolved:
+            return None
+        return is_loadable_inner_candidate(resolved, outer_workflow_name=workflow_name) or resolved
+
+    # Fallback when subclass has not overridden `resolve_coupled_inner_workflow_spec` yet:
+    # detect workflow-neutral outer meta-supervision traits (no own companion roles + inner monitor/tools).
+    declared_companions = getattr(workflow_obj, "companion_role_names", frozenset())
+    all_tools = {tool for tools_map in role_schemas.values() for tool in tools_map}
+    is_meta_supervisor = not declared_companions and (
+        hasattr(workflow_obj, "inner_monitor") or bool(all_tools & META_SUPERVISION_TOOL_MARKERS)
+    )
+    if not is_meta_supervisor:
+        return None
+
+    for ref_spec in reference_workflow_specs:
+        if valid_ref := is_loadable_inner_candidate(ref_spec, outer_workflow_name=workflow_name):
+            return valid_ref
+
+    if task_text:
+        for match in TASK_WORKFLOW_SPEC_RE.finditer(task_text):
+            token = match.group(1)
+            if token and (
+                valid_task_spec := is_loadable_inner_candidate(
+                    token, outer_workflow_name=workflow_name
+                )
+            ):
+                return valid_task_spec
+        for builtin_name in sorted(loader.discover_builtin_workflows()):
+            if (
+                builtin_name != workflow_name
+                and not builtin_name.startswith("sidecar-")
+                and builtin_name in task_text
+            ):
+                return builtin_name
+
+    return is_loadable_inner_candidate("task-default", outer_workflow_name=workflow_name)
+
+
+def instantiate_coupled_inner_verification(
+    *,
+    inner_spec: str,
+    outer_workflow_name: str,
+    outer_workflow_obj: BaseWorkflow,
+    sandbox_root: Path,
+    task_file: Path | None,
+    reference_directories: Sequence[Path],
+    has_explicit_references: bool,
+    telemetry_probe_root: Path,
+) -> LoadedWorkflowVerification | None:
+    """Instantiate and verify `inner_spec` + its companion sidecars inside `<sandbox>/coupled_inner/`."""
+    with suppress(Exception):
+        canonical_inner = loader.canonicalize_workflow_spec(inner_spec)
+        inner_cls = loader.load_workflow_class(canonical_inner)
+        if inner_cls.workflow_name == outer_workflow_name:
+            return None
+        coupled_sandbox = (sandbox_root / "coupled_inner").resolve()
+        coupled_sandbox.mkdir(parents=True, exist_ok=True)
+        verification = verify_loaded_workflow(
+            inner_cls,
+            canonical_inner,
+            inner_cls.workflow_name,
+            coupled_sandbox,
+            task_file=task_file,
+            reference_directories=reference_directories,
+            telemetry_probe_root=telemetry_probe_root,
+            allow_inner_coupling=False,
+            layer_prefix="inner",
+        )
+        inner_dir = verification.session_directory
+        inner_rt = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        inner_rt.mkdir(parents=True, exist_ok=True)
+        if not (inner_rt / WorkflowConfig.SESSION_RECORD_NAME).is_file():
+            (inner_rt / WorkflowConfig.SESSION_RECORD_NAME).write_text(
+                json.dumps(
+                    {
+                        "session_name": inner_dir.name,
+                        "workflow_name": inner_cls.workflow_name,
+                        "workflow_spec": canonical_inner,
+                        "state": "running",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        register_fn = getattr(outer_workflow_obj, "register_managed_inner_session", None)
+        if callable(register_fn):
+            with suppress(Exception):
+                register_fn(str(inner_dir), make_active=True)
+        _ = has_explicit_references
+        return verification
+    return None
+
+
+# ------------------------------------------------------------------
+# Package resolution, sandbox runner bootstrap, and companion mounting
+# ------------------------------------------------------------------
 
 
 def resolve_workflow_package_dir(
@@ -337,7 +670,7 @@ def instantiate_sandbox_workflow(
         synthetic_runtime = outputs_dir / "synthetic-ref" / "runtime"
         synthetic_runtime.mkdir(parents=True, exist_ok=True)
         (synthetic_runtime / "workflow.json").write_text(
-            '{"session_name": "synthetic-ref", "workflow_name": "generic", "state": "stopped"}\n',
+            '{"session_name": "synthetic-ref", "workflow_name": "task-default", "state": "stopped"}\n',
             encoding="utf-8",
         )
         return WorkflowRunner(
@@ -381,6 +714,7 @@ def mount_companion_sidecars(
             continue
         with suppress(Exception):
             sidecar_cls = loader.load_workflow_class(sidecar_name)
+            sidecar_pkg_dir = resolve_workflow_package_dir(sidecar_cls, sidecar_name)
             sidecar_dir = (sandbox_root / "subworkflows" / sidecar_name).resolve()
             sidecar_dir.mkdir(parents=True, exist_ok=True)
             sidecar_obj = sidecar_cls(
@@ -427,6 +761,14 @@ def mount_companion_sidecars(
             violations.extend(schema_issues)
             role_schemas[role_name] = schemas
 
+            continuity_kind, _, _ = infer_role_continuity_policy(
+                workflow_obj=sidecar_obj,
+                package_dir=sidecar_pkg_dir,
+                role_name=role_name,
+                agent_instance=instance,
+                role_tools=set(schemas),
+            )
+
             class_prefix = lead_cls.__name__.removesuffix("Agent").lower()
             prefixes = tuple(dict.fromkeys((role_name.lower(), class_prefix)))
             sidecar_prompts_dirs = tuple(
@@ -455,6 +797,7 @@ def mount_companion_sidecars(
                 sidecar_name=sidecar_name,
                 only_sidecar_dirs=only_sidecar_dirs,
                 prefixes=prefixes,
+                continuity_kind=continuity_kind,
             )
             mounted.append(
                 CompanionSidecarSpec(
@@ -467,6 +810,7 @@ def mount_companion_sidecars(
                     templates_checked=tpl_count,
                     branches_checked=br_count,
                     graph_summary=graph_summary,
+                    package_dir=sidecar_pkg_dir,
                 )
             )
     return tuple(mounted), violations, advisories

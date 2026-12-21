@@ -13,13 +13,27 @@ from .cognitive_runner import (
 from .cross_sections import collect_check_context_documents
 from .graph_contracts import verify_state_graph
 from .models import (
+    ArtifactDataflowEdge,
+    ArtifactValidationStrength,
+    CadenceParameterFact,
     ContextDocument,
+    ConversationContinuityKind,
+    DataflowChannelKind,
+    RoleLifecycleSummary,
     StateGraphSummary,
     StateStepSummary,
+    WakeupSignalFamily,
+    WakeupSubscriptionFact,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
     format_static_check_report,
     format_walkthrough_terminal_report,
+)
+from .orchestration_ir import (
+    OrchestrationIrReport,
+    WorkflowIntrospectionUnit,
+    extract_orchestration_ir,
+    infer_role_continuity_policy,
 )
 from .sandbox_verifier import (
     verify_all_builtin_workflows,
@@ -33,18 +47,30 @@ from .schema_and_ast import (
 )
 
 __all__ = [
+    "ArtifactDataflowEdge",
+    "ArtifactValidationStrength",
+    "CadenceParameterFact",
     "ContextDocument",
+    "ConversationContinuityKind",
+    "DataflowChannelKind",
+    "OrchestrationIrReport",
+    "RoleLifecycleSummary",
     "StateGraphSummary",
     "StateStepSummary",
+    "WakeupSignalFamily",
+    "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
+    "WorkflowIntrospectionUnit",
     "audit_rendered_prompt_tool_drift",
     "build_cognitive_check_prompt",
     "collect_check_context_documents",
     "collect_schema_vocabulary",
     "extract_and_lint_mcp_schemas",
+    "extract_orchestration_ir",
     "format_static_check_report",
     "format_walkthrough_terminal_report",
+    "infer_role_continuity_policy",
     "resolve_check_harness",
     "run_workflow_cognitive_check",
     "verify_all_builtin_workflows",
