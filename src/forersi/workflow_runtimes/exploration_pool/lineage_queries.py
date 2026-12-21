@@ -529,6 +529,8 @@ def compute_settled_since_primary_advance(
         advanced = False
         if has_any_comparable_metrics:
             adopted_set = set(candidate.adopted_conditions)
+            improved_anchored_milestone = False
+            improved_unanchored = False
             for measurement in candidate.measurements:
                 if measurement.status != "valid" or measurement.value is None:
                     continue
@@ -545,7 +547,11 @@ def compute_settled_since_primary_advance(
                 )
                 prior_best = running_best.get(metric_key)
                 if prior_best is None or oriented_value > prior_best + 1e-12:
-                    running_best[metric_key] = oriented_value
+                    if metric_key in milestones_by_key:
+                        if candidate.status == "mature" and measurement.condition in adopted_set:
+                            running_best[metric_key] = oriented_value
+                    else:
+                        running_best[metric_key] = oriented_value
                     if candidate.status == "mature" and measurement.condition in adopted_set:
                         floor_entry = strongest_floor_by_key.get(metric_key)
                         if floor_entry is not None:
@@ -572,7 +578,23 @@ def compute_settled_since_primary_advance(
                             for landmark, landmark_oriented in unbeaten_milestones
                         ):
                             continue
-                        advanced = True
+                        if metric_key in milestones_by_key:
+                            improved_anchored_milestone = True
+                        else:
+                            improved_unanchored = True
+            if improved_anchored_milestone:
+                advanced = True
+            elif improved_unanchored:
+                has_unmet_active_floor = any(
+                    not floor_lm.falsified_by_checker
+                    and (
+                        (best_val := running_best.get(floor_key)) is None
+                        or best_val < floor_oriented - max(1e-12, abs(floor_lm.value) * 1e-9)
+                    )
+                    for floor_key, (floor_lm, floor_oriented) in strongest_floor_by_key.items()
+                )
+                if not has_unmet_active_floor:
+                    advanced = True
         elif candidate.status == "mature" and candidate.adopted_conditions:
             advanced = True
         stagnant = 0 if advanced else stagnant + 1

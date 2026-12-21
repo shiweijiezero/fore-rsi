@@ -21,8 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
+import socket
 import sys
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -44,6 +47,8 @@ type InterruptedLeaseDisposition = Literal["requeue", "bounce", "retire"]
 __all__ = [
     "LEASE_CLEANUP_TIMEOUT_SECONDS",
     "InterruptedLeaseDisposition",
+    "drain_active_experiment_leases",
+    "find_units_requiring_cleanup_command",
     "is_pid_alive",
     "lease_cleanup_log_path",
     "run_lease_cleanup_command",
@@ -58,6 +63,25 @@ __all__ = [
 # Covers a WAN SSH connection handshake + remote PGID signal or cloud session stop CLI call
 # without allowing a hung network endpoint to stall Watchdog kick_and_respawn or pool repair.
 LEASE_CLEANUP_TIMEOUT_SECONDS = 20.0
+
+CLOUD_POOL_UNIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:colab|colab_pool|colab-pool|runpod|vastai|modal|sagemaker|vertex)(?:[^a-z0-9]|$)|云端",
+    re.IGNORECASE,
+)
+REMOTE_TRANSPORT_UNIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ssh|jumphost|proxyjump|remote|slurm|sbatch|srun|kubectl|cloud|cluster|server_eval_slot)(?:[^a-z0-9]|$)"
+    r"|[a-z0-9._-]+@[a-z0-9.-]+"
+    r"|\b\d{1,3}(?:\.\d{1,3}){3}\b"
+    r"|远端|远程|集群",
+    re.IGNORECASE,
+)
+NAMED_REMOTE_HOST_RE = re.compile(
+    r"(?:^|[^a-z0-9])(zxcpu\d+|dsftrain\d*|dgx\d+|node\d+)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+OFF_BOX_COMMAND_RE = re.compile(
+    r"(?:^|[;&|()\s`'\"])(?:ssh|colab-pool|colab|sbatch|srun|kubectl)(?:\s|$)",
+)
 
 
 # ------------------------------------------------------------------
@@ -171,6 +195,56 @@ async def teardown_owner_experiment_leases(
         ok, summary = await teardown_experiment_lease(table, eid, reason=reason, requeue=requeue)
         results.append((eid, ok, summary))
     return results
+
+
+async def drain_active_experiment_leases(
+    table: ExperimentLeaseTable,
+    *,
+    reason: str,
+    requeue: bool,
+) -> list[tuple[str, bool, str]]:
+    """Concurrently tear down all remaining active experiment leases on session stop or pause."""
+    active_eids = list(table.active_leases)
+    if not active_eids:
+        return []
+    outcomes = await asyncio.gather(
+        *(
+            teardown_experiment_lease(table, eid, reason=reason, requeue=requeue)
+            for eid in active_eids
+        )
+    )
+    return [(eid, ok, summary) for eid, (ok, summary) in zip(active_eids, outcomes, strict=True)]
+
+
+def find_units_requiring_cleanup_command(
+    unit_ids: Iterable[str],
+    resource_units: Mapping[str, str],
+    *,
+    experiment_commands: Iterable[str] = (),
+) -> list[str]:
+    """Return leased `unit_ids` spanning remote SSH, cluster, or cloud pools that require `cleanup_command`."""
+    normalized_units = [u.strip() for u in unit_ids if u and u.strip()]
+    if not normalized_units:
+        return []
+    local_host = ""
+    with suppress(OSError):
+        local_host = socket.gethostname().split(".", 1)[0].strip().lower()
+
+    commands_cross_host = any(OFF_BOX_COMMAND_RE.search(cmd) for cmd in experiment_commands if cmd)
+    flagged: list[str] = []
+    for uid in normalized_units:
+        desc = str(resource_units.get(uid, ""))
+        combined = f"{uid} {desc}"
+        if CLOUD_POOL_UNIT_RE.search(combined) or REMOTE_TRANSPORT_UNIT_RE.search(combined):
+            flagged.append(uid)
+            continue
+        named_hosts = {m.group(1).lower() for m in NAMED_REMOTE_HOST_RE.finditer(combined)}
+        if named_hosts and any(host != local_host for host in named_hosts):
+            flagged.append(uid)
+            continue
+        if commands_cross_host:
+            flagged.append(uid)
+    return flagged
 
 
 async def teardown_kicked_explorer_slot_lease(
