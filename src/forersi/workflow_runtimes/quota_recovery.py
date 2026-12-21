@@ -1181,11 +1181,10 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
 
         target_directory = Path(argv[1]).resolve()
         saved_record = WorkflowRunner.read_workflow_session(target_directory)
-        workflow_spec = str(
-            (saved_record or {}).get("workflow_spec")
-            or (saved_record or {}).get("workflow_name")
-            or WorkflowConfig.DEFAULT_WORKFLOW_NAME
+        inferred_workflow_name = WorkflowRunner.infer_saved_workflow_name(
+            target_directory, saved_record
         )
+        workflow_spec = str((saved_record or {}).get("workflow_spec") or inferred_workflow_name)
         try:
             workflow_class: type[BaseWorkflow] = load_workflow_class(workflow_spec)
         except (ImportError, AttributeError, OSError, ValueError, RuntimeError, SyntaxError):

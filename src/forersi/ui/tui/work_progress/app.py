@@ -1848,11 +1848,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
             else:
                 saved_record = WorkflowRunner.read_workflow_session(self.root_session_directory)
-                wf_spec = str(
-                    (saved_record or {}).get("workflow_spec")
-                    or (saved_record or {}).get("workflow_name")
-                    or WorkflowConfig.DEFAULT_WORKFLOW_NAME
+                inferred_wf_name = WorkflowRunner.infer_saved_workflow_name(
+                    self.root_session_directory, saved_record
                 )
+                wf_spec = str((saved_record or {}).get("workflow_spec") or inferred_wf_name)
                 try:
                     wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
                 except (ImportError, OSError, ValueError, TypeError, RuntimeError):
