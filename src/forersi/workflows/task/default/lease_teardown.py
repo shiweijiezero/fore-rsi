@@ -70,17 +70,34 @@ CLOUD_POOL_UNIT_RE = re.compile(
 )
 REMOTE_TRANSPORT_UNIT_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:ssh|jumphost|proxyjump|remote|slurm|sbatch|srun|kubectl|cloud|cluster|server_eval_slot)(?:[^a-z0-9]|$)"
-    r"|[a-z0-9._-]+@[a-z0-9.-]+"
-    r"|\b\d{1,3}(?:\.\d{1,3}){3}\b"
+    r"|(?:^|(?<=[\s(\[{'\",;:=]))[a-z_][a-z0-9._-]{0,31}@"
+    r"(?!(?:v?\d+(?:[.-]|$)|(?:latest|next|canary|beta|alpha|rc|stable|nightly|experimental|dev|main|master|head|sha256)\b))"
+    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9-]*[a-z][a-z0-9-]*(?=$|[\s)\]}'\",;:/])"
     r"|远端|远程|集群",
     re.IGNORECASE,
 )
 NAMED_REMOTE_HOST_RE = re.compile(
-    r"(?:^|[^a-z0-9])(zxcpu\d+|dsftrain\d*|dgx\d+|node\d+)(?:[^a-z0-9]|$)",
+    r"(?:^|[^a-z0-9])(zxcpu\d+|dsftrain\d*|dgx\d+)(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
 OFF_BOX_COMMAND_RE = re.compile(
-    r"(?:^|[;&|()\s`'\"])(?:ssh|colab-pool|colab|sbatch|srun|kubectl)(?:\s|$)",
+    r"""(?:^|[;&|()\s`'"])(?:[^\s;&|()`'"]*/)?(?:ssh|colab-pool|colab|sbatch|srun|kubectl)(?:['"])?(?:\s|$)""",
+)
+IPV4_CANDIDATE_RE = re.compile(
+    r"(?<![.\w-])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![.\w-])",
+)
+SOFTWARE_VERSION_PREFIX_RE = re.compile(
+    r"(?:linux|kernel|darwin|macos|windows|ubuntu|debian|centos|rhel|rocky"
+    r"|cuda|cudnn|tensorrt|nccl|rocm|driver|pytorch|torch|tensorflow|jax|triton"
+    r"|onnx(?:runtime(?:-[a-z0-9]+)?)?|python|node(?:\.js)?|npm|pnpm|yarn|bun|deno"
+    r"|rust|cargo|golang|gcc|g\+\+|clang|llvm|cmake|glibc|openmpi|mpich"
+    r"|version|ver|release|build)"
+    r"\s*(?:v|=|:|@)?\s*$",
+    re.IGNORECASE,
+)
+SCOPED_PACKAGE_AT_PREFIX_RE = re.compile(
+    r"@[a-z0-9._-]+/[a-z0-9._-]+@$",
+    re.IGNORECASE,
 )
 
 
@@ -235,7 +252,11 @@ def find_units_requiring_cleanup_command(
     for uid in normalized_units:
         desc = str(resource_units.get(uid, ""))
         combined = f"{uid} {desc}"
-        if CLOUD_POOL_UNIT_RE.search(combined) or REMOTE_TRANSPORT_UNIT_RE.search(combined):
+        if (
+            CLOUD_POOL_UNIT_RE.search(combined)
+            or REMOTE_TRANSPORT_UNIT_RE.search(combined)
+            or contains_remote_ipv4_address(combined)
+        ):
             flagged.append(uid)
             continue
         named_hosts = {m.group(1).lower() for m in NAMED_REMOTE_HOST_RE.finditer(combined)}
@@ -586,3 +607,18 @@ def is_pid_alive(pid: int | None) -> bool:
     except OSError:
         return False
     return True
+
+
+def contains_remote_ipv4_address(text: str) -> bool:
+    """Return `True` when `text` contains a non-loopback IPv4 address outside software version strings."""
+    for match in IPV4_CANDIDATE_RE.finditer(text):
+        octets = tuple(int(group) for group in match.groups())
+        if any(octet > 255 for octet in octets):
+            continue
+        if octets[0] in (0, 127) or octets == (255, 255, 255, 255) or octets[:2] == (169, 254):
+            continue
+        prefix = text[: match.start()]
+        if SOFTWARE_VERSION_PREFIX_RE.search(prefix) or SCOPED_PACKAGE_AT_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False

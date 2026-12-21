@@ -448,9 +448,9 @@ def compute_settled_since_primary_advance(
     self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`),
     sub-floor micro-gains on any axis where a stronger reproducible external floor
     (`oss_floor` / `official_reference`) has neither been matched/beaten nor marked
-    `falsified_by_checker`, and sub-target micro-promotions while an unfalsified
-    `leaderboard_target` milestone remains unbeaten on that axis (resetting to `0` only when a
-    `mature` node clears `strongest_floor` and reaches at least one previously unbeaten
+    `falsified_by_checker`, and sub-target or unanchored auxiliary micro-promotions while any
+    unfalsified floor or `leaderboard_target` milestone remains unbeaten (resetting to `0` only
+    when a `mature` node clears `strongest_floor` and reaches at least one previously unbeaten
     `leaderboard_target`, or advances the frontier when no unbeaten floor or `leaderboard_target`
     remains).
     """
@@ -585,15 +585,17 @@ def compute_settled_since_primary_advance(
             if improved_anchored_milestone:
                 advanced = True
             elif improved_unanchored:
-                has_unmet_active_floor = any(
-                    not floor_lm.falsified_by_checker
+                has_unmet_active_milestone = any(
+                    not milestone_lm.falsified_by_checker
                     and (
-                        (best_val := running_best.get(floor_key)) is None
-                        or best_val < floor_oriented - max(1e-12, abs(floor_lm.value) * 1e-9)
+                        (best_val := running_best.get(milestone_key)) is None
+                        or best_val
+                        < milestone_oriented - max(1e-12, abs(milestone_lm.value) * 1e-9)
                     )
-                    for floor_key, (floor_lm, floor_oriented) in strongest_floor_by_key.items()
+                    for milestone_key, key_milestones in milestones_by_key.items()
+                    for milestone_lm, milestone_oriented in key_milestones
                 )
-                if not has_unmet_active_floor:
+                if not has_unmet_active_milestone:
                     advanced = True
         elif candidate.status == "mature" and candidate.adopted_conditions:
             advanced = True
