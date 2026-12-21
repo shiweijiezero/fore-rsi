@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections import deque
 from contextlib import suppress
 from pathlib import Path
@@ -61,8 +62,9 @@ class ExperimentLeaseTable:
         self.active_leases: dict[str, ActiveExperimentLease] = {}
         self.fifo_queue: deque[str] = deque()
         self.queued_modes: dict[str, EvaluationMode] = {}
+        self.deferred_until_queue_change: set[str] = set()
         self.item_events: dict[str, asyncio.Event] = {}
-        self.condition = asyncio.Condition()
+        self.queue_wake: asyncio.Event = asyncio.Event()
         self.runbook_ready: bool = False
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
@@ -94,6 +96,7 @@ class ExperimentLeaseTable:
         agent: ExperimenterAgent | None = None
 
         while not self.workflow.should_stop_execution():
+            wake_signal = self.queue_wake
             max_exp = self.workflow.authorized_experimenter_slots()
             desired_workers = min(max_exp, max(1, len(self.resource_units)))
             my_leases = [
@@ -106,12 +109,11 @@ class ExperimentLeaseTable:
                 and not my_leases
                 and state != ExperimenterStep.STUDY_ENVIRONMENT
             ):
-                async with self.condition:
-                    await self.workflow.wait_for_first_signal(
-                        self.condition.wait(),
-                        self.workflow.stop_requested.wait(),
-                        self.workflow.task.wait_for_stop(),
-                    )
+                await self.workflow.wait_for_first_signal(
+                    wake_signal.wait(),
+                    self.workflow.stop_requested.wait(),
+                    self.workflow.task.wait_for_stop(),
+                )
                 continue
 
             if state == ExperimenterStep.STUDY_ENVIRONMENT:
@@ -125,12 +127,11 @@ class ExperimentLeaseTable:
                     and not self.reference_adoption_resolved
                     and not self.workflow.has_baseline_item()
                 ):
-                    async with self.condition:
-                        await self.workflow.wait_for_first_signal(
-                            self.condition.wait(),
-                            self.workflow.stop_requested.wait(),
-                            self.workflow.task.wait_for_stop(),
-                        )
+                    await self.workflow.wait_for_first_signal(
+                        wake_signal.wait(),
+                        self.workflow.stop_requested.wait(),
+                        self.workflow.task.wait_for_stop(),
+                    )
                     continue
                 self.study_in_progress = True
                 try:
@@ -217,12 +218,11 @@ class ExperimentLeaseTable:
                 has_claimable = bool(self.fifo_queue and self.free_units())
                 has_inbox = bool(agent is not None and agent.inbox)
                 if not has_claimable and not has_inbox:
-                    async with self.condition:
-                        await self.workflow.wait_for_first_signal(
-                            self.condition.wait(),
-                            self.workflow.stop_requested.wait(),
-                            self.workflow.task.wait_for_stop(),
-                        )
+                    await self.workflow.wait_for_first_signal(
+                        wake_signal.wait(),
+                        self.workflow.stop_requested.wait(),
+                        self.workflow.task.wait_for_stop(),
+                    )
                     continue
 
                 if has_inbox and not has_claimable and agent is not None:
@@ -285,6 +285,16 @@ class ExperimentLeaseTable:
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
 
+                    owned_active = [
+                        self.build_item_prompt_entry(eid)
+                        for eid, lease in self.active_leases.items()
+                        if lease.owner == agent.agent_name and eid != direct_id
+                    ]
+                    peer_active_runs = [
+                        self.build_item_prompt_entry(eid)
+                        for eid, lease in self.active_leases.items()
+                        if lease.owner and lease.owner != agent.agent_name
+                    ]
                     common_ctx: dict[str, Any] = {
                         "task_file": rev.revision_file_path.resolve(),
                         "inventory": dict(self.resource_units),
@@ -293,8 +303,8 @@ class ExperimentLeaseTable:
                             eid: {"owner": lease.owner, "units": list(lease.units)}
                             for eid, lease in self.active_leases.items()
                         },
-                        "active_experiments": [],
-                        "peer_active_experiments": [],
+                        "active_experiments": owned_active,
+                        "peer_active_experiments": peer_active_runs,
                         "queued_experiments": menu_ids,
                         "comparison_catalog": self.workflow.comparison_catalog_summary(),
                         "tool": "submit_experiment_report",
@@ -347,21 +357,52 @@ class ExperimentLeaseTable:
                     if not owned_ids:
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
-                    await self.wait_for_due_leases(owned_ids)
+                    await self.wait_for_due_leases(owned_ids, agent=agent)
                     if self.workflow.should_stop_execution():
                         return
-                    due_runs = [
-                        self.build_item_prompt_entry(eid)
-                        for eid in owned_ids
-                        if eid in self.active_leases
-                    ]
-                    if not due_runs:
+                    live_owned_ids = [eid for eid in owned_ids if eid in self.active_leases]
+                    if not live_owned_ids:
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
+                    now = time.monotonic()
+                    due_ids = [eid for eid in live_owned_ids if self.is_lease_due(eid, now=now)]
+                    if not due_ids:
+                        if self.has_claimable_queued_experiment():
+                            EXPERIMENTER_STATE_GRAPH.validate_transition(
+                                state, ExperimenterStep.RUN_EXPERIMENT
+                            )
+                            state = ExperimenterStep.RUN_EXPERIMENT
+                            continue
+                        if agent.inbox:
+                            maint_prompt = self.render_worker_prompt(
+                                agent,
+                                "experimenter/study_framework.j2",
+                                {
+                                    "maintenance_mode": "inbox_request",
+                                    "task_file": rev.revision_file_path.resolve(),
+                                    "resource_units": dict(self.resource_units),
+                                    "free_units": self.free_units(),
+                                    "allocations": {
+                                        eid: list(lease.units)
+                                        for eid, lease in self.active_leases.items()
+                                    },
+                                },
+                            )
+                            await agent.run_unstructured_turn(
+                                maint_prompt,
+                                step="host_maintenance",
+                            )
+                            await agent.rotate_conversation_if_needed()
+                        continue
+                    due_runs = [self.build_item_prompt_entry(eid) for eid in due_ids]
+                    other_active_runs = [
+                        self.build_item_prompt_entry(eid)
+                        for eid in live_owned_ids
+                        if eid not in due_ids
+                    ]
                     your_resources = {
                         uid: self.resource_units.get(uid, "")
-                        for eid in owned_ids
-                        if eid in self.active_leases
+                        for eid in live_owned_ids
                         for uid in self.active_leases[eid].units
                     }
                     peer_active = [
@@ -381,7 +422,7 @@ class ExperimentLeaseTable:
                                 for eid, lease in self.active_leases.items()
                             },
                             "due_runs": due_runs,
-                            "other_active_runs": [],
+                            "other_active_runs": other_active_runs,
                             "peer_active_experiments": peer_active,
                             "queued_experiments": list(self.fifo_queue),
                             "comparison_catalog": self.workflow.comparison_catalog_summary(),
@@ -412,8 +453,9 @@ class ExperimentLeaseTable:
                 )
                 EXPERIMENTER_STATE_GRAPH.validate_transition(state, next_state)
                 state = next_state
-                if not still_owned:
-                    await agent.rotate_conversation_if_needed()
+                if still_owned:
+                    self.workflow.save_checkpoint()
+                await agent.rotate_conversation_if_needed()
             except AgentKickedTurnError:
                 for eid in [
                     k
@@ -437,6 +479,33 @@ class ExperimentLeaseTable:
         leased = {u for lease in self.active_leases.values() for u in lease.units}
         return [u for u in self.resource_units if u not in leased]
 
+    def is_lease_due(self, exploration_id: str, *, now: float | None = None) -> bool:
+        """Return `True` when `exploration_id`'s tracked PID exited or its check timer elapsed."""
+        lease = self.active_leases.get(exploration_id)
+        if lease is None:
+            return False
+        if lease.pid is not None and not is_pid_alive(lease.pid):
+            return True
+        current = time.monotonic() if now is None else now
+        return lease.due_at_monotonic <= current
+
+    def has_claimable_queued_experiment(self) -> bool:
+        """Return `True` when a non-deferred `queued_for_experiment` item fits in `self.free_units()`."""
+        free_count = len(self.free_units())
+        if free_count <= 0 or not self.fifo_queue:
+            return False
+        total_units = max(1, len(self.resource_units))
+        for eid in list(self.fifo_queue):
+            if eid in self.deferred_until_queue_change:
+                continue
+            with suppress(FileNotFoundError):
+                item = self.workflow.exploration_pool.get(eid)
+                if item.status == "queued_for_experiment":
+                    needed = max(1, min(int(item.required_units or 1), total_units))
+                    if free_count >= needed:
+                        return True
+        return False
+
     def snapshot_interrupted_runs(self) -> dict[str, InterruptedRunCheckpoint]:
         """Serialize active hardware leases for `checkpoint.json` and `Work progress` TUI."""
         return {
@@ -446,6 +515,8 @@ class ExperimentLeaseTable:
                 pid=lease.pid,
                 note=lease.note,
                 evaluation_mode=lease.evaluation_mode,
+                experiment_commands=list(lease.experiment_commands),
+                estimated_seconds=lease.estimated_seconds,
             )
             for eid, lease in self.active_leases.items()
         }
@@ -579,6 +650,7 @@ class ExperimentLeaseTable:
             for uid in lease.units:
                 merged.setdefault(uid, self.resource_units.get(uid, "Active leased unit"))
         self.resource_units = merged
+        self.deferred_until_queue_change.clear()
         self.notify_queue()
 
     def restore_from_checkpoint(self) -> None:
@@ -598,6 +670,9 @@ class ExperimentLeaseTable:
                         evaluation_mode=saved.evaluation_mode or "full",
                         pid=saved.pid,
                         note=saved.note,
+                        due_at_monotonic=0.0,
+                        experiment_commands=tuple(saved.experiment_commands),
+                        estimated_seconds=saved.estimated_seconds,
                     )
         for item in self.workflow.exploration_pool.list():
             eid = item.exploration_id
@@ -613,15 +688,10 @@ class ExperimentLeaseTable:
                 self.fifo_queue.appendleft(eid)
 
     def notify_queue(self) -> None:
-        """Wake sleeping `Experimenter` workers when queue or unit availability changes."""
-        with suppress(RuntimeError):
-            asyncio.get_running_loop()
-            self.workflow.subflow_tasks.create_task(self.broadcast_condition())
-
-    async def broadcast_condition(self) -> None:
-        """Notify all waiters on `self.condition`."""
-        async with self.condition:
-            self.condition.notify_all()
+        """Wake sleeping `Experimenter` workers immediately when queue, unit, or inbox state changes."""
+        prior = self.queue_wake
+        self.queue_wake = asyncio.Event()
+        prior.set()
 
     def enqueue_experiment(
         self,
@@ -631,6 +701,7 @@ class ExperimentLeaseTable:
     ) -> None:
         """Add `exploration_id` to the measurement queue (`#0` and `screen` probes prioritized)."""
         eid = exploration_id.strip()
+        self.deferred_until_queue_change.discard(eid)
         self.queued_modes[eid] = evaluation_mode
         event = self.item_events.setdefault(eid, asyncio.Event())
         event.clear()
@@ -695,6 +766,7 @@ class ExperimentLeaseTable:
 
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
+        self.deferred_until_queue_change.discard(eid)
         mode = self.queued_modes.get(eid, "full")
         lease = ActiveExperimentLease(
             item_id=eid,
@@ -702,6 +774,7 @@ class ExperimentLeaseTable:
             units=chosen_units,
             evaluation_mode=mode,
             note=note,
+            due_at_monotonic=time.monotonic() + 15.0,
         )
         self.active_leases[eid] = lease
         self.workflow.exploration_pool.update(
@@ -712,10 +785,20 @@ class ExperimentLeaseTable:
         )
         return lease
 
-    def release_item_lease(self, exploration_id: str, *, requeue: bool = False) -> None:
+    def release_item_lease(
+        self,
+        exploration_id: str,
+        *,
+        requeue: bool = False,
+        deferred: bool = False,
+    ) -> None:
         """Release any hardware units held by `exploration_id`."""
         eid = exploration_id.strip()
-        self.active_leases.pop(eid, None)
+        had_lease = self.active_leases.pop(eid, None) is not None
+        if had_lease:
+            self.deferred_until_queue_change.clear()
+        if deferred:
+            self.deferred_until_queue_change.add(eid)
         if requeue:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
@@ -738,6 +821,7 @@ class ExperimentLeaseTable:
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
+        self.deferred_until_queue_change.clear()
         if retire:
             self.workflow.exploration_pool.update(
                 eid,
@@ -799,6 +883,7 @@ class ExperimentLeaseTable:
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
+        self.deferred_until_queue_change.clear()
 
         self.workflow.exploration_pool.update(
             eid,
@@ -819,33 +904,49 @@ class ExperimentLeaseTable:
         self.notify_queue()
         return submission
 
-    async def wait_for_due_leases(self, owned_ids: list[str]) -> None:
-        """Sleep at 0 LLM tokens until `check_after_seconds` elapses, a local tracked PID exits, or shutdown."""
-        wait_seconds = max(
-            1.0,
-            min(
-                (
-                    self.active_leases[eid].check_after_seconds
-                    for eid in owned_ids
-                    if eid in self.active_leases
-                ),
-                default=1.0,
-            ),
-        )
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + wait_seconds
+    async def wait_for_due_leases(
+        self,
+        owned_ids: list[str],
+        *,
+        agent: ExperimenterAgent | None = None,
+    ) -> None:
+        """Sleep at 0 LLM tokens until a tracked lease is due/exited, an inbox/steer arrives, or a queued item can claim free units."""
         while not self.workflow.should_stop_execution():
-            if any(
-                (lease := self.active_leases.get(eid)) is not None
-                and lease.pid is not None
-                and not is_pid_alive(lease.pid)
-                for eid in owned_ids
-            ):
+            wake_signal = self.queue_wake
+            now = time.monotonic()
+            live_leases = [
+                self.active_leases[eid] for eid in owned_ids if eid in self.active_leases
+            ]
+            if not live_leases:
                 return
-            remaining = deadline - loop.time()
+            if any(self.is_lease_due(lease.item_id, now=now) for lease in live_leases):
+                return
+            if agent is not None and agent.inbox:
+                return
+            if self.has_claimable_queued_experiment():
+                return
+
+            earliest_due = min(
+                (
+                    lease.due_at_monotonic
+                    if lease.due_at_monotonic > 0.0
+                    else (now + max(1.0, lease.check_after_seconds))
+                )
+                for lease in live_leases
+            )
+            remaining = earliest_due - now
             if remaining <= 0:
                 return
-            await asyncio.sleep(min(0.5, remaining))
+            sleep_window = min(0.5, remaining)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self.workflow.wait_for_first_signal(
+                        wake_signal.wait(),
+                        self.workflow.stop_requested.wait(),
+                        self.workflow.task.wait_for_stop(),
+                    ),
+                    timeout=sleep_window,
+                )
 
     async def ensure_worker_agent(
         self,

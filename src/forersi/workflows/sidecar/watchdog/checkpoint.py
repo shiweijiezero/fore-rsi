@@ -30,12 +30,16 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     target_session: str | None = None
     review_number: int = 0
     observed_node_ids: list[str] = Field(default_factory=list)
+    seen_target_profile_ready: bool = False
+    seen_experiment_runbook_ready: bool = False
+    seen_baseline_settled: bool = False
+    seen_settled_candidate_count: int = 0
     seen_retired_streak_watermark: int = 0
+    seen_reference_lag_watermark: int = 0
     initial_checkin_done: bool = False
-    cold_start_checkin_seconds: int = 360
-    next_check_after_seconds: int = 600
+    next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None
     expected_delta_evidence: str = ""
-    horizon_mode: str = "normal"
+    horizon_mode: str = "tight"
     prior_due_reason: str = ""
     last_checkin_metrics: dict[str, int | float | str] = Field(default_factory=dict)

@@ -17,7 +17,7 @@ import math
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from os.path import samestat
 from pathlib import Path
@@ -62,6 +62,7 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     validate_exploration_schema,
     validate_parent_links,
 )
+from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = ["ExplorationPool"]
@@ -109,6 +110,7 @@ class ExplorationPool:
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
+        self.cached_catalog_landmarks: tuple[ReferenceLandmark, ...] | None = None
         self.active_work_span_counts: dict[str, int] = {}
         self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
         self.progress_field_cache: dict[str, tuple[object, tuple[object, ...] | None]] = {}
@@ -179,8 +181,14 @@ class ExplorationPool:
                     frontier.extend(parent_item.parent_exploration_ids)
             return ancestors
 
-    def comparison_catalog(self) -> builtins.list[dict[str, object]]:
-        """Return canonical comparison keys with `#0` baseline and strongest node."""
+    def comparison_catalog(
+        self,
+        landmarks: Sequence[ReferenceLandmark] | None = None,
+    ) -> builtins.list[dict[str, object]]:
+        """Return canonical comparison keys with `#0` baseline, strongest node, and external landmark gaps."""
+        resolved_landmarks = (
+            tuple(landmarks) if landmarks is not None else read_reference_landmarks(self.workspace)
+        )
         with self.cache_lock:
             try:
                 items = list(self.refresh_snapshot_cache(require_db=False))
@@ -188,8 +196,12 @@ class ExplorationPool:
                 return []
             if not items:
                 return []
-            if self.cached_catalog is None:
-                self.cached_catalog = build_comparison_catalog(items)
+            if self.cached_catalog is None or self.cached_catalog_landmarks != resolved_landmarks:
+                self.cached_catalog = build_comparison_catalog(
+                    items,
+                    landmarks=resolved_landmarks,
+                )
+                self.cached_catalog_landmarks = resolved_landmarks
             return [dict(row) for row in self.cached_catalog]
 
     def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
@@ -1056,6 +1068,7 @@ class ExplorationPool:
             if invalidate_items or external_write_seen:
                 self.cached_token = None
                 self.cached_catalog = None
+                self.cached_catalog_landmarks = None
                 self.progress_field_cache.clear()
             else:
                 if (
@@ -1092,6 +1105,7 @@ class ExplorationPool:
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self.cached_catalog = None
+            self.cached_catalog_landmarks = None
             if require_db and self.read_only:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
@@ -1102,6 +1116,7 @@ class ExplorationPool:
                     item.exploration_id: item for item in items if item.exploration_id is not None
                 }
                 self.cached_catalog = None
+                self.cached_catalog_landmarks = None
                 self.cached_token = database_commit_token(self.database_path)
                 return self.cached_all_items
             return ()
@@ -1115,6 +1130,7 @@ class ExplorationPool:
             item.exploration_id: item for item in items if item.exploration_id is not None
         }
         self.cached_catalog = None
+        self.cached_catalog_landmarks = None
         self.cached_token = post_token if post_token == token else None
         return self.cached_all_items
 

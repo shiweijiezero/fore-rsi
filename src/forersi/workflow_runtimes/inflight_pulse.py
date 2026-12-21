@@ -214,7 +214,7 @@ class MemberWakeWatermark:
 
     transcript_path: str = ""
     compaction_events: int = 0
-    degraded_compaction_alerted: bool = False
+    alerted_compaction_count: int = 0
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
     unprobed_lines_watermark: int = 0
@@ -380,12 +380,26 @@ class InFlightPulseMonitor:
         session_key: str,
         pulses: Sequence[MemberInFlightPulse],
     ) -> None:
-        """Record initial per-member watermarks at the start of a `wait_for_wakeup` window."""
+        """Record initial per-member watermarks at the start of a `wait_for_wakeup` window.
+
+        Preserves `alerted_compaction_count` whenever a member remains on the same `transcript_path`
+        so previously handled `compaction_events` generations never re-fire false wakeup storms on
+        subsequent sleep cycles.
+        """
         with self.lock:
             for pulse in pulses:
-                self.wake_watermarks[(session_key, pulse.member)] = MemberWakeWatermark(
-                    transcript_path=pulse.transcript_path or "",
+                key = (session_key, pulse.member)
+                tx = pulse.transcript_path or ""
+                prior = self.wake_watermarks.get(key)
+                preserved_alerted_compactions = (
+                    prior.alerted_compaction_count
+                    if prior is not None and prior.transcript_path == tx
+                    else 0
+                )
+                self.wake_watermarks[key] = MemberWakeWatermark(
+                    transcript_path=tx,
                     compaction_events=pulse.compaction_events,
+                    alerted_compaction_count=preserved_alerted_compactions,
                     error_streak_watermark=max(
                         pulse.consecutive_tool_error_streak,
                         pulse.repeated_error_signature_streak,
@@ -413,34 +427,39 @@ class InFlightPulseMonitor:
                     wm = MemberWakeWatermark(transcript_path=tx)
                     self.wake_watermarks[key] = wm
 
-                if pulse.compaction_events > wm.compaction_events:
+                compaction_advanced = pulse.compaction_events > wm.compaction_events
+                if compaction_advanced:
                     wm.compaction_events = pulse.compaction_events
                     signals.append(
                         f"inflight_compaction_detected({pulse.member},compactions={pulse.compaction_events})"
-                    )
-                if not wm.degraded_compaction_alerted and (
-                    pulse.compaction_events >= 3
-                    or (
-                        pulse.compaction_events >= 2
-                        and (
-                            pulse.active_tokens >= 136_000
-                            or pulse.call_count >= 200
-                            or pulse.writes_since_last_exec >= 3
-                            or pulse.tool_error_count >= 2
-                        )
-                    )
-                ):
-                    wm.degraded_compaction_alerted = True
-                    signals.append(
-                        f"inflight_multi_compaction_degradation({pulse.member},"
-                        f"compactions={pulse.compaction_events},calls={pulse.call_count},"
-                        f"tokens={pulse.active_tokens})"
                     )
 
                 streak = max(
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
+                if pulse.compaction_events > wm.alerted_compaction_count:
+                    window_degraded = (
+                        pulse.latest_prompt_tokens >= 136_000
+                        if pulse.latest_prompt_tokens > 0
+                        else compaction_advanced
+                    )
+                    if pulse.compaction_events >= 3 or (
+                        pulse.compaction_events >= 2
+                        and (
+                            window_degraded
+                            or pulse.call_count >= 200
+                            or pulse.writes_since_last_exec >= 3
+                            or streak >= 2
+                        )
+                    ):
+                        wm.alerted_compaction_count = pulse.compaction_events
+                        signals.append(
+                            f"inflight_multi_compaction_degradation({pulse.member},"
+                            f"compactions={pulse.compaction_events},calls={pulse.call_count},"
+                            f"prompt_tokens={pulse.latest_prompt_tokens})"
+                        )
+
                 if streak == 0:
                     wm.error_streak_watermark = 0
                 else:

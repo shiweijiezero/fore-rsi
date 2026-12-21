@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from forersi.config import WorkflowConfig
@@ -22,12 +24,15 @@ from forersi.workflow_runtimes.base_agent import (
     ExpectedToolCalls,
 )
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
 from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
+from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
+    SessionSnapshot,
     build_monitored_session_context,
     resolve_monitored_session_target,
 )
@@ -37,7 +42,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     decision_ledger_file_path,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import TaskStop
+from forersi.workflow_runtimes.task_state import (
+    TaskStop,
+    read_reference_landmarks,
+    read_task_stop,
+)
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 from forersi.workflow_runtimes.turn1_briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
@@ -45,6 +54,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
+    read_kick_respawn_counts,
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflows.principles import resolve_principle_paths
@@ -53,9 +63,11 @@ from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 from .checkpoint import FirstLapHypothesis
 from .tools import (
     CheckerAgent,
+    EvidenceAndDynamicsReview,
     SupervisionTurnDecision,
     SupervisorAgent,
     WorkflowCheckDecision,
+    supervisor_principle_file_paths,
 )
 
 if TYPE_CHECKING:
@@ -64,7 +76,11 @@ if TYPE_CHECKING:
 __all__ = [
     "RSI_STATE_GRAPH",
     "RsiStep",
+    "build_inner_launch_defaults",
+    "build_inner_primary_paths",
+    "can_complete_single_step_observation",
     "compute_first_lap_slot_summary",
+    "detect_inner_frontier_or_gap_stagnation",
     "run_supervision_subflow",
 ]
 
@@ -91,17 +107,17 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
         ),
         StepSpec(
             state=RsiStep.SLEEP_MONITOR_INNER,
-            purpose="Sleep at 0 LLM tokens until SessionMonitor or InFlightPulseMonitor fires an inner inflection or anomaly.",
+            purpose="Sleep at 0 LLM tokens until SessionMonitor fires a macro wave or structural inner inflection.",
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset({RsiStep.DIAGNOSE_INNER}),
         ),
         StepSpec(
             state=RsiStep.DIAGNOSE_INNER,
-            purpose="Inspect Zero-Prose Telemetry Header and raw inner SQLite/transcripts to scope single-mechanism workflow evolution.",
+            purpose="Inspect Zero-Prose Telemetry Header and primary inner corpus, candidate source, and raw artifacts to observe in 1 step or scope workflow evolution.",
             template="supervisor/inspect_and_diagnose.j2",
             exit_tools=frozenset({"submit_evidence_and_dynamics_review"}),
-            allowed_next=frozenset({RsiStep.EVOLVE_OR_OBSERVE}),
+            allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.EVOLVE_OR_OBSERVE}),
         ),
         StepSpec(
             state=RsiStep.EVOLVE_OR_OBSERVE,
@@ -134,22 +150,25 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
 
 
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
-    """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with reactive inner pulse wakeups.
+    """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with low-frequency macro wave wakeups.
 
     Called by `RsiDefaultWorkflow.run_lead_subflow`. Returns `True` when a verified whole-task stop
     condition or explicit session finalization settles cleanly, and `False` on pause/shutdown.
 
     Supervision loop:
-        BOOTSTRAP_BASELINE (register #0 workflow snapshot & bind inner session)
-            --> SLEEP_MONITOR_INNER (0-token SessionMonitor / InFlightPulseMonitor wait)
-                --> DIAGNOSE_INNER (Zero-Prose Telemetry Header -> submit_evidence_and_dynamics_review)
-                    --> EVOLVE_OR_OBSERVE (create_workflow_candidate / switch_inner_workflow / observe)
-                        +-- observe / retire_candidate --> SLEEP_MONITOR_INNER | DIAGNOSE_INNER
-                        +-> promote_candidate / finish --> 2-pass BLIND_CHECK
-                                                               +-- approved --> mature + graduation handoff
-                                                               +-> rejected --> kick/rework -> DIAGNOSE_INNER
+        BOOTSTRAP_BASELINE (register #0 workflow snapshot & bind inner session via attach_inner_session)
+            --> SLEEP_MONITOR_INNER (0-token wave & macro-inflection SessionMonitor wait)
+                --> DIAGNOSE_INNER (primary corpus/source/artifacts -> submit_evidence_and_dynamics_review)
+                    +-- requires_workflow_change=False & no pending candidate/stop --> SLEEP_MONITOR_INNER (1-step observe)
+                    +-> EVOLVE_OR_OBSERVE (create_workflow_candidate / switch_inner_workflow / settle)
+                            +-- observe / retire_candidate --> SLEEP_MONITOR_INNER | DIAGNOSE_INNER
+                            +-> promote_candidate / finish --> 2-pass BLIND_CHECK
+                                                                   +-- approved --> mature + graduation handoff
+                                                                   +-> rejected --> kick/rework -> DIAGNOSE_INNER
     """
-    resolve_active_inner_dir(workflow)
+    initial_inner_dir = resolve_active_inner_dir(workflow)
+    last_reviewed_kicks = read_inner_kick_counts(initial_inner_dir)
+    last_stagnation_settled_count = -1
     state = (
         RsiStep.BOOTSTRAP_BASELINE
         if workflow.exploration_pool.is_empty()
@@ -169,22 +188,52 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
         if state == RsiStep.SLEEP_MONITOR_INNER:
             workflow.operator_interrupt.clear()
-            _, reasons = await workflow.inner_monitor.wait_for_wakeup(
-                workflow.checkpoint.active_inner_session,
-                extra_session_refs=workflow.checkpoint.managed_inner_sessions,
-                timeout_seconds=float(max(10, workflow.checkpoint.next_check_after_seconds)),
-                wake_after_events=max(1, workflow.checkpoint.wake_after_inner_events),
-                wake_on_inflight_pulses=True,
-                interrupt_event=workflow.operator_interrupt,
-                on_poll=workflow.refresh_combined_budget_usage,
+            sleep_inner_dir = resolve_active_inner_dir(workflow)
+            wave_events = (
+                1
+                if workflow.checkpoint.first_lap_hypothesis is not None
+                else max(
+                    workflow.default_outer_wave_events(sleep_inner_dir),
+                    workflow.checkpoint.wake_after_inner_events,
+                )
             )
-            if (
-                workflow.shutting_down
-                or workflow.stop_requested.is_set()
-                or workflow.task.should_stop
-            ):
-                return False
-            wake_reasons = reasons
+            pre_sleep_settled = read_settled_non_baseline_count(sleep_inner_dir)
+            sleep_deadline = monotonic() + float(
+                max(10, workflow.checkpoint.next_check_after_seconds)
+            )
+            macro_reasons: list[str] = []
+            while not macro_reasons:
+                remaining_seconds = sleep_deadline - monotonic()
+                if remaining_seconds <= 0.5:
+                    macro_reasons = ["scheduled_check_window"]
+                    break
+                _, raw_reasons = await workflow.inner_monitor.wait_for_wakeup(
+                    workflow.checkpoint.active_inner_session,
+                    extra_session_refs=workflow.checkpoint.managed_inner_sessions,
+                    timeout_seconds=remaining_seconds,
+                    wake_after_events=max(1, wave_events),
+                    wake_on_watchdog_reports=False,
+                    wake_on_inflight_pulses=False,
+                    interrupt_event=workflow.operator_interrupt,
+                    on_poll=workflow.refresh_combined_budget_usage,
+                )
+                if (
+                    workflow.shutting_down
+                    or workflow.stop_requested.is_set()
+                    or workflow.task.should_stop
+                ):
+                    return False
+                sleep_inner_dir = resolve_active_inner_dir(workflow)
+                macro_reasons, last_stagnation_settled_count = filter_macro_outer_wake_reasons(
+                    raw_reasons,
+                    workflow=workflow,
+                    inner_dir=sleep_inner_dir,
+                    pre_sleep_settled=pre_sleep_settled,
+                    last_reviewed_kicks=last_reviewed_kicks,
+                    last_stagnation_settled_count=last_stagnation_settled_count,
+                )
+            last_reviewed_kicks = read_inner_kick_counts(resolve_active_inner_dir(workflow))
+            wake_reasons = macro_reasons
             feedback = workflow.checkpoint.pending_feedback
             workflow.checkpoint.pending_feedback = None
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.DIAGNOSE_INNER)
@@ -205,7 +254,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         )
         rsi_principle_paths = [
             operator_intent_file_path(workflow.session_directory),
-            *resolve_principle_paths(("oversight", "eval", "code_style")),
+            *supervisor_principle_file_paths(),
         ]
         inner_header = (
             build_zero_prose_telemetry_header(
@@ -248,11 +297,14 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 workflow.config.auto_resume_on_quota_reset
                 or is_quota_auto_resume_enabled(workflow.session_directory)
             ),
+            "inner_launch_defaults": build_inner_launch_defaults(workflow),
+            "inner_primary_paths": build_inner_primary_paths(inner_dir),
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
             "first_lap_hypothesis": first_lap_summary,
             "principle_reanchor_due": (
                 supervisor.observed_compaction_events > 0
-                or workflow.checkpoint.supervisor_review_number >= 2
+                or workflow.checkpoint.supervisor_review_number >= 1
+                or bool(wake_reasons)
             ),
             "principle_reanchor_paths": rsi_principle_paths,
             "wake_reasons": wake_reasons,
@@ -331,6 +383,34 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
                     retry_prompt="Call `submit_evidence_and_dynamics_review` now.",
                 )
+                review = supervisor.current_review
+                assert review is not None
+                workflow.checkpoint.supervisor_review_number += 1
+                last_reviewed_kicks = read_inner_kick_counts(inner_dir)
+                if can_complete_single_step_observation(
+                    workflow,
+                    supervisor,
+                    review,
+                    inner_dir=inner_dir,
+                    inner_snap=inner_snap,
+                ):
+                    workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
+                    workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
+                    feedback = None
+                    RSI_STATE_GRAPH.validate_transition(
+                        RsiStep.DIAGNOSE_INNER, RsiStep.SLEEP_MONITOR_INNER
+                    )
+                    state = RsiStep.SLEEP_MONITOR_INNER
+                    workflow.save_checkpoint()
+                    await workflow.rotate_lead_if_needed(
+                        supervisor,
+                        allow_active_worktree_relay=True,
+                        relay_briefing=build_supervisor_observe_briefing(
+                            workflow, inner_dir=inner_dir
+                        ),
+                    )
+                    continue
+
                 RSI_STATE_GRAPH.validate_transition(
                     RsiStep.DIAGNOSE_INNER, RsiStep.EVOLVE_OR_OBSERVE
                 )
@@ -412,6 +492,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             )
         elif decision.action in ("retire_candidate", "promote_candidate", "finish"):
             workflow.checkpoint.first_lap_hypothesis = None
+            if decision.observing_candidate_id is None:
+                workflow.checkpoint.observing_candidate_id = None
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
 
@@ -516,11 +598,22 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         kind="kick",
                         attribution_categories=("stochastic_worker_drift",),
                         clarified_stage_goal=(
-                            "Diagnose inner primary evidence from a blank sheet and author a minimal, "
+                            "Re-read `workflows/principles/` and `docs/code-style.md` plus inner "
+                            "`shared/research_corpus.md`, candidate business source files, and raw "
+                            "`artifacts/` in full from a blank sheet, state the governing principles "
+                            "and verified raw evidence explicitly out loud, and author a minimal, "
                             "task-agnostic delta-only workflow overlay."
                         ),
                         applicable_principles=(
-                            "Store only delta files in candidate overlays with zero bloat or hardcoded task answers.",
+                            "Never inspect `git diff` hunks alone: read complete inner candidate source modules, `shared/research_corpus.md`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full; never judge from diff snippets, `record.md`, `watchdog` digests, or runtime status counters.",
+                            "State the governing principles (effectiveness/efficiency/cost, direct raw-content and full-module/rendered-prompt inspection beyond diffs, standing on strongest external floors with full training convergence to target, and code/doc style standards) and verified raw evidence explicitly out loud in your output, diagnosis record, and handoffs.",
+                            "Store only delta files in candidate overlays while subtracting superseded prose in the same edit, with zero hardcoded task answers or trivial plumbing micromanagement.",
+                        ),
+                        verified_code_and_env_facts=tuple(
+                            VerifiedFact(
+                                source=str(p), fact="Primary principle standard (re-read in full)."
+                            )
+                            for p in supervisor_principle_file_paths()
                         ),
                         observed_defect_phenomena=(verdict.reason[:400],),
                         falsified_dead_ends=(
@@ -653,8 +746,339 @@ async def run_blind_rsi_checker(
 
 
 # ------------------------------------------------------------------
-# Read-only inner-session, first-lap telemetry, briefing, and register helpers
+# Read-only inner-session, macro-wave filter, telemetry, briefing, and register helpers
 # ------------------------------------------------------------------
+
+
+def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, object]:
+    """Build exact host CLI inheritance defaults for launching a managed inner Task-layer session."""
+    output_dir = str(workflow.session_directory.parent.resolve())
+    cache_dir = str(workflow.cache_directory.resolve())
+    harness = str(workflow.config.harness or workflow.default_agent_config.harness)
+    entry_model = workflow.config.entry_model
+    elastic_slots = bool(workflow.config.elastic_slots)
+    auto_resume = bool(
+        workflow.config.auto_resume_on_quota_reset
+        or is_quota_auto_resume_enabled(workflow.session_directory)
+    )
+    baseline_ws = workflow.baseline_workspace_path()
+    workflow_target = (
+        str(baseline_ws)
+        if baseline_ws is not None
+        else WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+    )
+    cli_tokens: list[str] = [
+        "--workflow",
+        workflow_target,
+        "--output-dir",
+        output_dir,
+        "--cache-dir",
+        cache_dir,
+        "--harness",
+        harness,
+    ]
+    if entry_model:
+        cli_tokens.extend(["--model", entry_model])
+    if elastic_slots:
+        cli_tokens.append("--elastic-slots")
+    if auto_resume:
+        cli_tokens.append("--auto-resume-on-quota-reset")
+    return {
+        "workflow": workflow_target,
+        "output_dir": output_dir,
+        "cache_dir": cache_dir,
+        "harness": harness,
+        "entry_model": entry_model,
+        "elastic_slots": elastic_slots,
+        "auto_resume_on_quota_reset": auto_resume,
+        "cli_flags": " ".join(shlex.quote(token) for token in cli_tokens),
+    }
+
+
+def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | None:
+    """Resolve primary inner `shared/{target_profile,research_corpus,reference_landmarks}` and source directories."""
+    if inner_dir is None:
+        return None
+    shared_dir = (inner_dir / "shared").resolve()
+    target_profile = shared_dir / "target_profile.md"
+    research_corpus = shared_dir / "research_corpus.md"
+    reference_landmarks = shared_dir / "reference_landmarks.json"
+    return {
+        "session_directory": str(inner_dir.resolve()),
+        "target_profile_path": str(target_profile),
+        "target_profile_exists": target_profile.is_file(),
+        "research_corpus_path": str(research_corpus),
+        "research_corpus_exists": research_corpus.is_file(),
+        "reference_landmarks_path": str(reference_landmarks),
+        "reference_landmarks_exists": reference_landmarks.is_file(),
+        "workspaces_directory": str((inner_dir / "workspaces").resolve()),
+        "explorations_directory": str((inner_dir / EXPLORATIONS_DIR_NAME).resolve()),
+    }
+
+
+def can_complete_single_step_observation(
+    workflow: RsiDefaultWorkflow,
+    supervisor: SupervisorAgent,
+    review: EvidenceAndDynamicsReview,
+    *,
+    inner_dir: Path | None,
+    inner_snap: SessionSnapshot | None,
+) -> bool:
+    """Return `True` when `DIAGNOSE_INNER` can transition directly to `SLEEP_MONITOR_INNER` in 1 LLM call."""
+    if review.requires_workflow_change or review.ready_to_settle_candidate_or_finish:
+        return False
+    if workflow.checkpoint.observing_candidate_id:
+        return False
+    if supervisor.active_candidate_id and supervisor.active_candidate_id != BASELINE_ID:
+        return False
+    if any(
+        item.exploration_id != BASELINE_ID and item.status in ACTIVE_EXPLORATION_STATUSES
+        for item in workflow.exploration_pool.list()
+    ):
+        return False
+    if inner_snap is not None and inner_snap.state == WorkflowState.COMPLETED.value:
+        return False
+    return not (inner_dir is not None and read_task_stop(inner_dir) is not None)
+
+
+def read_inner_kick_counts(inner_dir: Path | None) -> dict[str, int]:
+    """Read per-member `kick_respawn` counts from `<inner>/runtime/workflow`."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return {}
+    wf_runtime = (
+        inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    )
+    return dict(read_kick_respawn_counts(wf_runtime))
+
+
+def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
+    """Return the count of settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return sum(
+            1
+            for item in ExplorationPool(inner_dir, read_only=True).list()
+            if item.exploration_id != BASELINE_ID
+            and item.status in ("mature", "retired", "rejected")
+        )
+    return 0
+
+
+def has_settled_node_on_active_overlay(
+    inner_dir: Path | None,
+    hypothesis: FirstLapHypothesis,
+) -> bool:
+    """Return `True` once at least one node executing on `hypothesis.switched_workflow_dir` settles."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return False
+    target_dir = hypothesis.switched_workflow_dir.strip()
+    if not target_dir:
+        return True
+    normalized_targets = {target_dir}
+    with suppress(OSError):
+        resolved = Path(target_dir).expanduser().resolve()
+        normalized_targets.add(str(resolved))
+        normalized_targets.add(str(resolved / "workflow.py"))
+    with suppress(OSError, sqlite3.Error, ValueError):
+        for item in ExplorationPool(inner_dir, read_only=True).list():
+            if item.exploration_id == BASELINE_ID or item.status not in (
+                "mature",
+                "retired",
+                "rejected",
+            ):
+                continue
+            raw_source = (item.workflow_source or "").strip()
+            if raw_source in normalized_targets:
+                return True
+            if raw_source:
+                with suppress(OSError):
+                    if str(Path(raw_source).expanduser().resolve()) in normalized_targets:
+                        return True
+    return False
+
+
+def read_normalized_inner_landmarks(inner_dir: Path) -> list[tuple[str, str, str, float]]:
+    """Return `(condition, metric, label, value)` external landmarks from task state or `shared/reference_landmarks.json`."""
+    normalized: list[tuple[str, str, str, float]] = []
+    raw_landmarks: Sequence[object] = read_reference_landmarks(inner_dir)
+    for raw_lm in raw_landmarks:
+        if isinstance(raw_lm, tuple) and len(raw_lm) == 4:
+            raw_cond, raw_metric, raw_label, raw_val = raw_lm
+        else:
+            raw_cond = getattr(raw_lm, "condition", None)
+            raw_metric = getattr(raw_lm, "metric", None)
+            raw_label = getattr(raw_lm, "label", None)
+            raw_val = getattr(raw_lm, "value", None)
+        if (
+            isinstance(raw_cond, str)
+            and raw_cond.strip()
+            and isinstance(raw_metric, str)
+            and raw_metric.strip()
+            and isinstance(raw_label, str)
+            and raw_label.strip()
+            and isinstance(raw_val, int | float)
+            and not isinstance(raw_val, bool)
+        ):
+            normalized.append(
+                (raw_cond.strip(), raw_metric.strip(), raw_label.strip(), float(raw_val))
+            )
+    if normalized:
+        return normalized
+
+    landmarks_file = inner_dir / "shared" / "reference_landmarks.json"
+    if not landmarks_file.is_file():
+        return normalized
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        payload = json.loads(landmarks_file.read_text(encoding="utf-8"))
+        entries: object = payload.get("landmarks") if isinstance(payload, Mapping) else payload
+        if isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_cond = item.get("condition") or "default"
+                raw_metric = item.get("metric")
+                raw_label = item.get("label") or item.get("name")
+                raw_val = item.get("value")
+                if (
+                    isinstance(raw_cond, str)
+                    and raw_cond.strip()
+                    and isinstance(raw_metric, str)
+                    and raw_metric.strip()
+                    and isinstance(raw_label, str)
+                    and raw_label.strip()
+                    and isinstance(raw_val, int | float)
+                    and not isinstance(raw_val, bool)
+                ):
+                    normalized.append(
+                        (
+                            raw_cond.strip(),
+                            raw_metric.strip(),
+                            raw_label.strip(),
+                            float(raw_val),
+                        )
+                    )
+    return normalized
+
+
+def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | None:
+    """Detect `>= 3` consecutive settled inner nodes failing to advance frontier or narrow external floor/target gap."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return None
+    with suppress(OSError, sqlite3.Error, ValueError):
+        pool = ExplorationPool(inner_dir, read_only=True)
+        items = pool.list()
+        settled = [
+            item
+            for item in items
+            if item.exploration_id != BASELINE_ID
+            and item.status in ("mature", "retired", "rejected")
+        ]
+        if len(settled) < 3:
+            return None
+        trailing = settled[-3:]
+        if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
+            return f"inner_frontier_stagnation(last_3_settled_unadopted={[it.exploration_id for it in trailing]})"
+
+        landmarks = read_normalized_inner_landmarks(inner_dir)
+        if not landmarks:
+            return None
+        catalog = pool.comparison_catalog()
+        for entry in catalog:
+            if not isinstance(entry, Mapping):
+                continue
+            cond = str(entry.get("condition") or "default")
+            metric = str(entry.get("metric") or "")
+            direction = str(entry.get("direction") or "higher")
+            best_val = entry.get("best_value")
+            best_id = str(entry.get("best_exploration_id") or "")
+            if not isinstance(best_val, int | float) or isinstance(best_val, bool):
+                continue
+            higher_better = direction != "lower"
+            matching = [
+                (lm_label, lm_val)
+                for lm_cond, lm_metric, lm_label, lm_val in landmarks
+                if lm_cond == cond and lm_metric == metric
+            ]
+            if not matching:
+                continue
+            anchor_label, anchor_val = (
+                max(matching, key=lambda pair: pair[1])
+                if higher_better
+                else min(matching, key=lambda pair: pair[1])
+            )
+            still_behind = (
+                float(best_val) < anchor_val if higher_better else float(best_val) > anchor_val
+            )
+            if still_behind and best_id not in {str(it.exploration_id) for it in trailing}:
+                return (
+                    f"inner_landmark_gap_stagnation({cond}/{metric}:best=#{best_id}="
+                    f"{best_val}_trails_{anchor_label}={anchor_val})"
+                )
+    return None
+
+
+def filter_macro_outer_wake_reasons(
+    raw_reasons: Sequence[str],
+    *,
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    pre_sleep_settled: int,
+    last_reviewed_kicks: Mapping[str, int],
+    last_stagnation_settled_count: int,
+) -> tuple[list[str], int]:
+    """Filter raw `SessionMonitor` signals down to macro Workflow-layer wave or structural inflections."""
+    macro: list[str] = []
+    current_kicks = read_inner_kick_counts(inner_dir)
+    kick_delta_since_review = sum(
+        max(0, count - int(last_reviewed_kicks.get(member, 0)))
+        for member, count in current_kicks.items()
+    )
+    repeated_member_kick = any(
+        count >= 2 and count > int(last_reviewed_kicks.get(member, 0))
+        for member, count in current_kicks.items()
+    )
+
+    current_settled = read_settled_non_baseline_count(inner_dir)
+    wave_target = workflow.default_outer_wave_events(inner_dir)
+    active_hyp = workflow.checkpoint.first_lap_hypothesis
+
+    for reason in raw_reasons:
+        bare = reason.split("] ", 1)[-1] if reason.startswith("[") and "] " in reason else reason
+        if bare.startswith("inner_kick_respawn_published"):
+            if kick_delta_since_review >= 2 or repeated_member_kick:
+                macro.append(f"repeated_inner_kick_respawns(delta=+{kick_delta_since_review})")
+            continue
+        if bare.startswith("inner_progress_advanced"):
+            if active_hyp is not None:
+                if has_settled_node_on_active_overlay(inner_dir, active_hyp) or (
+                    current_settled - pre_sleep_settled >= wave_target
+                ):
+                    macro.append(reason)
+                continue
+            macro.append(reason)
+            continue
+        if bare == "inner_watchdog_intervention_published":
+            continue
+        macro.append(reason)
+
+    next_stagnation_count = last_stagnation_settled_count
+    if current_settled > last_stagnation_settled_count and (
+        stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)
+    ):
+        next_stagnation_count = current_settled
+        if stagnation not in macro:
+            macro.append(stagnation)
+    return macro, next_stagnation_count
 
 
 def compute_first_lap_slot_summary(
@@ -734,13 +1158,26 @@ def build_supervisor_observe_briefing(
     *,
     inner_dir: Path | None,
 ) -> Turn1Briefing:
-    """Build a clean-boundary Turn-1 briefing preserving active `observing_candidate_id` and `first_lap_hypothesis`."""
+    """Build a clean-boundary Turn-1 briefing preserving active overlays, principles, and primary inner paths."""
     facts: list[VerifiedFact] = []
     if inner_dir is not None:
         facts.append(
             VerifiedFact(
                 source=str(inner_dir),
-                fact=f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`.",
+                fact=(
+                    f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`; "
+                    f"read `{inner_dir / 'shared' / 'research_corpus.md'}`, "
+                    f"`{inner_dir / 'shared' / 'target_profile.md'}`, "
+                    f"`{inner_dir / 'shared' / 'reference_landmarks.json'}`, "
+                    f"`{inner_dir / 'workspaces'}`, and `{inner_dir / 'explorations'}` raw `artifacts/` directly."
+                ),
+            )
+        )
+    for principle_path in supervisor_principle_file_paths():
+        facts.append(
+            VerifiedFact(
+                source=str(principle_path),
+                fact="Primary workflow principle & code-style standard (re-read in full on Turn 1 and after compaction).",
             )
         )
     obs_id = workflow.checkpoint.observing_candidate_id
@@ -754,8 +1191,20 @@ def build_supervisor_observe_briefing(
                         fact=f"In-flight observing workflow candidate `#{obs_id}` (`{cand.name}`).",
                     )
                 )
+    latest_review = (workflow.shared_directory / "latest_rsi_review.md").resolve()
+    if latest_review.is_file():
+        facts.append(
+            VerifiedFact(
+                source=str(latest_review),
+                fact="Latest outer principle & primary-evidence review ledger.",
+            )
+        )
     hyp = workflow.checkpoint.first_lap_hypothesis
-    invariants = [TURN1_DISK_VERIFICATION_CONTRACT]
+    invariants = [
+        TURN1_DISK_VERIFICATION_CONTRACT,
+        "Never inspect `git diff` hunks alone: read complete inner candidate source files, raw training/experiment `artifacts/`, and `shared/research_corpus.md`, and when evolving workflow code read complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full (never judging from diff snippets, `record.md`, `watchdog` digests, or runtime status counters).",
+        "Explicitly state the governing principles (effectiveness/efficiency/cost, full-module & raw-content inspection beyond diffs, standing on strongest external floors with full training convergence to target, and code/doc standards) and verified raw primary evidence out loud in every turn response, diagnosis submission, and handoff.",
+    ]
     if hyp is not None:
         invariants.append(
             f"Active First-Lap Hypothesis on `{hyp.switched_workflow_dir}`: "
@@ -766,13 +1215,14 @@ def build_supervisor_observe_briefing(
     return Turn1Briefing(
         kind="boundary",
         clarified_stage_goal=(
-            "Resume Workflow-layer inner session supervision from a clean observation boundary "
-            "with all staged workflow overlays and first-lap verification hypotheses intact."
+            "Resume Workflow-layer inner session supervision from a clean observation boundary, "
+            "re-reading primary principles and raw inner corpus/source/artifacts in full and stating "
+            "governing principles and raw evidence explicitly out loud."
         ),
         applicable_principles=(
-            "Judge inner progress strictly from Zero-Prose Telemetry Header, raw SQLite lineage, "
-            "and primary inner transcripts before reading worker narratives.",
-            "Keep workflow overlays minimal, task-agnostic, and delta-only.",
+            "Never inspect `git diff` hunks alone: read complete inner `shared/research_corpus.md`, `shared/target_profile.md`, `shared/reference_landmarks.json`, complete candidate business source modules, and raw experiment/training `artifacts/` directly, plus complete target workflow `.py` files, upstream/downstream runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
+            "Re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery, and articulate the applied principles and raw evidence explicitly in outputs and handoffs.",
+            "Keep workflow overlays minimal, task-agnostic, and delta-only, targeting exploration guidance, behavioral probes, training convergence to target, and blind-review mechanisms.",
         ),
         verified_code_and_env_facts=tuple(facts),
         invariants_and_acceptance=tuple(invariants),
@@ -815,6 +1265,7 @@ def append_rsi_working_register(
         ),
         f"- Wake reasons: {list(wake_reasons)}",
         f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
+        "- Mandatory full-source, raw-artifact & principle discipline (never inspect `git diff` hunks alone): re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/research_corpus.md`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`, and state the governing principles and verified raw evidence explicitly out loud in your output, diagnosis, and handoffs.",
     ]
     if first_lap_summary is not None:
         rsi_dyn_rows.append(

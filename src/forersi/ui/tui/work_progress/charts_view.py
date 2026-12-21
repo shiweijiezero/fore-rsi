@@ -277,9 +277,9 @@ class ProgressChartsView(Static):
         base_item = next((item for item in items_list if item.exploration_id == BASELINE_ID), None)
         landmarks = read_reference_landmarks(source_dir)
         matched_refs = tuple(
-            (lbl, val)
-            for ref_cond, ref_metric, lbl, val in landmarks
-            if ref_cond == condition and ref_metric == metric
+            (lm.label, lm.value)
+            for lm in landmarks
+            if lm.condition == condition and lm.metric == metric
         )
         return build_chart_session_meta(
             condition=condition,

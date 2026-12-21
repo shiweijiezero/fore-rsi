@@ -131,7 +131,11 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
             by_name[child.name] = SubworkflowBinding(
                 name=child.name,
                 workflow_name=wf_name
-                or (prior.workflow_name if prior else WorkflowConfig.DEFAULT_WORKFLOW_NAME),
+                or (
+                    prior.workflow_name
+                    if prior and prior.workflow_name
+                    else WorkflowRunner.infer_saved_workflow_name(child, raw_record)
+                ),
                 directory=child.resolve(),
                 node_id=prior.node_id if (prior and prior.node_id is not None) else inferred_nid,
                 state=live_state,
@@ -142,6 +146,8 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
 
 def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Read persisted `SubworkflowBinding` entries from `<session>/runtime/subworkflows.json`."""
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
     record_file = subworkflows_record_path(session_directory)
     if not record_file.is_file():
         return ()
@@ -176,9 +182,9 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
             resolved_dir = Path(raw_dir).expanduser().resolve()
         if resolved_dir == session_root:
             continue
-        wf_name = (
-            str(entry.get("workflow_name") or "").strip() or WorkflowConfig.DEFAULT_WORKFLOW_NAME
-        )
+        wf_name = str(
+            entry.get("workflow_name") or ""
+        ).strip() or WorkflowRunner.infer_saved_workflow_name(resolved_dir, entry)
         raw_nid = entry.get("node_id")
         node_id = str(raw_nid).strip() if raw_nid is not None and str(raw_nid).strip() else None
         state = str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()

@@ -113,7 +113,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 forersi --session house-prices --task house-prices-cpu_zh
 ```
 
-ForeRSI 默认选用 `task-default` 工作流与 `pi` 后端。若本机尚未安装对应 CLI，启动时会自动下载并在终端内引导登录，随后打开各成员窗格与 `Work progress` 进展界面；点击左下角语言按钮可切换中英文。
+ForeRSI 默认选用 `rsi-default` 工作流与 `pi` 后端，自动启动内层解题会话并由外层监督团队在遇到共性瓶颈时在线演进工作流逻辑。如果只需要单层直接运行任务，可在启动时传入 `--workflow task-default`（大模型推理优化任务可传 `--workflow task-inference`）。若本机尚未安装对应 CLI，启动时会自动下载并在终端内引导登录，随后打开各成员窗格与 `Work progress` 进展界面；点击左下角语言按钮可切换中英文。
 
 想改用 Claude Code、Codex 或 Antigravity 时，在命令行传入 `--harness` 与 `--model` 即可：
 
@@ -142,8 +142,8 @@ forersi list
 终端会输出四列状态表：
 
 ```text
-SESSION       WORKFLOW      WORKFLOW_STATE  TERMINAL_SERVER
-house-prices  task-default  running         running
+SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
+house-prices  rsi-default  running         running
 ```
 
 随时重新打开运行中或已暂停的会话界面：
@@ -196,9 +196,9 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 
 围绕给定目标，任务层团队按三步循环推进：
 
-1. 探索方案：查阅一手资料与已有实验结果，在约束范围内提出可检验的单一核心改动。
-2. 实现改动：在独立工作区改好代码并跑通快速自检探针，明确正式评测工况。
-3. 实验验证：在共享硬件槽位运行正式评测并确认环境清理干净，对比 `#0` 基线决定保留还是淘汰分支。
+1. 探索方案：并排对照 `#0` 基线、合规外部开源地板与目标上限，通读外部完整源码与文献，优先复现或吸收更强的合规地板，再围绕主瓶颈提出单一核心改动。
+2. 实现改动：在独立工作区完成编码，使用瓶颈能力探针检验真实收益上限与关键中间物理量（不只做不报错连通自检），并明确正式评测工况。
+3. 实验验证：在共享硬件槽位充分训练至预期目标水位并运行完整评测，拆解原始输出产物的行为分布与失分构成，经独立盲审核实后决定晋级或淘汰。
 
 内置通用任务工作流由五类角色协同完成：
 
@@ -216,9 +216,9 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 
 | `--workflow` | 所属层次 | 适用场景 |
 | --- | --- | --- |
-| `task-default` | 任务层 | 通用默认工作流，适合软件工程、算法竞赛、表格建模与开放研究课题 |
-| `task-inference` | 任务层 | 面向大模型推理优化的领域工作流，覆盖算子、调度、KV 缓存与多卡并发 |
-| `rsi-default` | 工作流层 | 由 `Coordinator`、`Supervisor` 与 `Checker` 复盘任务轨迹并持续演进工作流目录 |
+| `rsi-default` | 工作流层 | 默认入口工作流，启动并监督内层任务会话，在流程规则成为瓶颈时在线演进工作流目录 |
+| `task-default` | 任务层 | 单层直接运行的通用任务工作流，适合软件工程、算法竞赛、表格建模与开放研究课题 |
+| `task-inference` | 任务层 | 单层直接运行的大模型推理优化工作流，覆盖算子、调度、KV 缓存与多卡并发 |
 | `forersi-maintain` | 基础设施层 | 在隔离 Git 工作树中演进 ForeRSI 核心运行时、终端、内置工作流与文档 |
 | `sidecar-checker` | 通用子工作流 | 在全新上下文中执行跨模型家族独立盲审（搭配 `--reference` 单独运行或自动内嵌挂载） |
 | `sidecar-watchdog` | 通用子工作流 | 对运行中或已保存会话执行异常触发巡检与状态修复（搭配 `--reference` 或内嵌挂载） |

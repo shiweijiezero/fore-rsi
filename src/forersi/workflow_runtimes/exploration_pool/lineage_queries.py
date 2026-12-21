@@ -24,6 +24,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     Observation,
     comparable_groups,
     comparison_baseline,
+    evaluate_landmark_gaps,
     format_improvement_percent,
     group_measurements,
     improvement_percent,
@@ -31,6 +32,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
+    from forersi.workflow_runtimes.task_state import ReferenceLandmark
 
 __all__ = [
     "build_comparison_catalog",
@@ -170,8 +172,12 @@ def validate_and_select_parent_anchors(
     return parents, chosen_primary
 
 
-def build_comparison_catalog(items: list[ExplorationItem]) -> tuple[dict[str, object], ...]:
-    """Compute canonical `(condition, metric, unit, direction)` comparison rows with `#0` & leaders."""
+def build_comparison_catalog(
+    items: list[ExplorationItem],
+    *,
+    landmarks: Sequence[ReferenceLandmark] = (),
+) -> tuple[dict[str, object], ...]:
+    """Compute canonical `(condition, metric, unit, direction)` comparison rows with `#0`, leaders, and external anchor gaps."""
     if not items:
         return ()
     baseline_index, grouped = group_measurements(items)
@@ -264,9 +270,7 @@ def build_comparison_catalog(items: list[ExplorationItem]) -> tuple[dict[str, ob
             if best_obs is not None and best_obs.exploration_id != BASELINE_ID
             else None
         )
-        best_vs_baseline = (
-            format_improvement_percent(best_gain) if best_gain is not None else None
-        )
+        best_vs_baseline = format_improvement_percent(best_gain) if best_gain is not None else None
         best_ref_value = best_ref_obs.measurement.value if best_ref_obs is not None else None
         best_ref_source = f"#{best_ref_obs.exploration_id}" if best_ref_obs is not None else None
         best_ref_vs_baseline: str | None = None
@@ -283,8 +287,7 @@ def build_comparison_catalog(items: list[ExplorationItem]) -> tuple[dict[str, ob
             settled_since_best = 0
             mature_since_best = 0
         elif (
-            best_obs.exploration_id == BASELINE_ID
-            or items[best_obs.index].reused_from is not None
+            best_obs.exploration_id == BASELINE_ID or items[best_obs.index].reused_from is not None
         ):
             settled_since_best = len(settled_session_non_base_indices)
             mature_since_best = len(mature_session_non_base_indices)
@@ -300,6 +303,7 @@ def build_comparison_catalog(items: list[ExplorationItem]) -> tuple[dict[str, ob
                 for idx in mature_session_non_base_indices
                 if idx != best_obs.index and item_settlement_order_key(idx, items[idx]) > best_key
             )
+        gap_summary = evaluate_landmark_gaps(key, best_value, landmarks)
         catalog.append(
             {
                 "condition": condition,
@@ -309,11 +313,7 @@ def build_comparison_catalog(items: list[ExplorationItem]) -> tuple[dict[str, ob
                 "baseline_value": resolved.value if resolved is not None else None,
                 "baseline_source": (
                     f"#{resolved.source.exploration_id}"
-                    + (
-                        " (reference)"
-                        if resolved.source.measurement.status == "reference"
-                        else ""
-                    )
+                    + (" (reference)" if resolved.source.measurement.status == "reference" else "")
                     if resolved is not None
                     else None
                 ),
@@ -325,6 +325,23 @@ def build_comparison_catalog(items: list[ExplorationItem]) -> tuple[dict[str, ob
                 "best_reference_value": best_ref_value,
                 "best_reference_source": best_ref_source,
                 "best_reference_vs_baseline": best_ref_vs_baseline,
+                "landmarks": [lm.to_dict() for lm in gap_summary.matched_landmarks],
+                "strongest_floor": (
+                    gap_summary.strongest_floor.to_dict()
+                    if gap_summary.strongest_floor is not None
+                    else None
+                ),
+                "strongest_target": (
+                    gap_summary.strongest_target.to_dict()
+                    if gap_summary.strongest_target is not None
+                    else None
+                ),
+                "best_vs_floor": (
+                    gap_summary.vs_floor.to_dict() if gap_summary.vs_floor is not None else None
+                ),
+                "best_vs_target": (
+                    gap_summary.vs_target.to_dict() if gap_summary.vs_target is not None else None
+                ),
             }
         )
     return tuple(catalog)

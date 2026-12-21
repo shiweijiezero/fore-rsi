@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import shutil
+import time
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -47,6 +50,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
+from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import resolve_parent_checkout_source
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -70,11 +74,80 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CoordinatorAgent",
+    "DiscoveredReferenceLandmark",
     "ExperimenterAgent",
     "ExplorerAgent",
+    "ReferenceLandmarkKind",
+    "WorkingModeReflectionInput",
+    "append_working_mode_reflection_block",
+    "persist_discovered_reference_landmarks",
 ]
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
+REFLECTION_SECTION_HEADING = "### Reference-Frame & Working-Mode Reflection"
+
+type MetricDirection = Literal["higher", "lower"]
+type ReferenceLandmarkKind = Literal[
+    "oss_floor",
+    "official_reference",
+    "leaderboard_target",
+    "theoretical_bound",
+]
+
+type WorkingModeReflectionInput = Annotated[
+    str,
+    Field(
+        description=(
+            "Substantive 2-4 sentence reflection required on non-baseline `SELECT_DIRECTION`, "
+            "`CONCLUDE_EXPLORATION`, and post-compaction submissions (never tick boxes via a "
+            "silent `read_file` or inspect `git diff` hunks alone; state principles aloud): "
+            "(1) specific governing principles proactively re-read and applied; (2) complete "
+            "post-edit target source modules (plus upstream callers/downstream consumers) and raw "
+            "runtime outputs (`artifacts/`, step-by-step or sample-by-sample actual behavior "
+            "distributions, and raw logs) just inspected directly on disk; and (3) honest judgment "
+            "against the current reference-frame gap (distance to strongest permissible external "
+            "floor and target ceiling, standing on/surpassing that floor, and training along the "
+            "convergence trajectory to the expected target level)."
+        ),
+    ),
+]
+
+
+class DiscoveredReferenceLandmark(BaseModel):
+    """Calibrated external reference anchor persisted to `<session>/shared/reference_landmarks.json`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    condition: str = Field(
+        default="default",
+        description="Evaluation condition matching `#0` (`ExperimentMetricResult.condition`).",
+    )
+    metric: RequiredText = Field(
+        description="Metric name matching `#0` (`ExperimentMetricResult.metric`).",
+    )
+    label: RequiredText = Field(
+        description="Display label for the external open-source floor, official reference, target, or bound.",
+    )
+    value: FiniteFloat = Field(
+        description="External reference value converted to the exact unit and protocol of `#0`.",
+    )
+    unit: str = Field(default="", description="Metric unit matching `#0`.")
+    direction: MetricDirection | None = Field(
+        default=None,
+        description="Optimization direction (`'higher'` or `'lower'`) matching `#0`.",
+    )
+    kind: ReferenceLandmarkKind = Field(
+        default="leaderboard_target",
+        description="Anchor role: `'oss_floor'`, `'official_reference'`, `'leaderboard_target'`, or `'theoretical_bound'`.",
+    )
+    source_ref: str = Field(
+        default="",
+        description="Primary source path or identifier (for example `cache/repos/<repo>` or paper/spec ref).",
+    )
+    reproducible_in_env: bool | None = Field(
+        default=None,
+        description="Whether this anchor is directly reproducible under the current task protocol and hardware.",
+    )
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -309,6 +382,10 @@ class ExplorerAgent(BaseAgent):
                     f"parents={list(item.parent_exploration_ids)}): workspace=`{item.code_workspace_path}`, "
                     f"record=`{item_dir / item.exploration_record_path}`, artifacts=`{item_dir / 'artifacts'}`"
                 )
+        if slot.latest_working_mode_reflection:
+            lines.append(
+                f"- Latest reference-frame reflection: {slot.latest_working_mode_reflection[:400]}"
+            )
         if slot.feedback:
             lines.append(f"- Pending step feedback: {slot.feedback[:400]}")
         return tuple(lines)
@@ -372,10 +449,12 @@ class ExplorerAgent(BaseAgent):
         study_mode: TargetProfileStudyMode = "cold_start",
         orthogonal_parallel_tracks: int | None = None,
         summary: str = "",
+        discovered_landmarks: list[DiscoveredReferenceLandmark] | None = None,
+        superseded_landmark_labels: list[str] | None = None,
         *,
         continue_study: bool = False,
     ) -> dict[str, object]:
-        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md` and `target_profile.md`."""
+        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md`, `target_profile.md`, and optional `reference_landmarks.json`."""
         self.require_tool_submission("complete_primary_study")
         if not continue_study and not self.workflow.target_profile_path.is_file():
             raise ToolError(
@@ -412,6 +491,14 @@ class ExplorerAgent(BaseAgent):
             self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
                 probe_network_reachability
             )
+        landmarks_count: int | None = None
+        if discovered_landmarks is not None or superseded_landmark_labels:
+            _, landmarks_count = persist_discovered_reference_landmarks(
+                self.workflow.session_directory,
+                discovered_landmarks,
+                superseded_landmark_labels,
+            )
+            self.workflow.request_report_refresh()
         next_round = self.workflow.checkpoint.study_rounds + 1
         self.workflow.checkpoint.study_rounds = next_round
         if cleaned_summary:
@@ -432,13 +519,17 @@ class ExplorerAgent(BaseAgent):
                 )
             self.step_next_state = ExplorerStep.STUDY_PRIMARY
             self.workflow.save_checkpoint()
-            return {
+            out: dict[str, object] = {
                 "completed_study_mode": study_mode,
                 "continue_study": True,
                 "study_rounds": next_round,
                 "next_step": str(ExplorerStep.STUDY_PRIMARY),
                 "summary": cleaned_summary,
             }
+            if landmarks_count is not None:
+                out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
+                out["landmarks_recorded"] = landmarks_count
+            return out
 
         if study_mode == "calibrate_baseline":
             self.workflow.checkpoint.target_profile_baseline_calibrated = True
@@ -465,13 +556,17 @@ class ExplorerAgent(BaseAgent):
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
             self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
-        return {
+        settled_out: dict[str, object] = {
             "completed_study_mode": study_mode,
             "continue_study": False,
             "study_rounds": next_round,
             "next_step": str(self.step_next_state),
             "summary": cleaned_summary,
         }
+        if landmarks_count is not None:
+            settled_out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
+            settled_out["landmarks_recorded"] = landmarks_count
+        return settled_out
 
     async def request_primary_study(self, knowledge_gap: str) -> dict[str, object]:
         """Claim single-writer `STUDY_PRIMARY` from `SELECT_DIRECTION` when another slot does not hold it."""
@@ -588,6 +683,7 @@ class ExplorerAgent(BaseAgent):
         orthogonal_parallel_tracks: int | None = None,
         mechanism_family: str = "",
         external_refs: list[str] | None = None,
+        working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Register `#0` baseline (`PREPARE_BASELINE`) or a new candidate `#k` (`SELECT_DIRECTION`)."""
         self.require_tool_submission("submit_exploration_item")
@@ -595,6 +691,9 @@ class ExplorerAgent(BaseAgent):
         assert slot is not None
         is_baseline = not self.workflow.has_baseline_item()
         chosen_parent = BASELINE_ID
+        cleaned_reflection = " ".join(working_mode_reflection.split())
+        if cleaned_reflection:
+            slot.latest_working_mode_reflection = cleaned_reflection
         try:
             if is_baseline:
                 parents: list[str] = []
@@ -605,7 +704,8 @@ class ExplorerAgent(BaseAgent):
                     primary_parent_id=primary_parent_id,
                 )
 
-            record_md = self.read_draft_text(self.record_draft_path) or description.strip()
+            base_record = self.read_draft_text(self.record_draft_path) or description.strip()
+            record_md = append_working_mode_reflection_block(base_record, cleaned_reflection)
             spec_md = self.read_draft_text(self.spec_draft_path) or None
             clean_family = " ".join(mechanism_family.split())[:120]
             clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
@@ -798,12 +898,19 @@ class ExplorerAgent(BaseAgent):
         disproof_summary: str | None = None,
         mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
+        working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, checkpointing, or retiring on local probe disproof."""
         self.require_tool_submission("submit_exploration_update")
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
-        record_md = self.read_draft_text(self.record_draft_path)
+        cleaned_reflection = " ".join(working_mode_reflection.split())
+        if cleaned_reflection and self.bound_slot is not None:
+            self.bound_slot.latest_working_mode_reflection = cleaned_reflection
+        record_md = append_working_mode_reflection_block(
+            self.read_draft_text(self.record_draft_path),
+            cleaned_reflection,
+        )
         if parent_notes:
             formatted_notes = "\n".join(
                 f"- Parent `#{pid.strip().lstrip('#')}`: {note.strip()}"
@@ -920,6 +1027,7 @@ class ExplorerAgent(BaseAgent):
         publish: bool = False,
         knowledge_note: KnowledgeNoteProposal | None = None,
         orthogonal_parallel_tracks: int | None = None,
+        working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Complete `CONCLUDE_EXPLORATION` by advancing evaluation tier, requesting blind promotion, or retiring."""
         self.require_tool_submission("submit_next_action")
@@ -928,7 +1036,13 @@ class ExplorerAgent(BaseAgent):
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         clean_adopted = [c.strip() for c in (adopted_conditions or []) if c.strip()]
-        record_md = self.read_draft_text(self.record_draft_path)
+        cleaned_reflection = " ".join(working_mode_reflection.split())
+        if cleaned_reflection:
+            slot.latest_working_mode_reflection = cleaned_reflection
+        record_md = append_working_mode_reflection_block(
+            self.read_draft_text(self.record_draft_path),
+            cleaned_reflection,
+        )
 
         if knowledge_note is not None:
             try:
@@ -973,6 +1087,7 @@ class ExplorerAgent(BaseAgent):
                 adopted_conditions=tuple(clean_adopted),
                 publish=True,
                 knowledge_note=knowledge_note,
+                working_mode_reflection=cleaned_reflection or slot.latest_working_mode_reflection,
             )
             self.step_next_state = ExplorerStep.BLIND_CHECK
             return {"exploration_id": eid, "next_step": "blind_check"}
@@ -1033,6 +1148,35 @@ class ExperimenterAgent(BaseAgent):
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
         )
+
+    def handoff_state_lines(self) -> tuple[str, ...]:
+        """Surface active persisted hardware leases, live PIDs, free units, and queued items across rotations."""
+        table = self.workflow.experiments
+        owned = [
+            (eid, lease)
+            for eid, lease in table.active_leases.items()
+            if lease.owner == self.agent_name
+        ]
+        lines = [
+            f"- Experimenter `{self.agent_name}`: owned_leases={len(owned)}, "
+            f"free_units={table.free_units()}, queued_items={list(table.fifo_queue)}"
+        ]
+        for eid, lease in owned:
+            with suppress(FileNotFoundError):
+                item = self.workflow.exploration_pool.get(eid)
+                item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
+                lines.append(
+                    f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
+                    f"mode=`{lease.evaluation_mode}`, pid={lease.pid}, "
+                    f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
+                    f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
+                )
+        return tuple(lines)
+
+    def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
+        """Wake `ExperimentLeaseTable` immediately when an inbox or idle steer notice arrives."""
+        _ = sender
+        self.workflow.experiments.notify_queue()
 
     async def list_experiments(self) -> dict[str, object]:
         """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
@@ -1165,6 +1309,7 @@ class ExperimenterAgent(BaseAgent):
         if estimated_seconds is not None:
             lease.estimated_seconds = int(estimated_seconds)
         lease.check_after_seconds = max(1.0, float(check_after_seconds or 10.0))
+        lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
         self.workflow.save_checkpoint()
         return {"exploration_id": eid, "state": "running", "leased_units": list(lease.units)}
@@ -1189,7 +1334,7 @@ class ExperimenterAgent(BaseAgent):
             raise ToolError("Baseline `#0` cannot be retired by `return_queued_experiment`.")
         should_retire = retire or disposition in ("retire", "supersede")
         if disposition == "defer":
-            self.workflow.experiments.release_item_lease(eid, requeue=True)
+            self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
         else:
             self.workflow.experiments.return_queued_item(
                 eid,
@@ -1268,6 +1413,80 @@ async def send_scoped_team_message(
             member.add_to_inbox(cleaned, sender=sender.get_full_name())
             delivered.append(member.get_full_name())
     return {"posted": True, "scope": scope, "delivered_to": delivered}
+
+
+def append_working_mode_reflection_block(record_markdown: str, reflection: str) -> str:
+    """Append a structured reference-frame and working-mode reflection block to `record_markdown`."""
+    cleaned = reflection.strip()
+    base = record_markdown.strip()
+    if not cleaned:
+        return base
+    if REFLECTION_SECTION_HEADING in base or cleaned in base:
+        return base
+    block = f"{REFLECTION_SECTION_HEADING}\n{cleaned}"
+    return f"{base}\n\n{block}" if base else block
+
+
+def persist_discovered_reference_landmarks(
+    session_directory: Path,
+    landmarks: Sequence[DiscoveredReferenceLandmark] | None,
+    superseded_labels: Sequence[str] | None = None,
+) -> tuple[Path, int]:
+    """Atomically merge and persist `STUDY_PRIMARY` landmarks to `<session>/shared/reference_landmarks.json`."""
+    target_path = (session_directory / "shared" / "reference_landmarks.json").resolve()
+    target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    existing_rows: list[dict[str, object]] = []
+    existing_superseded: list[str] = []
+    if target_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(target_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping):
+                raw_landmarks = parsed.get("landmarks")
+                if isinstance(raw_landmarks, list):
+                    existing_rows = [
+                        dict(entry) for entry in raw_landmarks if isinstance(entry, Mapping)
+                    ]
+                raw_superseded = parsed.get("superseded_labels")
+                if isinstance(raw_superseded, list):
+                    existing_superseded = [
+                        str(lbl).strip() for lbl in raw_superseded if str(lbl).strip()
+                    ]
+
+    new_superseded = [str(lbl).strip() for lbl in (superseded_labels or ()) if str(lbl).strip()]
+    merged_superseded = list(dict.fromkeys((*existing_superseded, *new_superseded)))
+    superseded_set = set(new_superseded)
+
+    by_key: dict[tuple[str, str, str], dict[str, object]] = {}
+    for row in existing_rows:
+        cond = str(row.get("condition") or "default").strip() or "default"
+        metric = str(row.get("metric") or "").strip()
+        label = str(row.get("label") or "").strip()
+        if metric and label and label not in superseded_set:
+            by_key[(cond, metric, label)] = row
+
+    if landmarks is not None:
+        if not landmarks and not existing_rows:
+            by_key.clear()
+        for item in landmarks:
+            dumped = item.model_dump(mode="json")
+            cond = str(dumped.get("condition") or "default").strip() or "default"
+            metric = str(dumped["metric"]).strip()
+            label = str(dumped["label"]).strip()
+            dumped["condition"] = cond
+            dumped["metric"] = metric
+            dumped["label"] = label
+            by_key[(cond, metric, label)] = dumped
+            if label in merged_superseded:
+                merged_superseded.remove(label)
+
+    final_landmarks = list(by_key.values())
+    payload = {
+        "landmarks": final_landmarks,
+        "superseded_labels": merged_superseded,
+    }
+    write_private_text(target_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return target_path, len(final_landmarks)
 
 
 def slugify_workspace_label(name: str) -> str:

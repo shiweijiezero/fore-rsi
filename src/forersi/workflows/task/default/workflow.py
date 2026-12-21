@@ -17,6 +17,7 @@ and `<session>/runtime/.workflow-switch` with `<1ms` automatic fault rollback:
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import traceback
@@ -24,7 +25,7 @@ import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, NotRequired, TypedDict, cast
 
 from jinja2 import TemplateError
 from loguru import logger
@@ -61,8 +62,11 @@ from forersi.workflow_runtimes.loader import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
+    PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
+    PORTABLE_WORKFLOW_DIR_NAME,
     rebase_session_internal_path,
     resolve_archived_workflow_source,
+    resolve_local_workflow_spec_dir,
 )
 from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -70,7 +74,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     decision_ledger_file_path,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import read_task_budgets
+from forersi.workflow_runtimes.task_state import (
+    read_reference_landmarks,
+    read_task_budgets,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
@@ -111,6 +118,7 @@ from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
     "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
+    "LandmarkCatalogRow",
     "TaskDefaultWorkflow",
     "WorkflowOverlay",
     "find_hot_switch_incompatible_overrides",
@@ -133,6 +141,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     workflow_name = "task-default"
     TARGET_PROFILE_FILENAME: ClassVar[str] = "target_profile.md"
     RESEARCH_CORPUS_FILENAME: ClassVar[str] = "research_corpus.md"
+    REFERENCE_LANDMARKS_FILENAME: ClassVar[str] = "reference_landmarks.json"
     RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
@@ -159,6 +168,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
         self.research_corpus_path = (
             self.shared_directory / self.RESEARCH_CORPUS_FILENAME
+        ).resolve()
+        self.reference_landmarks_path = (
+            self.shared_directory / self.REFERENCE_LANDMARKS_FILENAME
         ).resolve()
         self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
         self.reference_profile_needs_refresh = False
@@ -617,10 +629,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         }
 
     def comparison_catalog_summary(self) -> list[dict[str, object]]:
-        """Build compact `#0` baseline vs strongest frontier summary rows for role prompts."""
+        """Build compact `#0` baseline, frontier, and external reference-frame rows for role prompts."""
         items = self.exploration_pool.list()
         if not items:
             return []
+        landmarks_by_axis = collect_merged_reference_landmarks(
+            self.session_directory,
+            self.reference_landmarks_path,
+        )
         baseline_idx, groups = group_measurements(items, include_stage_history=False)
         groups = comparable_groups(items, groups)
         catalog: list[dict[str, object]] = []
@@ -639,17 +655,52 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     else -float(o.measurement.value or 0.0)
                 ),
             )
-            catalog.append(
-                {
-                    "condition": condition,
-                    "metric": metric,
-                    "unit": unit,
-                    "direction": direction,
-                    "baseline_value": base.value if base is not None else None,
-                    "best_value": best.measurement.value,
-                    "best_item_id": best.exploration_id,
-                }
-            )
+            best_val = float(best.measurement.value or 0.0)
+            row: dict[str, object] = {
+                "condition": condition,
+                "metric": metric,
+                "unit": unit,
+                "direction": direction,
+                "baseline_value": base.value if base is not None else None,
+                "best_value": best.measurement.value,
+                "best_item_id": best.exploration_id,
+            }
+            if axis_landmarks := landmarks_by_axis.get((condition, metric)):
+                row["landmarks"] = axis_landmarks
+                floors = [
+                    lm
+                    for lm in axis_landmarks
+                    if lm.get("kind") in ("oss_floor", "official_reference")
+                    and lm.get("reproducible_in_env") is not False
+                ]
+                targets = [
+                    lm
+                    for lm in axis_landmarks
+                    if lm.get("kind") not in ("oss_floor", "official_reference")
+                ]
+                if floors:
+                    strongest_floor = max(
+                        floors,
+                        key=lambda lm: lm["value"] if higher else -lm["value"],
+                    )
+                    row["strongest_floor"] = strongest_floor
+                    row["best_vs_floor_pct"] = compute_directional_gap_pct(
+                        best_val,
+                        strongest_floor["value"],
+                        higher_is_better=higher,
+                    )
+                if targets:
+                    strongest_target = max(
+                        targets,
+                        key=lambda lm: lm["value"] if higher else -lm["value"],
+                    )
+                    row["strongest_target"] = strongest_target
+                    row["best_vs_target_pct"] = compute_directional_gap_pct(
+                        best_val,
+                        strongest_target["value"],
+                        higher_is_better=higher,
+                    )
+            catalog.append(row)
         return catalog
 
     def active_workflow_source(self) -> str:
@@ -697,6 +748,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 decision_ledger_file_path(self.session_directory),
                 self.target_profile_path,
                 self.research_corpus_path,
+                self.reference_landmarks_path,
                 self.runbook_path,
                 self.frontier_brief_path,
             )
@@ -766,6 +818,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             with suppress(FileNotFoundError):
                 if self.exploration_pool.get(BASELINE_ID).status == "mature":
                     self.checkpoint.baseline_settled = True
+        self.restore_active_workflow_overlay()
         self.restore_pinned_node_overlays()
         self.experiments.restore_from_checkpoint()
         self.explorers.restore_from_checkpoint()
@@ -843,12 +896,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> list[str]:
         """Deliver out-of-band `preempt_and_steer` factual updates to healthy in-flight workers."""
         delivered: list[str] = []
+        woke_experimenter = False
         members = (
             *self.agent_scheduler.active_agents,
             *self.agent_scheduler.dormant_agents,
         )
         for raw_target, text in steers.items():
-            target = raw_target.strip()
+            target = raw_target.strip().strip("\"'`").strip()
             member = next(
                 (
                     m
@@ -861,6 +915,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if member is not None:
                 await member.preempt_and_steer(text, sender=sender)
                 delivered.append(member.get_full_name())
+                if member.role_name == ExperimenterAgent.role_name:
+                    woke_experimenter = True
+        if woke_experimenter:
+            self.experiments.notify_queue()
         return delivered
 
     async def execute_watchdog_kick(
@@ -995,6 +1053,105 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "demoted": demoted,
             "updated_role_quotas": updated_quotas,
         }
+
+    def restore_active_workflow_overlay(self) -> None:
+        """Restore `self.active_overlay` (and prior fallback entry) from `<session>/runtime/active_workflow.json` on resume."""
+        state_path = self.active_workflow_state_path()
+        if not state_path.is_file():
+            return
+        try:
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, Mapping):
+            return
+
+        status = str(payload.get("status") or "").strip()
+        if status == "active":
+            raw_target = str(payload.get("workflow_dir") or "").strip()
+        elif status in ("rolled_back", "rejected"):
+            raw_target = str(payload.get("fallback_dir") or "").strip()
+        else:
+            return
+        if not raw_target:
+            return
+
+        saved_host_spec = str(payload.get("host_workflow_spec") or "").strip()
+        current_host_spec = str(self.config.workflow_name).strip()
+        launch_dir = resolve_local_workflow_spec_dir(current_host_spec)
+        saved_host_dir = (
+            resolve_local_workflow_spec_dir(
+                rebase_session_internal_path(saved_host_spec, self.session_directory)
+            )
+            if saved_host_spec
+            else None
+        )
+        is_portable_launch = (
+            launch_dir is not None and launch_dir.name == PORTABLE_WORKFLOW_DIR_NAME
+        )
+        saved_record_spec = ""
+        record_file = self.runtime_directory / WorkflowConfig.SESSION_RECORD_NAME
+        if record_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                rec = json.loads(record_file.read_text(encoding="utf-8"))
+                if isinstance(rec, Mapping):
+                    saved_record_spec = str(rec.get("workflow_spec") or "").strip()
+        is_default_builtin_config = (
+            current_host_spec == self.workflow_name and saved_record_spec == saved_host_spec
+        )
+        if (
+            saved_host_spec
+            and current_host_spec != saved_host_spec
+            and not is_portable_launch
+            and not is_default_builtin_config
+            and (
+                launch_dir is None
+                or saved_host_dir is None
+                or launch_dir.resolve() != saved_host_dir.resolve()
+            )
+        ):
+            return
+
+        target_dir = resolve_saved_overlay_directory(
+            self.session_directory,
+            raw_target,
+            allow_portable_active=(status == "active"),
+        )
+        if target_dir is None or (
+            launch_dir is not None and target_dir.resolve() == launch_dir.resolve()
+        ):
+            return
+
+        try:
+            overlay = compile_workflow_overlay(self, target_dir.resolve())
+        except OVERLAY_COMPILE_ERRORS as error:
+            logger.warning(
+                "Skipping unresolvable saved active workflow overlay {}: {}",
+                target_dir,
+                error,
+            )
+            return
+
+        if status == "active":
+            raw_prev = str(payload.get("previous_workflow_dir") or "").strip()
+            if raw_prev:
+                prev_dir = resolve_saved_overlay_directory(
+                    self.session_directory,
+                    raw_prev,
+                    allow_portable_active=False,
+                )
+                if (
+                    prev_dir is not None
+                    and prev_dir.resolve() != overlay.package_dir
+                    and (launch_dir is None or prev_dir.resolve() != launch_dir.resolve())
+                ):
+                    with suppress(*OVERLAY_COMPILE_ERRORS):
+                        self.overlay_fallback_stack.append(
+                            compile_workflow_overlay(self, prev_dir.resolve())
+                        )
+
+        self.active_overlay = overlay
+        self.apply_active_overlay_assets()
 
     def restore_pinned_node_overlays(self) -> None:
         """Reconstruct `self.node_overlays` from `ExplorationItem.workflow_source` on resume."""
@@ -1523,6 +1680,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "shared_cache": self.shared_cache,
             "target_profile_path": self.target_profile_path,
             "research_corpus_path": self.research_corpus_path,
+            "reference_landmarks_path": self.reference_landmarks_path,
             "runbook_path": self.runbook_path,
             "network_reachability": (
                 self.checkpoint.network_reachability
@@ -1571,3 +1729,115 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             except (TemplateError, TypeError, ValueError) as error:
                 self.rollback_overlay(overlay, f"render_role_prompt({template})", error)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
+
+
+def resolve_saved_overlay_directory(
+    session_directory: Path,
+    raw_target: str,
+    *,
+    allow_portable_active: bool,
+) -> Path | None:
+    """Resolve a saved `active_workflow.json` directory across local, portable, or archived snapshots."""
+    rebased = rebase_session_internal_path(raw_target, session_directory)
+    resolved_dir = resolve_local_workflow_spec_dir(rebased)
+    if resolved_dir is not None:
+        return resolved_dir
+    if allow_portable_active:
+        portable_active = (
+            WorkflowRunner.runtime_directory(session_directory) / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
+        )
+        if (portable_active / "workflow.py").is_file():
+            return portable_active.resolve()
+    return resolve_archived_workflow_source(session_directory, raw_target)
+
+
+def compute_directional_gap_pct(
+    candidate_value: float,
+    anchor_value: float,
+    *,
+    higher_is_better: bool,
+) -> float | None:
+    """Return signed directional percentage vs `anchor_value` (`>0` beats anchor, `<0` trails anchor)."""
+    denom = abs(anchor_value)
+    if denom <= 1e-12:
+        return None
+    signed = (
+        (candidate_value - anchor_value) if higher_is_better else (anchor_value - candidate_value)
+    )
+    return round((signed / denom) * 100.0, 2)
+
+
+class LandmarkCatalogRow(TypedDict):
+    """Typed external reference anchor entry inside `comparison_catalog_summary()`."""
+
+    condition: str
+    metric: str
+    label: str
+    value: float
+    kind: str
+    source_ref: NotRequired[str]
+    reproducible_in_env: NotRequired[bool]
+
+
+def collect_merged_reference_landmarks(
+    session_directory: Path,
+    landmarks_file: Path,
+) -> dict[tuple[str, str], list[LandmarkCatalogRow]]:
+    """Merge revision `reference_benchmarks` and `shared/reference_landmarks.json` by `(condition, metric)`."""
+    superseded: set[str] = set()
+    file_entries: list[dict[str, object]] = []
+    if landmarks_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(landmarks_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping):
+                raw_sup = parsed.get("superseded_labels")
+                if isinstance(raw_sup, list):
+                    superseded = {str(lbl).strip() for lbl in raw_sup if str(lbl).strip()}
+                raw_list = parsed.get("landmarks")
+                if isinstance(raw_list, list):
+                    file_entries = [dict(row) for row in raw_list if isinstance(row, Mapping)]
+
+    merged_by_key: dict[tuple[str, str, str], LandmarkCatalogRow] = {}
+    for cond_raw, metric_raw, label_raw, val_raw in read_reference_landmarks(session_directory):
+        cond = cond_raw.strip()
+        metric = metric_raw.strip()
+        label = label_raw.strip()
+        if cond and metric and label and label not in superseded:
+            merged_by_key[(cond, metric, label)] = {
+                "condition": cond,
+                "metric": metric,
+                "label": label,
+                "value": float(val_raw),
+                "kind": "leaderboard_target",
+            }
+
+    for item in file_entries:
+        cond = str(item.get("condition") or "default").strip() or "default"
+        metric = str(item.get("metric") or "").strip()
+        label = str(item.get("label") or "").strip()
+        raw_val = item.get("value")
+        if (
+            not metric
+            or not label
+            or not isinstance(raw_val, (int, float))
+            or isinstance(raw_val, bool)
+        ):
+            continue
+        file_row: LandmarkCatalogRow = {
+            "condition": cond,
+            "metric": metric,
+            "label": label,
+            "value": float(raw_val),
+            "kind": str(item.get("kind") or "leaderboard_target"),
+        }
+        if src := str(item.get("source_ref") or "").strip():
+            file_row["source_ref"] = src
+        raw_repro_item = item.get("reproducible_in_env")
+        if isinstance(raw_repro_item, bool):
+            file_row["reproducible_in_env"] = raw_repro_item
+        merged_by_key[(cond, metric, label)] = file_row
+
+    grouped: dict[tuple[str, str], list[LandmarkCatalogRow]] = {}
+    for (cond, metric, _), row in merged_by_key.items():
+        grouped.setdefault((cond, metric), []).append(row)
+    return grouped
