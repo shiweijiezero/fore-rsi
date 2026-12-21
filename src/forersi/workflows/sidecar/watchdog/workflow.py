@@ -92,6 +92,28 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         self.synced_parent_revision: int = -1
         self.synced_parent_prompts: tuple[Path, ...] = ()
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
+        self.alerted_zero_probe_keys: set[tuple[str, str]] = set()
+
+    def after_checkpoint_restored(self) -> None:
+        """Align cold-start and settled-node watermarks when resuming a pre-existing Watchdog checkpoint."""
+        if not self.checkpoint.initial_checkin_done or self.checkpoint.review_number <= 0:
+            return
+        target_dir = self.resolve_target_session_dir()
+        if target_dir is not None and target_dir.is_dir():
+            snap = self.target_monitor.snapshot(str(target_dir))
+            if snap is not None:
+                if snap.target_profile_ready:
+                    self.checkpoint.seen_target_profile_ready = True
+                if snap.experiment_runbook_ready:
+                    self.checkpoint.seen_experiment_runbook_ready = True
+                if snap.baseline_settled:
+                    self.checkpoint.seen_baseline_settled = True
+        raw_settled = self.checkpoint.last_checkin_metrics.get("settled_nodes")
+        if isinstance(raw_settled, int | float) and not isinstance(raw_settled, bool):
+            self.checkpoint.seen_settled_candidate_count = max(
+                self.checkpoint.seen_settled_candidate_count,
+                int(raw_settled),
+            )
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the anomaly-triggered `AuditorAgent` Priority-0 supervision loop."""

@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from statistics import median
 from time import monotonic
 
 from forersi.agent_runtimes.saved_transcript import (
@@ -31,10 +32,13 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
+from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
     ExplorationPool,
+    compute_settled_since_primary_advance,
     database_commit_token,
 )
 from forersi.workflow_runtimes.inflight_pulse import (
@@ -45,9 +49,13 @@ from forersi.workflow_runtimes.inflight_pulse import (
 from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
     MATURE_ARCHIVE_FILENAME,
+    comparable_groups,
+    group_measurements,
 )
 from forersi.workflow_runtimes.session_location import is_foreign_os_path
+from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.turn1_briefing import (
     read_kick_respawn_counts,
     read_planned_rotation_counts,
@@ -65,6 +73,9 @@ __all__ = [
     "build_monitored_session_context",
     "capture_session_snapshot",
     "collect_target_accessible_directories",
+    "count_settled_candidates_behind_external_reference",
+    "count_trailing_non_mature_candidates",
+    "derive_session_checkin_horizon_seconds",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
     "resolve_monitored_session_target",
@@ -102,6 +113,10 @@ class PoolCounters:
     stage_evaluations_count: int = 0
     completed_stages_count: int = 0
     failed_attempts: int = 0
+    non_advancing_streak: int = 0
+    external_reference_lag_count: int = 0
+    settled_node_p50_seconds: float = 0.0
+    min_active_estimated_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +137,8 @@ class SessionSnapshot:
     active_workflow_error: str | None = None
     experiment_blocker: str | None = None
     live_running_agents: int = 0
+    target_profile_ready: bool = False
+    experiment_runbook_ready: bool = False
     baseline_settled: bool = False
     total_items: int = 0
     queued_items: int = 0
@@ -132,6 +149,10 @@ class SessionSnapshot:
     stage_evaluations_count: int = 0
     completed_stages_count: int = 0
     failed_attempts: int = 0
+    non_advancing_streak: int = 0
+    external_reference_lag_count: int = 0
+    settled_node_p50_seconds: float = 0.0
+    min_active_estimated_seconds: int | None = None
     watchdog_reports_count: int = 0
     watchdog_interventions_count: int = 0
     kick_respawns_count: int = 0
@@ -165,6 +186,8 @@ class SessionMonitor:
         """Bind default `output_dir` and zero-LLM `InFlightPulseMonitor`."""
         self.output_dir = output_dir.resolve()
         self.seen_baseline_settled_sessions: set[str] = set()
+        self.seen_target_profile_sessions: set[str] = set()
+        self.seen_experiment_runbook_sessions: set[str] = set()
         self.pulse_monitor = InFlightPulseMonitor(pulse_criteria)
 
     def sample_inflight_pulses(self, session_ref: str | None) -> tuple[MemberInFlightPulse, ...]:
@@ -201,16 +224,18 @@ class SessionMonitor:
         session_ref: str | None,
         *,
         extra_session_refs: Sequence[str] = (),
-        timeout_seconds: float,
+        timeout_seconds: float | None = None,
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
+        wake_on_cold_start_files: bool = False,
+        wake_on_stagnation_streaks: bool = False,
+        stall_threshold: int = 3,
         wake_on_watchdog_reports: bool = True,
         wake_on_inflight_pulses: bool = True,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
-        """Block with zero LLM spend until an urgent fault, mid-turn pulse signal, or `timeout_seconds`."""
-        bounded_timeout = max(0.2, float(timeout_seconds))
+        """Block with zero LLM spend until an urgent fault, causal milestone, pulse signal, or check window."""
         event_target = max(1, int(wake_after_events))
         targets: list[str] = []
         for candidate in (session_ref, *extra_session_refs):
@@ -218,22 +243,38 @@ class SessionMonitor:
                 targets.append(candidate.strip())
 
         baselines: dict[str, SessionSnapshot] = {}
+        primary_snap: SessionSnapshot | None = None
         for ref in targets:
             snap = await self.snapshot_async(ref)
             if snap is not None:
+                if primary_snap is None:
+                    primary_snap = snap
                 baselines[ref] = snap
                 if snap.baseline_settled:
                     self.seen_baseline_settled_sessions.add(snap.session_directory)
+                if snap.target_profile_ready:
+                    self.seen_target_profile_sessions.add(snap.session_directory)
+                if snap.experiment_runbook_ready:
+                    self.seen_experiment_runbook_sessions.add(snap.session_directory)
                 if wake_on_inflight_pulses and snap.exists and snap.live_running_agents > 0:
                     initial_pulses = await self.sample_inflight_pulses_async(ref)
                     self.pulse_monitor.seed_baseline(snap.session_directory, initial_pulses)
 
+        resolved_timeout: float | None
+        if timeout_seconds is not None:
+            resolved_timeout = max(0.2, float(timeout_seconds))
+        else:
+            derived = derive_session_checkin_horizon_seconds(primary_snap)
+            resolved_timeout = float(derived) if derived is not None else None
+
         started_at = monotonic()
         routine_ready_at = started_at + max(
             0.0,
-            min(float(min_routine_interval_seconds), bounded_timeout),
+            min(float(min_routine_interval_seconds), resolved_timeout)
+            if resolved_timeout is not None
+            else float(min_routine_interval_seconds),
         )
-        deadline = started_at + bounded_timeout
+        deadline = started_at + resolved_timeout if resolved_timeout is not None else None
         while True:
             if on_poll is not None:
                 on_poll()
@@ -241,7 +282,8 @@ class SessionMonitor:
                 return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
 
             now = monotonic()
-            allow_routine = now >= routine_ready_at
+            deadline_reached = deadline is not None and now >= deadline
+            allow_routine = now >= routine_ready_at or deadline_reached
             for ref in targets:
                 baseline = baselines.get(ref)
                 current = await self.snapshot_async(ref)
@@ -254,12 +296,21 @@ class SessionMonitor:
                     baseline_already_seen=(
                         current.session_directory in self.seen_baseline_settled_sessions
                     ),
-                    allow_routine=allow_routine or now >= deadline,
+                    target_profile_already_seen=(
+                        current.session_directory in self.seen_target_profile_sessions
+                    ),
+                    experiment_runbook_already_seen=(
+                        current.session_directory in self.seen_experiment_runbook_sessions
+                    ),
+                    allow_routine=allow_routine,
+                    wake_on_cold_start_files=wake_on_cold_start_files,
+                    wake_on_stagnation_streaks=wake_on_stagnation_streaks,
+                    stall_threshold=stall_threshold,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
                 )
                 if (
                     wake_on_inflight_pulses
-                    and (allow_routine or now >= deadline)
+                    and allow_routine
                     and current.exists
                     and current.live_running_agents > 0
                 ):
@@ -273,6 +324,10 @@ class SessionMonitor:
                 if reasons:
                     if "baseline_settled" in reasons:
                         self.seen_baseline_settled_sessions.add(current.session_directory)
+                    if "cold_start_target_profile_ready" in reasons:
+                        self.seen_target_profile_sessions.add(current.session_directory)
+                    if "cold_start_experiment_runbook_ready" in reasons:
+                        self.seen_experiment_runbook_sessions.add(current.session_directory)
                     prefix = (
                         f"[{current.session_name}] "
                         if len(targets) > 1 and ref != session_ref
@@ -281,10 +336,14 @@ class SessionMonitor:
                     tagged = [f"{prefix}{r}" if prefix else r for r in reasons]
                     return current, tagged
 
-            if now >= deadline:
+            if deadline_reached:
                 return await self.snapshot_async(session_ref), ["scheduled_check_window"]
 
-            sleep_slice = min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
+            sleep_slice = (
+                min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
+                if deadline is not None
+                else MONITOR_POLL_SECONDS
+            )
             if interrupt_event is not None:
                 try:
                     await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_slice)
@@ -295,13 +354,45 @@ class SessionMonitor:
                 await asyncio.sleep(sleep_slice)
 
 
+def derive_session_checkin_horizon_seconds(
+    snapshot: SessionSnapshot | None,
+    *,
+    active_estimated_seconds: Sequence[int] = (),
+    fallback_elapsed_seconds: float = 0.0,
+) -> int | None:
+    """Derive a same-order fallback check-in interval from observed active leases or settled node p50.
+
+    Returns `None` when neither active experiment estimates nor settled node durations nor positive
+    session elapsed runtime exist yet, avoiding hardcoded magic-second constants.
+    """
+    positive_estimates = [int(est) for est in active_estimated_seconds if int(est) > 0]
+    if (
+        snapshot is not None
+        and snapshot.min_active_estimated_seconds is not None
+        and snapshot.min_active_estimated_seconds > 0
+    ):
+        positive_estimates.append(int(snapshot.min_active_estimated_seconds))
+    if positive_estimates:
+        return max(1, min(positive_estimates))
+    if snapshot is not None and snapshot.settled_node_p50_seconds > 0:
+        return max(1, round(snapshot.settled_node_p50_seconds))
+    if fallback_elapsed_seconds > 0:
+        return max(1, round(fallback_elapsed_seconds))
+    return None
+
+
 def evaluate_wakeup_reasons(
     baseline: SessionSnapshot,
     current: SessionSnapshot,
     *,
     event_target: int,
     baseline_already_seen: bool = False,
+    target_profile_already_seen: bool = False,
+    experiment_runbook_already_seen: bool = False,
     allow_routine: bool = True,
+    wake_on_cold_start_files: bool = False,
+    wake_on_stagnation_streaks: bool = False,
+    stall_threshold: int = 3,
     wake_on_watchdog_reports: bool = True,
 ) -> list[str]:
     """Compare `current` against `baseline`, separating immediate lifecycle faults from progress deltas."""
@@ -320,6 +411,20 @@ def evaluate_wakeup_reasons(
 
     if not allow_routine:
         return reasons
+
+    if wake_on_cold_start_files:
+        if (
+            not target_profile_already_seen
+            and not baseline.target_profile_ready
+            and current.target_profile_ready
+        ):
+            reasons.append("cold_start_target_profile_ready")
+        if (
+            not experiment_runbook_already_seen
+            and not baseline.experiment_runbook_ready
+            and current.experiment_runbook_ready
+        ):
+            reasons.append("cold_start_experiment_runbook_ready")
 
     if not baseline_already_seen and not baseline.baseline_settled and current.baseline_settled:
         reasons.append("baseline_settled")
@@ -342,6 +447,23 @@ def evaluate_wakeup_reasons(
         if stage_delta > 0:
             parts.append(f"stages=+{stage_delta}")
         reasons.append(f"inner_progress_advanced({','.join(parts)})")
+
+    if wake_on_stagnation_streaks:
+        threshold = max(1, int(stall_threshold))
+        if (
+            current.non_advancing_streak >= threshold
+            and current.non_advancing_streak >= baseline.non_advancing_streak + threshold
+        ):
+            reasons.append(f"frontier_stall_streak(non_advancing={current.non_advancing_streak})")
+        if (
+            current.external_reference_lag_count >= threshold
+            and current.external_reference_lag_count
+            >= baseline.external_reference_lag_count + threshold
+        ):
+            reasons.append(
+                "external_reference_lag_streak("
+                f"settled_behind_reference={current.external_reference_lag_count})"
+            )
     return reasons
 
 
@@ -467,6 +589,9 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
 
     counters = read_cached_pool_counters(session_dir)
+    shared_dir = session_dir / SHARED_DIR_NAME
+    target_profile_ready = (shared_dir / "target_profile.md").is_file()
+    experiment_runbook_ready = (shared_dir / "experiment_runbook.md").is_file()
     watchdog_store = WatchdogReports(session_dir)
     watchdog_reports_count = len(watchdog_store.published_names())
     watchdog_interventions_count = len(watchdog_store.intervention_names())
@@ -489,6 +614,8 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_workflow_error=active_workflow_error,
         experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
+        target_profile_ready=target_profile_ready,
+        experiment_runbook_ready=experiment_runbook_ready,
         baseline_settled=counters.baseline_settled,
         total_items=counters.total_items,
         queued_items=counters.queued_items,
@@ -499,6 +626,10 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         stage_evaluations_count=counters.stage_evaluations_count,
         completed_stages_count=counters.completed_stages_count,
         failed_attempts=counters.failed_attempts,
+        non_advancing_streak=counters.non_advancing_streak,
+        external_reference_lag_count=counters.external_reference_lag_count,
+        settled_node_p50_seconds=counters.settled_node_p50_seconds,
+        min_active_estimated_seconds=counters.min_active_estimated_seconds,
         watchdog_reports_count=watchdog_reports_count,
         watchdog_interventions_count=watchdog_interventions_count,
         kick_respawns_count=kick_respawns_count,
@@ -531,6 +662,10 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     failed_attempts = 0
     baseline_settled = False
     experiment_blocker: str | None = None
+    non_advancing_streak = 0
+    external_reference_lag_count = 0
+    settled_durations: list[float] = []
+    active_estimates: list[int] = []
     try:
         pool = ExplorationPool(session_dir, read_only=True)
         items, session_progress = pool.read_progress()
@@ -545,20 +680,50 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                 queued_items += 1
             elif item.status == "experimenting":
                 experimenting_items += 1
+                if exploration_id:
+                    report_file = pool.item_file(
+                        exploration_id,
+                        EXPERIMENT_REPORT_FILENAME,
+                        name=item.name,
+                    )
+                    if report_file.is_file():
+                        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                            payload = json.loads(report_file.read_text(encoding="utf-8"))
+                            if isinstance(payload, Mapping):
+                                raw_est = payload.get("estimated_seconds")
+                                if (
+                                    isinstance(raw_est, int | float)
+                                    and not isinstance(raw_est, bool)
+                                    and int(raw_est) > 0
+                                ):
+                                    active_estimates.append(int(raw_est))
             elif item.status == "mature":
                 mature_items += 1
                 if exploration_id != BASELINE_ID:
                     settled_items += 1
                     if item.reused_from is not None:
                         reused_settled_items += 1
+                dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
+                if dur is not None and dur > 0:
+                    settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
                 if item.reused_from is not None:
                     reused_settled_items += 1
+                dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
+                if dur is not None and dur > 0:
+                    settled_durations.append(float(dur))
             stage_evaluations_count += len(item.prior_stage_evaluations)
             completed_stages_count += len(item.prior_stage_durations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
+        non_advancing_streak = max(
+            count_trailing_non_mature_candidates(items),
+            compute_settled_since_primary_advance(items),
+        )
+        external_reference_lag_count = count_settled_candidates_behind_external_reference(
+            session_dir, items
+        )
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
         return PoolCounters()
 
@@ -574,6 +739,12 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         stage_evaluations_count=stage_evaluations_count,
         completed_stages_count=completed_stages_count,
         failed_attempts=failed_attempts,
+        non_advancing_streak=non_advancing_streak,
+        external_reference_lag_count=external_reference_lag_count,
+        settled_node_p50_seconds=(
+            round(float(median(settled_durations)), 1) if settled_durations else 0.0
+        ),
+        min_active_estimated_seconds=min(active_estimates) if active_estimates else None,
     )
     if post_token is not None and post_token == token:
         with POOL_SNAPSHOT_CACHE_LOCK:
@@ -582,6 +753,115 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
             while len(POOL_SNAPSHOT_CACHE) > MAX_CACHED_POOL_SNAPSHOTS:
                 POOL_SNAPSHOT_CACHE.popitem(last=False)
     return counters
+
+
+def count_trailing_non_mature_candidates(items: Sequence[ExplorationItem]) -> int:
+    """Count consecutive settled non-baseline candidate nodes at the tail that failed to reach `mature`."""
+    settled = [
+        item
+        for item in items
+        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired")
+    ]
+    streak = 0
+    for item in reversed(settled):
+        if item.status == "retired":
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def collect_comparable_external_landmarks(session_dir: Path) -> list[tuple[str, str, float]]:
+    """Collect `(condition, metric, value)` external reference anchors from task revisions and `shared/`."""
+    anchors: list[tuple[str, str, float]] = []
+    for entry in read_reference_landmarks(session_dir):
+        if isinstance(entry, tuple) and len(entry) >= 4:
+            cond, metric, _, val = entry[0], entry[1], entry[2], entry[3]
+            if (
+                isinstance(cond, str)
+                and isinstance(metric, str)
+                and isinstance(val, int | float)
+                and not isinstance(val, bool)
+            ):
+                anchors.append((cond.strip(), metric.strip(), float(val)))
+        else:
+            cond = getattr(entry, "condition", None)
+            metric = getattr(entry, "metric", None)
+            val = getattr(entry, "value", None)
+            reproducible = getattr(entry, "reproducible_in_env", None)
+            if (
+                reproducible is not False
+                and isinstance(cond, str)
+                and isinstance(metric, str)
+                and isinstance(val, int | float)
+                and not isinstance(val, bool)
+            ):
+                anchors.append((cond.strip(), metric.strip(), float(val)))
+
+    calibrated_file = session_dir / SHARED_DIR_NAME / "reference_landmarks.json"
+    if calibrated_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw = json.loads(calibrated_file.read_text(encoding="utf-8"))
+            entries = (
+                raw.get("landmarks")
+                if isinstance(raw, Mapping)
+                else (raw if isinstance(raw, list) else None)
+            )
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, Mapping) or entry.get("reproducible_in_env") is False:
+                        continue
+                    cond = entry.get("condition")
+                    metric = entry.get("metric")
+                    val = entry.get("value")
+                    if (
+                        isinstance(cond, str)
+                        and cond.strip()
+                        and isinstance(metric, str)
+                        and metric.strip()
+                        and isinstance(val, int | float)
+                        and not isinstance(val, bool)
+                    ):
+                        anchors.append((cond.strip(), metric.strip(), float(val)))
+    return anchors
+
+
+def count_settled_candidates_behind_external_reference(
+    session_dir: Path,
+    items: Sequence[ExplorationItem],
+) -> int:
+    """Return settled candidate count while any comparable axis still trails a known external floor/target."""
+    item_list = list(items)
+    settled_candidates = [
+        item
+        for item in item_list
+        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired", "rejected")
+    ]
+    if not settled_candidates:
+        return 0
+    anchors = collect_comparable_external_landmarks(session_dir)
+    if not anchors:
+        return 0
+    _, groups = group_measurements(item_list, include_stage_history=False)
+    groups = comparable_groups(item_list, groups)
+    for key, observations in groups.items():
+        valid_vals = [
+            float(obs.measurement.value)
+            for obs in observations
+            if obs.measurement.value is not None
+        ]
+        if not valid_vals:
+            continue
+        condition, metric, _, direction = key
+        matched_vals = [val for c, m, val in anchors if c == condition and m == metric]
+        if not matched_vals:
+            continue
+        if direction == "higher":
+            if max(valid_vals) < max(matched_vals):
+                return len(settled_candidates)
+        elif min(valid_vals) > min(matched_vals):
+            return len(settled_candidates)
+    return 0
 
 
 def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
