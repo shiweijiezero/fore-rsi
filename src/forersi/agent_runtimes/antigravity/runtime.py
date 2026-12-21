@@ -198,6 +198,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_stop_error: str | None = None
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
+        self.kick_in_progress = False
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
 
@@ -697,12 +698,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.tui_preempt_steer_pending = True
                     self.enqueue_prompt(message, "steer", sender)
                 self.changed.notify_all()
-            if preempt_proc is not None:
+            if preempt_proc is not None and preempt_proc.returncode is None:
                 await terminate_ephemeral_tree(preempt_proc, preempt_job)
             return True
 
     async def kick_and_archive_conversation(self) -> bool:
-        """Kill any active `agy` process tree out-of-band and archive `.id` into `.history-ids`."""
+        """Kill any active `agy` process tree out-of-band, archive `.id`, and reset pane/permits atomically."""
         async with self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
@@ -712,14 +713,31 @@ class AntigravityAgentRuntime(AgentRuntime):
                 or self.has_pending_prompt
             )
             current_id = self.native_session_id()
+            finalized = False
+            async with self.changed:
+                self.kick_in_progress = True
             try:
-                if self.headless_active or self.headless_process is not None:
+                if (
+                    self.headless_active
+                    or self.headless_process is not None
+                    or (
+                        self.headless_runner_task is not None
+                        and not self.headless_runner_task.done()
+                    )
+                ):
                     await stop_agy_headless_turn(self)
                 elif not self.dormant:
                     with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                         await self.stop_agent_runtime(fast=True)
                 archived = self.archive_active_id_file(current_id)
+                await self.finalize_kicked_pane_and_permits()
+                finalized = True
+                return archived
+            finally:
+                if not finalized:
+                    await self.finalize_kicked_pane_and_permits()
                 async with self.changed:
+                    self.kick_in_progress = False
                     self.failure = (
                         "Antigravity workflow turn terminated by kick_and_respawn."
                         if had_in_flight_turn
@@ -734,9 +752,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.tui_preempt_steer_pending = False
                     self.tui_preempt_cancelled = False
                     self.changed.notify_all()
-                return archived
-            finally:
-                await self.finalize_kicked_pane_and_permits()
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""
@@ -799,6 +814,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if (
                     mode == "steer"
                     and self.headless_process is not None
+                    and self.headless_process.returncode is None
                     and self.headless_awaiting_background
                     and not self.headless_in_flight_steps
                     and self.native_active_subagents() == 0
@@ -829,7 +845,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.failure = None
                 self.enqueue_prompt(message, mode, sender)
                 self.changed.notify_all()
-        if preempt_proc is not None:
+        if preempt_proc is not None and preempt_proc.returncode is None:
             await terminate_ephemeral_tree(preempt_proc, preempt_job)
 
     def pop_headless_stop_error(self) -> str | None:
@@ -852,6 +868,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if not self.headless_active:
                     self.sync_status_from_disk()
                 async with self.changed:
+                    if self.kick_in_progress:
+                        await self.changed.wait()
+                        continue
                     if self.failure is not None:
                         if self.pending_delivery == "queue":
                             self.pending_delivery = None
@@ -992,11 +1011,18 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and not self.headless_in_flight_steps
                     and self.native_active_subagents() == 0
                 ):
-                    self.completed_step_cancelled = True
-                    process = self.headless_process
-                    job = self.headless_job
+                    live_proc = self.headless_process
+                    if live_proc is not None and live_proc.returncode is None:
+                        self.completed_step_cancelled = True
+                        process = live_proc
+                        job = self.headless_job
+                    elif self.headless_runner_task is None or self.headless_runner_task.done():
+                        self.active_turn = False
+                        self.workflow_turn_active = False
+                        self.headless_awaiting_background = False
+                        self.completed_step_cancelled = False
                     self.changed.notify_all()
-            if process is not None:
+            if process is not None and process.returncode is None:
                 await terminate_ephemeral_tree(process, job)
             return
 
