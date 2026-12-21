@@ -33,10 +33,15 @@ from forersi.reporting import (
     Observation,
     comparable_groups,
     comparison_baseline,
+    evaluate_landmark_gaps,
     group_measurements,
     improvement_percent,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.task_state import (
+    REFERENCE_LANDMARKS_FILENAME,
+    read_reference_landmarks,
+)
 
 from .subworkflow_sessions import (
     extract_managed_checkpoint_refs,
@@ -101,7 +106,7 @@ class ResourceTelemetrySnapshot:
 
 @dataclass(frozen=True, slots=True)
 class InnerFrontierMetricRow:
-    """Primary benchmark metric comparison (`#0` baseline vs best valid inner measurement)."""
+    """Primary benchmark metric comparison (`#0` baseline vs best valid inner measurement & external anchors)."""
 
     condition: str
     metric: str
@@ -114,6 +119,10 @@ class InnerFrontierMetricRow:
     best_new_item_id: str | None = None
     best_new_value: float | None = None
     best_new_mature: bool = False
+    vs_floor_pct: float | None = None
+    vs_floor_summary: str = ""
+    vs_target_pct: float | None = None
+    vs_target_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +299,13 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
 
     db_path = target_dir / "explorations" / "lineage.sqlite3"
     inner_ckpt_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+    landmarks_path = target_dir / "shared" / REFERENCE_LANDMARKS_FILENAME
+    inner_task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    rev_sigs: list[tuple[str, tuple[int, int] | None]] = []
+    if inner_task_dir.is_dir():
+        with suppress(OSError):
+            for rev_p in sorted(inner_task_dir.glob("revision_*.json")):
+                rev_sigs.append((rev_p.name, file_stat_signature(rev_p)))
     sig = (
         file_stat_signature(
             session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
@@ -297,6 +313,8 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
         target_dir,
         file_stat_signature(db_path),
         file_stat_signature(inner_ckpt_path),
+        file_stat_signature(landmarks_path),
+        tuple(rev_sigs),
     )
     cached = INNER_PULSE_CACHE.get(session_root)
     if cached is not None and cached.signature == sig:
@@ -324,6 +342,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
         if (baseline := comparison_baseline(observations, baseline_index)) is not None
     }
     leased_by_item = read_leases_by_item(target_dir)
+    landmarks = read_reference_landmarks(target_dir)
 
     mature_count = 0
     experimenting_count = 0
@@ -380,21 +399,46 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
                 best_gain = gain
         if best_obs is not None and best_obs.measurement.value is not None:
             owner_item = items_by_id.get(best_obs.exploration_id)
+            best_val_f = float(best_obs.measurement.value)
+            gaps = evaluate_landmark_gaps(key, best_val_f, landmarks)
             row = InnerFrontierMetricRow(
                 condition=condition,
                 metric=metric,
                 unit=unit or "",
                 baseline_value=base_val,
-                best_value=float(best_obs.measurement.value),
+                best_value=best_val_f,
                 gain_pct=best_gain,
                 best_item_id=best_obs.exploration_id,
                 best_item_mature=bool(owner_item and owner_item.status == "mature"),
+                vs_floor_pct=(
+                    gaps.vs_floor.relative_vs_anchor_pct if gaps.vs_floor is not None else None
+                ),
+                vs_floor_summary=(
+                    gaps.vs_floor.format_clause(include_label=True, is_zh=False)
+                    if gaps.vs_floor is not None
+                    else ""
+                ),
+                vs_target_pct=(
+                    gaps.vs_target.relative_vs_anchor_pct if gaps.vs_target is not None else None
+                ),
+                vs_target_summary=(
+                    gaps.vs_target.format_clause(include_label=True, is_zh=False)
+                    if gaps.vs_target is not None
+                    else ""
+                ),
             )
             by_cond_rows.setdefault(condition, []).append(row)
         elif base_val is not None:
             new_owner = (
                 items_by_id.get(best_new_obs.exploration_id) if best_new_obs is not None else None
             )
+            best_new_val_f = (
+                float(best_new_obs.measurement.value)
+                if best_new_obs is not None and best_new_obs.measurement.value is not None
+                else None
+            )
+            anchor_probe_val = best_new_val_f if best_new_val_f is not None else float(base_val)
+            gaps = evaluate_landmark_gaps(key, anchor_probe_val, landmarks)
             row = InnerFrontierMetricRow(
                 condition=condition,
                 metric=metric,
@@ -409,12 +453,24 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
                     if best_new_obs is not None and best_new_obs.measurement.value is not None
                     else None
                 ),
-                best_new_value=(
-                    float(best_new_obs.measurement.value)
-                    if best_new_obs is not None and best_new_obs.measurement.value is not None
-                    else None
-                ),
+                best_new_value=best_new_val_f,
                 best_new_mature=bool(new_owner and new_owner.status == "mature"),
+                vs_floor_pct=(
+                    gaps.vs_floor.relative_vs_anchor_pct if gaps.vs_floor is not None else None
+                ),
+                vs_floor_summary=(
+                    gaps.vs_floor.format_clause(include_label=True, is_zh=False)
+                    if gaps.vs_floor is not None
+                    else ""
+                ),
+                vs_target_pct=(
+                    gaps.vs_target.relative_vs_anchor_pct if gaps.vs_target is not None else None
+                ),
+                vs_target_summary=(
+                    gaps.vs_target.format_clause(include_label=True, is_zh=False)
+                    if gaps.vs_target is not None
+                    else ""
+                ),
             )
             by_cond_rows.setdefault(condition, []).append(row)
 

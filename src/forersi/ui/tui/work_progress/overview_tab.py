@@ -415,6 +415,9 @@ def render_inner_experiment_pulse(
     blocks.append(MaxWidthBlock(strip, max_width=TABLE_MAX_WIDTH, indent="  "))
 
     if pulse.frontier_metrics:
+        show_external = any(
+            bool(r.vs_floor_summary or r.vs_target_summary) for r in pulse.frontier_metrics
+        )
         mtable = Table(
             box=None,
             padding=(0, 2),
@@ -427,6 +430,11 @@ def render_inner_experiment_pulse(
         mtable.add_column(app.tr("Best valid"), justify="right", no_wrap=True)
         mtable.add_column(app.tr("Change"), justify="right", no_wrap=True)
         mtable.add_column(app.tr("Node"), no_wrap=True)
+        if show_external:
+            mtable.add_column(
+                "外部参考差距" if app.language == "zh" else "External gap",
+                no_wrap=True,
+            )
         for row in pulse.frontier_metrics:
             unit_short = compact_metric_unit(row.unit) or row.unit
             unit_suffix = f" {unit_short}" if unit_short else ""
@@ -468,13 +476,37 @@ def render_inner_experiment_pulse(
                     f"◌ #{row.best_item_id} ({app.tr('awaiting review')})",
                     style=Style(color=COLOR_SKY, meta=open_meta),
                 )
-            mtable.add_row(
+            row_cells: list[RenderableType] = [
                 Text(label_txt),
                 Text(base_str, style="dim"),
                 Text(best_str, style=best_style),
                 gain_cell,
                 node_cell,
-            )
+            ]
+            if show_external:
+                ext_cell = Text(no_wrap=True)
+                if row.vs_floor_summary:
+                    floor_style = (
+                        COLOR_GREEN
+                        if (row.vs_floor_pct is not None and row.vs_floor_pct >= 0.0)
+                        else COLOR_AMBER
+                    )
+                    floor_short, _ = summarize_lead_text(row.vs_floor_summary, 52)
+                    ext_cell.append(f"Floor {floor_short}", style=floor_style)
+                if row.vs_target_summary:
+                    if ext_cell:
+                        ext_cell.append(" | ", style="dim")
+                    target_style = (
+                        COLOR_GREEN
+                        if (row.vs_target_pct is not None and row.vs_target_pct >= 0.0)
+                        else "dim"
+                    )
+                    target_short, _ = summarize_lead_text(row.vs_target_summary, 52)
+                    ext_cell.append(f"Target {target_short}", style=target_style)
+                if not ext_cell:
+                    ext_cell.append("-", style="dim")
+                row_cells.append(ext_cell)
+            mtable.add_row(*row_cells)
         blocks.append(MaxWidthBlock(mtable, max_width=TABLE_MAX_WIDTH, indent="  "))
 
     if pulse.active_feed:

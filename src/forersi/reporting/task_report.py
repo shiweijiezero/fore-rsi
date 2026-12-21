@@ -48,7 +48,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     parse_quota_stop_actor_and_model,
 )
 from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
@@ -59,6 +59,7 @@ from . import (
     compact_report_cell,
     comparable_groups,
     comparison_baseline,
+    format_catalog_external_anchor_clauses,
     format_catalog_unbeaten_streak,
     format_improvement_percent,
     group_measurements,
@@ -206,6 +207,7 @@ def write_task_report(
             leader_ids=leader_ids,
         )
         metric_progress = build_metric_progress_rows(catalog_entries, is_zh=is_zh)
+        has_external_landmarks = any(bool(row.get("external")) for row in metric_progress)
         efficiency_cost = build_efficiency_cost_context(
             usage,
             is_zh=is_zh,
@@ -235,6 +237,7 @@ def write_task_report(
                 "outcome": format_report_outcome(outcome, is_zh=is_zh),
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
+                "has_external_landmarks": has_external_landmarks,
                 "efficiency_cost": efficiency_cost,
                 "explorations": displayed_explorations,
                 "total_explorations_count": len(explorations),
@@ -401,7 +404,7 @@ def render_comparisons(
     total_explorations: int = 0,
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
-    reference_landmarks: Sequence[tuple[str, str, str, float]] = (),
+    reference_landmarks: Sequence[ReferenceLandmark | tuple[str, str, str, float]] = (),
     cache_directory: Path | None = None,
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG/SVG charts and template context dicts into `staging`.
@@ -440,9 +443,13 @@ def render_comparisons(
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
         matched_refs = tuple(
-            (lbl, val)
-            for ref_cond, ref_metric, lbl, val in reference_landmarks
-            if ref_cond == condition and ref_metric == metric
+            (lm.label, lm.value) if isinstance(lm, ReferenceLandmark) else (lm[2], lm[3])
+            for lm in reference_landmarks
+            if (
+                (lm.condition == condition and lm.metric == metric)
+                if isinstance(lm, ReferenceLandmark)
+                else (lm[0] == condition and lm[1] == metric)
+            )
         )
         chart_meta = replace(
             base_meta,
@@ -604,7 +611,16 @@ def build_metric_progress_rows(
         else:
             best_cell = "—"
 
-        rows.append({"label": label, "baseline": baseline_cell, "best": best_cell})
+        ext_clauses = format_catalog_external_anchor_clauses(entry, is_zh=is_zh)
+        external_cell = ("；" if is_zh else "; ").join(ext_clauses)
+        rows.append(
+            {
+                "label": label,
+                "baseline": baseline_cell,
+                "best": best_cell,
+                "external": external_cell,
+            }
+        )
     return rows
 
 

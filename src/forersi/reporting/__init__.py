@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 from forersi.workflow_runtimes.metric_comparisons import (
     BASELINE_ID,
+    AnchorDelta,
+    AnchorGapSummary,
     ComparisonKey,
     MeasuredBaseline,
     Observation,
@@ -17,7 +19,9 @@ from forersi.workflow_runtimes.metric_comparisons import (
     comparison_baseline,
     comparison_key,
     compute_ancestors_map,
+    evaluate_landmark_gaps,
     format_improvement_percent,
+    format_landmark_number,
     group_measurements,
     improvement_percent,
     relative_improvement_percent,
@@ -25,6 +29,8 @@ from forersi.workflow_runtimes.metric_comparisons import (
 
 __all__ = [
     "BASELINE_ID",
+    "AnchorDelta",
+    "AnchorGapSummary",
     "CatalogMetricEntry",
     "ComparisonKey",
     "MeasuredBaseline",
@@ -34,8 +40,11 @@ __all__ = [
     "comparison_baseline",
     "comparison_key",
     "compute_ancestors_map",
+    "evaluate_landmark_gaps",
+    "format_catalog_external_anchor_clauses",
     "format_catalog_unbeaten_streak",
     "format_improvement_percent",
+    "format_landmark_number",
     "group_measurements",
     "improvement_percent",
     "parse_catalog_entries",
@@ -62,6 +71,10 @@ class CatalogMetricEntry:
     best_reference_value: object
     best_reference_source: str | None
     best_reference_vs_baseline: str | None
+    strongest_floor: Mapping[str, object] | None = None
+    strongest_target: Mapping[str, object] | None = None
+    best_vs_floor: Mapping[str, object] | None = None
+    best_vs_target: Mapping[str, object] | None = None
 
 
 def compact_report_cell(text: str, *, max_chars: int = 220) -> str:
@@ -108,6 +121,10 @@ def parse_catalog_entries(
         best_delta = raw.get("best_vs_baseline")
         ref_src = raw.get("best_reference_source")
         ref_delta = raw.get("best_reference_vs_baseline")
+        raw_floor = raw.get("strongest_floor")
+        raw_target = raw.get("strongest_target")
+        raw_vs_floor = raw.get("best_vs_floor")
+        raw_vs_target = raw.get("best_vs_target")
         entries.append(
             CatalogMetricEntry(
                 condition=str(raw.get("condition") or ""),
@@ -124,6 +141,10 @@ def parse_catalog_entries(
                 best_reference_value=raw.get("best_reference_value"),
                 best_reference_source=str(ref_src) if ref_src is not None else None,
                 best_reference_vs_baseline=str(ref_delta) if ref_delta else None,
+                strongest_floor=raw_floor if isinstance(raw_floor, Mapping) else None,
+                strongest_target=raw_target if isinstance(raw_target, Mapping) else None,
+                best_vs_floor=raw_vs_floor if isinstance(raw_vs_floor, Mapping) else None,
+                best_vs_target=raw_vs_target if isinstance(raw_vs_target, Mapping) else None,
             )
         )
     return tuple(entries)
@@ -179,3 +200,51 @@ def format_catalog_unbeaten_streak(
         if mature_since_best > 0
         else f"unbeaten for {settled_since_best} nodes"
     )
+
+
+def format_catalog_external_anchor_clauses(
+    entry: CatalogMetricEntry,
+    *,
+    is_zh: bool,
+) -> list[str]:
+    """Format floor and target gap clauses for `entry` (`[]` when no external anchors exist)."""
+    clauses: list[str] = []
+    unit_suffix = f" {entry.unit}" if entry.unit else ""
+    summary_key = "summary_zh" if is_zh else "summary"
+
+    if entry.best_vs_floor is not None:
+        floor_summary = str(entry.best_vs_floor.get(summary_key) or "").strip()
+        if floor_summary:
+            clauses.append(("外部地板 " if is_zh else "vs Floor ") + floor_summary)
+    elif entry.strongest_floor is not None:
+        floor_lbl = str(entry.strongest_floor.get("label") or "").strip()
+        floor_val = entry.strongest_floor.get("value")
+        val_txt = (
+            format_landmark_number(float(floor_val))
+            if isinstance(floor_val, int | float) and not isinstance(floor_val, bool)
+            else str(floor_val)
+        )
+        clauses.append(
+            f"外部地板 {floor_lbl}（{val_txt}{unit_suffix}）"
+            if is_zh
+            else f"Floor {floor_lbl} ({val_txt}{unit_suffix})"
+        )
+
+    if entry.best_vs_target is not None:
+        target_summary = str(entry.best_vs_target.get(summary_key) or "").strip()
+        if target_summary:
+            clauses.append(("目标参考 " if is_zh else "vs Target ") + target_summary)
+    elif entry.strongest_target is not None:
+        target_lbl = str(entry.strongest_target.get("label") or "").strip()
+        target_val = entry.strongest_target.get("value")
+        val_txt = (
+            format_landmark_number(float(target_val))
+            if isinstance(target_val, int | float) and not isinstance(target_val, bool)
+            else str(target_val)
+        )
+        clauses.append(
+            f"目标参考 {target_lbl}（{val_txt}{unit_suffix}）"
+            if is_zh
+            else f"Target {target_lbl} ({val_txt}{unit_suffix})"
+        )
+    return clauses

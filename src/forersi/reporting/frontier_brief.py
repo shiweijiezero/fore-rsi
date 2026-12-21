@@ -60,6 +60,7 @@ from . import (
     comparable_groups,
     comparison_baseline,
     compute_ancestors_map,
+    format_catalog_external_anchor_clauses,
     format_catalog_unbeaten_streak,
     format_improvement_percent,
     group_measurements,
@@ -680,16 +681,18 @@ def render_brief_catalog_lines(
         else:
             best_note = ("暂无有效实验结果" if is_zh else "no valid run yet") + ref_clause
 
+        ext_clauses = format_catalog_external_anchor_clauses(entry, is_zh=is_zh)
+        ext_suffix = f" | {' | '.join(ext_clauses)}" if ext_clauses else ""
         if is_zh:
             dir_note = "越高越好" if entry.direction == "higher" else "越低越好"
             lines.append(
                 f"- `{entry.condition} / {entry.metric}`（{unit}，{dir_note}）："
-                f"初始基线 {base_note} | 当前最强 {best_note}"
+                f"初始基线 {base_note} | 当前最强 {best_note}{ext_suffix}"
             )
         else:
             lines.append(
                 f"- `{entry.condition} / {entry.metric}` ({unit}, {entry.direction} is better): "
-                f"Baseline {base_note} | Strongest {best_note}"
+                f"Baseline {base_note} | Strongest {best_note}{ext_suffix}"
             )
     if len(catalog_entries) > len(shown_catalog):
         omitted_metrics = len(catalog_entries) - len(shown_catalog)
@@ -1979,7 +1982,12 @@ def render_shared_infrastructure_lines(
             include_messages=False,
         )
         if entry.scope == "global"
-        and entry.key not in ("shared/target_profile.md", "shared/experiment_runbook.md")
+        and entry.key
+        not in (
+            "shared/target_profile.md",
+            "shared/experiment_runbook.md",
+            "shared/reference_landmarks.json",
+        )
         and not PER_ITEM_WRAPPER_RE.search(entry.path.stem)
     ]
     if not reusable_global:
