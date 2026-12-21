@@ -105,6 +105,7 @@ def test_cli_reference_and_detach_parsing() -> None:
     parsed_comma = parse_args(["--session", "exp-v2", "--reference", "s1,s2,s1"])
     parsed_dash = parse_args(["--session", "exp-v2", "--reference=s1", "--reference=-exp"])
 
+    assert parsed_multi.workflow.workflow_name == "rsi-default"
     assert parsed_multi.workflow.references == ("s1", "s2")
     assert parsed_repeat.workflow.references == ("s1", "s2")
     assert parsed_comma.workflow.references == ("s1", "s2")

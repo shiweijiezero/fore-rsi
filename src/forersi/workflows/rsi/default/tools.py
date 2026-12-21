@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -15,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.sessions.manager import find_terminal_session, stop_workflow_and_terminal
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.text import contains_cjk
@@ -33,6 +36,7 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 from forersi.workflow_runtimes.loader import (
     copy_workflow_tree,
     discover_builtin_workflows,
+    load_workflow_class,
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.session_monitor import (
@@ -49,7 +53,9 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflows.principles import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflows.sidecar.watchdog.watchdog_loop import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
@@ -81,8 +87,22 @@ __all__ = [
     "WorkflowCodeAndCraftAudit",
     "WorkflowDeploymentMode",
     "scaffold_overlay_workflow_directory",
+    "stop_accidental_recursive_session",
+    "supervisor_principle_file_paths",
     "validate_candidate_workflow_directory",
+    "validate_non_recursive_inner_session",
 ]
+
+RUNTIME_METADATA_ONLY_FILENAMES: frozenset[str] = frozenset(
+    {
+        "active_workflow.json",
+        "agent_states.json",
+        "checkpoint.json",
+        "subworkflows.json",
+        "usage.json",
+        "workflow.json",
+    }
+)
 
 
 # ------------------------------------------------------------------
@@ -101,11 +121,12 @@ class UpstreamHostGap(BaseModel):
 
 
 class EvidenceAndDynamicsReview(BaseModel):
-    """Step-1 primary evidence inspection and single-mechanism evolution scope (zero static `settled==0` lock)."""
+    """Step-1 primary evidence inspection, 1-step wave observation, or single-mechanism evolution scope."""
 
     model_config = ConfigDict(extra="forbid")
 
     inspected_files: list[str] = Field(default_factory=list)
+    reanchored_principles_and_raw_evidence: str = ""
     evaluation_complete_and_accurate: bool = True
     inaccurate_node_ids: list[str] = Field(default_factory=list)
     prior_workflow_effect: RequiredText
@@ -113,9 +134,12 @@ class EvidenceAndDynamicsReview(BaseModel):
     discovered_issues: list[str] = Field(default_factory=list)
     upstream_host_gaps: list[UpstreamHostGap] = Field(default_factory=list)
     requires_workflow_change: bool
+    ready_to_settle_candidate_or_finish: bool = False
     is_structural_change: bool = False
     target_bottleneck_summary: str | None = None
     superseded_rules_or_shims_to_delete: list[str] = Field(default_factory=list)
+    next_check_after_seconds: int = Field(default=1800, ge=10)
+    wake_after_inner_events: int = Field(default=3, ge=1)
 
 
 class SupervisionTurnDecision(BaseModel):
@@ -131,7 +155,7 @@ class SupervisionTurnDecision(BaseModel):
     verification_commands: list[str] = Field(default_factory=list)
     inspected_candidate_modules: list[str] = Field(default_factory=list)
     next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(default=4, ge=1)
+    wake_after_inner_events: int = Field(default=3, ge=1)
     first_lap_hypothesis: FirstLapHypothesis | None = None
     active_inner_session: str | None = None
     observing_candidate_id: str | None = None
@@ -269,6 +293,7 @@ class SupervisorAgent(BaseAgent):
         self.active_candidate_id: str | None = None
 
         tools = [
+            register_agent_tool(self.attach_inner_session),
             register_agent_tool(self.submit_evidence_and_dynamics_review),
             register_agent_tool(self.create_workflow_candidate),
             register_agent_tool(self.switch_inner_workflow),
@@ -281,7 +306,10 @@ class SupervisorAgent(BaseAgent):
                 workflow.render_role_prompt("common/system.j2"),
                 workflow.render_role_prompt(
                     "supervisor/system.j2",
-                    {"role_name": self.role_name},
+                    {
+                        "role_name": self.role_name,
+                        "principle_paths": supervisor_principle_file_paths(),
+                    },
                 ),
             ]
         )
@@ -290,26 +318,72 @@ class SupervisorAgent(BaseAgent):
         """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
 
+    async def attach_inner_session(
+        self,
+        target_inner_session: str,
+        *,
+        candidate_id: str | None = None,
+        managed: bool = True,
+    ) -> dict[str, object]:
+        """Validate and bind an inner Task-layer session, stopping and rejecting recursive `rsi-default` launches."""
+        inner_dir, inner_workflow_name = await validate_non_recursive_inner_session(
+            self.workflow,
+            target_inner_session,
+            require_existing_record=True,
+        )
+        cleaned_ref = target_inner_session.strip()
+        if managed:
+            self.workflow.register_managed_inner_session(cleaned_ref, make_active=True)
+        else:
+            self.workflow.bind_active_inner_session(cleaned_ref)
+        effective_cid = (candidate_id or self.active_candidate_id or "").strip().lstrip("#")
+        if effective_cid:
+            self.workflow.record_candidate_inner_session(
+                effective_cid,
+                cleaned_ref,
+                register_managed=managed,
+            )
+        self.workflow.save_checkpoint()
+        return {
+            "attached_inner_session": inner_dir.name,
+            "session_directory": str(inner_dir),
+            "workflow_name": inner_workflow_name,
+            "managed": managed,
+        }
+
     async def submit_evidence_and_dynamics_review(
         self,
         prior_workflow_effect: str,
         *,
         requires_workflow_change: bool,
         inspected_files: list[str] | None = None,
+        reanchored_principles_and_raw_evidence: str = "",
         evaluation_complete_and_accurate: bool = True,
         inaccurate_node_ids: list[str] | None = None,
         dynamics_and_imbalance_diagnosis: str = "Healthy inner dynamics.",
         discovered_issues: list[str] | None = None,
         upstream_host_gaps: list[UpstreamHostGap] | None = None,
+        ready_to_settle_candidate_or_finish: bool = False,
         is_structural_change: bool = False,
         target_bottleneck_summary: str | None = None,
         superseded_rules_or_shims_to_delete: list[str] | None = None,
+        next_check_after_seconds: int | None = None,
+        wake_after_inner_events: int | None = None,
     ) -> dict[str, object]:
-        """Submit Step-1 primary inner-evidence diagnosis (allows immediate rescue even when `settled == 0`)."""
+        """Submit Step-1 primary inner-evidence diagnosis (settles pure wave observation in 1 step when `requires_workflow_change=False`)."""
         self.require_tool_submission("submit_evidence_and_dynamics_review")
+        effective_next_check = (
+            1800 if next_check_after_seconds is None else next_check_after_seconds
+        )
+        effective_wake_events = (
+            self.workflow.default_outer_wave_events()
+            if wake_after_inner_events is None
+            else wake_after_inner_events
+        )
         try:
             review = EvidenceAndDynamicsReview(
                 inspected_files=inspected_files or [],
+                reanchored_principles_and_raw_evidence=reanchored_principles_and_raw_evidence.strip(),
                 evaluation_complete_and_accurate=evaluation_complete_and_accurate,
                 inaccurate_node_ids=inaccurate_node_ids or [],
                 prior_workflow_effect=prior_workflow_effect,
@@ -317,9 +391,12 @@ class SupervisorAgent(BaseAgent):
                 discovered_issues=discovered_issues or [],
                 upstream_host_gaps=upstream_host_gaps or [],
                 requires_workflow_change=requires_workflow_change,
+                ready_to_settle_candidate_or_finish=ready_to_settle_candidate_or_finish,
                 is_structural_change=is_structural_change,
                 target_bottleneck_summary=target_bottleneck_summary,
                 superseded_rules_or_shims_to_delete=superseded_rules_or_shims_to_delete or [],
+                next_check_after_seconds=effective_next_check,
+                wake_after_inner_events=effective_wake_events,
             )
         except ValidationError as error:
             raise ToolError(str(error)) from error
@@ -330,9 +407,17 @@ class SupervisorAgent(BaseAgent):
             if not p.exists():
                 raise ToolError(f"`inspected_files` path `{raw}` does not exist on disk.")
             verified.append(str(p.resolve()))
-        if verified and not filter_non_report_primary_paths(verified):
+        primary_evidence = [
+            path
+            for path in filter_non_report_primary_paths(verified)
+            if Path(path).name not in RUNTIME_METADATA_ONLY_FILENAMES
+        ]
+        if verified and not primary_evidence:
             raise ToolError(
-                "`inspected_files` cannot contain only derived summary Markdown; inspect `lineage.sqlite3`, transcripts, or `artifacts/`."
+                "`inspected_files` cannot contain only derived summary Markdown (`record.md`, "
+                "`watchdog/*.md`) or runtime metadata (`checkpoint.json`, `workflow.json`); "
+                "inspect primary inner `shared/{research_corpus.md,target_profile.md,reference_landmarks.json}`, "
+                "candidate business source files under `workspaces/`, raw `artifacts/`, `lineage.sqlite3`, or transcripts."
             )
         if review.requires_workflow_change and not (
             review.target_bottleneck_summary and review.target_bottleneck_summary.strip()
@@ -345,7 +430,13 @@ class SupervisorAgent(BaseAgent):
                 [g.model_dump(mode="json") for g in review.upstream_host_gaps]
             )
         self.current_review = review.model_copy(update={"inspected_files": verified})
-        return {"recorded": True, "requires_workflow_change": review.requires_workflow_change}
+        write_latest_rsi_review_ledger(self.workflow, self.current_review)
+        return {
+            "recorded": True,
+            "requires_workflow_change": review.requires_workflow_change,
+            "next_check_after_seconds": review.next_check_after_seconds,
+            "wake_after_inner_events": review.wake_after_inner_events,
+        }
 
     async def create_workflow_candidate(
         self,
@@ -458,6 +549,11 @@ class SupervisorAgent(BaseAgent):
             ws_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         if target_inner_session and target_inner_session.strip():
+            await validate_non_recursive_inner_session(
+                self.workflow,
+                target_inner_session.strip(),
+                require_existing_record=False,
+            )
             self.workflow.register_managed_inner_session(
                 target_inner_session.strip(), make_active=True
             )
@@ -505,8 +601,10 @@ class SupervisorAgent(BaseAgent):
         ).strip()
         if not inner_ref:
             raise ToolError("Specify `target_inner_session` or bind `active_inner_session` first.")
-        _, _, inner_dir = resolve_monitored_session_target(
-            self.workflow.session_directory.parent.resolve(), inner_ref
+        inner_dir, _ = await validate_non_recursive_inner_session(
+            self.workflow,
+            inner_ref,
+            require_existing_record=False,
         )
         switch_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow-switch"
         switch_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -580,7 +678,7 @@ class SupervisorAgent(BaseAgent):
         finalize_session: bool = False,
         continue_immediately: bool = False,
         next_check_after_seconds: int = 1800,
-        wake_after_inner_events: int = 4,
+        wake_after_inner_events: int = 3,
         first_lap_hypothesis: FirstLapHypothesis | None = None,
     ) -> dict[str, object]:
         """Submit Step-2 workflow supervision decision."""
@@ -611,6 +709,11 @@ class SupervisorAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         if decision.active_inner_session:
+            await validate_non_recursive_inner_session(
+                self.workflow,
+                decision.active_inner_session,
+                require_existing_record=False,
+            )
             self.workflow.register_managed_inner_session(
                 decision.active_inner_session, make_active=True
             )
@@ -807,8 +910,140 @@ class CheckerAgent(BaseAgent):
 
 
 # ------------------------------------------------------------------
-# Candidate workflow contract validation and overlay skeleton helper
+# Principle resolution, review ledger, anti-recursion guard, and overlay skeleton
 # ------------------------------------------------------------------
+
+
+def supervisor_principle_file_paths() -> tuple[Path, ...]:
+    """Return full on-disk `workflows/principles/` files plus `docs/code-style.md` when available."""
+    paths: list[Path] = list(
+        resolve_principle_paths(("oversight", "eval", "code_style", "code_review", "ui_copy"))
+    )
+    for root_candidate in (Path.cwd(), PRINCIPLES_DIR.parents[3]):
+        with suppress(OSError):
+            repo_style = (root_candidate / "docs" / "code-style.md").resolve()
+            if repo_style.is_file() and repo_style not in paths:
+                paths.append(repo_style)
+    return tuple(paths)
+
+
+def write_latest_rsi_review_ledger(
+    workflow: RsiDefaultWorkflow,
+    review: EvidenceAndDynamicsReview,
+) -> Path:
+    """Persist `shared/latest_rsi_review.md` recording explicitly stated principles and raw evidence."""
+    review_file = (workflow.shared_directory / "latest_rsi_review.md").resolve()
+    review_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lines = [
+        "# Latest Outer Supervisor Primary-Evidence & Principle Review",
+        "",
+        f"- Active inner session: `{workflow.checkpoint.active_inner_session or 'none'}`",
+        f"- Requires workflow change: `{review.requires_workflow_change}`",
+        f"- Ready to settle candidate or finish: `{review.ready_to_settle_candidate_or_finish}`",
+        f"- Next wave schedule: `next_check_after_seconds={review.next_check_after_seconds}`, `wake_after_inner_events={review.wake_after_inner_events}`",
+        "",
+        "## Re-Read Governing Principles & Verified Raw Evidence",
+        review.reanchored_principles_and_raw_evidence
+        or "See `dynamics_and_imbalance_diagnosis` and `inspected_files` below.",
+        "",
+        "## Dynamics, Convergence & Oversight Diagnosis",
+        review.dynamics_and_imbalance_diagnosis,
+        "",
+        "## Prior Workflow Effect",
+        review.prior_workflow_effect,
+        "",
+        "## Inspected First-Hand Files",
+        *([f"- `{path}`" for path in review.inspected_files] or ["- None listed."]),
+    ]
+    if review.target_bottleneck_summary:
+        lines.extend(["", "## Target Workflow Bottleneck", review.target_bottleneck_summary])
+    write_private_text(review_file, "\n".join(lines).rstrip() + "\n")
+    return review_file
+
+
+async def stop_accidental_recursive_session(inner_dir: Path) -> None:
+    """Stop a mistakenly spawned recursive `rsi-default` inner session immediately without stdout noise."""
+    terminal_session: dict[str, object] | None = None
+    with suppress(OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        terminal_session = await find_terminal_session(inner_dir.name)
+    with suppress(OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        await stop_workflow_and_terminal(
+            inner_dir.name,
+            inner_dir.parent,
+            terminal_session,
+            best_effort=True,
+            allow_relocated_record=True,
+        )
+
+
+async def validate_non_recursive_inner_session(
+    workflow: RsiDefaultWorkflow,
+    inner_ref: str,
+    *,
+    require_existing_record: bool = False,
+) -> tuple[Path, str]:
+    """Verify `inner_ref` is neither the outer session itself nor a recursive `rsi-default` session.
+
+    Stops any mistakenly launched recursive `rsi-default` inner session before raising `ToolError`.
+    """
+    cleaned = inner_ref.strip()
+    if not cleaned:
+        raise ToolError("`target_inner_session` cannot be empty.")
+    output_root = workflow.session_directory.parent.resolve()
+    try:
+        _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    resolved_inner = inner_dir.resolve()
+    if resolved_inner == workflow.session_directory.resolve():
+        raise ToolError(
+            "Inner target session cannot be the outer `rsi-default` session itself; "
+            "launch a distinct inner task session with an explicit Task-layer `--workflow` "
+            "(such as the `#0` snapshot directory, `task-default`, or `task-inference`)."
+        )
+
+    record_file = (
+        WorkflowRunner.runtime_directory(resolved_inner) / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    checkpoint_file = (
+        WorkflowRunner.runtime_directory(resolved_inner)
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    raw_record: dict[str, object] | None = None
+    if record_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(record_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw_record = parsed
+    elif require_existing_record and not checkpoint_file.is_file():
+        raise ToolError(
+            f"Inner target session {cleaned!r} has no `runtime/{WorkflowConfig.SESSION_RECORD_NAME}` "
+            f"at `{resolved_inner}`; launch it first with an explicit Task-layer `--workflow`."
+        )
+
+    has_saved_identity = raw_record is not None or checkpoint_file.is_file()
+    inferred_name = (
+        WorkflowRunner.infer_saved_workflow_name(resolved_inner, raw_record)
+        if has_saved_identity
+        else ""
+    )
+    raw_spec = str((raw_record or {}).get("workflow_spec") or "").strip()
+    is_recursive_rsi = inferred_name == workflow.workflow_name or raw_spec == workflow.workflow_name
+    if not is_recursive_rsi and raw_spec:
+        with suppress(Exception):
+            loaded_cls = load_workflow_class(raw_spec)
+            is_recursive_rsi = loaded_cls.workflow_name == workflow.workflow_name
+
+    if is_recursive_rsi:
+        if record_file.is_file():
+            await stop_accidental_recursive_session(resolved_inner)
+        raise ToolError(
+            f"Inner target session {resolved_inner.name!r} uses `workflow_name == 'rsi-default'` "
+            "(recursive launch stopped). Launch the inner task session with an explicit Task-layer "
+            "`--workflow` (such as the `#0` snapshot directory, `task-default`, or `task-inference`)."
+        )
+    return resolved_inner, (inferred_name or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK)
 
 
 def validate_candidate_workflow_directory(

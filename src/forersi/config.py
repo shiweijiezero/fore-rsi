@@ -57,7 +57,8 @@ class AgentConfig:
 class WorkflowConfig:
     """Workflow and agent execution options."""
 
-    DEFAULT_WORKFLOW_NAME: ClassVar[str] = "task-default"
+    DEFAULT_WORKFLOW_NAME: ClassVar[str] = "rsi-default"
+    LEGACY_SAVED_WORKFLOW_FALLBACK: ClassVar[str] = "task-default"
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
@@ -73,7 +74,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (task-default, task-inference, rsi-default, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (rsi-default, task-default, task-inference, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file or built-in starter task (house-prices-cpu, house-prices-cpu_zh). Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None

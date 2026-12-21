@@ -499,6 +499,56 @@ class WorkflowRunner:
         BaseWorkflow.validate_saved_session(session_directory)
         return record
 
+    @classmethod
+    def infer_saved_workflow_name(
+        cls,
+        session_directory: Path | None,
+        record: Mapping[str, object] | None = None,
+    ) -> str:
+        """Infer saved `workflow_name` from `record` or legacy `checkpoint.json` keys.
+
+        Preserves 100% compatibility across existing sessions and minimal fixtures created before
+        `WorkflowConfig.DEFAULT_WORKFLOW_NAME` switched to `'rsi-default'`.
+        """
+        effective_record = record
+        if effective_record is None and session_directory is not None:
+            record_file = (
+                cls.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                if record_file.is_file():
+                    parsed = json.loads(record_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        effective_record = parsed
+        if isinstance(effective_record, Mapping):
+            saved_name = effective_record.get("workflow_name")
+            if isinstance(saved_name, str) and saved_name.strip():
+                return saved_name.strip()
+        if session_directory is not None:
+            checkpoint_file = (
+                cls.runtime_directory(session_directory)
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                / "checkpoint.json"
+            )
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                if checkpoint_file.is_file():
+                    checkpoint = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+                    if isinstance(checkpoint, dict):
+                        if (
+                            "active_inner_session" in checkpoint
+                            or "managed_inner_sessions" in checkpoint
+                        ):
+                            return "rsi-default"
+                        if "curator_name" in checkpoint or "sync_target_dir" in checkpoint:
+                            return "sidecar-knowledge"
+                        if "active_candidate_id" in checkpoint:
+                            return "forersi-maintain"
+                        if "verification_number" in checkpoint:
+                            return "sidecar-checker"
+                        if "target_session" in checkpoint:
+                            return "sidecar-watchdog"
+        return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
@@ -506,7 +556,7 @@ class WorkflowRunner:
         from forersi.workflow_runtimes.loader import validate_saved_workflow_session
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
-        workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
+        workflow_name = WorkflowRunner.infer_saved_workflow_name(session_directory, record)
         raw_spec = str(record.get("workflow_spec") or workflow_name).strip()
         session_root = session_directory.resolve()
         spec = rebase_workflow_spec(
@@ -558,7 +608,7 @@ class WorkflowRunner:
         )
         session: dict[str, object] = {
             "session_name": effective_session_name,
-            "workflow_name": record["workflow_name"],
+            "workflow_name": WorkflowRunner.infer_saved_workflow_name(session_directory, record),
         }
         if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
             session["workflow_spec"] = workflow_spec
@@ -633,7 +683,7 @@ class WorkflowRunner:
         prior_session_name = str(record.get("session_name") or "").strip() or None
         conflicts: list[str] = []
         if "--workflow" in supplied_options:
-            workflow_name = str(record.get("workflow_name") or "")
+            workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
             raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
             saved_specs = {raw_saved_spec, workflow_name}
             if raw_saved_spec:
@@ -897,7 +947,7 @@ class WorkflowRunner:
             record.get("process_created_at"),
         )
         sibling_output_dir = resolve_session_sibling_root(session_root)
-        workflow_name = str(record["workflow_name"])
+        workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
         raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
         workflow_spec = (
             overrides.workflow_name

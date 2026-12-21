@@ -668,7 +668,7 @@ def rebase_workflow_record_fields(
                     record["task"] = str(rebased_task)
                     record_changed = True
 
-    workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
+    workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
     workflow_source_map: dict[str, str] = {}
     if not is_ssh_mirror:
         saved_spec = str(record.get("workflow_spec") or workflow_name)
