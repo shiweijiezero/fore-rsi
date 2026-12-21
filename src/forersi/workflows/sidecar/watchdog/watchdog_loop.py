@@ -119,10 +119,12 @@ class WatchdogDecision(BaseModel):
     )
     summary: RequiredText = Field(
         description=(
-            "Plain, direct diagnosis explicitly stating both the concrete governing principles re-read and applied "
-            "(effectiveness/efficiency/cost value, standing on the strongest floor and driving training to full target "
-            "convergence, deep single-owner code without leading-underscore helpers or isolated unit tests) and the "
-            "first-hand raw source/artifact facts verified, plus any cross-slot methodological blind spot for outer Supervisor."
+            "Plain, direct diagnosis explicitly stating: (1) complete original user intent, motivation, and unmet "
+            "acceptance targets from `shared/operator_intent.md`; (2) confirmed valid progress alongside remaining "
+            "unresolved bottlenecks, target gaps, or dead ends; and (3) concrete governing principles re-read and "
+            "applied (effectiveness/efficiency/cost value, standing on the strongest floor and driving training to "
+            "full target convergence, deep single-owner code without leading-underscore helpers or isolated unit "
+            "tests) together with verified raw source/artifact facts, plus any cross-slot blind spot for outer Supervisor."
         ),
     )
     stated_principles: list[RequiredText] = Field(
@@ -742,14 +744,22 @@ async def wait_for_watchdog_anomaly(
         #     even if outer Supervisor is asleep or rubber-stamping.
         inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
         if inner_dir is not None:
-            inner_key = str(inner_dir.resolve())
-            inner_pulses = await asyncio.to_thread(pulse_monitor.sample_session, inner_dir)
-            if inner_key not in seeded_inner_keys:
-                pulse_monitor.seed_baseline(inner_key, inner_pulses)
-                seeded_inner_keys.add(inner_key)
-            else:
-                for sig in pulse_monitor.evaluate_wakeup_signals(inner_key, inner_pulses):
-                    reasons.append(f"[inner:{inner_dir.name}] {sig}")
+            inner_watchdog_dir = (
+                inner_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-watchdog"
+            )
+            inner_wd_rec = WorkflowRunner.read_workflow_session(inner_watchdog_dir)
+            inner_has_own_watchdog = inner_wd_rec is not None and str(
+                inner_wd_rec.get("state") or ""
+            ).strip().lower() in ("running", "paused")
+            if not inner_has_own_watchdog:
+                inner_key = str(inner_dir.resolve())
+                inner_pulses = await asyncio.to_thread(pulse_monitor.sample_session, inner_dir)
+                if inner_key not in seeded_inner_keys:
+                    pulse_monitor.seed_baseline(inner_key, inner_pulses)
+                    seeded_inner_keys.add(inner_key)
+                else:
+                    for sig in pulse_monitor.evaluate_wakeup_signals(inner_key, inner_pulses):
+                        reasons.append(f"[inner:{inner_dir.name}] {sig}")
             inner_db = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
             if inner_db.is_file():
                 with suppress(OSError, ValueError, sqlite3.Error):

@@ -476,7 +476,7 @@ class ExplorerPoolDriver:
             slot_rows.append(f"- Queued requested direction: {slot.suggested_direction}")
         if slot.latest_working_mode_reflection:
             slot_rows.append(
-                f"- Prior reference-frame reflection: {slot.latest_working_mode_reflection[:360]}"
+                f"- Prior reference-frame reflection: {slot.latest_working_mode_reflection}"
             )
         if slot.feedback:
             slot_rows.append(f"- Active step feedback: {slot.feedback}")
@@ -509,7 +509,7 @@ class ExplorerPoolDriver:
                 VerifiedFact(
                     source=str(rev.revision_file_path.resolve()),
                     fact=(
-                        f"Task goal: {sub.goal.strip()[:900]}\n"
+                        f"Task goal: {sub.goal.strip()}\n"
                         f"Workspaces root: `{wf.workspaces_directory.resolve()}` | "
                         f"Shared directory: `{wf.shared_directory.resolve()}` | "
                         f"Shared cache: `{wf.shared_cache.root.resolve()}`"
@@ -540,12 +540,18 @@ class ExplorerPoolDriver:
                         ),
                     )
                 )
+        intent_path = operator_intent_file_path(wf.session_directory)
+        if intent_path.is_file():
+            with suppress(OSError, UnicodeError):
+                full_intent = intent_path.read_text(encoding="utf-8", errors="replace").strip()
+                if full_intent:
+                    facts.append(
+                        VerifiedFact(
+                            source=str(intent_path.resolve()),
+                            fact=f"Complete original operator charter & constraints (`operator_intent.md`):\n{full_intent}",
+                        )
+                    )
         for doc_path, label, limit in (
-            (
-                operator_intent_file_path(wf.session_directory),
-                "Operator task charter (`operator_intent.md`)",
-                2600,
-            ),
             (
                 wf.target_profile_path,
                 "Calibrated bottleneck model & fast probes (`target_profile.md`)",

@@ -1389,7 +1389,10 @@ class BaseCoordinatorAgent(BaseAgent):
             if portable_task.is_file() and (portable_task.parent / "data").is_dir():
                 startup_task_file = portable_task.resolve()
         submission_path = (
-            self.workflow.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "submission.json"
+            self.workflow.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / "task"
+            / "submission.json"
         ).resolve()
         submission_file_hint = (
             "For detailed, CJK, or shell-quoted charters (especially on `agy`), write the "
@@ -1491,7 +1494,11 @@ def resolve_coordinator_task_submission(
             f"`write_file` to `{suggested_path}` and call `submit_task(submission_file=...)`."
         )
     candidate = Path(clean_file).expanduser()
-    resolved = candidate.resolve() if candidate.is_absolute() else (session_directory / candidate).resolve()
+    resolved = (
+        candidate.resolve()
+        if candidate.is_absolute()
+        else (session_directory / candidate).resolve()
+    )
     if not resolved.is_file():
         raise ToolError(f"`submission_file` does not exist or is not a file: {resolved}")
     try:
@@ -1595,7 +1602,12 @@ async def commit_coordinator_task_submission(
                 )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
-    record_task_submission_intent(workflow.session_directory, previous, revision)
+    record_task_submission_intent(
+        workflow.session_directory,
+        previous,
+        revision,
+        task_file=workflow.config.task,
+    )
     return previous, revision
 
 
@@ -1632,14 +1644,14 @@ def append_decision_ledger_entry(
             existing = target.read_text(encoding="utf-8")
     body = existing.rstrip() if existing.strip() else header.rstrip()
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-    clean_title = " ".join(title.split())[:120]
-    clean_rationale = " ".join(rationale.split())[:400]
+    clean_title = " ".join(title.split())
+    clean_rationale = " ".join(rationale.split())
     lines = [
         f"\n\n## #{candidate_id} {clean_title} ({outcome}, {stamp})",
         f"- Why: {clean_rationale}",
     ]
     if invariant_note and invariant_note.strip():
-        lines.append(f"- Preserve / do-not-repeat: {' '.join(invariant_note.split())[:300]}")
+        lines.append(f"- Preserve / unresolved gaps: {' '.join(invariant_note.split())}")
     write_private_text(target, body + "\n".join(lines) + "\n")
     return target
 
@@ -1833,16 +1845,41 @@ def record_task_submission_intent(
     session_directory: Path,
     previous: TaskRevision | None,
     current: TaskRevision,
+    *,
+    task_file: Path | None = None,
 ) -> None:
-    """Persist operator comments and mid-run task revision deltas into `shared/operator_intent.md`."""
+    """Persist verbatim task charter, operator comments, and revision deltas into `shared/operator_intent.md`."""
     submission = current.task_submission
     comments = format_task_comments(submission.task_comments)
     if previous is None:
+        raw_parts: list[str] = []
+        if task_file is not None and task_file.expanduser().is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                raw_task_text = (
+                    task_file.expanduser().read_text(encoding="utf-8", errors="replace").strip()
+                )
+                if raw_task_text:
+                    raw_parts.append(f"Original task file (`{task_file.name}`):\n{raw_task_text}")
+        goal_text = submission.goal.strip()
+        if goal_text:
+            raw_parts.append(f"Goal:\n{goal_text}")
+        interpreted_parts: list[str] = []
         if comments:
+            interpreted_parts.append(comments)
+        if submission.constraints.stop_conditions:
+            interpreted_parts.append(
+                f"Stop conditions: {list(submission.constraints.stop_conditions)}"
+            )
+        if submission.constraints.common_constraints:
+            interpreted_parts.append(
+                f"Common invariants: {dict(submission.constraints.common_constraints)}"
+            )
+        if raw_parts or interpreted_parts:
             record_operator_intent(
                 session_directory,
-                source=f"Task revision #{current.revision_number} (`task_comments`)",
-                note=comments,
+                source=f"Coordinator expanded task charter (revision #{current.revision_number})",
+                note="\n\n".join(raw_parts) if raw_parts else goal_text,
+                interpreted_intent="\n".join(interpreted_parts) if interpreted_parts else None,
             )
         return
     previous_submission = previous.task_submission

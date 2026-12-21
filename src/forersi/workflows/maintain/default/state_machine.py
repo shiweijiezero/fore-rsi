@@ -236,6 +236,21 @@ def build_slice_relay_turn1_briefing(
                 ),
             )
         )
+    intent_file = (workflow.shared_directory / "operator_intent.md").resolve()
+    if intent_file.is_file():
+        facts.append(
+            VerifiedFact(
+                source=str(intent_file),
+                fact="Complete original user charter, steering updates, and unmet acceptance targets (`shared/operator_intent.md`).",
+            )
+        )
+    if summary_of_evidence.strip():
+        facts.append(
+            VerifiedFact(
+                source=str(worktree_path),
+                fact=f"Latest verified slice evidence & remaining state: {summary_of_evidence.strip()}",
+            )
+        )
     plan_file = (
         workflow.workflow_runtime_directory / f"plan_cycle_{workflow.checkpoint.review_number}.json"
     )

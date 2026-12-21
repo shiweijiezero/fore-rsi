@@ -327,7 +327,7 @@ def verify_loaded_workflow(
             explicit_inner_spec=inner_workflow_spec,
         )
         if resolved_inner_spec is not None:
-            coupled_verification = instantiate_coupled_inner_verification(
+            coupled_verification, coupled_warnings = instantiate_coupled_inner_verification(
                 inner_spec=resolved_inner_spec,
                 outer_workflow_name=workflow_name,
                 outer_workflow_obj=workflow_obj,
@@ -336,11 +336,17 @@ def verify_loaded_workflow(
                 reference_directories=reference_directories,
                 has_explicit_references=bool(reference_names),
                 telemetry_probe_root=effective_probe_root,
+                fallback_on_reference_error=(inner_workflow_spec is None),
             )
+            advisories.extend(coupled_warnings)
             if coupled_verification is not None:
                 violations.extend(
                     f"[coupled-inner::{v}]" if not v.startswith("[") else v
                     for v in coupled_verification.bundle.violations
+                )
+            elif inner_workflow_spec is not None or not reference_workflow_specs:
+                violations.append(
+                    f"[coupled-inner] Failed to instantiate resolved inner workflow `{resolved_inner_spec}`."
                 )
 
     effective_layer = "outer" if coupled_verification is not None else layer_prefix
@@ -568,26 +574,47 @@ def instantiate_coupled_inner_verification(
     reference_directories: Sequence[Path],
     has_explicit_references: bool,
     telemetry_probe_root: Path,
-) -> LoadedWorkflowVerification | None:
+    fallback_on_reference_error: bool = False,
+) -> tuple[LoadedWorkflowVerification | None, list[str]]:
     """Instantiate and verify `inner_spec` + its companion sidecars inside `<sandbox>/coupled_inner/`."""
-    with suppress(Exception):
-        canonical_inner = loader.canonicalize_workflow_spec(inner_spec)
-        inner_cls = loader.load_workflow_class(canonical_inner)
-        if inner_cls.workflow_name == outer_workflow_name:
-            return None
-        coupled_sandbox = (sandbox_root / "coupled_inner").resolve()
-        coupled_sandbox.mkdir(parents=True, exist_ok=True)
-        verification = verify_loaded_workflow(
-            inner_cls,
-            canonical_inner,
-            inner_cls.workflow_name,
-            coupled_sandbox,
-            task_file=task_file,
-            reference_directories=reference_directories,
-            telemetry_probe_root=telemetry_probe_root,
-            allow_inner_coupling=False,
-            layer_prefix="inner",
-        )
+    warnings: list[str] = []
+    candidates: list[str] = [inner_spec]
+    fallback_default = WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+    if fallback_on_reference_error and inner_spec != fallback_default:
+        candidates.append(fallback_default)
+
+    for idx, spec_candidate in enumerate(candidates):
+        try:
+            canonical_inner = loader.canonicalize_workflow_spec(spec_candidate)
+            inner_cls = loader.load_workflow_class(canonical_inner)
+            if inner_cls.workflow_name == outer_workflow_name:
+                return None, warnings
+            coupled_sandbox = (sandbox_root / "coupled_inner").resolve()
+            coupled_sandbox.mkdir(parents=True, exist_ok=True)
+            verification = verify_loaded_workflow(
+                inner_cls,
+                canonical_inner,
+                inner_cls.workflow_name,
+                coupled_sandbox,
+                task_file=task_file,
+                reference_directories=reference_directories,
+                telemetry_probe_root=telemetry_probe_root,
+                allow_inner_coupling=False,
+                layer_prefix="inner",
+            )
+        except Exception as exc:
+            if idx == 0 and len(candidates) > 1:
+                warnings.append(
+                    f"[coupled-inner::fallback] Could not instantiate `{spec_candidate}` "
+                    f"({type(exc).__name__}: {exc}); falling back to `{fallback_default}`."
+                )
+                continue
+            warnings.append(
+                f"[coupled-inner::error] Could not instantiate `{spec_candidate}` "
+                f"({type(exc).__name__}: {exc})."
+            )
+            return None, warnings
+
         inner_dir = verification.session_directory
         inner_rt = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
         inner_rt.mkdir(parents=True, exist_ok=True)
@@ -606,11 +633,11 @@ def instantiate_coupled_inner_verification(
             )
         register_fn = getattr(outer_workflow_obj, "register_managed_inner_session", None)
         if callable(register_fn):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 register_fn(str(inner_dir), make_active=True)
         _ = has_explicit_references
-        return verification
-    return None
+        return verification, warnings
+    return None, warnings
 
 
 # ------------------------------------------------------------------

@@ -175,8 +175,10 @@ class SupervisionTurnDecision(BaseModel):
     analysis_summary: str | None = Field(
         default=None,
         description=(
-            "Explicit plain-language summary stating the governing principles re-read and applied, first-hand "
-            "raw inner/workflow source and `artifacts/` evidence verified, and self/inner anti-corruption findings."
+            "Explicit plain-language summary preserving and stating aloud: (1) complete original user intent and "
+            "unmet acceptance targets from `shared/operator_intent.md`; (2) confirmed inner discoveries alongside "
+            "remaining unresolved workflow/inner bottlenecks; and (3) governing principles re-read and applied, "
+            "firsthand full inner/workflow source and `artifacts/` evidence beyond `git diff`, and self/inner anti-corruption findings."
         ),
     )
     experiment_summary: str | None = None
@@ -935,16 +937,19 @@ class CheckerAgent(BaseAgent):
 
 
 def supervisor_principle_file_paths() -> tuple[Path, ...]:
-    """Return full on-disk `workflows/principles/` files plus `docs/code-style.md` when available."""
-    paths: list[Path] = list(
-        resolve_principle_paths(("oversight", "eval", "code_style", "code_review", "ui_copy"))
+    """Return deduplicated on-disk `workflows/principles/` files (using repo `docs/code-style.md` when available)."""
+    repo_root = next(
+        (
+            cand.resolve()
+            for cand in (PRINCIPLES_DIR.parents[3], Path.cwd())
+            if (cand / "docs" / "code-style.md").is_file()
+        ),
+        None,
     )
-    for root_candidate in (Path.cwd(), PRINCIPLES_DIR.parents[3]):
-        with suppress(OSError):
-            repo_style = (root_candidate / "docs" / "code-style.md").resolve()
-            if repo_style.is_file() and repo_style not in paths:
-                paths.append(repo_style)
-    return tuple(paths)
+    return resolve_principle_paths(
+        ("oversight", "eval", "code_style", "code_review", "ui_copy"),
+        repository_root=repo_root,
+    )
 
 
 def write_latest_rsi_review_ledger(

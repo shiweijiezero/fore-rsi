@@ -232,6 +232,7 @@ class SessionMonitor:
         stall_threshold: int = 3,
         wake_on_watchdog_reports: bool = True,
         wake_on_inflight_pulses: bool = True,
+        include_stage_delta: bool = True,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
@@ -307,6 +308,7 @@ class SessionMonitor:
                     wake_on_stagnation_streaks=wake_on_stagnation_streaks,
                     stall_threshold=stall_threshold,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
+                    include_stage_delta=include_stage_delta,
                 )
                 if (
                     wake_on_inflight_pulses
@@ -394,6 +396,7 @@ def evaluate_wakeup_reasons(
     wake_on_stagnation_streaks: bool = False,
     stall_threshold: int = 3,
     wake_on_watchdog_reports: bool = True,
+    include_stage_delta: bool = True,
 ) -> list[str]:
     """Compare `current` against `baseline`, separating immediate lifecycle faults from progress deltas."""
     reasons: list[str] = []
@@ -441,7 +444,11 @@ def evaluate_wakeup_reasons(
 
     settled_delta = max(0, current.settled_items - baseline.settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
-    stage_delta = max(0, current.stage_evaluations_count - baseline.stage_evaluations_count)
+    stage_delta = (
+        max(0, current.stage_evaluations_count - baseline.stage_evaluations_count)
+        if include_stage_delta
+        else 0
+    )
     if settled_delta + failed_delta + stage_delta >= event_target:
         parts = [f"settled=+{settled_delta}", f"failed=+{failed_delta}"]
         if stage_delta > 0:

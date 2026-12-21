@@ -54,6 +54,7 @@ from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import AgentAllocation
 from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
+from forersi.workflow_runtimes.telemetry_header import OVERSIGHT_ROLE_NAMES
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
@@ -451,9 +452,37 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         return extra_total, extra_by_harness, usage_by_dir
 
     def combined_spend_telemetry(self) -> dict[str, object]:
-        """Return outer, managed-inner, and combined token/cost telemetry."""
+        """Return outer, managed-inner, combined, and workers-vs-oversight token/cost telemetry."""
         outer = self.cached_usage_summary or self.collect_usage()
-        inner_total, _, _ = self.collect_managed_inner_usages()
+        inner_total, _, inner_by_dir = self.collect_managed_inner_usages()
+        worker_usage = TokenUsage()
+        oversight_usage = TokenUsage()
+        for summary in (outer, *inner_by_dir.values()):
+            if summary.by_role:
+                for role_name, role_usage in summary.by_role.items():
+                    if role_name.strip().lower() in OVERSIGHT_ROLE_NAMES:
+                        oversight_usage = oversight_usage.add(role_usage)
+                    else:
+                        worker_usage = worker_usage.add(role_usage)
+            elif summary is outer:
+                oversight_usage = oversight_usage.add(summary.total)
+            else:
+                worker_usage = worker_usage.add(summary.total)
+
+        combined_cost = outer.total.cost_usd + inner_total.cost_usd
+        combined_tokens = outer.total.total_tokens + inner_total.total_tokens
+        if (worker_usage.cost_usd + oversight_usage.cost_usd) > 0.0:
+            cost_denom = worker_usage.cost_usd + oversight_usage.cost_usd
+            workers_pct = round(worker_usage.cost_usd / cost_denom * 100.0, 1)
+            oversight_pct = round(oversight_usage.cost_usd / cost_denom * 100.0, 1)
+        elif (worker_usage.total_tokens + oversight_usage.total_tokens) > 0:
+            tok_denom = worker_usage.total_tokens + oversight_usage.total_tokens
+            workers_pct = round(worker_usage.total_tokens / tok_denom * 100.0, 1)
+            oversight_pct = round(oversight_usage.total_tokens / tok_denom * 100.0, 1)
+        else:
+            workers_pct = 0.0
+            oversight_pct = 0.0
+
         return {
             "outer_active_seconds": round(self.task.elapsed_seconds, 1),
             "outer_turns": outer.total.turns,
@@ -461,8 +490,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             "outer_cost_usd": round(outer.total.cost_usd, 4),
             "managed_inner_tokens": inner_total.total_tokens,
             "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
-            "combined_tokens": outer.total.total_tokens + inner_total.total_tokens,
-            "combined_cost_usd": round(outer.total.cost_usd + inner_total.cost_usd, 4),
+            "combined_tokens": combined_tokens,
+            "combined_cost_usd": round(combined_cost, 4),
+            "workers_tokens": worker_usage.total_tokens,
+            "workers_cost_usd": round(worker_usage.cost_usd, 4),
+            "workers_share_pct": workers_pct,
+            "oversight_tokens": oversight_usage.total_tokens,
+            "oversight_cost_usd": round(oversight_usage.cost_usd, 4),
+            "oversight_share_pct": oversight_pct,
         }
 
     # ------------------------------------------------------------------

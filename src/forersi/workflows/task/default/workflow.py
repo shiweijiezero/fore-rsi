@@ -633,10 +633,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         items = self.exploration_pool.list()
         if not items:
             return []
-        landmarks_by_axis = collect_merged_reference_landmarks(
-            self.session_directory,
-            self.reference_landmarks_path,
-        )
+        landmarks_by_axis = collect_merged_reference_landmarks(self.session_directory)
         baseline_idx, groups = group_measurements(items, include_stage_history=False)
         groups = comparable_groups(items, groups)
         catalog: list[dict[str, object]] = []
@@ -1583,7 +1580,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         experiment_spec: str | None,
         evaluation_mode: EvaluationMode | None,
     ) -> None:
-        """Validate an Explorer's implementation notes and `experiment_spec` before dispatch."""
+        """Validate physical submission contracts and dispatch optional workflow-overlay hooks."""
+        if not record_markdown.strip():
+            raise ValueError(
+                "Record implemented mechanism notes and verified probe observations in `record_draft.md` before submitting."
+            )
+        if (
+            evaluation_mode is not None
+            and not (experiment_spec or "").strip()
+            and not item.target_metrics
+        ):
+            raise ValueError(
+                "Specify concrete evaluation conditions in `spec_draft.md` or declare `target_metrics` before queuing an experiment."
+            )
         overlay = self.overlay_for_node(item.exploration_id)
         if overlay is not None:
             self.invoke_overlay_hook(
@@ -1781,63 +1790,20 @@ class LandmarkCatalogRow(TypedDict):
 
 def collect_merged_reference_landmarks(
     session_directory: Path,
-    landmarks_file: Path,
 ) -> dict[tuple[str, str], list[LandmarkCatalogRow]]:
-    """Merge revision `reference_benchmarks` and `shared/reference_landmarks.json` by `(condition, metric)`."""
-    superseded: set[str] = set()
-    file_entries: list[dict[str, object]] = []
-    if landmarks_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(landmarks_file.read_text(encoding="utf-8"))
-            if isinstance(parsed, Mapping):
-                raw_sup = parsed.get("superseded_labels")
-                if isinstance(raw_sup, list):
-                    superseded = {str(lbl).strip() for lbl in raw_sup if str(lbl).strip()}
-                raw_list = parsed.get("landmarks")
-                if isinstance(raw_list, list):
-                    file_entries = [dict(row) for row in raw_list if isinstance(row, Mapping)]
-
-    merged_by_key: dict[tuple[str, str, str], LandmarkCatalogRow] = {}
-    for cond_raw, metric_raw, label_raw, val_raw in read_reference_landmarks(session_directory):
-        cond = cond_raw.strip()
-        metric = metric_raw.strip()
-        label = label_raw.strip()
-        if cond and metric and label and label not in superseded:
-            merged_by_key[(cond, metric, label)] = {
-                "condition": cond,
-                "metric": metric,
-                "label": label,
-                "value": float(val_raw),
-                "kind": "leaderboard_target",
-            }
-
-    for item in file_entries:
-        cond = str(item.get("condition") or "default").strip() or "default"
-        metric = str(item.get("metric") or "").strip()
-        label = str(item.get("label") or "").strip()
-        raw_val = item.get("value")
-        if (
-            not metric
-            or not label
-            or not isinstance(raw_val, (int, float))
-            or isinstance(raw_val, bool)
-        ):
-            continue
-        file_row: LandmarkCatalogRow = {
-            "condition": cond,
-            "metric": metric,
-            "label": label,
-            "value": float(raw_val),
-            "kind": str(item.get("kind") or "leaderboard_target"),
-        }
-        if src := str(item.get("source_ref") or "").strip():
-            file_row["source_ref"] = src
-        raw_repro_item = item.get("reproducible_in_env")
-        if isinstance(raw_repro_item, bool):
-            file_row["reproducible_in_env"] = raw_repro_item
-        merged_by_key[(cond, metric, label)] = file_row
-
+    """Group merged `ReferenceLandmark` entries from `read_reference_landmarks` by `(condition, metric)`."""
     grouped: dict[tuple[str, str], list[LandmarkCatalogRow]] = {}
-    for (cond, metric, _), row in merged_by_key.items():
-        grouped.setdefault((cond, metric), []).append(row)
+    for lm in read_reference_landmarks(session_directory):
+        row: LandmarkCatalogRow = {
+            "condition": lm.condition,
+            "metric": lm.metric,
+            "label": lm.label,
+            "value": float(lm.value),
+            "kind": lm.kind,
+        }
+        if lm.source_ref:
+            row["source_ref"] = lm.source_ref
+        if lm.reproducible_in_env is not None:
+            row["reproducible_in_env"] = lm.reproducible_in_env
+        grouped.setdefault((lm.condition, lm.metric), []).append(row)
     return grouped

@@ -88,6 +88,11 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    print('gemini-4-carbon\\tGemini 4 Carbon')\n"
         "    raise SystemExit(0)\n"
         "prompt = next((a.split('=', 1)[1] for a in args if a.startswith('--print=')), '')\n"
+        "if not prompt and '--input-format' in args:\n"
+        "    raw_line = sys.stdin.read().strip()\n"
+        "    frame = json.loads(raw_line)\n"
+        "    assert frame.get('event') == 'user', f'unexpected input frame: {frame}'\n"
+        "    prompt = frame['message']['content']\n"
         "assert '--sandbox' in args, f'missing --sandbox in {args}'\n"
         "assert 'def step_219()' in prompt, 'missing untruncated shared script in prompt'\n"
         "assert '... [truncated]' not in prompt, 'prompt was unexpectedly truncated'\n"
@@ -95,8 +100,9 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('agy')\n"
         "log_p.write_text(json.dumps(records), encoding='utf-8')\n"
-        "print(json.dumps({\n"
+        "result_obj = {\n"
         "    'model': 'gemini-4-carbon',\n"
+        "    'status': 'SUCCESS',\n"
         "    'response': '## P0 Findings\\n- Verified clean single-turn walkthrough.',\n"
         "    'usage': {\n"
         "        'input_tokens': 50000,\n"
@@ -104,7 +110,12 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "        'cache_write_tokens': 0,\n"
         "        'output_tokens': 2000,\n"
         "    },\n"
-        "}))\n",
+        "}\n"
+        "if '--output-format' in args and 'stream-json' in args:\n"
+        "    print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-carbon'}}))\n"
+        "    print(json.dumps({'event': 'result', 'result': result_obj}))\n"
+        "else:\n"
+        "    print(json.dumps(result_obj))\n",
     )
     write_cli_launcher(bin_dir / "agy", agy_script)
 
@@ -120,6 +131,9 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    print(json.dumps({'status': 'ready'}))\n"
         "    raise SystemExit(0)\n"
         "assert '--no-tools' in args, f'missing --no-tools in {args}'\n"
+        "pi_prompt = sys.stdin.read()\n"
+        "assert '## Loaded Workflow Topology' in pi_prompt, 'missing workflow prompt on stdin'\n"
+        "assert '... [truncated]' not in pi_prompt, 'pi prompt unexpectedly truncated'\n"
         "cwd = pathlib.Path.cwd()\n"
         "assert not list(cwd.iterdir()), f'expected empty isolated cwd, got {list(cwd.iterdir())}'\n"
         "if os.name != 'nt' and hasattr(os, 'geteuid') and os.geteuid() != 0:\n"

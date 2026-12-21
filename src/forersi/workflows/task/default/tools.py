@@ -98,16 +98,15 @@ type WorkingModeReflectionInput = Annotated[
     str,
     Field(
         description=(
-            "Substantive 2-4 sentence reflection required on non-baseline `SELECT_DIRECTION`, "
-            "`CONCLUDE_EXPLORATION`, and post-compaction submissions (never tick boxes via a "
-            "silent `read_file` or inspect `git diff` hunks alone; state principles aloud): "
-            "(1) specific governing principles proactively re-read and applied; (2) complete "
-            "post-edit target source modules (plus upstream callers/downstream consumers) and raw "
-            "runtime outputs (`artifacts/`, step-by-step or sample-by-sample actual behavior "
-            "distributions, and raw logs) just inspected directly on disk; and (3) honest judgment "
-            "against the current reference-frame gap (distance to strongest permissible external "
-            "floor and target ceiling, standing on/surpassing that floor, and training along the "
-            "convergence trajectory to the expected target level)."
+            "Substantive reflection required on non-baseline `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, "
+            "`CONCLUDE_EXPLORATION`, and post-compaction submissions (never tick boxes via a silent "
+            "`read_file` or inspect `git diff` hunks alone; keep full user intent and open gaps intact): "
+            "(1) complete original user requirements, deeper motivation, and unmet acceptance targets "
+            "from `shared/operator_intent.md` (without simplifying into superficial rules); (2) confirmed "
+            "valid findings from your work and prior turns alongside which deeper bottlenecks or subtasks "
+            "still remain unresolved; and (3) specific governing principles re-read and applied, complete "
+            "post-edit target modules (plus upstream callers/downstream consumers) and raw `artifacts/` "
+            "behavior distributions/logs inspected directly on disk, and honest distance to external floors/targets."
         ),
     ),
 ]
@@ -209,19 +208,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow,
             resolved_submission,
             effective_roles,
-        )
-        charter_body = "\n".join(
-            [
-                *resolved_submission.task_comments,
-                f"Stop conditions: {list(resolved_submission.constraints.stop_conditions)}",
-                f"Invariants: {dict(resolved_submission.constraints.common_constraints)}",
-            ]
-        )
-        record_operator_intent(
-            workflow.session_directory,
-            source=f"Coordinator expanded task charter (revision #{revision.revision_number})",
-            note=resolved_submission.goal,
-            interpreted_intent=charter_body,
         )
         await workflow.activate_from_coordinator()
         if previous is not None:
@@ -384,10 +370,10 @@ class ExplorerAgent(BaseAgent):
                 )
         if slot.latest_working_mode_reflection:
             lines.append(
-                f"- Latest reference-frame reflection: {slot.latest_working_mode_reflection[:400]}"
+                f"- Latest reference-frame reflection: {slot.latest_working_mode_reflection}"
             )
         if slot.feedback:
-            lines.append(f"- Pending step feedback: {slot.feedback[:400]}")
+            lines.append(f"- Pending step feedback: {slot.feedback}")
         return tuple(lines)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
@@ -996,9 +982,14 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.explorers.wake_all()
             return {"exploration_id": eid, "status": "retired"}
 
+        item_for_validation = (
+            item.model_copy(update={"target_metrics": target_metrics})
+            if target_metrics is not None
+            else item
+        )
         try:
             self.workflow.validate_exploration_submission(
-                item,
+                item_for_validation,
                 record_markdown=record_md or item.description,
                 experiment_spec=spec_md if has_experiment else None,
                 evaluation_mode=evaluation_mode if has_experiment else None,

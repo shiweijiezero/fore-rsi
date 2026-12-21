@@ -49,26 +49,28 @@ UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality & principle check: before editing files, trusting inherited summaries, or "
-    "dispatching actions, run one parallel read-only batch checking live `git status`, "
+    "Turn-1 disk reality, user-intent & principle check: before editing files, trusting inherited "
+    "summaries, or dispatching actions, run one parallel read-only batch checking live `git status`, "
     "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
-    "`git log -n 5`, complete post-edit target source modules plus upstream callers and downstream "
-    "consumers, complete rendered prompts and full doc sections, raw `artifacts/` outputs/logs, "
-    "and primary principle/style files on disk; overwrite the working register if disk truth "
-    "diverges, and state the governing principles aloud alongside your firsthand raw-evidence check."
+    "`git log -n 5`, complete `shared/operator_intent.md`, complete post-edit target source modules "
+    "plus upstream callers and downstream consumers, complete rendered prompts and full doc sections, "
+    "raw `artifacts/` outputs/logs, and primary principle/style files on disk; overwrite the working "
+    "register if disk truth diverges, and explicitly state aloud: (1) complete original user intent "
+    "and unmet acceptance targets, (2) confirmed technical facts plus remaining unresolved gaps, and "
+    "(3) re-read governing principles alongside your firsthand raw-evidence check."
 )
 
 CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Proactively inspect firsthand raw content beyond `git diff` and re-read principles in full "
-    "without waiting for reminders: `git diff` only locates changed files, so never rely on diff "
-    "hunks alone during self-checks, reviews, or verifications. Read complete post-edit target "
-    "source modules (`<= 800` lines in parallel) plus upstream callers and downstream consumers "
-    "end to end (checking full-chain ordering, single-owner state, and leftover dead code), read "
-    "complete rendered prompts and full document chapters outside the diff, open raw runtime "
-    "experimental outputs (`artifacts/`, step-by-step or sample-by-sample actual behavior, and raw "
-    "execution logs rather than secondhand summaries or counters) directly, re-read primary "
-    "principle and code/doc style files in full, and explicitly state the governing principles "
-    "aloud in your output and reflection.",
+    "Never lose original user intent or valid technical discoveries across turns or handoffs, and "
+    "proactively inspect firsthand raw content beyond `git diff`: never rely on diff hunks, summaries, "
+    "or assumed shortcuts (`git diff` only locates changed files). Read `shared/operator_intent.md`, "
+    "complete post-edit target source modules (`<= 800` lines in parallel) plus upstream callers and "
+    "downstream consumers end to end, complete rendered prompts and full document chapters outside the "
+    "diff, raw `artifacts/` step-by-step or sample-by-sample outputs and execution logs, and full "
+    "primary principle and code/doc style files; then state aloud in every turn output, structured "
+    "submission, and handoff: (1) verbatim user requirements, deeper motivation, and unmet acceptance "
+    "standards; (2) verified technical facts, already-solved pieces, and still-unresolved bottlenecks "
+    "or dead ends; and (3) the specific governing principles applied alongside firsthand raw evidence.",
     "Stand on the highest permissible floor and train thoroughly to the expected target level: "
     "compare `#0`, permissible external open-source implementations/solvers/demonstration data, "
     "and target ceilings side by side; read complete upstream modules to reproduce, warm-start, or "
@@ -644,6 +646,8 @@ def build_agent_turn1_briefing(
     )
     from forersi.workflow_runtimes.working_register import (
         format_working_register_reminder,
+        read_active_operator_intent_lines,
+        read_task_goal_and_constraints,
         read_working_register_text,
     )
 
@@ -722,6 +726,24 @@ def build_agent_turn1_briefing(
             reminder = format_working_register_reminder(register_md)
             if reminder:
                 rendered = f"{rendered.rstrip()}\n\n{reminder}"
+    elif kind == "kick" and agent.role_name not in ("Checker", "Watchdog"):
+        goal, constraint_lines = read_task_goal_and_constraints(session_dir)
+        intent_lines = read_active_operator_intent_lines(session_dir / "shared")
+        intent_blocks: list[str] = []
+        if goal:
+            intent_blocks.append(f"- North-star goal: {goal}")
+        intent_blocks.extend(constraint_lines)
+        if intent_lines:
+            intent_blocks.append("- Full operator intent (`shared/operator_intent.md`):")
+            intent_blocks.extend(f"  {ln}" for ln in intent_lines)
+        if intent_blocks:
+            objective_intent = (
+                "## Verbatim Operator Intent & Hard Constraints (Zero Predecessor Reasoning)\n"
+                + "\n".join(intent_blocks)
+            )
+            reminder = format_working_register_reminder(objective_intent)
+            if reminder:
+                rendered = f"{rendered.rstrip()}\n\n{reminder}"
     return rendered
 
 
@@ -729,8 +751,9 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> s
     """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
     msg = (
         "[Context compacted] Earlier conversation history was compacted or reconnected; "
-        "proactively re-read firsthand raw source/artifact/log files and full principle docs on "
-        "disk before acting, and explicitly state the governing principles aloud in your response."
+        "proactively re-read `shared/operator_intent.md`, firsthand raw source/artifact/log files, "
+        "and full principle docs on disk before acting, and explicitly state aloud: (1) complete "
+        "original user intent, (2) verified findings plus remaining unresolved gaps, and (3) applied principles."
     )
     head = format_agent_focus_headline(agent, msg)
     return render_turn1_briefing_markdown(

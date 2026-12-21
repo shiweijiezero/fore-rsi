@@ -39,8 +39,18 @@ from .usage import discover_agy_descendant_ids, find_agy_transcript
 __all__ = [
     "READ_ONLY_DENIED_TOOLS",
     "delete_agy_conversations",
+    "format_agy_stream_user_input",
     "run_agy_ephemeral_subagent",
 ]
+
+
+def format_agy_stream_user_input(prompt: str) -> str:
+    """Encode a prompt as one Antigravity `stream-json` NDJSON user-turn message."""
+    return json.dumps(
+        {"event": "user", "message": {"role": "user", "content": prompt}},
+        ensure_ascii=False,
+    )
+
 
 READ_ONLY_DENIED_TOOLS: tuple[str, ...] = (
     "run_command",
@@ -80,8 +90,8 @@ async def run_agy_ephemeral_subagent(
         stage `.agents/hooks.json` (`SessionStart` records `conversationId`; `PreToolUse` denies
             interactive prompt forms, nested subagent/workflow tools, and when `read_only=True`
             denies all shell/write/edit mutations or all tools when `extra_directories` is empty)
-            --> `run_headless_cli` (`agy --print=<prompt> --output-format json`)
-            --> merge stdout JSON + transient `transcript.jsonl` (`model` & disjoint token counts)
+            --> `run_headless_cli` (`agy --input-format stream-json --output-format stream-json`)
+            --> merge stdout JSON/NDJSON + transient `transcript.jsonl` (`model` & token counts)
             --> `finally`: `delete_agy_conversations` removes `.db`/`.pb`, `brain/<uuid>`, & SQLite rows
     """
     session_ids: set[str] = set()
@@ -169,9 +179,10 @@ async def run_agy_ephemeral_subagent(
             add_dir_args.extend(["--add-dir", str(directory)])
         cmd = [
             str(executable),
-            f"--print={prompt}",
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
             *(["--sandbox"] if read_only else []),
@@ -200,7 +211,7 @@ async def run_agy_ephemeral_subagent(
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
                 cwd=effective_cwd,
-                stdin_text=None,
+                stdin_text=format_agy_stream_user_input(prompt),
                 env=env,
                 timeout_seconds=timeout_seconds,
             )
@@ -261,9 +272,7 @@ def delete_agy_conversations(
         if summaries_db.is_file():
             with (
                 suppress(sqlite3.Error, OSError),
-                closing(
-                    sqlite3.connect(summaries_db, timeout=2.0, isolation_level=None)
-                ) as conn,
+                closing(sqlite3.connect(summaries_db, timeout=2.0, isolation_level=None)) as conn,
                 immediate_sqlite_transaction(conn),
             ):
                 placeholders = ",".join("?" for _ in session_ids)

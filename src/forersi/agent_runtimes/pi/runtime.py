@@ -931,11 +931,10 @@ class PiAgentRuntime(AgentRuntime):
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
-        cmd.extend(["--", prompt])
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd,
             cwd=cwd,
-            stdin_text=None,
+            stdin_text=prompt,
             env=apply_harness_profile_environment("pi"),
             timeout_seconds=timeout_seconds,
         )

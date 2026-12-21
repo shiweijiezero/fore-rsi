@@ -126,9 +126,11 @@ class CausalAndAssetAudit(BaseModel):
     maintenance_liability_risk: RequiredText
     rationale: RequiredText = Field(
         description=(
-            "Explicitly state the governing principles re-read and applied, the firsthand full "
-            "source modules/callers/consumers and raw logs/artifacts inspected directly, and why "
-            "the proposed design solves the causal failure mode without maintenance liability."
+            "Explicitly state: (1) complete original user requirements, deeper motivation, and unmet acceptance "
+            "targets from `shared/operator_intent.md`; (2) confirmed findings from disk/history alongside "
+            "remaining unresolved gaps or symmetric surfaces; and (3) governing principles re-read and applied, "
+            "firsthand full source modules/callers/consumers and raw logs/artifacts inspected directly, and why "
+            "the design blocks the causal failure mode without maintenance liability."
         )
     )
 
@@ -196,11 +198,11 @@ class SliceExecutionReport(BaseModel):
     zero_code_disproof_log_evidence: str | None = None
     summary_of_evidence: RequiredText = Field(
         description=(
-            "Explicitly state: (1) the specific principles and code/doc standards re-read in full "
-            "and applied on this slice; (2) the complete post-edit source files plus upstream "
-            "callers/downstream consumers, complete rendered prompts/doc chapters, and `<3s` "
-            "real-data probe outputs/logs inspected directly (never from `git diff` hunks alone); "
-            "and (3) what changed and passed verification."
+            "Explicitly state in full: (1) complete original user intent and unmet acceptance targets from "
+            "`shared/operator_intent.md`; (2) verified slice findings, solved mechanisms, and still-unresolved "
+            "defects or pending slices; and (3) the specific principles and code/doc standards re-read in full "
+            "alongside complete post-edit source modules/callers/consumers, full rendered prompts/doc chapters, "
+            "and `<3s` real-data probe outputs/logs inspected directly (never from `git diff` hunks alone)."
         )
     )
 
@@ -215,10 +217,10 @@ class MaintenanceTurnDecision(BaseModel):
     report_path: str | None = None
     analysis_summary: RequiredText = Field(
         description=(
-            "Explicitly state the governing principles re-read and applied, the complete post-edit "
-            "source modules plus upstream callers/downstream consumers, full rendered prompts/doc "
-            "chapters, and real verification/probe outputs inspected directly beyond `git diff`, "
-            "and why the candidate satisfies 100% of the charter scope."
+            "Explicitly state: (1) complete original user intent and acceptance criteria from `shared/operator_intent.md`; "
+            "(2) verified outcomes alongside any remaining follow-up notes; and (3) the governing principles re-read "
+            "and applied, complete post-edit source modules plus upstream callers/downstream consumers, full rendered "
+            "prompts/doc chapters, and real verification/probe outputs inspected directly beyond `git diff`."
         )
     )
     experiment_summary: str | None = None

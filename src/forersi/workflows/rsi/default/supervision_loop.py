@@ -214,6 +214,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     wake_after_events=max(1, wave_events),
                     wake_on_watchdog_reports=False,
                     wake_on_inflight_pulses=False,
+                    include_stage_delta=False,
                     interrupt_event=workflow.operator_interrupt,
                     on_poll=workflow.refresh_combined_budget_usage,
                 )
@@ -1176,6 +1177,23 @@ def build_supervisor_observe_briefing(
                 ),
             )
         )
+    outer_intent_file = operator_intent_file_path(workflow.session_directory)
+    if outer_intent_file.is_file():
+        facts.append(
+            VerifiedFact(
+                source=str(outer_intent_file.resolve()),
+                fact="Complete outer operator charter & constraints (`shared/operator_intent.md`).",
+            )
+        )
+    if inner_dir is not None:
+        inner_intent = operator_intent_file_path(inner_dir)
+        if inner_intent.is_file():
+            facts.append(
+                VerifiedFact(
+                    source=str(inner_intent.resolve()),
+                    fact="Complete inner session operator charter & active steering (`shared/operator_intent.md`).",
+                )
+            )
     for principle_path in supervisor_principle_file_paths():
         facts.append(
             VerifiedFact(
@@ -1205,8 +1223,7 @@ def build_supervisor_observe_briefing(
     hyp = workflow.checkpoint.first_lap_hypothesis
     invariants = [
         TURN1_DISK_VERIFICATION_CONTRACT,
-        "Never inspect `git diff` hunks alone: read complete inner candidate source files, raw training/experiment `artifacts/`, and `shared/research_corpus.md`, and when evolving workflow code read complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full (never judging from diff snippets, `record.md`, `watchdog` digests, or runtime status counters).",
-        "Explicitly state the governing principles (effectiveness/efficiency/cost, full-module & raw-content inspection beyond diffs, standing on strongest external floors with full training convergence to target, and code/doc standards) and verified raw primary evidence out loud in every turn response, diagnosis submission, and handoff.",
+        "Preserve and state aloud on every turn and handoff: (1) complete original user intent, motivation, and unmet acceptance targets from outer/inner `shared/operator_intent.md`; (2) all verified technical facts, already-solved bottlenecks, and still-unresolved floor or training-convergence gaps; and (3) re-read governing principles alongside firsthand full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
     ]
     if hyp is not None:
         invariants.append(
