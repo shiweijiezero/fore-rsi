@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    count_trailing_zero_hardware_retirements,
     database_commit_token,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
@@ -117,6 +118,7 @@ class PoolCounters:
     settled_items: int = 0
     hardware_settled_items: int = 0
     self_retire_escalation_streak: int = 0
+    zero_hardware_retire_streak: int = 0
     active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
@@ -156,6 +158,7 @@ class SessionSnapshot:
     settled_items: int = 0
     hardware_settled_items: int = 0
     self_retire_escalation_streak: int = 0
+    zero_hardware_retire_streak: int = 0
     active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
@@ -490,6 +493,15 @@ def evaluate_wakeup_reasons(
                 f"streak={current.self_retire_escalation_streak},"
                 f"slots={current.active_explorer_slots})"
             )
+        if (
+            current.zero_hardware_retire_streak > 2 * current.active_explorer_slots + 1
+            and current.zero_hardware_retire_streak > baseline.zero_hardware_retire_streak
+        ):
+            reasons.append(
+                f"zero_hardware_local_self_retire_streak("
+                f"streak={current.zero_hardware_retire_streak},"
+                f"slots={current.active_explorer_slots})"
+            )
     return reasons
 
 
@@ -649,6 +661,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         settled_items=counters.settled_items,
         hardware_settled_items=counters.hardware_settled_items,
         self_retire_escalation_streak=counters.self_retire_escalation_streak,
+        zero_hardware_retire_streak=counters.zero_hardware_retire_streak,
         active_explorer_slots=counters.active_explorer_slots,
         reused_settled_items=counters.reused_settled_items,
         mature_items=counters.mature_items,
@@ -694,6 +707,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     experiment_blocker: str | None = None
     non_advancing_streak = 0
     self_retire_escalation_streak = 0
+    zero_hardware_retire_streak = 0
     external_reference_lag_count = 0
     active_explorer_slots = read_active_explorer_slot_count(session_dir)
     settled_durations: list[float] = []
@@ -760,6 +774,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         self_retire_escalation_streak = measure_self_retire_escalation(
             items, active_explorer_slots=active_explorer_slots
         )
+        zero_hardware_retire_streak = count_trailing_zero_hardware_retirements(items)
         external_reference_lag_count = count_settled_candidates_behind_external_reference(
             session_dir, items
         )
@@ -775,6 +790,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         settled_items=settled_items,
         hardware_settled_items=hardware_settled_items,
         self_retire_escalation_streak=self_retire_escalation_streak,
+        zero_hardware_retire_streak=zero_hardware_retire_streak,
         active_explorer_slots=active_explorer_slots,
         reused_settled_items=reused_settled_items,
         mature_items=mature_items,

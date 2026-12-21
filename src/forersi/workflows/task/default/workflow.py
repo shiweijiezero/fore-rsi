@@ -1780,6 +1780,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
+        intent_file = operator_intent_file_path(self.session_directory)
         return {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
@@ -1789,6 +1790,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "shared_directory": self.shared_directory,
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
+            "operator_intent_path": intent_file,
+            "operator_intent_exists": intent_file.is_file(),
+            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "target_profile_path": self.target_profile_path,
             "research_corpus_path": self.research_corpus_path,
             "reference_landmarks_path": self.reference_landmarks_path,
