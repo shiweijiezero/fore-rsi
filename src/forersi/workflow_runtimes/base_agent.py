@@ -54,6 +54,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     build_agent_compaction_note,
     clear_pending_turn1_briefing,
     consume_pending_turn1_briefing,
+    has_pending_turn1_briefing,
     observe_agent_prompt_tokens,
     rotate_agent_conversation,
     should_rotate_conversation,
@@ -73,6 +74,7 @@ from forersi.workflow_runtimes.turn_errors import (
     classify_turn_error,
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflows.principles import read_core_principles_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -266,6 +268,15 @@ class BaseAgent:
     def resolved_active_work_node_ids(self) -> Sequence[str]:
         """Return active work node IDs including any temporary companion-challenge binding."""
         return self.active_work_node_ids() or self.temporary_bound_node_ids
+
+    @property
+    def reanchor_due(self) -> bool:
+        """Return `True` when compaction, reconnect, or a pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        return (
+            self.observed_compaction_events > 0
+            or self.compaction_detected_since_last_step
+            or has_pending_turn1_briefing(self)
+        )
 
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
@@ -831,7 +842,10 @@ class BaseAgent:
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
-            pending_handoff = consume_pending_turn1_briefing(self)
+            pending_handoff = consume_pending_turn1_briefing(
+                self,
+                include_core_principles=(read_core_principles_text() not in message),
+            )
             if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
             self.last_dispatched_compaction_reanchor = (

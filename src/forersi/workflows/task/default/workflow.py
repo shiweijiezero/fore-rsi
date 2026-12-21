@@ -839,6 +839,45 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.prune_settled_node_overlays()
         super().request_report_refresh()
 
+    async def relay_operator_intent_update(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Relay an `operator_intent.md` or direction update to running/idle workers, `Checker`, and `Watchdog`."""
+        cleaned = notice.strip()
+        if not cleaned or self.shutting_down:
+            return []
+        relayed: list[str] = []
+        seen_members: set[str] = set()
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            if (
+                member.agent_runtime.closed
+                or member.state in (AgentState.RETIRED, AgentState.FAILED)
+                or member.role_name not in (ExplorerAgent.role_name, ExperimenterAgent.role_name)
+            ):
+                continue
+            full_name = member.get_full_name()
+            if full_name in seen_members:
+                continue
+            seen_members.add(full_name)
+            await member.preempt_and_steer(cleaned, sender=sender)
+            relayed.append(full_name)
+        for checker in tuple(self.checker_sidecar.busy_checkers):
+            if not checker.agent_runtime.closed and checker.state == AgentState.RUNNING:
+                await checker.preempt_and_steer(cleaned, sender=sender)
+                relayed.append(checker.get_full_name())
+        if self.watchdog_sidecar_running:
+            self.request_watchdog_review("operator_intent_updated")
+        self.explorers.wake_all()
+        self.experiments.notify_queue()
+        self.save_checkpoint()
+        return relayed
+
     async def on_coordinator_task_revised(
         self,
         previous: TaskRevision,
@@ -853,11 +892,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             intent_path = operator_intent_file_path(self.session_directory)
             notice = (
                 f"Task charter updated to revision #{current.revision_number}; "
-                f"re-read `{current.revision_file_path.resolve()}` and `{intent_path}`."
+                f"re-read `{current.revision_file_path.resolve()}` and `{intent_path}` in full."
             )
-            for slot in self.explorers.slots:
-                if slot.agent is not None and slot.agent.state == AgentState.RUNNING:
-                    await slot.agent.preempt_and_steer(notice, sender="coordinator")
+            await self.relay_operator_intent_update(notice, sender="coordinator")
+            return
         self.explorers.wake_all()
         self.experiments.notify_queue()
 
