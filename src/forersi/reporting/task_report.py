@@ -446,7 +446,12 @@ def render_comparisons(
             (lm.label, lm.value) if isinstance(lm, ReferenceLandmark) else (lm[2], lm[3])
             for lm in reference_landmarks
             if (
-                (lm.condition == condition and lm.metric == metric)
+                (
+                    lm.condition == condition
+                    and lm.metric == metric
+                    and not lm.falsified_by_checker
+                    and lm.reproducible_in_env is not False
+                )
                 if isinstance(lm, ReferenceLandmark)
                 else (lm[0] == condition and lm[1] == metric)
             )

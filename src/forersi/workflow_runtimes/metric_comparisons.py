@@ -366,6 +366,7 @@ def evaluate_landmark_gaps(
         landmark
         for landmark in matched
         if landmark.kind in ("leaderboard_target", "theoretical_bound")
+        and not landmark.falsified_by_checker
     ]
 
     def orient(landmark: ReferenceLandmark) -> float:

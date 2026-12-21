@@ -94,6 +94,8 @@ MONITOR_POLL_SECONDS = 0.5
 MAX_CACHED_POOL_SNAPSHOTS = 128
 POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
 POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
+USAGE_TURNS_CACHE_LOCK = threading.Lock()
+USAGE_TURNS_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], int]] = OrderedDict()
 SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
@@ -149,6 +151,8 @@ class SessionSnapshot:
     active_workflow_error: str | None = None
     experiment_blocker: str | None = None
     live_running_agents: int = 0
+    live_running_worker_agents: int = 0
+    settled_worker_turns: int = 0
     target_profile_ready: bool = False
     experiment_runbook_ready: bool = False
     baseline_settled: bool = False
@@ -625,6 +629,14 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
                         ):
                             active_workflow_switched_at_seconds = float(hist_switched)
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
+    global_prefix = f"{WorkflowConfig.GLOBAL_WORKGROUP_NAME}/"
+    running_worker_agents = sum(
+        1
+        for row in live_agents
+        if row.get("state") in ("running", "queued")
+        and not str(row.get("member") or "").startswith(global_prefix)
+    )
+    settled_worker_turns = read_cached_settled_worker_turns(session_dir)
 
     counters = read_cached_pool_counters(session_dir)
     shared_dir = session_dir / SHARED_DIR_NAME
@@ -652,6 +664,8 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_workflow_error=active_workflow_error,
         experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
+        live_running_worker_agents=running_worker_agents,
+        settled_worker_turns=settled_worker_turns,
         target_profile_ready=target_profile_ready,
         experiment_runbook_ready=experiment_runbook_ready,
         baseline_settled=counters.baseline_settled,
@@ -676,6 +690,51 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         watchdog_interventions_count=watchdog_interventions_count,
         kick_respawns_count=kick_respawns_count,
     )
+
+
+def read_cached_settled_worker_turns(session_dir: Path) -> int:
+    """Read direct non-Coordinator settled turn count from `<session>/runtime/usage.json` gated on `stat`."""
+    usage_path = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.USAGE_RECORD_NAME
+    try:
+        st = usage_path.stat()
+    except OSError:
+        with USAGE_TURNS_CACHE_LOCK:
+            USAGE_TURNS_CACHE.pop(usage_path, None)
+        return 0
+    token = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with USAGE_TURNS_CACHE_LOCK:
+        cached = USAGE_TURNS_CACHE.get(usage_path)
+        if cached is not None and cached[0] == token:
+            USAGE_TURNS_CACHE.move_to_end(usage_path)
+            return cached[1]
+
+    settled_turns = 0
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        raw = json.loads(usage_path.read_text(encoding="utf-8"))
+        members = raw.get("members") if isinstance(raw, Mapping) else None
+        if isinstance(members, list):
+            for entry in members:
+                if not isinstance(entry, Mapping):
+                    continue
+                workgroup = str(entry.get("workgroup") or "").strip()
+                harness = str(entry.get("harness") or "").strip()
+                if (
+                    not workgroup
+                    or "/" in workgroup
+                    or workgroup == WorkflowConfig.GLOBAL_WORKGROUP_NAME
+                    or harness.startswith("ephemeral:")
+                ):
+                    continue
+                usage = entry.get("usage")
+                turns = usage.get("turns") if isinstance(usage, Mapping) else None
+                if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+                    settled_turns += turns
+    with USAGE_TURNS_CACHE_LOCK:
+        USAGE_TURNS_CACHE[usage_path] = (token, settled_turns)
+        USAGE_TURNS_CACHE.move_to_end(usage_path)
+        while len(USAGE_TURNS_CACHE) > MAX_CACHED_POOL_SNAPSHOTS:
+            USAGE_TURNS_CACHE.popitem(last=False)
+    return settled_turns
 
 
 def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
@@ -887,7 +946,7 @@ def count_settled_candidates_behind_external_reference(
     landmarks = [
         landmark
         for landmark in read_reference_landmarks(session_dir)
-        if landmark.reproducible_in_env is not False
+        if landmark.reproducible_in_env is not False and not landmark.falsified_by_checker
     ]
     if not landmarks:
         return 0

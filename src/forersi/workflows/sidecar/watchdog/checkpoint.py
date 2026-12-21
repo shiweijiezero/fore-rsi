@@ -38,6 +38,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_reference_lag_watermark: int = 0
     seen_self_retire_streak_watermark: int = 0
     seen_zero_hardware_retire_watermark: int = 0
+    seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""
     seen_inner_retired_streak_watermark: int = 0
     seen_inner_reference_lag_watermark: int = 0

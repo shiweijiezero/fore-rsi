@@ -563,6 +563,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
             workflow.save_checkpoint()
+            if workflow.watchdog_sidecar_running:
+                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(supervisor)
             continue
 

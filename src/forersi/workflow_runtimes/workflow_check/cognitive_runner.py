@@ -16,25 +16,10 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from forersi.agent_runtimes.account_profiles import (
-    ISOLATED_PROFILE_HARNESSES,
-    activate_account_profile,
-    active_account_profile_id,
-    extract_quota_reset_timestamp,
-    record_profile_quota_exhausted,
-    select_healthy_backup_profile,
-)
 from forersi.agent_runtimes.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
-from forersi.workflow_runtimes.turn_errors import (
-    BURST_RATE_LIMIT_RE,
-    GENERIC_QUOTA_EXCEEDED_RE,
-    INVALID_API_KEY_RE,
-    QUOTA_EXHAUSTED_RE,
-    SESSION_AUTH_EXPIRED_RE,
-)
 
 from .cross_sections import (
     collect_check_context_documents,
@@ -149,67 +134,18 @@ async def run_workflow_cognitive_check(
         extra_dirs: tuple[Path, ...] = (isolated_path,) if payload.shards else ()
         lock_readonly_sandbox_tree(isolated_path)
         try:
-            tried_profiles: set[str] = set()
-            while True:
-                current_profile = (
-                    active_account_profile_id(harness)
-                    if harness in ISOLATED_PROFILE_HARNESSES
-                    else "default"
-                )
-                tried_profiles.add(current_profile)
-                remaining_timeout = max(1.0, timeout_seconds - (time.monotonic() - started_at))
-                try:
-                    result = await runtime_cls.run_ephemeral_subagent(
-                        binary,
-                        prompt=payload.prompt,
-                        cwd=isolated_path,
-                        model=clean_model,
-                        effort=config.workflow.entry_effort,
-                        timeout_seconds=remaining_timeout,
-                        extra_directories=extra_dirs,
-                        read_only=True,
-                    )
-                    break
-                except ToolError as error:
-                    detail = str(error)
-                    is_auth_fault = bool(
-                        SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail)
-                    )
-                    is_quota_fault = bool(
-                        QUOTA_EXHAUSTED_RE.search(detail)
-                        or (
-                            GENERIC_QUOTA_EXCEEDED_RE.search(detail)
-                            and not BURST_RATE_LIMIT_RE.search(detail)
-                        )
-                    )
-                    if harness in ISOLATED_PROFILE_HARNESSES and (is_auth_fault or is_quota_fault):
-                        now = time.time()
-                        record_profile_quota_exhausted(
-                            harness,
-                            current_profile,
-                            model=None if is_auth_fault else clean_model,
-                            runtime_model=clean_model,
-                            reason=detail,
-                            resets_at=(
-                                None
-                                if is_auth_fault
-                                else extract_quota_reset_timestamp(detail, now=now)
-                            ),
-                            now=now,
-                        )
-                        backup = select_healthy_backup_profile(
-                            harness,
-                            current_profile_id=current_profile,
-                            model=clean_model,
-                            now=now,
-                        )
-                        if (
-                            backup is not None
-                            and backup.profile_id not in tried_profiles
-                            and activate_account_profile(harness, backup.profile_id)
-                        ):
-                            continue
-                    raise RuntimeError(detail) from error
+            result = await runtime_cls.run_ephemeral_subagent_with_failover(
+                binary,
+                prompt=payload.prompt,
+                cwd=isolated_path,
+                model=clean_model,
+                effort=config.workflow.entry_effort,
+                timeout_seconds=timeout_seconds,
+                extra_directories=extra_dirs,
+                read_only=True,
+            )
+        except ToolError as error:
+            raise RuntimeError(str(error)) from error
         finally:
             unlock_readonly_sandbox_tree(isolated_path)
 
@@ -261,7 +197,7 @@ async def resolve_check_harness(
 
     if config.workflow.harness is not None:
         harness = canonical_harness_name(config.workflow.harness)
-        if not await get_agent_runtime_class(harness).can_open_standby(model=clean_model):
+        if not await get_agent_runtime_class(harness).ensure_ephemeral_standby(model=clean_model):
             raise RuntimeError(f"Harness {harness!r} is not installed or signed in on this host.")
         return harness
 
@@ -302,7 +238,7 @@ async def resolve_check_harness(
         runtime_cls = get_agent_runtime_class(candidate)
         if not runtime_cls.supports_ephemeral_subagent:
             continue
-        if await runtime_cls.can_open_standby(model=clean_model):
+        if await runtime_cls.ensure_ephemeral_standby(model=clean_model):
             return candidate
 
     raise RuntimeError(

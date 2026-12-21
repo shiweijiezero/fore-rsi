@@ -758,7 +758,7 @@ async def wait_for_watchdog_anomaly(
                 for it in items
                 if it.exploration_id != BASELINE_ID
                 and it.status in ("mature", "retired", "rejected")
-                and not is_zero_hardware_local_retirement(it)
+                and (inner_dir is not None or not is_zero_hardware_local_retirement(it))
             ]
             if len(hardware_settled_candidates) > workflow.checkpoint.seen_settled_candidate_count:
                 newly_settled = hardware_settled_candidates[
@@ -909,23 +909,31 @@ async def wait_for_watchdog_anomaly(
 
         # 3. Dynamic expected check-in point derived from live experiment estimates or node p50
         #    (disabled when an online inner Watchdog already polls Layer-1 routine turns).
+        ckpt = workflow.checkpoint
         if inner_has_own_watchdog:
-            workflow.checkpoint.next_check_at_epoch = None
+            ckpt.next_check_at_epoch = None
+            target_snap = (
+                workflow.target_monitor.snapshot(str(target_dir)) if parent is None else None
+            )
+            if target_snap is not None:
+                turn_delta = target_snap.settled_worker_turns - ckpt.seen_target_settled_turns
+                if turn_delta > 0 and (
+                    target_snap.live_running_worker_agents == 0 or turn_delta >= 4
+                ):
+                    ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
+                    reasons.append(f"outer_session_turn_settled(turns=+{turn_delta})")
+                elif reasons:
+                    ckpt.seen_target_settled_turns = max(
+                        ckpt.seen_target_settled_turns, target_snap.settled_worker_turns
+                    )
         else:
-            if (
-                workflow.checkpoint.initial_checkin_done
-                and workflow.checkpoint.next_check_at_epoch is None
-            ):
+            if ckpt.initial_checkin_done and ckpt.next_check_at_epoch is None:
                 derived_horizon = derive_watchdog_checkin_horizon_seconds(workflow, target_dir)
                 if derived_horizon is not None and derived_horizon > 0:
-                    workflow.checkpoint.next_check_after_seconds = derived_horizon
-                    workflow.checkpoint.next_check_at_epoch = time.time() + float(derived_horizon)
-
-            if (
-                workflow.checkpoint.next_check_at_epoch is not None
-                and time.time() >= workflow.checkpoint.next_check_at_epoch
-            ):
-                workflow.checkpoint.next_check_at_epoch = None
+                    ckpt.next_check_after_seconds = derived_horizon
+                    ckpt.next_check_at_epoch = time.time() + float(derived_horizon)
+            if ckpt.next_check_at_epoch is not None and time.time() >= ckpt.next_check_at_epoch:
+                ckpt.next_check_at_epoch = None
                 reasons.append("scheduled_adaptive_checkin")
 
         if reasons:

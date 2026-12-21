@@ -279,7 +279,10 @@ class ProgressChartsView(Static):
         matched_refs = tuple(
             (lm.label, lm.value)
             for lm in landmarks
-            if lm.condition == condition and lm.metric == metric
+            if lm.condition == condition
+            and lm.metric == metric
+            and not lm.falsified_by_checker
+            and lm.reproducible_in_env is not False
         )
         return build_chart_session_meta(
             condition=condition,
