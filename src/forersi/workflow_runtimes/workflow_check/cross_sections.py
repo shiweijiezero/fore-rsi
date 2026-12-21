@@ -37,7 +37,8 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.state_graph import StateGraph
-from forersi.workflow_runtimes.task import TaskSubmission
+from forersi.workflow_runtimes.task import ReferenceBenchmark, TaskSubmission
+from forersi.workflow_runtimes.task_state import write_discovered_landmarks
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 
 from .ast_probe import (
@@ -745,6 +746,33 @@ def stage_probe_shared_and_cache(
     write_private_text(
         shared_dir / "experiment_runbook.md",
         "# Experiment Runbook\n- Canonical evaluation command: `python shared/run_eval.py --full`.\n",
+    )
+    write_discovered_landmarks(
+        session_dir,
+        (
+            ReferenceBenchmark(
+                condition="canonical_eval",
+                metric="primary_score",
+                label="OpenBaselineFloor (arXiv:2501.00001)",
+                value=80.0,
+                unit="pts",
+                direction="higher",
+                kind="oss_floor",
+                source_ref="https://github.com/example-org/open-baseline",
+                reproducible_in_env=True,
+            ),
+            ReferenceBenchmark(
+                condition="canonical_eval",
+                metric="primary_score",
+                label="PublishedUpperTarget (arXiv:2502.00002)",
+                value=95.0,
+                unit="pts",
+                direction="higher",
+                kind="leaderboard_target",
+                source_ref="https://github.com/example-org/reference-ceiling",
+                reproducible_in_env=None,
+            ),
+        ),
     )
 
 

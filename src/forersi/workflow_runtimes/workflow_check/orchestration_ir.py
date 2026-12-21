@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from jinja2 import TemplateError, meta
 from pydantic import BaseModel
@@ -111,6 +111,7 @@ TRACKED_SHARED_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_runbook.md",
         "operator_intent.md",
+        "reference_landmarks.json",
         "research_corpus.md",
         "target_profile.md",
     }
@@ -152,6 +153,18 @@ class IndexedFunctionSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class FunctionCallChainTokens:
+    """Symbols, attributes, literals, and module constants reachable via intra-module callees."""
+
+    root_location: str
+    visited_functions: tuple[IndexedFunctionSummary, ...]
+    tokens: frozenset[str]
+    attributes_lower: frozenset[str]
+    names_lower: frozenset[str]
+    string_constants: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedModuleRecord:
     """Cached single-pass AST index for one `.py` source module."""
 
@@ -166,6 +179,7 @@ class ParsedModuleRecord:
     preemption_sites: tuple[tuple[str, str], ...]
     single_event_downshift_sites: tuple[str, ...]
     markdown_literals: frozenset[str]
+    module_constants: Mapping[str, frozenset[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,6 +344,7 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
     preemption_sites: list[tuple[str, str]] = []
     downshift_sites: list[str] = []
     markdown_literals: set[str] = set()
+    module_constants: dict[str, frozenset[str]] = {}
 
     def index_function(
         owner_cls: str | None,
@@ -436,6 +451,14 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
                             wakeup_events.append(
                                 IndexedWakeupCall(
                                     kind="stall_streak",
+                                    lineno=cur.lineno,
+                                    kwargs_repr={},
+                                )
+                            )
+                        elif fname == "count_settled_candidates_behind_external_reference":
+                            wakeup_events.append(
+                                IndexedWakeupCall(
+                                    kind="external_ref_lag_streak",
                                     lineno=cur.lineno,
                                     kwargs_repr={},
                                 )
@@ -557,14 +580,30 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
             index_function(None, top_stmt)
         elif isinstance(top_stmt, ast.ClassDef):
             index_class(top_stmt)
-        elif isinstance(top_stmt, ast.Assign):
-            for sub in ast.walk(top_stmt):
-                if (
-                    isinstance(sub, ast.Constant)
-                    and isinstance(sub.value, str)
-                    and sub.value.endswith(".md")
-                ):
-                    markdown_literals.add(sub.value)
+        elif isinstance(top_stmt, (ast.Assign, ast.AnnAssign)):
+            rhs = top_stmt.value
+            if rhs is None:
+                continue
+            const_strings: set[str] = set()
+            for sub in ast.walk(rhs):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    val = sub.value
+                    if len(val) <= 240:
+                        const_strings.add(val)
+                        if val.endswith(".md"):
+                            markdown_literals.add(val)
+                        for tracked in TRACKED_SHARED_FILENAMES:
+                            if tracked in val:
+                                const_strings.add(tracked)
+                                markdown_literals.add(tracked)
+            if const_strings:
+                frozen_consts = frozenset(const_strings)
+                targets = (
+                    top_stmt.targets if isinstance(top_stmt, ast.Assign) else [top_stmt.target]
+                )
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        module_constants[target.id.lower()] = frozen_consts
 
     by_name: dict[str, list[IndexedFunctionSummary]] = {}
     for fn_sum in functions:
@@ -582,9 +621,96 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
         preemption_sites=tuple(dict.fromkeys(preemption_sites)),
         single_event_downshift_sites=tuple(dict.fromkeys(downshift_sites)),
         markdown_literals=frozenset(markdown_literals),
+        module_constants=module_constants,
     )
     MODULE_INDEX_CACHE[resolved] = record
     return record
+
+
+def collect_intra_module_callee_closure(
+    module: ParsedModuleRecord | None,
+    root_func_names: Sequence[str],
+) -> FunctionCallChainTokens:
+    """Traverse intra-module callees from `root_func_names` and expand referenced module constants."""
+    if module is None:
+        return FunctionCallChainTokens(
+            root_location="",
+            visited_functions=(),
+            tokens=frozenset(),
+            attributes_lower=frozenset(),
+            names_lower=frozenset(),
+            string_constants=frozenset(),
+        )
+
+    queue: list[IndexedFunctionSummary] = []
+    seen: set[tuple[str, int]] = set()
+    for root_name in root_func_names:
+        for root_fn in module.functions_by_name.get(root_name, ()):
+            key = (root_fn.display_path, root_fn.lineno)
+            if key not in seen:
+                seen.add(key)
+                queue.append(root_fn)
+
+    if not queue:
+        return FunctionCallChainTokens(
+            root_location=module.display_path,
+            visited_functions=(),
+            tokens=frozenset(),
+            attributes_lower=frozenset(),
+            names_lower=frozenset(),
+            string_constants=frozenset(),
+        )
+
+    visited: list[IndexedFunctionSummary] = []
+    all_tokens: set[str] = set()
+    attrs_lower: set[str] = set()
+    names_lower: set[str] = set()
+    str_consts: set[str] = set()
+
+    idx = 0
+    while idx < len(queue):
+        fn = queue[idx]
+        idx += 1
+        visited.append(fn)
+        fn_attrs_lower = {attr.lower() for attr in fn.attributes_loaded}
+        attrs_lower.update(fn_attrs_lower)
+        names_lower.update(fn.names_lower)
+        names_lower.update(n.lower() for n in fn.called_names)
+        names_lower.update(m.lower() for m in fn.called_methods)
+        str_consts.update(fn.string_constants)
+
+        all_tokens.update(fn.string_constants)
+        all_tokens.update(fn.attributes_loaded)
+        all_tokens.update(fn_attrs_lower)
+        all_tokens.update(fn.names_lower)
+        all_tokens.update(fn.called_names)
+        all_tokens.update(fn.called_methods)
+        all_tokens.update(n.lower() for n in fn.called_names)
+        all_tokens.update(m.lower() for m in fn.called_methods)
+
+        for ident in fn.names_lower | fn_attrs_lower:
+            if ident in module.module_constants:
+                const_vals = module.module_constants[ident]
+                str_consts.update(const_vals)
+                all_tokens.update(const_vals)
+                all_tokens.update(val.lower() for val in const_vals)
+
+        for callee_name in (*fn.called_names, *fn.called_methods):
+            for callee_fn in module.functions_by_name.get(callee_name, ()):
+                callee_key = (callee_fn.display_path, callee_fn.lineno)
+                if callee_key not in seen:
+                    seen.add(callee_key)
+                    queue.append(callee_fn)
+
+    root_loc = f"{visited[0].display_path}:{visited[0].lineno}"
+    return FunctionCallChainTokens(
+        root_location=root_loc,
+        visited_functions=tuple(visited),
+        tokens=frozenset(all_tokens),
+        attributes_lower=frozenset(attrs_lower),
+        names_lower=frozenset(names_lower),
+        string_constants=frozenset(str_consts),
+    )
 
 
 def check_single_event_downshift(
@@ -1023,6 +1149,12 @@ def extract_controller_wakeups(
     single_event_overrides = list(
         dict.fromkeys(site for mod in unit_modules for site in mod.single_event_downshift_sites)
     )
+    has_macro_progress_filter = any(
+        "filter_macro_outer_wake_reasons" in fn.names_lower
+        or "filter_macro_outer_wake_reasons" in fn.called_names
+        or "has_settled_node_on_active_overlay" in fn.names_lower
+        for fn in role_fns
+    )
     eval_reasons_loc = resolve_function_location(session_mon_mod, "evaluate_wakeup_reasons")
     pulse_fn_loc = resolve_function_location(pulse_mon_mod, "evaluate_wakeup_signals")
 
@@ -1058,11 +1190,12 @@ def extract_controller_wakeups(
                             source_location=call_loc,
                         )
                     )
-                override_note = (
-                    f" [clamped to 1 at {', '.join(single_event_overrides)}]"
-                    if single_event_overrides
-                    else ""
-                )
+                if single_event_overrides and not has_macro_progress_filter:
+                    override_note = f" [clamped to 1 at {', '.join(single_event_overrides)}]"
+                elif has_macro_progress_filter:
+                    override_note = " [macro-filtered via filter_macro_outer_wake_reasons]"
+                else:
+                    override_note = ""
                 facts.append(
                     WakeupSubscriptionFact(
                         controller_id=controller_id,
@@ -1130,6 +1263,16 @@ def extract_controller_wakeups(
                         effective_gate_expr=(
                             "streak >= FRONTIER_STALL_THRESHOLD (resets to 0 on any positive delta over #0/best)"
                         ),
+                        source_location=call_loc,
+                    )
+                )
+            elif ev.kind == "external_ref_lag_streak":
+                facts.append(
+                    WakeupSubscriptionFact(
+                        controller_id=controller_id,
+                        signal_family="frontier_stall_streak",
+                        signal_detail="count_settled_candidates_behind_external_reference",
+                        effective_gate_expr="settled_behind_reference >= FRONTIER_STALL_THRESHOLD",
                         source_location=call_loc,
                     )
                 )
@@ -1407,7 +1550,12 @@ def extract_artifact_dataflows(
             pub_batch_tokens, pub_batch_loc = inspect_checker_publication_batch_tokens(
                 checker_units, modules_by_unit
             )
-            telemetry_tokens = telemetry_mod.markdown_literals if telemetry_mod else frozenset()
+            header_chain = collect_intra_module_callee_closure(
+                telemetry_mod, ("build_zero_prose_telemetry_header",)
+            )
+            telemetry_tokens = set(header_chain.tokens) | (
+                set(telemetry_mod.markdown_literals) if telemetry_mod else set()
+            )
             telemetry_loc = resolve_function_location(
                 telemetry_mod, "build_zero_prose_telemetry_header"
             )
@@ -1419,6 +1567,7 @@ def extract_artifact_dataflows(
                     ("study_primary",),
                     "complete_primary_study",
                     True,
+                    "file_existence_or_hash_only",
                 ),
                 (
                     "shared/research_corpus.md",
@@ -1426,6 +1575,19 @@ def extract_artifact_dataflows(
                     ("study_primary",),
                     "complete_primary_study",
                     True,
+                    "file_existence_or_hash_only",
+                ),
+                (
+                    "shared/reference_landmarks.json",
+                    (
+                        "reference_landmarks_path",
+                        "reference_landmarks.json",
+                        "reference_landmarks_filename",
+                    ),
+                    ("study_primary", "Coordinator::submit_task"),
+                    "complete_primary_study",
+                    True,
+                    "typed_schema_and_value_check",
                 ),
                 (
                     "shared/experiment_runbook.md",
@@ -1433,6 +1595,7 @@ def extract_artifact_dataflows(
                     ("study_environment",),
                     "complete_environment_study",
                     False,
+                    "file_existence_or_hash_only",
                 ),
                 (
                     "shared/operator_intent.md",
@@ -1440,6 +1603,7 @@ def extract_artifact_dataflows(
                     ("Coordinator::submit_task",),
                     "submit_task",
                     True,
+                    "typed_schema_and_value_check",
                 ),
             )
             for (
@@ -1448,6 +1612,7 @@ def extract_artifact_dataflows(
                 producers,
                 producer_tool,
                 expected_in_checker,
+                strength_val,
             ) in shared_specs:
                 token_set = set(match_tokens)
                 consumers = [
@@ -1472,17 +1637,12 @@ def extract_artifact_dataflows(
                 if telemetry_loc and (telemetry_tokens & token_set):
                     evidence_locs.append(telemetry_loc)
 
-                strength_val: ArtifactValidationStrength = (
-                    "file_existence_or_hash_only"
-                    if channel_name != "shared/operator_intent.md"
-                    else "typed_schema_and_value_check"
-                )
                 edges.append(
                     ArtifactDataflowEdge(
                         channel_name=channel_name,
                         channel_kind="shared_file",
                         producer_states=producers,
-                        validation_strength=strength_val,
+                        validation_strength=cast(ArtifactValidationStrength, strength_val),
                         consumer_states=tuple(dict.fromkeys(consumers)),
                         omitted_gatekeepers=tuple(omitted_gates),
                         evidence_locations=tuple(dict.fromkeys(evidence_locs)),
@@ -1490,18 +1650,14 @@ def extract_artifact_dataflows(
                 )
 
     if telemetry_mod is not None and task_unit_indices:
-        frontier_fns = telemetry_mod.functions_by_name.get("summarize_frontier_ledger", ())
-        header_fns = telemetry_mod.functions_by_name.get("build_zero_prose_telemetry_header", ())
-        frontier_loc = (
-            f"{telemetry_mod.display_path}:{frontier_fns[0].lineno}"
-            if frontier_fns
-            else telemetry_mod.display_path
+        header_chain = collect_intra_module_callee_closure(
+            telemetry_mod, ("build_zero_prose_telemetry_header",)
         )
-        header_loc = (
-            f"{telemetry_mod.display_path}:{header_fns[0].lineno}"
-            if header_fns
-            else telemetry_mod.display_path
+        frontier_chain = collect_intra_module_callee_closure(
+            telemetry_mod, ("summarize_frontier_ledger",)
         )
+        frontier_loc = frontier_chain.root_location or telemetry_mod.display_path
+        header_loc = header_chain.root_location or telemetry_mod.display_path
 
         metric_target_fields = set(MetricTarget.model_fields)
         has_external_floor_field = any(
@@ -1509,49 +1665,83 @@ def extract_artifact_dataflows(
             for field_name in metric_target_fields
             for tok in ("floor", "ceiling", "external", "sota", "upper_bound")
         )
-        frontier_tokens = (
-            frontier_fns[0].names_lower | {a.lower() for a in frontier_fns[0].attributes_loaded}
-            if frontier_fns
-            else frozenset()
+        floor_anchor_tokens = {
+            "landmarks",
+            "evaluate_landmark_gaps",
+            "vs_floor",
+            "vs_target",
+            "read_reference_landmarks",
+            "reference_landmarks_filename",
+            "external_floor",
+            "target_profile",
+            "theoretical_ceiling",
+            "external_baseline",
+        }
+        frontier_projects_floor = has_external_floor_field or bool(
+            frontier_chain.tokens & floor_anchor_tokens
         )
-        projects_external_floor = has_external_floor_field or any(
-            tok in frontier_tokens
-            for tok in (
-                "external_floor",
-                "target_profile",
-                "theoretical_ceiling",
-                "external_baseline",
+        header_projects_floor = has_external_floor_field or bool(
+            header_chain.tokens & floor_anchor_tokens
+        )
+        watchdog_units = [(idx, u) for idx, u in enumerate(units) if "Watchdog" in u.role_instances]
+        watchdog_checks_floor = any(
+            (
+                {
+                    "count_settled_candidates_behind_external_reference",
+                    "read_reference_landmarks",
+                    "evaluate_landmark_gaps",
+                }
+                & (fn.called_names | fn.names_lower)
             )
+            for wd_idx, _ in watchdog_units
+            for mod in modules_by_unit.get(wd_idx, ())
+            for fn in mod.functions
         )
-        omitted_floor_gates = (
-            ()
-            if projects_external_floor
-            else (
-                "MetricTarget(pool_schema)",
-                "Oversight::summarize_frontier_ledger(#0_only)",
-                "Watchdog::compute_settled_since_primary_advance(#0_only)",
-            )
-        )
+
+        floor_consumers: list[str] = []
+        omitted_floor_gates: list[str] = []
+        if frontier_projects_floor:
+            floor_consumers.append("Oversight::summarize_frontier_ledger")
+        else:
+            omitted_floor_gates.append("Oversight::summarize_frontier_ledger(#0_only)")
+        if header_projects_floor:
+            floor_consumers.append("Oversight::build_zero_prose_telemetry_header")
+        else:
+            omitted_floor_gates.append("Oversight::build_zero_prose_telemetry_header(#0_only)")
+        if watchdog_units:
+            if watchdog_checks_floor:
+                floor_consumers.append(
+                    "Watchdog::count_settled_candidates_behind_external_reference"
+                )
+            else:
+                omitted_floor_gates.append(
+                    "Watchdog::compute_settled_since_primary_advance(#0_only)"
+                )
+
+        projects_external_floor = frontier_projects_floor and header_projects_floor
         edges.append(
             ArtifactDataflowEdge(
                 channel_name="external_floor_and_ceiling_anchor",
                 channel_kind="telemetry_projection",
-                producer_states=("study_primary(shared/target_profile.md)",),
+                producer_states=(
+                    "study_primary(shared/target_profile.md)",
+                    "shared/reference_landmarks.json",
+                ),
                 validation_strength=(
                     "typed_schema_and_value_check"
                     if projects_external_floor
                     else "unvalidated_optional"
                 ),
-                consumer_states=(
-                    ("Oversight::summarize_frontier_ledger",) if projects_external_floor else ()
-                ),
-                omitted_gatekeepers=omitted_floor_gates,
-                evidence_locations=(frontier_loc,),
+                consumer_states=tuple(floor_consumers),
+                omitted_gatekeepers=tuple(omitted_floor_gates),
+                evidence_locations=tuple(dict.fromkeys((frontier_loc, header_loc))),
             )
         )
 
+        spend_breakdown_tokens = {"compute_oversight_spend_breakdown", "oversight_role_names"}
         projects_role_spend_split = bool(
-            header_fns and "by_role" in header_fns[0].attributes_loaded
+            "by_role" in header_chain.attributes_lower
+            or (header_chain.tokens & spend_breakdown_tokens)
         )
         edges.append(
             ArtifactDataflowEdge(
@@ -1580,19 +1770,12 @@ def inspect_checker_publication_batch_tokens(
     checker_units: Sequence[tuple[int, WorkflowIntrospectionUnit]],
     modules_by_unit: Mapping[int, tuple[ParsedModuleRecord, ...]],
 ) -> tuple[set[str], str]:
-    """Extract symbols and filenames referenced inside `CheckerAgent.verify_publication_batch`."""
+    """Extract symbols, literals, and module constants across `verify_publication_batch` callees."""
     for unit_idx, _ in checker_units:
         for mod in modules_by_unit.get(unit_idx, ()):
-            matches = mod.functions_by_name.get("verify_publication_batch", ())
-            if matches:
-                fn = matches[0]
-                tokens = (
-                    set(fn.string_constants)
-                    | set(fn.attributes_loaded)
-                    | set(fn.names_lower)
-                    | set(fn.called_names)
-                )
-                return tokens, f"{mod.display_path}:{fn.lineno}"
+            closure = collect_intra_module_callee_closure(mod, ("verify_publication_batch",))
+            if closure.visited_functions:
+                return set(closure.tokens), closure.root_location
     return set(), ""
 
 
