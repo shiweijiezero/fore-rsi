@@ -286,6 +286,7 @@ class ExplorerPoolDriver:
                     item_id=slot.active_item_id,
                     prose_fix_used=slot.prose_fix_used,
                     dormant=(slot.agent is None or slot.agent.state != AgentState.RUNNING),
+                    latest_working_mode_reflection=slot.latest_working_mode_reflection,
                 )
             )
         return out
@@ -310,21 +311,35 @@ class ExplorerPoolDriver:
             },
             exploration_id=slot.active_item_id,
         )
+        compaction_reanchor_due = bool(
+            slot.agent is not None
+            and (
+                slot.agent.observed_compaction_events > 0
+                or slot.agent.compaction_detected_since_last_step
+            )
+        )
+        reanchor_paths = [
+            operator_intent_file_path(self.workflow.session_directory),
+            *(
+                [self.workflow.reference_landmarks_path]
+                if self.workflow.reference_landmarks_path.is_file()
+                else []
+            ),
+            *resolve_principle_paths(("eval", "oversight", "code_style")),
+        ]
         ctx: dict[str, Any] = {
             "task_file": rev.revision_file_path.resolve(),
             "record_draft_path": record_draft,
             "spec_draft_path": spec_draft,
             "feedback": slot.feedback,
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
+            "compaction_reanchor_due": compaction_reanchor_due,
             "principle_reanchor_due": (
-                (slot.agent is not None and slot.agent.observed_compaction_events > 0)
-                or slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                compaction_reanchor_due
+                or slot.state in (ExplorerStep.SELECT_DIRECTION, ExplorerStep.CONCLUDE_EXPLORATION)
                 or slot.study_mode in ("refresh_reference_ceiling", "restudy_impasse")
             ),
-            "principle_reanchor_paths": [
-                operator_intent_file_path(self.workflow.session_directory),
-                *resolve_principle_paths(("eval", "oversight", "code_style")),
-            ],
+            "principle_reanchor_paths": reanchor_paths,
         }
 
         if slot.state == ExplorerStep.STUDY_PRIMARY:
@@ -459,6 +474,10 @@ class ExplorerPoolDriver:
                 )
         if slot.suggested_direction:
             slot_rows.append(f"- Queued requested direction: {slot.suggested_direction}")
+        if slot.latest_working_mode_reflection:
+            slot_rows.append(
+                f"- Prior reference-frame reflection: {slot.latest_working_mode_reflection[:360]}"
+            )
         if slot.feedback:
             slot_rows.append(f"- Active step feedback: {slot.feedback}")
         return append_working_register_reminder(
@@ -467,7 +486,7 @@ class ExplorerPoolDriver:
             active_step=str(slot.state),
             active_member=agent.get_full_name(),
             compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=bool(ctx.get("principle_reanchor_due")),
+            compaction_reanchor_due=compaction_reanchor_due,
             dynamic_sections=(("Active Explorer Slot State & Invariants", slot_rows),),
             active_workspace=active_ws,
             default_topics=("eval", "oversight", "code_style"),
@@ -538,6 +557,11 @@ class ExplorerPoolDriver:
                 2000,
             ),
             (
+                wf.reference_landmarks_path,
+                "Calibrated external reference landmarks (`reference_landmarks.json`)",
+                1600,
+            ),
+            (
                 wf.runbook_path,
                 "Verified hardware units, locks & canonical commands (`experiment_runbook.md`)",
                 2400,
@@ -606,10 +630,10 @@ class ExplorerPoolDriver:
                 "and a `<5-15s` discriminating local probe aligned with `#0`."
             ),
             applicable_principles=(
-                "Read primary upstream source code/papers and `target_profile.md` before writing code; distrust pretraining guesses.",
-                "Verify every hypothesis with a `<5-15s` discriminating local probe before queueing full runs, retiring disproved premises immediately via `has_experiment=false, disproof_summary=...`.",
-                "Keep changes single-owner and clean; never stack wrapper glue, regex bans, multi-fallback stacks, or repeat falsified dead ends.",
-                "Reconcile pre-run metric/observable predictions candidly against raw `artifacts/` and deliver 100% of the operator charter scope without silent scope shrinkage.",
+                "Proactively inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), re-read primary principle and code/doc style files in full without waiting for external reminders, and explicitly state the governing principles aloud in your output and `working_mode_reflection`.",
+                "Stand on the strongest permissible external floor (`cache/repos/`, solvers, or reference assets) by reading full core modules to reproduce, warm-start, or absorb at parity before layering original mechanisms; on open problems with no external floor, redesign the dominant bottleneck rather than micro-tuning weak baselines.",
+                "Separate wiring smoke checks from `<5-15s` bottleneck capability probes that test real headroom and intermediate physical observables on representative hard sub-problems; retire low-headroom or disproved premises immediately via `has_experiment=false, disproof_summary=...`.",
+                "Train and optimize thoroughly along the convergence trajectory to the expected target level (stopping early only when the asymptote plateaus far below target), open raw `artifacts/` directly after every run to dissect behavior distributions and loss breakdowns, and keep single-owner deep modules free of `_foo` helpers, wrapper glue, or newly added unit tests.",
             ),
             observed_defect_phenomena=(reason[:600],),
             verified_code_and_env_facts=tuple(facts),
@@ -665,6 +689,7 @@ class ExplorerPoolDriver:
                     state=step,
                     active_item_id=item_id,
                     prose_fix_used=saved.prose_fix_used,
+                    latest_working_mode_reflection=saved.latest_working_mode_reflection,
                 )
             )
 
@@ -806,6 +831,7 @@ class ExplorerPoolDriver:
             requested_adopted_conditions=pending.adopted_conditions,
             author_claim_headline=pending.analysis_summary,
             knowledge_note=pending.knowledge_note,
+            working_mode_reflection=pending.working_mode_reflection,
         )
         check, checker_name, checker_model = await self.workflow.checker_sidecar.review_publication(
             [spec],

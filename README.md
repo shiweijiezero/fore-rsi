@@ -113,7 +113,7 @@ Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu
 forersi --session house-prices --task house-prices-cpu
 ```
 
-ForeRSI defaults to the `task-default` workflow on the `pi` backend. Before opening the workspace, it installs the chosen CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view.
+ForeRSI defaults to `rsi-default` on the `pi` backend, pairing an inner task team with an outer supervisor that updates workflow prompts and logic when recurring bottlenecks appear. Pass `--workflow task-default` (or `--workflow task-inference` for LLM serving) when you want a direct single-layer task run with no outer workflow supervisor. Before opening the workspace, ForeRSI installs the chosen CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view.
 
 Pass `--harness` and `--model` to run on Claude Code, Codex, or Antigravity instead:
 
@@ -142,8 +142,8 @@ forersi list
 The command prints one row per session across four status columns:
 
 ```text
-SESSION       WORKFLOW      WORKFLOW_STATE  TERMINAL_SERVER
-house-prices  task-default  running         running
+SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
+house-prices  rsi-default  running         running
 ```
 
 Reopen an active or paused session anytime:
@@ -196,9 +196,9 @@ ForeRSI separates improvement across three connected layers and measures every a
 
 For a concrete task, the default team cycles through three stages:
 
-1. Explore: Study primary sources and prior experiment data, then propose one focused, testable change within task constraints.
-2. Execute: Implement the change in an isolated workspace, verify it with a fast local probe, and specify full benchmark conditions.
-3. Experiment: Run full evaluations on shared hardware slots, confirm process cleanup, compare against the `#0` baseline, and settle the branch.
+1. Explore: Compare `#0`, permissible external open-source floors, and target ceilings, read complete upstream code and papers, and propose one focused change (reproducing stronger external floors before inventing from scratch).
+2. Execute: Implement the change in an isolated workspace, test its capability ceiling and intermediate observables with a fast local probe beyond basic smoke checks, and define full benchmark conditions.
+3. Experiment: Train and run full evaluations on shared hardware slots to the expected target level, dissect raw output behavior and loss breakdowns across stages or sample buckets, and promote only after blind review.
 
 Five built-in roles divide that work:
 
@@ -216,9 +216,9 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 
 | `--workflow` | Layer | When to use it |
 | --- | --- | --- |
-| `task-default` | Task layer | Default multi-role workflow for software engineering, tabular ML, competitions, and research tasks |
-| `task-inference` | Task layer | Domain workflow for LLM serving optimization across kernels, scheduling, KV cache, and multi-GPU concurrency |
-| `rsi-default` | Workflow layer | `Coordinator`, `Supervisor`, and `Checker` loop that diagnoses real task runs and evolves a workflow directory |
+| `rsi-default` | Workflow layer | Default entry workflow that launches and supervises an inner task session while evolving workflow code and prompts live |
+| `task-default` | Task layer | Direct single-layer workflow for software engineering, tabular ML, competitions, and research tasks |
+| `task-inference` | Task layer | Direct single-layer workflow for LLM serving optimization across kernels, scheduling, KV cache, and multi-GPU concurrency |
 | `forersi-maintain` | Infrastructure layer | Repository maintenance workflow for evolving ForeRSI runtimes, terminal, built-in workflows, and docs in Git worktrees |
 | `sidecar-checker` | Reusable sidecar | Fresh-context cross-family blind verification (attached automatically or run standalone with `--reference`) |
 | `sidecar-watchdog` | Reusable sidecar | Anomaly-triggered oversight and pool repair for live or saved sessions (attached or standalone with `--reference`) |

@@ -13,13 +13,15 @@ For everyday session commands, see the [User Guide](guide.md) and [CLI Reference
 
 ## Built-in workflows
 
+Omitting `--workflow` starts `rsi-default`, which launches a managed inner task session while an outer supervisor evolves workflow code and prompts when recurring process bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` when you want a direct single-layer task run.
+
 Each built-in workflow documents its own roles, directory conventions, and extension points in a `README.md` next to its `workflow.py` source:
 
 | Layer | `--workflow` value | What it does | Guide |
 | --- | --- | --- | --- |
-| Task | `task-default` | Explores ideas in parallel, runs benchmarks, and checks winners blindly | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
-| Task | `task-inference` | Profiles model and GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
-| Workflow | `rsi-default` | Diagnoses real task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
+| Workflow | `rsi-default` | Default entry workflow that supervises inner task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
+| Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
+| Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Wakes on physical anomalies to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
@@ -183,7 +185,7 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 - `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
 - `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
 
-When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. For workflows doing external research (`task-default`, `task-inference`, `sidecar-checker`, `sidecar-knowledge`), ForeRSI exposes built-in zero-key loopback tools `research_search` and `research_fetch_fulltext` (`forersi.utils.research_fetch`) alongside multi-round `complete_primary_study(..., continue_study=True)` persistence into `shared/research_corpus.md`. In multi-hour loops, combine mid-run `[PRINCIPLE RE-ANCHOR DUE]` self-checks after compaction with `await author.rotate_conversation_if_needed()` after a unit of work settles.
+When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Workflows doing external research expose built-in zero-key tools (`research_search` and `research_fetch_fulltext`) for primary literature and repository pulls. Calling `complete_primary_study` persists multi-round findings into `shared/research_corpus.md` and calibrates external open-source floors and target anchors in `shared/reference_landmarks.json`. Pair fast capability probes in `shared/` (testing mechanism headroom and raw `artifacts/` behavior beyond basic smoke checks) with written reflections at direction and conclusion steps, and call `await author.rotate_conversation_if_needed()` once a unit of work settles.
 
 ## Extend `TaskDefaultWorkflow`
 

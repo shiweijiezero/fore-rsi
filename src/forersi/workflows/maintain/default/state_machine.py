@@ -272,15 +272,19 @@ def build_slice_relay_turn1_briefing(
         default_topics=("code_style", "code_review"),
     )
     principles = [
-        "Read complete modified and caller source modules (`<= 800` lines per read in one parallel "
-        "batch) and inspect `git log -S/-L` before editing; never micro-slice files or guess "
-        "contracts from summaries.",
-        "Keep modules cohesive and single-owner: decompose multi-responsibility files and delete "
-        "superseded branches, compatibility shims, and unused helpers in one cut without "
-        "compressing multi-line logic into unreadable single-line code-golf.",
-        "Run `<3s` targeted probes (`fast_probe_command`) per slice and apply equal test "
-        "subtraction (zero `read_text()` source/prompt regex tests and zero fake CLI/LLM stream "
-        "puppets); run full `scripts/verify_local.py` once when all frozen slices finish.",
+        "Proactively inspect firsthand raw content (complete target/caller source modules `<= 800` "
+        "lines in parallel, `git log -S/-L`, and raw probe/process outputs rather than summaries "
+        "or counters), re-read full primary principle and code/doc style files without waiting for "
+        "external reminders, and explicitly state the governing principles aloud in your slice and "
+        "settlement summaries.",
+        "Stand on proven upstream specs and flagship open-source designs rather than reinventing "
+        "rough wheels from memory; keep modules cohesive and single-owner without `_foo` leading-"
+        "underscore helper names, compatibility shims, fallback stacks, or single-line code-golf "
+        "compression, deleting superseded paths and trial remnants in one cut.",
+        "Run `<3s` real-data capability probes (`fast_probe_command`) per slice to dissect actual "
+        "output payloads and state transitions (never empty `import` smoke checks), add zero "
+        "isolated unit tests or mocks to `tests/` (applying equal test subtraction), and run full "
+        "`scripts/verify_local.py` once when all frozen slices finish.",
     ]
     if matched_standards:
         principles.append(

@@ -49,11 +49,39 @@ UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality check: before editing files, trusting inherited summaries, or "
+    "Turn-1 disk reality & principle check: before editing files, trusting inherited summaries, or "
     "dispatching actions, run one parallel read-only batch checking live `git status`, "
-    "`git diff --stat`, `git log -n 5`, and full target source modules on disk; if any "
-    "inherited register claim diverges from live disk state, overwrite the register to "
-    "match physical disk truth first."
+    "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
+    "`git log -n 5`, complete post-edit target source modules plus upstream callers and downstream "
+    "consumers, complete rendered prompts and full doc sections, raw `artifacts/` outputs/logs, "
+    "and primary principle/style files on disk; overwrite the working register if disk truth "
+    "diverges, and state the governing principles aloud alongside your firsthand raw-evidence check."
+)
+
+CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
+    "Proactively inspect firsthand raw content beyond `git diff` and re-read principles in full "
+    "without waiting for reminders: `git diff` only locates changed files, so never rely on diff "
+    "hunks alone during self-checks, reviews, or verifications. Read complete post-edit target "
+    "source modules (`<= 800` lines in parallel) plus upstream callers and downstream consumers "
+    "end to end (checking full-chain ordering, single-owner state, and leftover dead code), read "
+    "complete rendered prompts and full document chapters outside the diff, open raw runtime "
+    "experimental outputs (`artifacts/`, step-by-step or sample-by-sample actual behavior, and raw "
+    "execution logs rather than secondhand summaries or counters) directly, re-read primary "
+    "principle and code/doc style files in full, and explicitly state the governing principles "
+    "aloud in your output and reflection.",
+    "Stand on the highest permissible floor and train thoroughly to the expected target level: "
+    "compare `#0`, permissible external open-source implementations/solvers/demonstration data, "
+    "and target ceilings side by side; read complete upstream modules to reproduce, warm-start, or "
+    "absorb stronger permissible floors before inventing from scratch; test bottleneck capability "
+    "ceilings with fast probes beyond wiring smoke checks; track convergence trajectories all the "
+    "way to the expected target level; and dissect raw `artifacts/` behavior distributions and "
+    "loss breakdowns after every run.",
+    "Maintain single-owner deep modules, zero leading-single-underscore helper names, and zero new "
+    "unit tests: solve root causes at one natural state owner without `_foo` helpers, compatibility "
+    "shims, fallback stacks, magic thresholds, or code-golf compression, delete superseded code "
+    "and trial remnants in one cut, and verify via ephemeral real-data probes (deleted before "
+    "commit), full-module causal logic checks, and existing E2E flows without adding isolated unit "
+    "tests or mocks.",
 )
 
 type HandoffSection = tuple[str, tuple[str, ...]]
@@ -66,6 +94,7 @@ type AttributionCategory = Literal[
 ]
 
 __all__ = [
+    "CORE_HANDOFF_PRINCIPLES",
     "MAX_TURN1_BRIEFING_BYTES",
     "ROTATION_CALL_COUNT_LIMIT",
     "TURN1_DISK_VERIFICATION_CONTRACT",
@@ -357,7 +386,9 @@ def render_turn1_briefing_markdown(
     blocks = [clean_head]
     for (title, rows, body), size, cap in zip(active, sizes, caps, strict=True):
         if size > cap:
-            logical_lines = [sub.rstrip() for row in rows for sub in row.splitlines() if sub.strip()]
+            logical_lines = [
+                sub.rstrip() for row in rows for sub in row.splitlines() if sub.strip()
+            ]
             kept_lines: list[str] = []
             used = 0
             for line in logical_lines:
@@ -437,16 +468,44 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
     return tuple(anchors)
 
 
-def ensure_turn1_verification_contract(briefing: Turn1Briefing) -> Turn1Briefing:
-    """Guarantee `TURN1_DISK_VERIFICATION_CONTRACT` is present in `briefing.invariants_and_acceptance`."""
-    if any("Turn-1 disk reality check:" in item for item in briefing.invariants_and_acceptance):
-        return briefing
+def ensure_turn1_verification_contract(
+    briefing: Turn1Briefing,
+    *,
+    reanchor_files: Sequence[Path] = (),
+) -> Turn1Briefing:
+    """Guarantee core firsthand/principle/hygiene rules and `TURN1_DISK_VERIFICATION_CONTRACT` are present on `briefing`."""
+    principles = list(briefing.applicable_principles)
+    existing_lower = " ".join(principles).lower()
+    if (
+        "firsthand raw content" not in existing_lower
+        and "state the governing principles aloud" not in existing_lower
+    ):
+        principles.insert(0, CORE_HANDOFF_PRINCIPLES[0])
+    if (
+        "highest permissible floor" not in existing_lower
+        and "strongest permissible external floor" not in existing_lower
+    ):
+        principles.append(CORE_HANDOFF_PRINCIPLES[1])
+    if (
+        "zero leading-single-underscore" not in existing_lower
+        and "zero new unit tests" not in existing_lower
+    ):
+        principles.append(CORE_HANDOFF_PRINCIPLES[2])
+    if reanchor_files and not any(
+        "standards on disk" in item.lower() or "sensitive surfaces" in item.lower()
+        for item in principles
+    ):
+        principles.append(
+            "Re-read full primary standards on disk before editing sensitive surfaces and state "
+            "the applied principles explicitly: " + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+        )
+    invariants = list(briefing.invariants_and_acceptance)
+    if not any("Turn-1 disk reality" in item for item in invariants):
+        invariants.append(TURN1_DISK_VERIFICATION_CONTRACT)
     return briefing.model_copy(
         update={
-            "invariants_and_acceptance": (
-                *briefing.invariants_and_acceptance,
-                TURN1_DISK_VERIFICATION_CONTRACT,
-            )
+            "applicable_principles": tuple(principles),
+            "invariants_and_acceptance": tuple(invariants),
         }
     )
 
@@ -481,11 +540,23 @@ def build_default_boundary_briefing(
     shared_dir = getattr(base, "shared_directory", None)
     if isinstance(shared_dir, Path) and shared_dir.is_dir():
         for doc_name, desc in (
-            ("operator_intent.md", "Authoritative operator task charter and active steering revisions."),
-            ("decision_ledger.md", "Chronological frontier promotion, retirement, and direction ledger."),
+            (
+                "operator_intent.md",
+                "Authoritative operator task charter and active steering revisions.",
+            ),
+            (
+                "decision_ledger.md",
+                "Chronological frontier promotion, retirement, and direction ledger.",
+            ),
             ("target_profile.md", "Primary bottleneck diagnosis and quantitative ceiling profile."),
-            ("experiment_runbook.md", "Verified environment setup, warm caches, and fast probe commands."),
-            ("research_corpus.md", "Primary external papers, cloned open-source repos, and untested leads."),
+            (
+                "experiment_runbook.md",
+                "Verified environment setup, warm caches, and fast probe commands.",
+            ),
+            (
+                "research_corpus.md",
+                "Primary external papers, cloned open-source repos, and untested leads.",
+            ),
         ):
             doc_path = shared_dir / doc_name
             if doc_path.is_file():
@@ -509,7 +580,9 @@ def build_default_boundary_briefing(
                     item.exploration_id
                     and item.code_workspace_path
                     and Path(item.code_workspace_path).is_dir()
-                    and (item.exploration_id in bound_nodes or item.status in ("exploring", "mature"))
+                    and (
+                        item.exploration_id in bound_nodes or item.status in ("exploring", "mature")
+                    )
                 ):
                     facts.append(
                         VerifiedFact(
@@ -527,18 +600,11 @@ def build_default_boundary_briefing(
         facts.append(VerifiedFact(source=str(session_dir), fact=anchor.lstrip("- ").strip()))
 
     reanchor_files = agent.compaction_reanchor_paths()
-    principles: list[str] = [
-        "Read complete target and caller source modules (`<= 800` lines per read in parallel batches) "
-        "and inspect `git log -S/-L` rather than guessing from partial excerpts.",
-        "Solve root causes at the single natural state owner without stacking compatibility shims, "
-        "parallel fallback dicts, hardcoded magic thresholds, or code-golf line compression.",
-        "Iterate with fast `<3s` targeted probes per slice and subtract superseded code, dead flags, "
-        "and brittle source-regex/mock-stream tests in the same cut.",
-    ]
+    principles: list[str] = list(CORE_HANDOFF_PRINCIPLES)
     if reanchor_files:
         principles.append(
-            "Re-read primary on-disk standards before editing sensitive surfaces: "
-            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+            "Re-read full primary on-disk standards before editing sensitive surfaces and state "
+            "the applied principles explicitly: " + ", ".join(f"`{p}`" for p in reanchor_files[:6])
         )
 
     invariants: list[str] = []
@@ -588,12 +654,16 @@ def build_agent_turn1_briefing(
         agent.agent_name,
     )
 
+    reanchor_files = agent.compaction_reanchor_paths()
     effective_briefing = briefing
-    if kind in ("boundary", "overflow"):
-        if effective_briefing is None:
+    if effective_briefing is None:
+        if kind in ("boundary", "overflow"):
             effective_briefing = build_default_boundary_briefing(agent, kind=kind)
-        else:
-            effective_briefing = ensure_turn1_verification_contract(effective_briefing)
+    else:
+        effective_briefing = ensure_turn1_verification_contract(
+            effective_briefing,
+            reanchor_files=reanchor_files,
+        )
 
     sections: list[HandoffSection] = list(agent.base_workflow.handoff_sections(agent))
     if role_lines := agent.handoff_state_lines():
@@ -601,9 +671,7 @@ def build_agent_turn1_briefing(
     if probe_anchors := extract_probe_and_cache_anchors(agent):
         sections.append(("Shared Probe & Cache Anchors", probe_anchors))
 
-    is_human_chat_role = (
-        agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator"
-    )
+    is_human_chat_role = agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator"
     if kind in ("boundary", "overflow") and archived_transcripts:
         if is_human_chat_role:
             user_spine, recent_qa = extract_human_dialogue_heritage(archived_transcripts)
@@ -619,9 +687,7 @@ def build_agent_turn1_briefing(
                             )
                         )
             if user_spine:
-                sections.append(
-                    ("Complete Chronological User Input Spine (Verbatim)", user_spine)
-                )
+                sections.append(("Complete Chronological User Input Spine (Verbatim)", user_spine))
             if recent_qa:
                 sections.append(
                     (
@@ -663,7 +729,8 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> s
     """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
     msg = (
         "[Context compacted] Earlier conversation history was compacted or reconnected; "
-        "re-read raw on-disk files before acting."
+        "proactively re-read firsthand raw source/artifact/log files and full principle docs on "
+        "disk before acting, and explicitly state the governing principles aloud in your response."
     )
     head = format_agent_focus_headline(agent, msg)
     return render_turn1_briefing_markdown(

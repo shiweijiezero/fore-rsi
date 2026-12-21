@@ -68,6 +68,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     item_id: str | None = None
     prose_fix_used: bool = False
     dormant: bool = False
+    latest_working_mode_reflection: str = ""
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -80,6 +81,8 @@ class InterruptedRunCheckpoint(BaseModel):
     pid: int | None = None
     note: str = ""
     evaluation_mode: EvaluationMode | None = None
+    experiment_commands: list[str] = Field(default_factory=list)
+    estimated_seconds: int | None = None
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):

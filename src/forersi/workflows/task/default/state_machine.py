@@ -239,6 +239,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExperimenterStep.AWAIT_QUEUE,
+                    ExperimenterStep.RUN_EXPERIMENT,
                     ExperimenterStep.CHECK_EXPERIMENTS,
                 }
             ),
@@ -258,6 +259,7 @@ class PendingConclusionSubmission:
     adopted_conditions: tuple[str, ...]
     publish: bool
     knowledge_note: Any = None
+    working_mode_reflection: str = ""
 
 
 @dataclass(slots=True)
@@ -278,6 +280,7 @@ class ExplorerSlot:
     no_viable_direction_parked: bool = False
     kick_reset_target: ExplorerStep | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
+    latest_working_mode_reflection: str = ""
     dead_ends: list[DeadEndAutopsy] = field(default_factory=list)
 
 
@@ -292,6 +295,7 @@ class ActiveExperimentLease:
     pid: int | None = None
     note: str = ""
     check_after_seconds: float = 15.0
+    due_at_monotonic: float = 0.0
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
 

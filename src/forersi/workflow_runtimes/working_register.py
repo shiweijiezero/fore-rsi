@@ -466,7 +466,7 @@ def build_and_persist_working_register(
 
     if reanchor_paths:
         lines.append(
-            "\n## Mandatory Self-Verification Standards on Disk (`read_file` vs `git diff`)"
+            "\n## Mandatory Self-Verification Standards on Disk (Full Modules, Callers, Rendered Prompts & Raw Outputs Beyond `git diff`)"
         )
         for std_path in reanchor_paths:
             lines.append(f"- `{std_path}`")
@@ -497,9 +497,17 @@ def format_working_register_reminder(
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
         self_check_line = (
-            "\n\n[SELF-READ REQUIRED BEFORE SETTLING]: Context compaction or sensitive surface "
-            f"edits detected. Read {joined} in full via `read_file` and reconcile item by item "
-            "against your live `git diff` before submitting."
+            "\n\n[SELF-READ & EXPLICIT PRINCIPLE ARTICULATION REQUIRED BEFORE SETTLING]: Context "
+            f"compaction or sensitive surface edits detected. Use `git diff` only to locate "
+            f"touched paths (never inspect `git diff` hunks alone): proactively read {joined} in "
+            "full via `read_file` alongside complete post-edit target source modules, upstream "
+            "callers and downstream consumers (checking full-chain ordering, single-owner state, "
+            "and leftover dead code), complete rendered prompts and full document chapters outside "
+            "the diff, and raw runtime output files (`artifacts/`, step-by-step or sample-by-sample "
+            "behavior, and raw logs; never a silent `read_file` box-tick), then explicitly state "
+            "in your visible output and submission reflection: (1) the exact governing principles "
+            "you re-read and applied, and (2) your full-module and raw-output reconciliation "
+            "against those principles."
         )
     return f"<system-reminder>\n{header}\n{cleaned}{self_check_line}\n</system-reminder>"
 
