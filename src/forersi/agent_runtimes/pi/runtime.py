@@ -40,6 +40,7 @@ from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
 )
+from forersi.agent_runtimes.context_window import normalize_model_slug
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -703,8 +704,11 @@ class PiAgentRuntime(AgentRuntime):
             "gpt-5.4" in selected or "gpt-5.5" in selected
         ):
             return max(1, min(target, 272_000) * pct // 100)
-        slug = selected.rsplit("/", 1)[-1]
-        if slug.startswith("claude-") and "[1m]" not in slug:
+        if (
+            normalize_model_slug(selected) == "claude-sonnet-4-5"
+            and "[1m]" not in selected
+            and not selected.startswith(("openrouter/", "vercel-ai-gateway/"))
+        ):
             return max(1, min(target, 200_000) * pct // 100)
         return super().effective_auto_compact_tokens()
 
@@ -1078,8 +1082,11 @@ class PiAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
+        _ = auto_compact_percent
         excluded = [
             "ask_question",
             "ask_user",
@@ -1102,6 +1109,9 @@ class PiAgentRuntime(AgentRuntime):
             )
         else:
             tool_flags = ["--exclude-tools", ",".join(excluded)]
+        context_extension = stage_runtime_asset(
+            Path(__file__).resolve().with_name("context_window.ts"), "pi"
+        )
         cmd = [
             str(executable),
             "-p",
@@ -1111,6 +1121,10 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
+            "--extension",
+            str(context_extension),
+            "--forersi-context-window",
+            str(context_window_tokens),
             *isolation_flags,
             *tool_flags,
         ]

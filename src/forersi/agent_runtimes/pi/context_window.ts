@@ -26,6 +26,19 @@ type ModelSettings = {
   modelOverrides?: Record<string, { contextWindow?: number }>;
 };
 
+const windowFlag = "forersi-context-window";
+
+/** Register ForeRSI's context-window clamping flag and lifecycle hooks on `pi`. */
+export default function configureContextWindow(pi: ExtensionAPI): void {
+  pi.registerFlag(windowFlag, { type: "string", description: "Workflow context window target in tokens" });
+  const selectWindow = (_event: unknown, context: ExtensionContext) =>
+    applyContextWindow(pi, context, pi.getFlag(windowFlag));
+  pi.on("session_start", selectWindow);
+  pi.on("model_select", selectWindow);
+  // A session opened before login can acquire its model only when its first turn starts.
+  pi.on("before_agent_start", selectWindow);
+}
+
 /** Apply the workflow target to Pi's active model on startup, resume, and model changes. */
 export async function applyContextWindow(pi: ExtensionAPI, context: ExtensionContext, target: unknown): Promise<void> {
   const model = context.model;
@@ -58,19 +71,19 @@ function resolveModelCapacity(
   if (customEndpoint) return capacity;
   const tiered = hasPricingTierAtOrAboveWindow(model);
 
-  if (capacity === 272_000 && model.provider === "openai" && model.api === "openai-responses" &&
-      model.baseUrl === "https://api.openai.com/v1" && !context.modelRegistry.isUsingOAuth(model) &&
-      (longContextOpenAIModels.has(model.id) || tiered)) {
+  if (capacity === 272_000 && (
+      (model.provider === "openai" && model.api === "openai-responses" &&
+       model.baseUrl === "https://api.openai.com/v1" && !context.modelRegistry.isUsingOAuth(model)) ||
+      (model.provider === "azure" && model.api === "azure-openai-responses") ||
+      (model.provider === "opencode" && model.api === "openai-responses") ||
+      (model.provider === "radius" && model.api === "pi-messages")
+    ) && (longContextOpenAIModels.has(model.id) || tiered)) {
     return 1_050_000;
   }
   if (capacity < 872_000 && model.provider === "openai-codex" && model.api === "openai-codex-responses" &&
       model.baseUrl === "https://chatgpt.com/backend-api" &&
       (longContextCodexModels.has(model.id) || (tiered && model.id !== "gpt-5.5"))) {
     return 872_000;
-  }
-  if (capacity === 272_000 && model.provider === "opencode" && model.api === "openai-responses" &&
-      (longContextOpenAIModels.has(model.id) || tiered)) {
-    return 1_050_000;
   }
   return capacity;
 }

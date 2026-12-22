@@ -109,6 +109,8 @@ class BudgetCapableEphemeralRuntime(Protocol):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -1723,6 +1725,8 @@ class AgentRuntime(ABC):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -1734,6 +1738,8 @@ class AgentRuntime(ABC):
             timeout_seconds,
             extra_directories,
             read_only,
+            context_window_tokens,
+            auto_compact_percent,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -1752,6 +1758,8 @@ class AgentRuntime(ABC):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover."""
         if max_cost_usd is not None and not cls.supports_ephemeral_budget:
@@ -1860,6 +1868,8 @@ class AgentRuntime(ABC):
                         extra_directories=extra_directories,
                         read_only=read_only,
                         max_cost_usd=remaining_budget,
+                        context_window_tokens=context_window_tokens,
+                        auto_compact_percent=auto_compact_percent,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -1871,6 +1881,8 @@ class AgentRuntime(ABC):
                         timeout_seconds=remaining_timeout,
                         extra_directories=extra_directories,
                         read_only=read_only,
+                        context_window_tokens=context_window_tokens,
+                        auto_compact_percent=auto_compact_percent,
                     )
                 return merge_ephemeral_results(prior_usage, attempt_result)
             except ToolError as error:

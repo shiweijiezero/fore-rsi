@@ -35,6 +35,7 @@ from forersi.utils.process import (
 __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
+    "codex_context_config_overrides",
     "resolve_codex_auto_compact_tokens",
 ]
 
@@ -241,20 +242,15 @@ class CodexAppServer:
         active_model = await self.resolve_active_model(
             native, thread_id=thread_id, requested_model=model
         )
-        overrides: dict[str, Any] = {}
-        resolved_window = resolve_codex_context_window(
-            native,
-            self.codex_home,
-            active_model,
-            target=context_window_tokens,
+        overrides: dict[str, Any] = dict(
+            codex_context_config_overrides(
+                native,
+                self.codex_home,
+                active_model,
+                context_window_tokens=context_window_tokens,
+                auto_compact_percent=auto_compact_percent,
+            )
         )
-        if native["model_context_window"] is None and resolved_window is not None:
-            overrides["model_context_window"] = resolved_window
-        if (
-            native["model_auto_compact_token_limit"] is None
-            and native.get("model_post_turn_compact_threshold_percent") is None
-        ):
-            overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
         self.last_auto_compact_tokens = resolve_codex_auto_compact_tokens(
             native,
             self.codex_home,
@@ -870,6 +866,43 @@ class CodexAppServer:
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
 
+def codex_context_config_overrides(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
+    *,
+    context_window_tokens: int,
+    auto_compact_percent: int,
+) -> dict[str, int]:
+    """Return Codex config overrides enforcing target context window and compaction defaults."""
+    overrides: dict[str, int] = {}
+    resolved_window = resolve_codex_context_window(
+        native,
+        codex_home,
+        active_model,
+        target=context_window_tokens,
+    )
+    explicit_window = native.get("model_context_window")
+    has_explicit_window = (
+        isinstance(explicit_window, int)
+        and not isinstance(explicit_window, bool)
+        and explicit_window > 0
+    )
+    if not has_explicit_window and resolved_window is not None:
+        overrides["model_context_window"] = resolved_window
+    if (
+        native.get("model_auto_compact_token_limit") is None
+        and native.get("model_post_turn_compact_threshold_percent") is None
+    ):
+        effective_window = explicit_window if has_explicit_window else resolved_window
+        if isinstance(effective_window, int) and effective_window > 0:
+            overrides["model_auto_compact_token_limit"] = max(
+                1, effective_window * auto_compact_percent // 100
+            )
+        overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
+    return overrides
+
+
 def resolve_codex_auto_compact_tokens(
     native: dict[str, Any],
     codex_home: Path,
@@ -921,7 +954,8 @@ def resolve_codex_context_window(
         catalog_path = Path(str(catalog_setting)).expanduser()
         if not catalog_path.is_absolute():
             catalog_path = codex_home / catalog_path
-        return catalog_context_window(catalog_path, active_model, target=target)
+        effective_slug = active_model or default_catalog_model_slug(catalog_path)
+        return catalog_context_window(catalog_path, effective_slug, target=target)
 
     providers = native.get("model_providers")
     provider_name = native.get("model_provider")
@@ -935,12 +969,34 @@ def resolve_codex_context_window(
         and not provider_config.get("model_catalog_url")
     )
     if uses_openai_catalog:
-        cached = catalog_context_window(
-            codex_home / "models_cache.json", active_model, target=target
-        )
+        cache_path = codex_home / "models_cache.json"
+        effective_slug = active_model or default_catalog_model_slug(cache_path)
+        cached = catalog_context_window(cache_path, effective_slug, target=target)
         if cached is not None:
             return cached
+        if effective_slug is None:
+            return target
     return resolve_model_context_window(active_model, target=target)
+
+
+def default_catalog_model_slug(catalog_path: Path) -> str | None:
+    """Return the first model slug listed in a Codex `models_cache.json` / catalog file."""
+    if not catalog_path.is_file():
+        return None
+    try:
+        models = json.loads(catalog_path.read_bytes()).get("models")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+    if not isinstance(models, list):
+        return None
+    for entry in models:
+        if (
+            isinstance(entry, dict)
+            and isinstance(slug := entry.get("slug"), str)
+            and slug.strip()
+        ):
+            return slug.strip()
+    return None
 
 
 def catalog_context_window(

@@ -205,7 +205,7 @@ class AgentTeam(BaseModel):
     context_window_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
         default=None,
         description=(
-            "Target maximum context window in tokens per team member (defaults to 500000 when "
+            "Target maximum context window in tokens per team member (defaults to 512000 when "
             "omitted or null, clamped to each model's physical capacity)."
         ),
     )
@@ -235,7 +235,7 @@ class AgentTeam(BaseModel):
 
     @property
     def effective_context_window_tokens(self) -> int:
-        """Return `context_window_tokens` or `AgentConfig.CONTEXT_WINDOW_TOKENS` (`500_000`)."""
+        """Return `context_window_tokens` or `AgentConfig.CONTEXT_WINDOW_TOKENS` (`512_000`)."""
         return (
             self.context_window_tokens
             if self.context_window_tokens is not None

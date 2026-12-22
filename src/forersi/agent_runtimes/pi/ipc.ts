@@ -13,7 +13,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { applyContextWindow } from "./context_window.ts";
+import configureContextWindow from "./context_window.ts";
 
 type MessageDeliveryMode = "queue" | "steer";
 
@@ -31,19 +31,12 @@ export default function serveIpc(pi: ExtensionAPI): void {
   const socketFlag = "forersi-ipc-socket";
   const portFlag = "forersi-ipc-port";
   const tokenFileFlag = "forersi-ipc-token-file";
-  const windowFlag = "forersi-context-window";
   const compactPercentFlag = "forersi-auto-compact-percent";
   pi.registerFlag(socketFlag, { type: "string", description: "Private IPC socket for this workflow member" });
   pi.registerFlag(portFlag, { type: "string", description: "Private IPC port for this workflow member" });
   pi.registerFlag(tokenFileFlag, { type: "string", description: "File containing this member's private IPC token" });
-  pi.registerFlag(windowFlag, { type: "string", description: "Workflow context window target in tokens" });
   pi.registerFlag(compactPercentFlag, { type: "string", description: "Workflow compaction threshold as a percentage" });
-
-  const selectWindow = (_event: unknown, context: ExtensionContext) => applyContextWindow(pi, context, pi.getFlag(windowFlag));
-  pi.on("session_start", selectWindow);
-  pi.on("model_select", selectWindow);
-  // A session opened before login can acquire its model only when its first turn starts.
-  pi.on("before_agent_start", selectWindow);
+  configureContextWindow(pi);
 
   let lastCompactionAttempt: string | null | undefined;
   let server: Server | undefined;

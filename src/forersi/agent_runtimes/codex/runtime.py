@@ -40,6 +40,7 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.codex.app_server import (
     CodexAppServer,
     CodexAppServerError,
+    codex_context_config_overrides,
     resolve_codex_auto_compact_tokens,
 )
 from forersi.agent_runtimes.codex.threads import (
@@ -706,14 +707,8 @@ class CodexAgentRuntime(AgentRuntime):
         """Return Codex's effective auto-compaction token budget from `app-server` or `config.toml`."""
         if self.launched_auto_compact_tokens is not None:
             return self.launched_auto_compact_tokens
-        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-        native: dict[str, object] = {}
-        config_file = codex_home / "config.toml"
-        if config_file.is_file():
-            with suppress(OSError, tomllib.TOMLDecodeError):
-                parsed = tomllib.loads(config_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    native = parsed
+        codex_home = resolve_profile_config_dir("codex")
+        native = load_codex_native_config(codex_home, Path.cwd())
         raw_default = native.get("model")
         fallback_model = (
             raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
@@ -881,6 +876,8 @@ class CodexAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
@@ -891,6 +888,22 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
+        codex_home = resolve_profile_config_dir("codex")
+        native = load_codex_native_config(codex_home, resolved_cwd)
+        raw_default = native.get("model")
+        fallback_model = (
+            raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+        )
+        context_overrides = codex_context_config_overrides(
+            native,
+            codex_home,
+            model or fallback_model,
+            context_window_tokens=context_window_tokens,
+            auto_compact_percent=auto_compact_percent,
+        )
+        context_args: list[str] = []
+        for key, value in context_overrides.items():
+            context_args.extend(["-c", f"{key}={value}"])
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
             cmd = [
@@ -911,6 +924,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "-c",
                 "features.multi_agent_v2=false",
                 *cls.NON_INTERACTIVE_SETTINGS,
+                *context_args,
             ]
             if model is not None:
                 cmd.extend(["-m", model])
@@ -1055,6 +1069,19 @@ def parse_codex_ephemeral_jsonl(
         cache_write_tokens=cache_write_tokens,
         output_tokens=output_tokens,
     )
+
+
+def load_codex_native_config(codex_home: Path, cwd: Path) -> dict[str, object]:
+    """Read merged `$CODEX_HOME/config.toml` and `<cwd>/.codex/config.toml` settings."""
+    merged: dict[str, object] = {}
+    for config_file in (codex_home / "config.toml", cwd / ".codex" / "config.toml"):
+        if not config_file.is_file():
+            continue
+        with suppress(OSError, tomllib.TOMLDecodeError):
+            parsed = tomllib.loads(config_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                merged.update(parsed)
+    return merged
 
 
 def check_local_codex_auth(codex_home: Path | None = None) -> bool | None:

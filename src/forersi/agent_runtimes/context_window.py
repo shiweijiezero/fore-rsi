@@ -7,8 +7,8 @@ import re
 
 from forersi.config import AgentConfig
 
-BEDROCK_REGION_PREFIX_RE = re.compile(r"^(?:global|us|eu|ap|au|ca|in|jp|sa)\.")
-CLAUDE_DOT_VERSION_RE = re.compile(r"^(claude-(?:opus|sonnet|haiku|fable)-\d+)\.(\d+)")
+BEDROCK_REGION_PREFIX_RE = re.compile(r"^(?:global|us-gov|us|eu|apac|ap|au|ca|in|jp|sa)\.")
+CLAUDE_DOT_VERSION_RE = re.compile(r"^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)\.(\d+)")
 DATE_OR_BEDROCK_SUFFIX_RE = re.compile(r"(?:@|-)\d{8}(?:-v\d+)?$")
 CLAUDE_BEDROCK_REV_RE = re.compile(r"^(claude-.+)-v\d+$")
 
@@ -41,6 +41,7 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     # Anthropic Claude
     ("claude-fable", 1_000_000),
     ("fable", 1_000_000),
+    ("claude-mythos", 1_000_000),
     ("claude-opus-5", 1_000_000),
     ("claude-opus-4-8", 1_000_000),
     ("claude-opus-4-7", 1_000_000),
@@ -60,6 +61,7 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     ("gemini-2.5", 1_048_576),
     ("gemini-3", 1_048_576),
     ("gemini-4", 1_048_576),
+    ("gemini-helium", 1_048_576),
     ("gemini-pro", 1_048_576),
     ("gemini-flash", 1_048_576),
     ("gemma-4", 262_144),
@@ -86,6 +88,7 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     ("deepseek-chat", 128_000),
     ("deepseek-reasoner", 128_000),
     # Alibaba Qwen
+    ("qwen4", 1_000_000),
     ("qwen3.6", 1_000_000),
     ("qwen3.7", 1_000_000),
     ("qwen3.8", 1_000_000),
@@ -117,20 +120,30 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     # Z.ai GLM
     ("glm-5.2", 1_000_000),
     ("glm-5.3", 1_000_000),
+    ("glm-5.4", 1_000_000),
     ("glm-5", 200_000),
     ("glm-4.7", 204_800),
     ("glm-4.6", 200_000),
     ("glm-4.5", 131_072),
     # MiniMax
+    ("minimax-m4", 1_000_000),
     ("minimax-m3", 1_000_000),
     ("minimax-m1", 1_000_000),
     ("minimax-m2.5", 196_608),
     ("minimax-m2", 204_800),
-    # Meta Llama
+    # Meta Llama & Muse
+    ("muse-ember", 1_048_576),
+    ("muse-spark", 1_048_576),
+    ("muse-wonder", 1_048_576),
+    ("llama-4-maverick", 1_000_000),
     ("llama-4-scout", 1_048_576),
     ("llama-4", 131_072),
     ("llama-3.3", 131_072),
     ("llama-3.1", 131_072),
+    # Mistral, Xiaomi MiMo, and StepFun
+    ("mistral-large-4", 1_048_576),
+    ("mimo-v2.6", 1_048_576),
+    ("step-5", 1_000_000),
 )
 
 __all__ = [
@@ -188,6 +201,13 @@ def normalize_model_slug(model: str | None) -> str:
         "deepseek.",
         "qwen.",
         "moonshotai.",
+        "moonshot.",
+        "amazon.",
+        "minimax.",
+        "mistral.",
+        "nvidia.",
+        "xai.",
+        "zai.",
     ):
         if slug.startswith(vendor):
             slug = slug[len(vendor) :]

@@ -1219,8 +1219,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
+        profile = resolve_profile_config_dir("claude").resolve()
+        selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
+            profile,
+            cwd.resolve(),
+            requested_model=model,
+            resuming_in_place=False,
+            context_window_tokens=context_window_tokens,
+            auto_compact_percent=auto_compact_percent,
+        )
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
@@ -1255,26 +1266,31 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "dontAsk",
             *tool_args,
         ]
-        if model is not None:
-            cmd.extend(["--model", model])
+        if selected_model is not None:
+            cmd.extend(["--model", selected_model])
+        if auto_compact_window is not None:
+            cmd.extend(["--autocompact", str(auto_compact_window)])
         if effort is not None:
             cmd.extend(["--effort", effort])
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd,
             cwd=cwd,
             stdin_text=prompt,
-            env=apply_harness_profile_environment("claude"),
+            env=apply_harness_profile_environment("claude", extra_overrides=context_env),
             timeout_seconds=timeout_seconds,
         )
+        effective_fallback = selected_model or model
         if timed_out:
             try:
-                parsed = parse_claude_ephemeral_json(stdout, fallback_model=model)
+                parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
             except ToolError:
                 parsed = EphemeralSubagentResult(
-                    harness="claude", model=model, output=(stdout or stderr).strip()
+                    harness="claude",
+                    model=effective_fallback,
+                    output=(stdout or stderr).strip(),
                 )
             return replace(parsed, timed_out=True)
-        parsed = parse_claude_ephemeral_json(stdout, fallback_model=model)
+        parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `claude -p` failed: {detail}")

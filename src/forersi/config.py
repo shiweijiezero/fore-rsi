@@ -41,7 +41,7 @@ type UiLanguage = Literal["en", "zh"]
 class AgentConfig:
     """Launch settings supplied when constructing a native agent runtime."""
 
-    CONTEXT_WINDOW_TOKENS: ClassVar[int] = 500_000
+    CONTEXT_WINDOW_TOKENS: ClassVar[int] = 512_000
     AUTO_COMPACT_PERCENT: ClassVar[int] = 80
     DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 5
 
