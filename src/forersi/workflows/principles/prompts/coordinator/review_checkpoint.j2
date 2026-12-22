@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-Resident Coordinator step=`{{ step }}` — Stage Milestone & Budget Alignment Checkpoint
+Resident Coordinator step=`{{ step }}`: Stage Milestone & Budget Alignment Checkpoint
 
 You are waking at a non-blocking stage milestone (`REVIEW_CHECKPOINT`) to verify as the user's representative that the foundation, evaluation harness, and promoted frontier direction solve the user's real problem at healthy compute pacing. Workers continue running unblocked while you review.
 
@@ -26,4 +26,4 @@ You are waking at a non-blocking stage milestone (`REVIEW_CHECKPOINT`) to verify
    - Check that the measured metrics, evaluation workload, and external reference floors match what the user actually asked for rather than a watered-down proxy or narrow subset.
    - Check budget and pacing health: ensure worker spend is translating into real verified progress rather than zero-eval churn or bloated code patches stacked onto oversized modules.
 2. Only intervene if you observe real goal drift, an unaddressed user requirement, or lopsided role quotas (`update_task(...)` if role allocations need rebalancing; `followup_directions` if an unmet user requirement needs explicit exploration coverage). When the team is on track, keep out of their way and record concise watchpoints for final closeout.
-3. Settle this checkpoint by calling `complete_checkpoint_review(summary=..., aligned_with_user_intent=..., ...)`.
+3. Write a brief plain-language status note if helpful and call `complete_checkpoint_review(summary=..., aligned_with_user_intent=..., ...)` in this same assistant turn to settle the checkpoint.

@@ -519,7 +519,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     # ------------------------------------------------------------------
 
     def after_checkpoint_restored(self) -> None:
-        """Refresh combined outer + inner budget accounting after checkpoint restore."""
+        """Restore resident Coordinator state and refresh combined outer + inner budget accounting."""
+        super().after_checkpoint_restored()
         self.refresh_combined_budget_usage()
 
     def extra_retire_cleanup(self) -> None:

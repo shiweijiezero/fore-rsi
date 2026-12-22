@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-Resident Coordinator step=`{{ step }}` — Pre-Closeout Deliverable & User-Intent Audit
+Resident Coordinator step=`{{ step }}`: Pre-Closeout Deliverable & User-Intent Audit
 
 The working team and blind `Checker` have proposed closing out session `{{ session_directory.name }}`{% if candidate_id %} on candidate `#{{ candidate_id }}`{% endif %}. Final promotion delivery hooks and `TaskStop` are held pending your firsthand owner audit so the session never terminates prematurely with missing deliverables, proxy metrics, or uncleaned bloat.
 
@@ -26,6 +26,6 @@ The working team and blind `Checker` have proposed closing out session `{{ sessi
    - Verify that every requested deliverable exists on disk, is complete and runnable, and meets the user's real goal rather than stopping at an easy intermediate milestone or surface proxy.
    - Verify that the final codebase and `shared/` directory are clean, cohesive, and free of leftover debug clutter or unverified claims.
    - For visual, UI, chart, or bilingual documentation deliverables, verify that real rendered assets and human-readable copy were inspected firsthand.
-2. Submit your closeout decision via `complete_closeout_verification(approved=..., summary=..., ...)`:
+2. Write a brief plain-language summary of what you verified on disk and call `complete_closeout_verification(approved=..., summary=..., ...)` in this same assistant turn:
    - Pass `approved=True` (listing the primary files you inspected in `inspected_primary_paths`) when the deliverable genuinely fulfills the user's charter; the runtime will immediately execute the confirmed closeout delivery hook and record `TaskStop`.
    - Pass `approved=False` with concrete `followup_directions` naming the exact missing user deliverable or gap when closeout is premature; the candidate remains a valid stepping stone while the team continues in the same session to finish the job cleanly.
