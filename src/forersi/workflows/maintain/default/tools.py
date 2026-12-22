@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -547,7 +548,8 @@ async def create_maintenance_candidate(
         )
         else repository_root
     )
-    provision_candidate_git_worktree(
+    await asyncio.to_thread(
+        provision_candidate_git_worktree,
         repository_root=repository_root,
         worktree_dir=worktree_dir,
         git_revision=clean_rev,
