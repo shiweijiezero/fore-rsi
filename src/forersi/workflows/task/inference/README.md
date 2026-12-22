@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-inference`
 
-`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines around a fixed model architecture, accelerator chip, and cluster workload state. It pairs a built-in inference `knowledge_base/` with startup profiling so parallel branches optimize kernels, CUDA/ACL graphs, KV scheduling, and collective paths while preserving output parity.
+`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines around a fixed model architecture, accelerator chip, and cluster workload state. It pairs a built-in inference `knowledge_base/` with the five packaged `skills/inference/` experiment-acceleration skills (`skills = ("inference",)`, automatically snapshotted into `<session>/runtime/skills/skills/`) so parallel branches optimize kernels, CUDA/HIP/MACA/ACL graphs, KV scheduling, speculative drafters, and collective paths while preserving output parity.
 
 Pass `--workflow task-inference` when launching a direct single-layer serving optimization session, or specify it inside a task passed to default `rsi-default` when you want outer workflow supervision over the inference run.
 
@@ -20,19 +20,19 @@ forersi --session sglang-throughput \
   --task tasks/inference/sglang-throughput.md
 ```
 
-Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building custom serving workflows that need the built-in inference prompt overlays, serving `knowledge_base/` index, and `inference_cache_dir` template variable.
+Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building custom serving workflows that need the built-in inference prompt overlays, serving `knowledge_base/` index, default `skills/inference/` acceleration toolkit, and `inference_cache_dir` template variable.
 
 ## Inputs and startup discovery
 
 - Task specification: Target model ID, precision and context-window constraints, concurrency regimes (`c=1` interactivity vs high-concurrency throughput), hardware unit limits, and server plus benchmark commands (see [SGLang Throughput Optimization](../../../../../tasks/inference/sglang-throughput.md)).
-- Startup profiles: Before multi-branch iteration, `Explorer` maps model dimensions, hybrid/MoE layer layout, stage-split `EXTEND` and `DECODE` source hotspots, and Roofline bounds into `shared/target_profile.md`, while `Experimenter` verifies accelerator SKUs (`nvidia-smi` or MetaX `mx-smi`), interconnects, dynamic device leases, persistent host compiler-cache mounts, and Rank-0 sublayer captures in `shared/experiment_runbook.md`.
+- Startup profiles: Before multi-branch iteration, `Explorer` maps model dimensions, hybrid/MoE layer layout, stage-split `EXTEND` and `DECODE` source hotspots, fusion/overlap catalog matches, and Roofline bounds into `shared/target_profile.md`, while `Experimenter` verifies accelerator SKUs (`nvidia-smi`, `rocm-smi`, MetaX `mx-smi`, or `npu-smi`), interconnects, dynamic device leases, persistent host compiler-cache mounts, and Rank-0 sublayer captures in `shared/experiment_runbook.md`.
 - Reference reuse: Compatible `--reference` sessions can seed `#0` directly or share verified profiles and runbooks when hardware capacity and constraints match.
 
 ## Outputs and caches
 
-- Customized serving codebase: Verified kernel, scheduler, graph, and runtime changes isolated under `workspaces/<id>-<slug>/` and summarized in `report.md` and `explorations/frontier_brief.md`.
+- Customized serving codebase: Verified kernel, scheduler, graph, speculative-decoding, and runtime changes isolated under `workspaces/<id>-<slug>/` and summarized in `report.md` and `explorations/frontier_brief.md`.
 - Persistent compiler, weight, and sublayer-capture caches: Shared per-workflow directory at `<cache-dir>/workflows/task-inference/` preserving host-mounted JIT/FX/TileLang/Triton/FlashInfer compiler caches, pre-warmed PageCache or IPC weight helpers, stage trace inventories, and Rank-0 sublayer `.pt` snapshots across `forersi delete`.
-- Fast-screening toolkit and serving knowledge: Topic-indexed `knowledge_base/` articles and zero-dependency Python tools for `<5 s` single-GPU captured-sublayer replay, CUDA and MetaX MACA stage-split trace attribution, engine and external-plugin AST hot-rebinding, two-stage HTTP numerical parity gates, and anytime-valid sequential early stopping.
+- Snapshotted five-stage acceleration skills and serving knowledge: Topic-indexed pure-Markdown `knowledge_base/` articles paired with the five zero-dependency skills snapshotted under `<session>/runtime/skills/skills/` (`cache-compile-and-warm-load`, `profile-stage-bottlenecks`, `replay-layer-in-seconds`, `hot-reload-live-server`, and `fast-screen-and-kl-verify`).
 
 ## Operating boundaries
 

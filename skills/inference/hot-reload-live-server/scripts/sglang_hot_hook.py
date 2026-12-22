@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+# Adapted from Apache-2.0 live hot-reload, Custom AllReduce recapture guards, and
+# multi-graph lifetime controls in sgl-project/sglang and open-agent-infra/RSInfer.
 
 """All-rank SGLang hot-rebinding hook (`sitecustomize.py`) and one-command CLI client.
 
-Installs a lazy `sys.meta_path` post-import finder (avoiding premature CUDA initialization before
-worker spawn) that extends `Scheduler.set_internal_state` across all TP ranks so live SGLang
-servers can hot-refresh scheduler knobs, expand `ReqToTokenPool` / `GraphSharedOutput` tensors in
-place via `.resize_()`, hot-rebind changed Python/Triton/C++ callables, recapture CUDA Graphs,
-check `call_counts` for dead edits, and roll back atomically.
+Installs a lazy `sys.meta_path` post-import finder (avoiding premature accelerator initialization
+before worker spawn) that extends `Scheduler.set_internal_state` across all TP ranks on NVIDIA CUDA,
+AMD ROCm, MetaX MACA, and Huawei Ascend NPU so live SGLang servers can hot-refresh scheduler knobs,
+expand `ReqToTokenPool` / `GraphSharedOutput` tensors in place via `.resize_()`, hot-rebind changed
+Python/Triton/TileLang/C++ callables across engine core and external plugins, recapture main and
+speculative (`EAGLE`, `MTP`, `DFlash2`, `DSpine2`) device graphs, check `call_counts` for dead
+edits, and roll back atomically.
 """
 
 from __future__ import annotations
@@ -32,19 +36,38 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ast_hot_rebind import ColdRestartRequiredError, HotRebindTransaction, ProcessStateGuard
+from ast_hot_rebind import (
+    ColdRestartRequiredError,
+    HotRebindTransaction,
+    ProcessStateGuard,
+    device_empty_cache,
+    device_synchronize,
+)
 
 __all__ = [
     "LazySchedulerHookFinder",
     "diff_python_modules",
     "install_sglang_worker_hook",
     "main",
+    "recapture_sglang_graphs",
 ]
 
 CONTROL_KEY = "__forersi_hot_cmd__"
 REGISTERED_CUSTOM_AR_ENV = "SGLANG_HOT_HOOK_REGISTERED_CUSTOM_AR"
 ACTIVE_TRANSACTIONS: list[tuple[HotRebindTransaction, bool]] = []
 _STATE_GUARD = ProcessStateGuard()
+_SPEC_RUNNER_ATTRS = (
+    "_cycle_supergraph_runner",
+    "_aux_graph_runner",
+    "aux_graph_runner",
+    "cuda_graph_runner",
+    "decode_cuda_graph_runner",
+    "prefill_cuda_graph_runner",
+    "cuda_graph_runner_for_draft_extend",
+    "draft_extend_cuda_graph_runner",
+    "verify_cuda_graph_runner",
+    "_uno_draft_cuda_graph_runner",
+)
 
 
 class LazySchedulerHookFinder(importlib.abc.MetaPathFinder):
@@ -90,16 +113,7 @@ class LazySchedulerHookFinder(importlib.abc.MetaPathFinder):
 
 
 def install_sglang_worker_hook() -> None:
-    """Register `LazySchedulerHookFinder` on `sys.meta_path` when `FORERSI_SGLANG_HOT_HOOK=1`.
-
-    Called from `sitecustomize.py` inside every Python worker process at interpreter startup.
-
-    Hook flow:
-        interpreter starts --> sitecustomize calls install_sglang_worker_hook()
-                           --> registers MetaPathFinder (0 torch/CUDA imports before worker spawn)
-                           --> worker imports sglang.srt.managers.scheduler
-                           --> wrap Scheduler.set_internal_state across all TP ranks
-    """
+    """Register `LazySchedulerHookFinder` on `sys.meta_path` when `FORERSI_SGLANG_HOT_HOOK=1`."""
     if os.environ.get("FORERSI_SGLANG_HOT_HOOK", "0").strip() != "1":
         return
     target_mod = sys.modules.get(LazySchedulerHookFinder.TARGET_MODULE)
@@ -315,7 +329,12 @@ def apply_hot_policy(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
         recaptured = recapture_sglang_graphs(model_runner, scheduler)
 
     ACTIVE_TRANSACTIONS.append((tx, recaptured))
-    return {"ok": True, "applied_keys": sorted(set(applied)), "graph_recaptured": recaptured}
+    return {
+        "ok": True,
+        "applied_keys": sorted(set(applied)),
+        "graph_recaptured": recaptured,
+        "captured_graphs": summarize_captured_graphs(model_runner, scheduler),
+    }
 
 
 def expand_pool_in_place(
@@ -374,7 +393,7 @@ def expand_pool_in_place(
 
 
 def apply_hot_code(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    """Hot-rebind modified module definitions across engine/plugins and recapture CUDA Graphs."""
+    """Hot-rebind modified module definitions across engine/plugins and recapture device graphs."""
     if _STATE_GUARD.tainted_reason:
         raise ColdRestartRequiredError(_STATE_GUARD.tainted_reason)
     model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
@@ -427,10 +446,12 @@ def apply_hot_code(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
-    """Release existing SGLang CUDA Graph pools and recapture target, draft, and supergraph runners.
+    """Release existing SGLang device graph pools and recapture target + speculative runners.
 
-    Temporarily sets `enable_register_for_capturing = False` across Custom AllReduce instances
-    during recapture so dozens of hot recaptures never overflow the fixed IPC rank-data buffer.
+    Covers standard decode/prefill graph runners alongside `EAGLE`, `MTP`, `DFlash2`
+    (`_aux_graph_runner` + draft sampler capture hooks), `DSpine2`, and supergraph speculative
+    workers across CUDA, ROCm, MetaX MACA, and Ascend NPU while temporarily disabling Custom
+    AllReduce IPC registration during recapture to prevent fixed rank-data buffer overflow.
     """
     if model_runner is None:
         return False
@@ -445,7 +466,6 @@ def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
     had_prefill = prefill is not None and prefill is not eager
 
     with _temporary_custom_allreduce_copy_in(model_runner, scheduler):
-        # Fast native path when decode-only recapture is available and no prefill/draft graphs exist.
         if (
             draft_worker is None
             and not had_prefill
@@ -456,28 +476,7 @@ def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
             return True
 
         if draft_worker is not None:
-            if getattr(draft_worker, "_cycle_supergraph_runner", None) is not None:
-                super_runner = draft_worker._cycle_supergraph_runner
-                _cleanup_graph_runner(super_runner, None)
-                draft_worker._cycle_supergraph_runner = None
-                del super_runner
-            if isinstance(getattr(draft_worker, "_conf_states", None), dict):
-                draft_worker._conf_states.clear()
-            inner_draft = getattr(draft_worker, "_draft_worker", None) or draft_worker
-            inner_mr = getattr(inner_draft, "model_runner", None)
-            for holder in (inner_draft, inner_mr):
-                if holder is None:
-                    continue
-                holder_eager = getattr(holder, "eager_runner", None)
-                for attr in (
-                    "cuda_graph_runner",
-                    "decode_cuda_graph_runner",
-                    "cuda_graph_runner_for_draft_extend",
-                ):
-                    old_runner = getattr(holder, attr, None)
-                    if old_runner is not None and old_runner is not holder_eager:
-                        _cleanup_graph_runner(old_runner, holder_eager)
-                        setattr(holder, attr, None)
+            _release_speculative_graph_runners(draft_worker)
 
         if had_prefill:
             _release_sglang_graph_state(prefill, eager)
@@ -492,8 +491,7 @@ def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
             model_runner.cuda_graph_runner = None
 
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        device_empty_cache(torch)
 
         with torch.no_grad():
             if had_prefill:
@@ -515,11 +513,103 @@ def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
                 model_runner.init_cuda_graphs()
 
             if draft_worker is not None:
-                if hasattr(draft_worker, "init_cuda_graphs"):
+                if callable(getattr(draft_worker, "init_cuda_graphs", None)):
                     draft_worker.init_cuda_graphs()
-                elif hasattr(draft_worker, "_capture_cuda_graphs"):
+                elif callable(getattr(draft_worker, "init_device_graphs", None)):
+                    draft_worker.init_device_graphs()
+                elif callable(getattr(draft_worker, "_capture_cuda_graphs", None)):
                     draft_worker._capture_cuda_graphs()
     return True
+
+
+def _release_speculative_graph_runners(draft_worker: Any) -> None:
+    """Release main, draft-extend, supergraph, and DFlash2/DSpine2 auxiliary speculative graphs."""
+    for dict_attr in ("_conf_states", "_runtime_states"):
+        state_map = getattr(draft_worker, dict_attr, None)
+        if isinstance(state_map, dict):
+            state_map.clear()
+
+    inner_draft = (
+        getattr(draft_worker, "_draft_worker", None)
+        or getattr(draft_worker, "draft_worker", None)
+        or draft_worker
+    )
+    draft_mr = (
+        getattr(draft_worker, "draft_model_runner", None)
+        or getattr(draft_worker, "draft_runner", None)
+        or getattr(inner_draft, "model_runner", None)
+    )
+    if draft_mr is not None and hasattr(draft_worker, "_maybe_build_draft_sampler"):
+        for hook_attr in ("capture_tail_hooks", "capture_head_hooks"):
+            hooks = getattr(draft_mr, hook_attr, None)
+            if isinstance(hooks, list):
+                hooks.clear()
+
+    seen_holders: set[int] = set()
+    for holder in (draft_worker, inner_draft, draft_mr, getattr(inner_draft, "model_runner", None)):
+        if holder is None or id(holder) in seen_holders:
+            continue
+        seen_holders.add(id(holder))
+        holder_eager = getattr(holder, "eager_runner", None)
+        for attr in _SPEC_RUNNER_ATTRS:
+            old_runner = getattr(holder, attr, None)
+            if old_runner is not None and old_runner is not holder_eager:
+                _cleanup_graph_runner(old_runner, holder_eager)
+                setattr(holder, attr, None)
+
+
+def summarize_captured_graphs(model_runner: Any, scheduler: Any) -> dict[str, Any]:
+    """Report active captured device graph runner classes and bucket counts to catch eager fallbacks."""
+    out: dict[str, Any] = {}
+    if model_runner is not None:
+        eager = getattr(model_runner, "eager_runner", None)
+        for attr in ("decode_cuda_graph_runner", "prefill_cuda_graph_runner", "cuda_graph_runner"):
+            runner = getattr(model_runner, attr, None)
+            if runner is not None and runner is not eager:
+                out[f"target.{attr}"] = _describe_runner(runner)
+
+    draft_worker = getattr(scheduler, "draft_worker", None) if scheduler is not None else None
+    if draft_worker is not None:
+        inner_draft = (
+            getattr(draft_worker, "_draft_worker", None)
+            or getattr(draft_worker, "draft_worker", None)
+            or draft_worker
+        )
+        draft_mr = (
+            getattr(draft_worker, "draft_model_runner", None)
+            or getattr(draft_worker, "draft_runner", None)
+            or getattr(inner_draft, "model_runner", None)
+        )
+        seen: set[int] = set()
+        for label, holder in (
+            ("spec", draft_worker),
+            ("draft_worker", inner_draft),
+            ("draft_runner", draft_mr),
+        ):
+            if holder is None or id(holder) in seen:
+                continue
+            seen.add(id(holder))
+            holder_eager = getattr(holder, "eager_runner", None)
+            for attr in _SPEC_RUNNER_ATTRS:
+                runner = getattr(holder, attr, None)
+                if runner is not None and runner is not holder_eager:
+                    out[f"{label}.{attr}"] = _describe_runner(runner)
+    return out
+
+
+def _describe_runner(runner: Any) -> dict[str, Any]:
+    graphs = getattr(runner, "graphs", None)
+    if not isinstance(graphs, dict):
+        graphs = getattr(runner, "_graphs", None)
+    bs_list = getattr(runner, "capture_bs", None)
+    return {
+        "class": type(runner).__name__,
+        "buckets": (
+            len(graphs)
+            if isinstance(graphs, dict)
+            else (len(bs_list) if isinstance(bs_list, (list, tuple)) else None)
+        ),
+    }
 
 
 def _cleanup_graph_runner(runner: Any, eager_runner: Any) -> None:
@@ -529,15 +619,21 @@ def _cleanup_graph_runner(runner: Any, eager_runner: Any) -> None:
     backend = getattr(runner, "backend", None)
     if backend is not None and callable(getattr(backend, "cleanup", None)):
         backend.cleanup()
+    elif callable(getattr(runner, "cleanup", None)):
+        runner.cleanup()
     elif callable(getattr(runner, "close", None)):
         runner.close()
-    graphs_dict = getattr(runner, "graphs", None)
-    if isinstance(graphs_dict, dict):
-        graphs_dict.clear()
+    for g_attr in ("graphs", "_graphs"):
+        graphs_dict = getattr(runner, g_attr, None)
+        if isinstance(graphs_dict, dict):
+            graphs_dict.clear()
+    if hasattr(runner, "_pool"):
+        with contextlib.suppress(AttributeError, TypeError):
+            runner._pool = None
 
 
 def _release_sglang_graph_state(runner: Any, eager_runner: Any) -> None:
-    """Release SGLang CUDA Graph pools cleanly across upstream and MetaX MACA SGLang versions."""
+    """Release SGLang device graph pools cleanly across CUDA, ROCm, MACA, and Ascend NPU builds."""
     import gc
 
     import torch
@@ -550,11 +646,9 @@ def _release_sglang_graph_state(runner: Any, eager_runner: Any) -> None:
         drop_elastic_cuda_graph_state(decode_runner=runner, eager_runner=eager_runner)
         return
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    device_synchronize(torch)
     _cleanup_graph_runner(runner, eager_runner)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    device_synchronize(torch)
     for mod_name in (
         "sglang.srt.model_executor.runner",
         "sglang.srt.model_executor.runner.base_cuda_graph_runner",
@@ -566,13 +660,12 @@ def _release_sglang_graph_state(runner: Any, eager_runner: Any) -> None:
             reset_pool(None)
             break
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    device_empty_cache(torch)
 
 
 @contextlib.contextmanager
 def _temporary_custom_allreduce_copy_in(model_runner: Any, scheduler: Any) -> Iterator[None]:
-    """Disable Custom AllReduce IPC buffer registration during hot CUDA Graph recapture."""
+    """Disable Custom AllReduce IPC buffer registration during hot device graph recapture."""
     if os.environ.get(REGISTERED_CUSTOM_AR_ENV, "0").strip() == "1":
         yield
         return
@@ -625,7 +718,11 @@ def _discover_custom_allreduce_comms(model_runner: Any, scheduler: Any) -> list[
             add_comm(getattr(parallel_state, attr, None))
 
     draft_worker = getattr(scheduler, "draft_worker", None)
-    inner_draft = getattr(draft_worker, "_draft_worker", None) or draft_worker
+    inner_draft = (
+        getattr(draft_worker, "_draft_worker", None)
+        or getattr(draft_worker, "draft_worker", None)
+        or draft_worker
+    )
     draft_mr = getattr(inner_draft, "model_runner", None) if inner_draft is not None else None
     for holder in (scheduler, model_runner, draft_worker, inner_draft, draft_mr):
         if holder is not None:
@@ -661,11 +758,16 @@ def rollback_last_transaction(scheduler: Any, *, all_transactions: bool = False)
     except ColdRestartRequiredError as exc:
         _STATE_GUARD.tainted_reason = str(exc)
         raise
-    return {"ok": True, "rolled_back": count, "graph_recaptured": recaptured}
+    return {
+        "ok": True,
+        "rolled_back": count,
+        "graph_recaptured": recaptured,
+        "captured_graphs": summarize_captured_graphs(model_runner, scheduler),
+    }
 
 
 def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
-    """Aggregate execution counts, dead-symbol flags, and process-state drift diagnostics."""
+    """Aggregate execution counts, dead-symbol flags, active graphs, and process-state drift."""
     merged_counts: dict[str, int] = {}
     dead: list[str] = []
     for tx, _ in ACTIVE_TRANSACTIONS:
@@ -673,11 +775,13 @@ def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
             merged_counts[sym] = merged_counts.get(sym, 0) + cnt
         dead.extend(tx.dead_symbols())
     drift = _STATE_GUARD.state_drift()
+    model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
     return {
         "ok": _STATE_GUARD.tainted_reason is None,
         "active_transactions": len(ACTIVE_TRANSACTIONS),
         "call_counts": merged_counts,
         "dead_symbols": sorted(set(dead)),
+        "captured_graphs": summarize_captured_graphs(model_runner, scheduler),
         "state_drift": drift,
         **(
             {"cold_restart_required": True, "tainted_reason": _STATE_GUARD.tainted_reason}
@@ -687,22 +791,11 @@ def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
     }
 
 
-# ------------------------------------------------------------------
-# CLI Client Helpers (`install-hook`, `apply`, `policy`, `stats`, `rollback`, `commit`)
-# ------------------------------------------------------------------
-
-
 def diff_python_modules(
     base_dir: Path | Sequence[Path],
     candidate_dir: Path | Sequence[Path],
 ) -> list[dict[str, str]]:
-    """Collect modified `.py` files across one or more `(base_dir, candidate_dir)` roots.
-
-    Automatically strips `pythonpath/`, `python/`, and `src/` source-container prefixes (and
-    recovers enclosing package names when pointing directly at a package directory with
-    `__init__.py`) so both engine core trees and out-of-tree plugins (`SGLANG_EXTERNAL_MODEL_PACKAGE`)
-    resolve to their exact importable `sys.modules` names without requiring `.git`.
-    """
+    """Collect modified `.py` files across one or more `(base_dir, candidate_dir)` roots."""
     base_roots = [base_dir] if isinstance(base_dir, Path) else list(base_dir)
     cand_roots = [candidate_dir] if isinstance(candidate_dir, Path) else list(candidate_dir)
     if len(base_roots) != len(cand_roots):
@@ -802,7 +895,6 @@ def send_sglang_command(
 ) -> dict[str, Any]:
     """Dispatch a command JSON to all SGLang TP ranks via `POST /set_internal_state`."""
     scratch_dir.mkdir(parents=True, exist_ok=True)
-    # Keep nonce within 47-bit integer range so JSON int/float server_args schemas validate cleanly.
     nonce = int(time.time_ns() & 0x7FFF_FFFF_FFFF)
     cmd_file = scratch_dir / f"forersi_hot_cmd_{nonce}.json"
     status_file = scratch_dir / f"forersi_hot_status_{nonce}.json"

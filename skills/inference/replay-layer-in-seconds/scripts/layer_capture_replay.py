@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+# Adapted from Apache-2.0 activation dumping, routing capture, and cosine parity tools in
+# sgl-project/sglang (dumper.py, dump_comparator.py, state_capturer) and Truth-Ke/InferRSI-Serving.
 
-"""Non-intrusive sublayer tensor/routing capturer and single-GPU `<5s` offline replay harness.
+"""Multi-platform sublayer tensor/routing capturer and single-device `<5s` offline replay harness.
 
-Decouples operator and sublayer iteration from full-cluster (`TP=8`, multi-hundred-GB) server
-launches across NVIDIA CUDA and MetaX MACA runtimes:
-  1. `install-hook` / `SublayerCaptureSession`: Attaches PyTorch forward hooks on Rank 0 matching a
-     module-name regex (`attn|indexer|kda|moe|mlp|norm`), buckets prefill (`EXTEND`) vs decode
-     calls, snapshots exact physical strides, scales, and sparse MoE `topk_ids` / DSA
-     `indexer_topk` routing indices, and auto-detaches at `max_per_bucket` for zero serving tax.
-  2. `replay`: Loads a `.pt` snapshot on 1 idle GPU (`CUDA_VISIBLE_DEVICES` / `MACA_VISIBLE_DEVICES`)
-     or CPU, evaluates a candidate Python/Triton/TileLang/C++ callable or `nn.Module`, checks
-     DeepGEMM sync-free cosine relative error and `max_abs_diff`, benchmarks CUDA/MACA Event
-     latency, and reports achieved `HBM GB/s`, `TOPS`, and Roofline bottleneck regime.
+Decouples operator, quantization, and speculative-layer iteration from multi-device (`TP=8`,
+multi-hundred-GB) server launches across NVIDIA CUDA, AMD ROCm/HIP, MetaX MACA, Huawei Ascend NPU
+(`torch_npu`), Apple MPS, and CPU fallbacks:
+  1. `install-hook` / `SublayerCaptureSession`: Attaches bounded PyTorch forward hooks on Rank 0
+     matching a module-name regex (`attn|mla|indexer|kda|moe|mlp|norm|dflash|dspine|eagle|mtp|draft`),
+     optionally including SGLang speculative `is_draft_worker` runners (`FORERSI_CAPTURE_INCLUDE_DRAFT=1`),
+     buckets prefill (`EXTEND`) vs decode/verify calls, snapshots exact physical tensor strides,
+     quantization scales, and live MoE `topk_ids` / DSA `indexer_topk` / speculative selection
+     indices, and auto-detaches at `max_per_bucket` for zero steady-state serving overhead.
+  2. `replay`: Loads a `.pt` snapshot on 1 idle accelerator (`cuda:0`, `npu:0`, `mps`, or `cpu`),
+     evaluates a candidate Python/Triton/TileLang/C++/AscendC callable or `nn.Module`, verifies
+     DeepGEMM sync-free cosine relative error and `max_abs_diff`, benchmarks L2-flushed device
+     Event latency, and reports achieved `HBM GB/s`, `TOPS`, and Roofline bottleneck regime.
 
 Compatible with Python 3.10+ target inference containers with zero third-party dependencies.
 """
@@ -20,6 +25,7 @@ Compatible with Python 3.10+ target inference containers with zero third-party d
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import importlib
 import importlib.abc
@@ -38,6 +44,7 @@ from types import ModuleType
 from typing import Any
 
 __all__ = [
+    "DEFAULT_MODULE_REGEX",
     "SublayerCaptureSession",
     "attach_sublayer_capturer",
     "compute_deepgemm_rel_diff",
@@ -46,10 +53,57 @@ __all__ = [
     "replay_snapshot",
 ]
 
+DEFAULT_MODULE_REGEX = (
+    r"(?:attn|attention|mla|indexer|kda|moe|mlp|norm|dflash|dspine|eagle|mtp|draft)"
+)
 _ROUTING_KEY_RE = re.compile(
-    r"(topk_ids|topk_idx|selected_experts|routed_experts|indexer_topk|expert_ids)",
+    r"(topk_ids|topk_idx|selected_experts|routed_experts|indexer_topk|expert_ids|"
+    r"selected_indices|draft_tokens|accept_index|retrive_index)",
     re.IGNORECASE,
 )
+
+
+def _ensure_torch_backends(torch_mod: Any) -> None:
+    """Import optional out-of-tree accelerator extensions such as `torch_npu` when installed."""
+    if not torch_mod.cuda.is_available() and not hasattr(torch_mod, "npu"):
+        with contextlib.suppress(ImportError):
+            import torch_npu  # noqa: F401
+
+
+def _resolve_default_device(torch_mod: Any) -> str:
+    """Auto-detect `cuda:0` (CUDA/ROCm/MACA), `npu:0` (Ascend), `mps`, or `cpu`."""
+    _ensure_torch_backends(torch_mod)
+    if torch_mod.cuda.is_available():
+        return "cuda:0"
+    npu_mod = getattr(torch_mod, "npu", None)
+    if (
+        npu_mod is not None
+        and callable(getattr(npu_mod, "is_available", None))
+        and npu_mod.is_available()
+    ):
+        return "npu:0"
+    mps_be = getattr(getattr(torch_mod, "backends", None), "mps", None)
+    if (
+        mps_be is not None
+        and callable(getattr(mps_be, "is_available", None))
+        and mps_be.is_available()
+    ):
+        return "mps"
+    return "cpu"
+
+
+def _is_stream_capturing(torch_mod: Any) -> bool:
+    """Return True when the active CUDA/ROCm/MACA or Ascend NPU stream is recording a device graph."""
+    with contextlib.suppress(Exception):
+        if torch_mod.cuda.is_available() and torch_mod.cuda.is_current_stream_capturing():
+            return True
+    npu_mod = getattr(torch_mod, "npu", None)
+    if npu_mod is not None:
+        with contextlib.suppress(Exception):
+            is_cap = getattr(npu_mod, "is_current_stream_capturing", None)
+            if callable(is_cap) and bool(is_cap()):
+                return True
+    return False
 
 
 class SublayerCaptureSession:
@@ -57,8 +111,8 @@ class SublayerCaptureSession:
 
     Capture flow:
         attach(model) --> filter rank == rank_filter & regex-match named_modules()
-                      --> register forward hook (with child router/indexer top-k spy)
-                      --> on forward: classify stage/token bucket (prefill vs decode)
+                      --> register forward hook (with child router/indexer/selector top-k spy)
+                      --> on forward: skip graph capture, classify stage/token bucket
                       --> snapshot exact tensor storage/strides, scales, routing & output to `.pt`
                       --> auto-remove hook handles once max_per_bucket / max_total is reached
     """
@@ -67,12 +121,13 @@ class SublayerCaptureSession:
         self,
         out_dir: Path,
         *,
-        module_regex: str = r"(?:attn|attention|indexer|kda|moe|mlp|norm)",
+        module_regex: str = DEFAULT_MODULE_REGEX,
         max_per_bucket: int = 1,
         max_total: int = 16,
         rank_filter: int = 0,
         include_module_state: bool = False,
         max_state_mb: float = 128.0,
+        worker_prefix: str = "",
     ) -> None:
         self.out_dir = out_dir.resolve()
         self.pattern = re.compile(module_regex)
@@ -81,6 +136,7 @@ class SublayerCaptureSession:
         self.rank_filter = int(rank_filter)
         self.include_module_state = bool(include_module_state)
         self.max_state_bytes = int(max_state_mb * 1024 * 1024)
+        self.worker_prefix = str(worker_prefix)
         self.bucket_counts: Counter[tuple[str, str]] = Counter()
         self.records: list[dict[str, Any]] = []
         self._handles: list[Any] = []
@@ -91,6 +147,7 @@ class SublayerCaptureSession:
         import torch
         import torch.distributed as dist
 
+        _ensure_torch_backends(torch)
         if dist.is_available() and dist.is_initialized() and dist.get_rank() != self.rank_filter:
             return 0
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +157,7 @@ class SublayerCaptureSession:
             if not mod_name:
                 continue
             leaf_name = mod_name.rsplit(".", 1)[-1]
-            if re.search(r"(?:gate|router|topk|indexer)", leaf_name, re.IGNORECASE):
+            if re.search(r"(?:gate|router|topk|indexer|selector)", leaf_name, re.IGNORECASE):
                 self._handles.append(
                     module.register_forward_hook(
                         functools.partial(self._spy_routing_output, mod_name, torch)
@@ -125,6 +182,8 @@ class SublayerCaptureSession:
     def _spy_routing_output(
         self, mod_name: str, torch_mod: Any, _mod: Any, _args: Any, output: Any
     ) -> None:
+        if _is_stream_capturing(torch_mod):
+            return
         int_dtypes = (torch_mod.int16, torch_mod.int32, torch_mod.int64)
         for label, tensor in _iter_named_tensors(output, prefix=mod_name):
             if tensor.dtype in int_dtypes and 1 <= tensor.ndim <= 3 and tensor.numel() > 0:
@@ -142,7 +201,7 @@ class SublayerCaptureSession:
         if len(self.records) >= self.max_total:
             self.detach()
             return
-        if torch_mod.cuda.is_available() and torch_mod.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(torch_mod):
             return
 
         stage, num_tokens = _classify_stage_and_tokens(args, kwargs)
@@ -152,9 +211,10 @@ class SublayerCaptureSession:
             return
         self.bucket_counts[(mod_name, bucket)] += 1
 
-        idx = len(self.records)
+        existing_records = _read_existing_manifest_records(self.out_dir)
+        idx = len(existing_records)
         safe_mod = re.sub(r"[^A-Za-z0-9_.-]+", "_", mod_name).strip("_")[-80:]
-        snap_id = f"{idx:02d}_{safe_mod}_{bucket}"
+        snap_id = f"{idx:02d}_{self.worker_prefix}{safe_mod}_{bucket}"
         snap_file = f"{snap_id}.pt"
 
         routing: dict[str, Any] = {}
@@ -209,6 +269,7 @@ class SublayerCaptureSession:
             "file": snap_file,
             "module_name": mod_name,
             "module_class": f"{type(module).__module__}.{type(module).__qualname__}",
+            "is_draft_worker": bool(self.worker_prefix),
             "stage": stage,
             "num_tokens": num_tokens,
             "bucket": bucket,
@@ -230,10 +291,11 @@ class SublayerCaptureSession:
         tmp_pt.replace(self.out_dir / snap_file)
 
         self.records.append(meta)
-        tmp_mf = self.out_dir / ".manifest.json.tmp"
+        merged_records = [*existing_records, meta]
+        tmp_mf = self.out_dir / f".manifest.{os.getpid()}.json.tmp"
         tmp_mf.write_text(
             json.dumps(
-                {"captures": self.records, "total": len(self.records)},
+                {"captures": merged_records, "total": len(merged_records)},
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -242,6 +304,17 @@ class SublayerCaptureSession:
         tmp_mf.replace(self.out_dir / "manifest.json")
         if len(self.records) >= self.max_total:
             self.detach()
+
+
+def _read_existing_manifest_records(out_dir: Path) -> list[dict[str, Any]]:
+    mf = out_dir / "manifest.json"
+    if not mf.is_file():
+        return []
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        parsed = json.loads(mf.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("captures"), list):
+            return [item for item in parsed["captures"] if isinstance(item, dict)]
+    return []
 
 
 def attach_sublayer_capturer(
@@ -282,9 +355,8 @@ def replay_snapshot(
     """Replay a captured `.pt` snapshot on one device, checking parity, latency, and Roofline."""
     import torch
 
-    resolved_dev = (
-        ("cuda:0" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-    )
+    _ensure_torch_backends(torch)
+    resolved_dev = _resolve_default_device(torch) if device == "auto" else device
     bundle = torch.load(snapshot_path.resolve(), map_location="cpu", weights_only=False)
     meta = dict(bundle.get("meta") or {})
     args = _deserialize_value(bundle["args"], device=resolved_dev)
@@ -343,6 +415,7 @@ def replay_snapshot(
         "ok": bool(parity["ok"]),
         "snapshot": str(snapshot_path.resolve()),
         "module_name": meta.get("module_name", ""),
+        "is_draft_worker": bool(meta.get("is_draft_worker", False)),
         "stage": meta.get("stage", ""),
         "bucket": meta.get("bucket", ""),
         "device": resolved_dev,
@@ -406,16 +479,17 @@ def _patch_sglang_model_runner(module: ModuleType) -> None:
     @functools.wraps(orig_load)
     def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
         res = orig_load(self, *args, **kwargs)
-        if not getattr(self, "is_draft_worker", False) and getattr(self, "model", None) is not None:
+        is_draft = bool(getattr(self, "is_draft_worker", False))
+        include_draft = os.environ.get("FORERSI_CAPTURE_INCLUDE_DRAFT", "0").strip() == "1"
+        if getattr(self, "model", None) is not None and (not is_draft or include_draft):
             attach_sublayer_capturer(
                 self.model,
                 os.environ.get("FORERSI_CAPTURE_DIR", "/tmp/forersi_captures"),
-                module_regex=os.environ.get(
-                    "FORERSI_CAPTURE_REGEX", r"(?:attn|attention|indexer|kda|moe|mlp|norm)"
-                ),
+                module_regex=os.environ.get("FORERSI_CAPTURE_REGEX", DEFAULT_MODULE_REGEX),
                 max_per_bucket=int(os.environ.get("FORERSI_CAPTURE_PER_BUCKET", "1")),
                 max_total=int(os.environ.get("FORERSI_CAPTURE_MAX_TOTAL", "16")),
                 include_module_state=os.environ.get("FORERSI_CAPTURE_STATE", "0") == "1",
+                worker_prefix=("draft_" if is_draft else ""),
             )
         return res
 
@@ -445,9 +519,13 @@ def _classify_stage_and_tokens(args: tuple[Any, ...], kwargs: dict[str, Any]) ->
     )
     for obj in (*args, *kwargs.values()):
         mode_str = str(getattr(obj, "forward_mode", "") or "").upper()
+        if "DRAFT" in mode_str:
+            return "draft", num_tokens
+        if "VERIFY" in mode_str:
+            return "verify", num_tokens
         if "EXTEND" in mode_str or "PREFILL" in mode_str:
             return "prefill", num_tokens
-        if "DECODE" in mode_str or "VERIFY" in mode_str:
+        if "DECODE" in mode_str:
             return "decode", num_tokens
     return ("prefill" if num_tokens > 64 else "decode"), num_tokens
 
@@ -468,7 +546,16 @@ def _iter_named_tensors(obj: Any, *, prefix: str) -> list[tuple[str, Any]]:
             pair for k, v in obj.items() for pair in _iter_named_tensors(v, prefix=f"{prefix}.{k}")
         ]
     found: list[tuple[str, Any]] = []
-    for attr in ("topk_ids", "selected_experts", "indexer_topk", "positions", "hidden_states"):
+    for attr in (
+        "topk_ids",
+        "selected_experts",
+        "indexer_topk",
+        "selected_indices",
+        "draft_tokens",
+        "accept_index",
+        "positions",
+        "hidden_states",
+    ):
         val = getattr(obj, attr, None)
         if isinstance(val, torch.Tensor):
             found.append((f"{prefix}.{attr}", val))
@@ -611,9 +698,19 @@ def _benchmark_callable(
     import torch
 
     use_cuda = device.startswith("cuda") and torch.cuda.is_available()
+    npu_mod = getattr(torch, "npu", None)
+    use_npu = (
+        device.startswith("npu")
+        and npu_mod is not None
+        and callable(getattr(npu_mod, "is_available", None))
+        and bool(npu_mod.is_available())
+    )
+    mps_mod = getattr(torch, "mps", None)
+    use_mps = device.startswith("mps") and mps_mod is not None and hasattr(mps_mod, "synchronize")
+
     l2_buf = (
         torch.empty((max(1, flush_l2_mb) * 256 * 1024,), dtype=torch.int32, device=device)
-        if (use_cuda and flush_l2_mb > 0)
+        if ((use_cuda or use_npu) and flush_l2_mb > 0)
         else None
     )
     with torch.no_grad():
@@ -621,20 +718,37 @@ def _benchmark_callable(
             fn(*args, **kwargs)
         if use_cuda:
             torch.cuda.synchronize()
+        elif use_npu:
+            npu_mod.synchronize()
+        elif use_mps:
+            mps_mod.synchronize()
+
         samples: list[float] = []
         for _ in range(max(1, iters)):
             if l2_buf is not None:
                 l2_buf.zero_()
             if use_cuda:
-                s_ev, e_ev = (
-                    torch.cuda.Event(enable_timing=True),
-                    torch.cuda.Event(enable_timing=True),
-                )
+                s_ev = torch.cuda.Event(enable_timing=True)
+                e_ev = torch.cuda.Event(enable_timing=True)
                 s_ev.record()
                 fn(*args, **kwargs)
                 e_ev.record()
                 torch.cuda.synchronize()
                 samples.append(float(s_ev.elapsed_time(e_ev)) * 1000.0)
+            elif use_npu:
+                s_ev = npu_mod.Event(enable_timing=True)
+                e_ev = npu_mod.Event(enable_timing=True)
+                s_ev.record()
+                fn(*args, **kwargs)
+                e_ev.record()
+                npu_mod.synchronize()
+                samples.append(float(s_ev.elapsed_time(e_ev)) * 1000.0)
+            elif use_mps:
+                mps_mod.synchronize()
+                t0 = time.perf_counter()
+                fn(*args, **kwargs)
+                mps_mod.synchronize()
+                samples.append((time.perf_counter() - t0) * 1e6)
             else:
                 t0 = time.perf_counter()
                 fn(*args, **kwargs)
@@ -651,19 +765,26 @@ def _benchmark_callable(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `install-hook`, `capture`, `list`, and `replay`."""
-    parser = argparse.ArgumentParser(description="Sublayer Tensor/Routing Capture & <5s GPU Replay")
+    parser = argparse.ArgumentParser(
+        description="Multi-Platform Sublayer Tensor/Routing Capture & <5s Single-Device Replay"
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     for cmd_name in ("install-hook", "capture"):
         p = sub.add_parser(cmd_name)
         if cmd_name == "install-hook":
             p.add_argument("--hook-dir", type=Path, required=True)
+            p.add_argument(
+                "--include-draft",
+                action="store_true",
+                help="Also capture speculative draft worker submodules (with draft_ prefix)",
+            )
         else:
             p.add_argument("--script", type=Path, required=True)
             p.add_argument("--model-var", default="model")
             p.add_argument("--run-fn", default="run_once")
         p.add_argument("--out-dir", type=Path, required=True)
-        p.add_argument("--module-regex", default=r"(?:attn|attention|indexer|kda|moe|mlp|norm)")
+        p.add_argument("--module-regex", default=DEFAULT_MODULE_REGEX)
         p.add_argument("--max-per-bucket", type=int, default=1)
         p.add_argument("--max-total", type=int, default=16)
         p.add_argument("--include-state", action="store_true")
@@ -700,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
             f"    os.environ.setdefault('FORERSI_CAPTURE_PER_BUCKET', {str(args.max_per_bucket)!r})\n"
             f"    os.environ.setdefault('FORERSI_CAPTURE_MAX_TOTAL', {str(args.max_total)!r})\n"
             f"    os.environ.setdefault('FORERSI_CAPTURE_STATE', {'1' if args.include_state else '0'!r})\n"
+            f"    os.environ.setdefault('FORERSI_CAPTURE_INCLUDE_DRAFT', {'1' if args.include_draft else '0'!r})\n"
             "    import layer_capture_replay\n"
             "    layer_capture_replay.install_sglang_capture_hook()\n",
             encoding="utf-8",

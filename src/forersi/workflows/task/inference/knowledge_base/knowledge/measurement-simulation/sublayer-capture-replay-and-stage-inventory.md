@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Attribute Stage Hotspots and Replay Captured Sublayers on a Single Accelerator
 
-Optimizing multi-GPU serving stacks across NVIDIA CUDA and heterogeneous runtimes such as MetaX MACA stalls when teams guess operator bottlenecks from source comments or spin up an 8-GPU checkpoint for every kernel edit. Combining a stage-split eager profiler parser (`EXTEND` prefill vs `DECODE`) that reconstructs Python call stacks across both Kineto and MACA `python_function` traces with a non-intrusive Rank-0 sublayer tensor and routing capturer lets engineers pinpoint exact source hotspots and iterate on candidate kernels on a single idle GPU in under 5 seconds. Companion scripts [stage_trace_inventory.py](sublayer-capture-replay-and-stage-inventory/stage_trace_inventory.py) and [layer_capture_replay.py](sublayer-capture-replay-and-stage-inventory/layer_capture_replay.py) implement both stages with zero third-party dependencies.
+Optimizing multi-GPU serving stacks across NVIDIA CUDA, AMD ROCm, MetaX MACA, and Huawei Ascend NPU stalls when teams guess operator bottlenecks from source comments or spin up an 8-device checkpoint for every kernel edit. Combining a stage-split eager profiler parser (`EXTEND` prefill vs `DECODE`) that reconstructs Python call stacks across both Kineto and MACA `python_function` traces with a non-intrusive Rank-0 sublayer tensor and routing capturer lets engineers pinpoint exact source hotspots and iterate on candidate kernels on a single idle accelerator in under 5 seconds. The snapshotted `profile-stage-bottlenecks` (`scripts/stage_trace_inventory.py`) and `replay-layer-in-seconds` (`scripts/layer_capture_replay.py`) skills implement both stages with zero third-party dependencies.
 
 ## Motivation
 
@@ -30,14 +30,14 @@ Fast, causally sound kernel iteration relies on two structural invariants that b
 
 ## Method
 
-Pair [stage_trace_inventory.py](sublayer-capture-replay-and-stage-inventory/stage_trace_inventory.py) during `#0` baseline profiling with [layer_capture_replay.py](sublayer-capture-replay-and-stage-inventory/layer_capture_replay.py) during fast kernel iteration.
+Pair `<session>/runtime/skills/skills/profile-stage-bottlenecks/scripts/stage_trace_inventory.py` during `#0` baseline profiling with `<session>/runtime/skills/skills/replay-layer-in-seconds/scripts/layer_capture_replay.py` during fast kernel iteration.
 
-### 1. Capture and Parse Stage-Split Eager Traces (`CUDA` and `MetaX MACA`)
+### 1. Capture and Parse Stage-Split Eager Traces (`CUDA`, `ROCm`, `MetaX MACA`, and `Ascend NPU`)
 
-Boot a short-lived eager SGLang instance (with persistent `TILELANG_CACHE_DIR`, `TRITON_CACHE_DIR`, and `TORCHINDUCTOR_CACHE_DIR` mounted on host disk), capture `EXTEND` and `DECODE` traces after warmup, and parse steady-state source hotspots with optional chip Roofline ceilings:
+Boot a short-lived eager server instance (with persistent `TILELANG_CACHE_DIR`, `TRITON_CACHE_DIR`, and `TORCHINDUCTOR_CACHE_DIR` mounted on host disk), capture `EXTEND` and `DECODE` traces after warmup, and parse steady-state source hotspots with optional chip Roofline ceilings:
 
 ```bash
-STAGE_BIN="$INFERENCE_KB_DIR/knowledge/measurement-simulation/sublayer-capture-replay-and-stage-inventory/stage_trace_inventory.py"
+STAGE_BIN="$SESSION_SKILLS_DIR/profile-stage-bottlenecks/scripts/stage_trace_inventory.py"
 
 # 1) Warm up, flush radix cache, and capture 4 EXTEND + DECODE steps
 python3 "$STAGE_BIN" capture \
@@ -59,7 +59,7 @@ Inspect `stage_summary.json` (`steady_device_busy_us`, `exposed_host_or_bubble_g
 Install the lazy Rank-0 capture hook once (or call `attach_sublayer_capturer(model, ...)` directly), send one representative request so hooks save strided `.pt` bundles and auto-detach, then benchmark candidate kernels on a single idle GPU:
 
 ```bash
-CAP_BIN="$INFERENCE_KB_DIR/knowledge/measurement-simulation/sublayer-capture-replay-and-stage-inventory/layer_capture_replay.py"
+CAP_BIN="$SESSION_SKILLS_DIR/replay-layer-in-seconds/scripts/layer_capture_replay.py"
 
 # 1) Generate lazy Rank-0 capture sitecustomize.py (auto-detaches after 1 prefill + 1 decode shot)
 python3 "$CAP_BIN" install-hook \
@@ -89,6 +89,6 @@ Once a candidate passes single-GPU `replay` parity and beats the baseline latenc
 
 ## References
 
-- Companion tools: [stage_trace_inventory.py](sublayer-capture-replay-and-stage-inventory/stage_trace_inventory.py) and [layer_capture_replay.py](sublayer-capture-replay-and-stage-inventory/layer_capture_replay.py).
+- Bundled skill scripts: `<session>/runtime/skills/skills/profile-stage-bottlenecks/scripts/stage_trace_inventory.py` and `<session>/runtime/skills/skills/replay-layer-in-seconds/scripts/layer_capture_replay.py`.
 - Sibling fast-iteration entries: [in-process-hot-rebinding-and-graph-recapture.md](../compiler-runtime/in-process-hot-rebinding-and-graph-recapture.md), [roofline-hardware-bounds.md](roofline-hardware-bounds.md), and [tiered-reload-fast-startup-and-early-gates.md](../../meta-knowledge/evaluation/tiered-reload-fast-startup-and-early-gates.md).
 - External references: [SGLang `dumper.py`, `dump_comparator.py` (DeepGEMM cosine relative diff), and `state_capturer` (`RoutedExpertsCapturer`, `IndexerTopkCapturer`)](https://github.com/sgl-project/sglang), [InferRSI-Serving MACA/CUDA eager stage profiler (`Truth-Ke/InferRSI-Serving`)](https://github.com/Truth-Ke/InferRSI-Serving), and [RSInfer / RSInfer-Ascend operator Roofline & MoE route-replay (`arXiv:2612.05815`)](https://arxiv.org/abs/2612.05815).

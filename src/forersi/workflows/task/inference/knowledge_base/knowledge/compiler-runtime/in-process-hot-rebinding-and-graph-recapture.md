@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Hot-Rebind Resident Worker Code and Recapture Static Graphs Without Reloading Weights
 
-Evaluating localized scheduler, model-layer, or operator-kernel edits inside a live multi-rank serving engine traditionally forces killing all worker processes and paying minutes of checkpoint reloading, communicator setup, and graph compilation on every attempt. Classifying edits by their hardware binding radius allows resident workers to update host-read policies in milliseconds, rebind changed Python/Triton/C++ callables in place with selective CUDA or ACL Graph recapture and in-place tensor pool resizing in seconds, and escalate structural or FX-inlined changes cleanly to cached restarts. Companion scripts in `in-process-hot-rebinding-and-graph-recapture/` provide a zero-dependency AST rebinding engine and ready-to-run all-rank hooks for SGLang and vLLM.
+Evaluating localized scheduler, model-layer, or operator-kernel edits inside a live multi-rank serving engine traditionally forces killing all worker processes and paying minutes of checkpoint reloading, communicator setup, and graph compilation on every attempt. Classifying edits by their hardware binding radius allows resident workers to update host-read policies in milliseconds, rebind changed Python/Triton/TileLang/C++ callables in place with selective CUDA, HIP, MACA, or Ascend ACL Graph recapture and in-place tensor pool resizing in seconds, and escalate structural or FX-inlined changes cleanly to cached restarts. Companion scripts in the snapshotted `hot-reload-live-server` skill (`<session>/runtime/skills/skills/hot-reload-live-server/scripts/`) provide a zero-dependency AST rebinding engine and ready-to-run all-rank hooks for SGLang and vLLM.
 
 ## Motivation
 
@@ -33,18 +33,18 @@ Wrapping every rebound Python function in a lightweight invocation counter (`cal
 
 ## Method
 
-Use the three companion modules bundled beside this entry to attach zero-fork hot-rebind control to SGLang or vLLM, or copy them into `<session>/shared/` when adapting custom hooks:
+Use the three modules snapshotted into `<session>/runtime/skills/skills/hot-reload-live-server/scripts/` (`skills/inference/hot-reload-live-server/scripts/`) to attach zero-fork hot-rebind control to SGLang or vLLM:
 
-- [ast_hot_rebind.py](in-process-hot-rebinding-and-graph-recapture/ast_hot_rebind.py): engine-neutral `HotRebindTransaction`, `ProcessStateGuard`, `capture_parameter_layout`, `compile_incremental_diff`, `code_semantics_equal` bytecode comparison, `@staticmethod` / `@classmethod` preservation, idempotent operator-registry guards, automatic external-plugin cross-module alias sweeping (`SGLANG_EXTERNAL_MODEL_PACKAGE` and modified top-level packages), sibling `@triton.jit` cache invalidation, `call_counts` tracking, and LIFO `rollback()`.
-- [sglang_hot_hook.py](in-process-hot-rebinding-and-graph-recapture/sglang_hot_hook.py): lazy `sys.meta_path` post-import hook (`LazySchedulerHookFinder`) wrapping `Scheduler.set_internal_state` across all SGLang TP ranks without importing `torch.cuda` before worker spawn, multi-root `diff_python_modules` (stripping `pythonpath/`, `python/`, and `src/` roots across engine + out-of-tree plugins), `ProcessStateGuard` parameter-layout and global-flag drift verification, Custom AllReduce `enable_register_for_capturing = False` protection during graph recapture, in-place `ReqToTokenPool` / `GraphSharedOutput` `.resize_()` expansion, and a CLI client.
-- [vllm_hot_extension.py](in-process-hot-rebinding-and-graph-recapture/vllm_hot_extension.py): `ForeRSIHotWorkerExtension` mixin loaded natively via vLLM's `--worker-extension-cls`, handling idempotent `@CustomOp.register`, `CUDAGraphWrapper` / `ACLGraphWrapper` clearing with global graph-pool refresh, `VLLM_COMPILE` FX-inlining detection, and a CLI client over `VLLM_SERVER_DEV_MODE=1` `POST /collective_rpc`.
+- `ast_hot_rebind.py`: engine-neutral `HotRebindTransaction`, `ProcessStateGuard`, `capture_parameter_layout`, `compile_incremental_diff`, `code_semantics_equal` bytecode comparison, `@staticmethod` / `@classmethod` preservation, idempotent operator-registry guards, automatic external-plugin cross-module alias sweeping (`SGLANG_EXTERNAL_MODEL_PACKAGE` and modified top-level packages), sibling `@triton.jit` and `@tilelang.jit` cache invalidation, `call_counts` tracking, and LIFO `rollback()`.
+- `sglang_hot_hook.py`: lazy `sys.meta_path` post-import hook (`LazySchedulerHookFinder`) wrapping `Scheduler.set_internal_state` across all SGLang TP ranks without importing `torch.cuda` or `torch.npu` before worker spawn, multi-root `diff_python_modules` (stripping `pythonpath/`, `python/`, and `src/` roots across engine + out-of-tree plugins), `ProcessStateGuard` parameter-layout and global-flag drift verification, Custom AllReduce `enable_register_for_capturing = False` protection during graph recapture, speculative multi-graph recapture (`EAGLE`, `MTP`, `DFlash2`, `DSpine2`), in-place `ReqToTokenPool` / `GraphSharedOutput` `.resize_()` expansion, and a CLI client.
+- `vllm_hot_extension.py`: `ForeRSIHotWorkerExtension` mixin loaded natively via vLLM's `--worker-extension-cls`, handling idempotent `@CustomOp.register`, `CUDAGraphWrapper` / `ACLGraphWrapper` clearing with global graph-pool refresh, `VLLM_COMPILE` FX-inlining detection, and a CLI client over `VLLM_SERVER_DEV_MODE=1` `POST /collective_rpc`.
 
 ### SGLang Workflow (Engine Core and External Plugins)
 
 Generate `sitecustomize.py` once into a hook directory, launch the resident SGLang server with `FORERSI_SGLANG_HOT_HOOK=1`, and apply or roll back candidate checkouts across both engine core and external `SGLANG_EXTERNAL_MODEL_PACKAGE` plugins (`$PLUGIN_DIR/pythonpath/<pkg>/...`) in seconds:
 
 ```bash
-HOOK_BIN="<path-to-this-category>/in-process-hot-rebinding-and-graph-recapture/sglang_hot_hook.py"
+HOOK_BIN="$SESSION_SKILLS_DIR/hot-reload-live-server/scripts/sglang_hot_hook.py"
 python3 "$HOOK_BIN" install-hook --hook-dir "$SHARED_DIR/sglang_hook"
 
 # Launch resident SGLang server once (combine with warm_weights.py for fast crash recovery)
@@ -73,7 +73,7 @@ When candidates include custom C++/CUDA/MACA `PYBIND11_MODULE` extensions, compi
 Launch `vllm serve` with `VLLM_SERVER_DEV_MODE=1` and `--worker-extension-cls` (no edits to vLLM files required):
 
 ```bash
-EXT_DIR="<path-to-this-category>/in-process-hot-rebinding-and-graph-recapture"
+EXT_DIR="$SESSION_SKILLS_DIR/hot-reload-live-server/scripts"
 
 PYTHONPATH="$EXT_DIR:$BASE_ENGINE_DIR:${PYTHONPATH:-}" \
 VLLM_SERVER_DEV_MODE=1 \
@@ -100,7 +100,7 @@ If `vllm_hot_extension.py apply` returns `cold_restart_required: true` because a
 
 ## References
 
-- Companion toolkit: [ast_hot_rebind.py](in-process-hot-rebinding-and-graph-recapture/ast_hot_rebind.py), [sglang_hot_hook.py](in-process-hot-rebinding-and-graph-recapture/sglang_hot_hook.py), and [vllm_hot_extension.py](in-process-hot-rebinding-and-graph-recapture/vllm_hot_extension.py).
+- Bundled skill scripts: `<session>/runtime/skills/skills/hot-reload-live-server/scripts/{ast_hot_rebind.py,sglang_hot_hook.py,vllm_hot_extension.py}` (`skills/inference/hot-reload-live-server/`).
 - [RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers (arXiv:2612.05815)](https://arxiv.org/abs/2612.05815) and [open-agent-infra/RSInfer repository](https://github.com/open-agent-infra/RSInfer).
 - [RedRSI-Serve Technical Report and open-source hot-swap runtime (`redai-studio/RedRSI-Serve`)](https://github.com/redai-studio/RedRSI-Serve).
 - [SGLang elastic CUDA Graph setup (`cuda_graph_setup.py`) and `forward_hot_reload` plugin (`ProcessStateGuard`, Custom AllReduce copy-in recapture)](https://github.com/sgl-project/sglang) and [vLLM Worker Extension / Dev Mode documentation](https://docs.vllm.ai/en/latest/).
