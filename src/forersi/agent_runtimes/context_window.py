@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Known-model physical context-window capacities and workflow target clamping."""
+"""Known-model physical context-window capacities and auto-compaction trigger resolution."""
 
 import re
 
 from forersi.config import AgentConfig
+
+DEFAULT_NEAR_LIMIT_RESERVE_TOKENS = 16_384
 
 BEDROCK_REGION_PREFIX_RE = re.compile(r"^(?:global|us-gov|us|eu|apac|ap|au|ca|in|jp|sa)\.")
 CLAUDE_DOT_VERSION_RE = re.compile(r"^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)\.(\d+)")
@@ -147,24 +149,30 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
 )
 
 __all__ = [
+    "DEFAULT_NEAR_LIMIT_RESERVE_TOKENS",
     "infer_model_context_capacity",
     "normalize_model_slug",
-    "resolve_model_context_window",
+    "resolve_auto_compact_tokens",
 ]
 
 
-def resolve_model_context_window(
+def resolve_auto_compact_tokens(
     model: str | None,
     *,
-    target: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-) -> int | None:
-    """Return `min(target, physical_capacity)` for a recognized model ID, or `None` if unknown.
+    target: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    reserve_tokens: int = DEFAULT_NEAR_LIMIT_RESERVE_TOKENS,
+) -> int:
+    """Return the token count at which `model` begins auto-compaction.
 
-    Called by `CodexAppServer` and `ClaudeCodeAgentRuntime` when the native CLI catalog does not
-    declare an explicit maximum context window for `model`.
+    Models whose physical window accommodates `target + reserve_tokens` compact at `target`
+    (`512,000` by default); smaller-context models compact near their physical ceiling
+    (`capacity - min(reserve_tokens, capacity // 5)`).
     """
     capacity = infer_model_context_capacity(model)
-    return min(target, capacity) if capacity is not None else None
+    if capacity is None or capacity >= target + reserve_tokens:
+        return max(1, target)
+    headroom = min(max(0, reserve_tokens), capacity // 5)
+    return max(1, min(target, capacity - headroom))
 
 
 def infer_model_context_capacity(model: str | None) -> int | None:

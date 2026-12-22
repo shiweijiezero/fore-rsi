@@ -40,7 +40,10 @@ from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
 )
-from forersi.agent_runtimes.context_window import normalize_model_slug
+from forersi.agent_runtimes.context_window import (
+    DEFAULT_NEAR_LIMIT_RESERVE_TOKENS,
+    normalize_model_slug,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -127,6 +130,7 @@ class PiAgentRuntime(AgentRuntime):
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
         self.live_context_window_tokens: int | None = None
+        self.launched_auto_compact_tokens: int = agent_config.auto_compact_tokens
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
         self.preempt_restart_event: asyncio.Event | None = None
@@ -300,6 +304,7 @@ class PiAgentRuntime(AgentRuntime):
         integrations = Path(__file__).resolve().parent
         stage_runtime_asset(integrations / "context_window.ts", "pi")
         ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
+        self.launched_auto_compact_tokens = self.agent_config.auto_compact_tokens
         launch_arguments = [
             "--name",
             self.session_display_name,
@@ -307,10 +312,8 @@ class PiAgentRuntime(AgentRuntime):
             "ask_question,ask_user,ask_user_question,question,questionnaire,request_user_input,enter_plan_mode,exit_plan_mode",
             "--extension",
             str(ipc_extension),
-            "--forersi-context-window",
-            str(self.agent_config.context_window_tokens),
-            "--forersi-auto-compact-percent",
-            str(self.agent_config.auto_compact_percent),
+            "--forersi-auto-compact-tokens",
+            str(self.agent_config.auto_compact_tokens),
         ]
         if "socket_path" in endpoint:
             launch_arguments.extend(["--forersi-ipc-socket", endpoint["socket_path"]])
@@ -498,11 +501,14 @@ class PiAgentRuntime(AgentRuntime):
                 await self.finalize_kicked_pane_and_permits()
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule reconnect when `max_subagents` or active profile changes."""
+        """Rewrite `.instructions.md` and schedule reconnect when compaction or profile changes."""
         self.sync_profile_reload_if_needed()
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
+        if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
+            self.live_context_window_tokens = None
+            self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
         """Expose `PI_CODING_AGENT_DIR`, unset ambient keys on isolated profiles, and set entry flag."""
@@ -694,22 +700,22 @@ class PiAgentRuntime(AgentRuntime):
             self.live_context_window_tokens = None
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return Pi's effective auto-compaction budget from live `contextWindow` or catalog limits."""
-        target = self.agent_config.context_window_tokens
-        pct = self.agent_config.auto_compact_percent
+        """Return Pi's effective `contextWindow - reserveTokens` compaction threshold."""
+        target = self.agent_config.auto_compact_tokens
+        reserve = DEFAULT_NEAR_LIMIT_RESERVE_TOKENS
         if self.live_context_window_tokens is not None:
-            return max(1, self.live_context_window_tokens * pct // 100)
+            return max(1, self.live_context_window_tokens - reserve)
         selected = (self.model_selection()[0] or "").strip().lower()
         if selected.startswith("openai-codex/") and (
             "gpt-5.4" in selected or "gpt-5.5" in selected
         ):
-            return max(1, min(target, 272_000) * pct // 100)
+            return max(1, min(target, 272_000 - reserve))
         if (
             normalize_model_slug(selected) == "claude-sonnet-4-5"
             and "[1m]" not in selected
             and not selected.startswith(("openrouter/", "vercel-ai-gateway/"))
         ):
-            return max(1, min(target, 200_000) * pct // 100)
+            return max(1, min(target, 200_000 - reserve))
         return super().effective_auto_compact_tokens()
 
     async def on_model_event(self, request: Request) -> Response:
@@ -1082,11 +1088,9 @@ class PiAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
-        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
-        _ = auto_compact_percent
         excluded = [
             "ask_question",
             "ask_user",
@@ -1123,8 +1127,8 @@ class PiAgentRuntime(AgentRuntime):
             "--no-extensions",
             "--extension",
             str(context_extension),
-            "--forersi-context-window",
-            str(context_window_tokens),
+            "--forersi-auto-compact-tokens",
+            str(auto_compact_tokens),
             *isolation_flags,
             *tool_flags,
         ]

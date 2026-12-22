@@ -114,8 +114,7 @@ async def delegate_subagent(
                 effort=effective_effort,
                 timeout_seconds=float(timeout_seconds),
                 extra_directories=caller.agent_runtime.accessible_directories(),
-                context_window_tokens=caller.agent_runtime.agent_config.context_window_tokens,
-                auto_compact_percent=caller.agent_runtime.agent_config.auto_compact_percent,
+                auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
             )
     except ToolError as error:
         _, is_auth_fault = classify_profile_quota_or_auth_fault(str(error))

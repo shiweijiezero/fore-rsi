@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-// Select the largest supported context window up to the ForeRSI target without altering Pi's user profile.
+// Configure Pi's session model window so native auto-compaction triggers at the ForeRSI token target.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  DEFAULT_COMPACTION_SETTINGS,
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 
 // OpenAI API models publishing 1,050,000 tokens where Pi's catalog records the 272K pricing-tier boundary.
 const longContextOpenAIModels = new Set([
@@ -26,25 +31,30 @@ type ModelSettings = {
   modelOverrides?: Record<string, { contextWindow?: number }>;
 };
 
-const windowFlag = "forersi-context-window";
+const compactTokensFlag = "forersi-auto-compact-tokens";
 
-/** Register ForeRSI's context-window clamping flag and lifecycle hooks on `pi`. */
+/** Register ForeRSI's compaction-threshold flag and model-window lifecycle hooks on `pi`. */
 export default function configureContextWindow(pi: ExtensionAPI): void {
-  pi.registerFlag(windowFlag, { type: "string", description: "Workflow context window target in tokens" });
+  pi.registerFlag(compactTokensFlag, {
+    type: "string",
+    description: "Workflow auto-compaction trigger threshold in tokens",
+  });
   const selectWindow = (_event: unknown, context: ExtensionContext) =>
-    applyContextWindow(pi, context, pi.getFlag(windowFlag));
+    applyContextWindow(pi, context, pi.getFlag(compactTokensFlag));
   pi.on("session_start", selectWindow);
   pi.on("model_select", selectWindow);
   // A session opened before login can acquire its model only when its first turn starts.
   pi.on("before_agent_start", selectWindow);
 }
 
-/** Apply the workflow target to Pi's active model on startup, resume, and model changes. */
+/** Set `model.contextWindow` to `min(capacity, target + reserveTokens)` on startup, resume, and model changes. */
 export async function applyContextWindow(pi: ExtensionAPI, context: ExtensionContext, target: unknown): Promise<void> {
   const model = context.model;
   if (!model || model.api === "pi-virtual" || typeof target !== "string") return;
   const requested = Number(target);
-  if (!Number.isSafeInteger(requested) || requested <= 0) throw new Error("Expected a positive workflow context window.");
+  if (!Number.isSafeInteger(requested) || requested <= 0) {
+    throw new Error("Expected a positive workflow auto-compaction token threshold.");
+  }
   if (context.modelRegistry.getError() || context.modelRegistry.getRegisteredProviderIds().includes(model.provider)) return;
 
   const settings = readProviderSettings(model.provider);
@@ -52,13 +62,28 @@ export async function applyContextWindow(pi: ExtensionAPI, context: ExtensionCon
       settings?.modelOverrides?.[model.id]?.contextWindow !== undefined) return;
 
   const capacity = resolveModelCapacity(model, context, settings?.baseUrl !== undefined);
-  const window = Math.min(requested, capacity);
+  const window = Math.min(capacity, requested + resolveReserveTokens(pi, model));
   if (window === model.contextWindow) return;
 
   // setModel selects a new session-local model and can reapply the user's default effort.
   // Keep the effort the scheduler or operator actually selected for this member.
   const effort = pi.getThinkingLevel();
   if (await pi.setModel({ ...model, contextWindow: window })) pi.setThinkingLevel(effort);
+}
+
+/** Return Pi's effective `compaction.reserveTokens` for `model` (`shouldCompact` triggers at `window - reserve`). */
+function resolveReserveTokens(
+  pi: ExtensionAPI,
+  model: NonNullable<ExtensionContext["model"]>,
+): number {
+  const compaction = pi.getSettings().compaction;
+  const override = compaction?.modelOverrides?.[`${model.provider}/${model.id}`]?.reserveTokens;
+  if (typeof override === "number" && Number.isFinite(override) && override >= 0) return override;
+  const globalReserve = compaction?.reserveTokens;
+  if (typeof globalReserve === "number" && Number.isFinite(globalReserve) && globalReserve >= 0) {
+    return globalReserve;
+  }
+  return DEFAULT_COMPACTION_SETTINGS.reserveTokens;
 }
 
 /** Resolve the physical maximum context window for `model` before clamping to the workflow target. */

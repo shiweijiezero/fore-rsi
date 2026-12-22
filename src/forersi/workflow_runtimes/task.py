@@ -19,7 +19,7 @@ from subprocess import CalledProcessError
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.pricing import (
@@ -199,21 +199,15 @@ class TaskConstraints(BaseModel):
 
 
 class AgentTeam(BaseModel):
-    """Role model/quota allocations, context/compaction policy, Watchdog cadence, and team guidance."""
+    """Role model/quota allocations, auto-compaction trigger policy, Watchdog cadence, and team guidance."""
 
     roles: dict[RequiredText, list[AgentAllocation]]
-    context_window_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
+    auto_compact_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
         default=None,
         description=(
-            "Target maximum context window in tokens per team member (defaults to 512000 when "
-            "omitted or null, clamped to each model's physical capacity)."
-        ),
-    )
-    auto_compact_percent: Annotated[int, Field(strict=True, ge=10, le=100)] | None = Field(
-        default=None,
-        description=(
-            "Context-usage percentage at which earlier conversation history auto-compacts "
-            "(defaults to 80 when omitted or null)."
+            "Context-usage token threshold at which earlier conversation history begins "
+            "auto-compacting per team member (defaults to 512000 when omitted or null; models "
+            "with smaller physical windows compact near their own physical limit)."
         ),
     )
     watchdog_interval_seconds: PositiveInt | None = Field(
@@ -233,22 +227,35 @@ class AgentTeam(BaseModel):
     )
     team_comments: list[str]
 
-    @property
-    def effective_context_window_tokens(self) -> int:
-        """Return `context_window_tokens` or `AgentConfig.CONTEXT_WINDOW_TOKENS` (`512_000`)."""
-        return (
-            self.context_window_tokens
-            if self.context_window_tokens is not None
-            else AgentConfig.CONTEXT_WINDOW_TOKENS
-        )
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_compaction_fields(cls, data: object) -> object:
+        """Translate legacy saved `context_window_tokens` / `auto_compact_percent` revisions."""
+        if not isinstance(data, Mapping) or "auto_compact_tokens" in data:
+            return data
+        if "context_window_tokens" not in data and "auto_compact_percent" not in data:
+            return data
+        updated = dict(data)
+        legacy_window = updated.pop("context_window_tokens", None)
+        legacy_pct = updated.pop("auto_compact_percent", None)
+        if isinstance(legacy_window, int) and not isinstance(legacy_window, bool):
+            pct = (
+                legacy_pct
+                if isinstance(legacy_pct, int)
+                and not isinstance(legacy_pct, bool)
+                and 10 <= legacy_pct <= 100
+                else 100
+            )
+            updated["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
+        return updated
 
     @property
-    def effective_auto_compact_percent(self) -> int:
-        """Return `auto_compact_percent` or `AgentConfig.AUTO_COMPACT_PERCENT` (`80`)."""
+    def effective_auto_compact_tokens(self) -> int:
+        """Return `auto_compact_tokens` or `AgentConfig.AUTO_COMPACT_TOKENS` (`512_000`)."""
         return (
-            self.auto_compact_percent
-            if self.auto_compact_percent is not None
-            else AgentConfig.AUTO_COMPACT_PERCENT
+            self.auto_compact_tokens
+            if self.auto_compact_tokens is not None
+            else AgentConfig.AUTO_COMPACT_TOKENS
         )
 
 

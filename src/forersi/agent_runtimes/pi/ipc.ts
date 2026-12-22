@@ -6,12 +6,10 @@ import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import {
-  DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
   ProjectTrustStore,
   SettingsManager,
   type ExtensionAPI,
-  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import configureContextWindow from "./context_window.ts";
 
@@ -31,14 +29,11 @@ export default function serveIpc(pi: ExtensionAPI): void {
   const socketFlag = "forersi-ipc-socket";
   const portFlag = "forersi-ipc-port";
   const tokenFileFlag = "forersi-ipc-token-file";
-  const compactPercentFlag = "forersi-auto-compact-percent";
   pi.registerFlag(socketFlag, { type: "string", description: "Private IPC socket for this workflow member" });
   pi.registerFlag(portFlag, { type: "string", description: "Private IPC port for this workflow member" });
   pi.registerFlag(tokenFileFlag, { type: "string", description: "File containing this member's private IPC token" });
-  pi.registerFlag(compactPercentFlag, { type: "string", description: "Workflow compaction threshold as a percentage" });
   configureContextWindow(pi);
 
-  let lastCompactionAttempt: string | null | undefined;
   let server: Server | undefined;
   let socketPath: string | undefined;
   let settledSequence = 0;
@@ -108,11 +103,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
         : undefined;
     }
   });
-  pi.on("session_before_compact", (_event, context) => {
-    // Do not retry a native attempt against the same context, even if it failed or was cancelled.
-    lastCompactionAttempt = context.sessionManager.getLeafId();
-  });
-  pi.on("agent_settled", async (event, context) => {
+  pi.on("agent_settled", async (event) => {
     const wasCompletedStep = completedStepAbort;
     const wasPreemptSteer = preemptSteerAbort;
     completedStepAbort = false;
@@ -125,20 +116,11 @@ export default function serveIpc(pi: ExtensionAPI): void {
       pi.sendUserMessage(nextPrompt, { deliverAs: "followUp" });
       return;
     }
-    settling = true;
-    try {
-      const percent = pi.getFlag(compactPercentFlag);
-      // Wait before publishing settlement so workflow prompts do not race Pi's compaction.
-      if ((!event.aborted || wasCompletedStep || wasPreemptSteer) && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
-        await compactAtTarget(pi, context, Number(percent));
-      }
-    } finally {
-      settledSequence++;
-      settling = false;
-      aborted = event.aborted && !wasCompletedStep && !wasPreemptSteer;
-      settledError = lastRunError;
-      notifyWaiters();
-    }
+    settledSequence++;
+    settling = false;
+    aborted = event.aborted && !wasCompletedStep && !wasPreemptSteer;
+    settledError = lastRunError;
+    notifyWaiters();
   });
   pi.on("ui_prompt_start", ({ kind, title }) => {
     inputRequired = `Pi requires terminal input (${kind}${title ? `: ${title}` : ""}).`;
@@ -328,25 +310,4 @@ function readIpcToken(tokenFile: string): string | undefined {
 function sendJson(response: ServerResponse, status: number, value: object): void {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(value));
-}
-
-/** Ask Pi to summarize at the workflow budget while the session is idle. */
-async function compactAtTarget(
-  pi: ExtensionAPI, context: ExtensionContext, percent: number,
-): Promise<void> {
-  if (!context.isIdle()) return;
-  const settings = pi.getSettings().compaction;
-  const model = context.model;
-  if (!(settings?.enabled ?? DEFAULT_COMPACTION_SETTINGS.enabled) ||
-      settings?.reserveTokens !== undefined ||
-      (model && settings?.modelOverrides?.[`${model.provider}/${model.id}`]?.reserveTokens !== undefined)) return;
-
-  const usage = context.getContextUsage();
-  if (usage?.tokens == null) return;
-  const target = usage.contextWindow * percent / 100;
-  // Above Pi's own threshold, let its native path own compaction, including failed attempts.
-  if (!(usage.tokens >= target) || usage.tokens > usage.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens) return;
-
-  // Pi presents the outcome itself. A failed or cancelled summary does not fail the completed turn.
-  await new Promise<void>(resolve => context.compact({ onComplete: () => resolve(), onError: () => resolve() }));
 }

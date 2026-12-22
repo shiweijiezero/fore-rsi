@@ -142,10 +142,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.active_turn: str | None = None
         self.workflow_turn: str | None = None
         self.launched_max_subagents: int | None = agent_config.max_subagents
-        self.launched_context_settings: tuple[int, int] = (
-            agent_config.context_window_tokens,
-            agent_config.auto_compact_percent,
-        )
+        self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
@@ -252,18 +249,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             Path.cwd(),
             requested_model=self.agent_config.model,
             resuming_in_place="--resume" in session_arguments,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
+            auto_compact_tokens=self.agent_config.auto_compact_tokens,
         )
         self.profile_environment.update(context_env)
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         self.launched_max_subagents = self.agent_config.max_subagents
-        self.launched_context_settings = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
+        self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories = self.accessible_directories()
         self.acknowledge_profile_reload()
@@ -721,10 +714,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
         current_tools = tuple(tool.__name__ for tool in self.tools)
-        current_context = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
+        current_context = self.agent_config.auto_compact_tokens
         if (
             (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
             or self.launched_context_settings != current_context
@@ -931,8 +921,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             Path.cwd(),
             requested_model=self.agent_config.model,
             live_model=self.live_model_selection[0] if self.live_model_selection else None,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
+            auto_compact_tokens=self.agent_config.auto_compact_tokens,
         )
 
     def native_session_id(self) -> str | None:
@@ -1219,8 +1208,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
-        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         profile = resolve_profile_config_dir("claude").resolve()
@@ -1229,8 +1217,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             cwd.resolve(),
             requested_model=model,
             resuming_in_place=False,
-            context_window_tokens=context_window_tokens,
-            auto_compact_percent=auto_compact_percent,
+            auto_compact_tokens=auto_compact_tokens,
         )
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:

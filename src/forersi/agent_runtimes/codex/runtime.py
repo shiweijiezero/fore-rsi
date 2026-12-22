@@ -139,10 +139,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.saved_thread_id: str | None = None
         self.pending_subagent_thread_ids: set[str] = set()
         self.launched_max_subagents: int | None = agent_config.max_subagents
-        self.launched_context_settings: tuple[int, int] = (
-            agent_config.context_window_tokens,
-            agent_config.auto_compact_percent,
-        )
+        self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_auto_compact_tokens: int | None = None
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
@@ -332,10 +329,7 @@ class CodexAgentRuntime(AgentRuntime):
         if (effective_prompt := self.effective_system_prompt()) is not None:
             settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         self.launched_max_subagents = self.agent_config.max_subagents
-        self.launched_context_settings = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
+        self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_system_prompt = effective_prompt
         self.launched_directories = self.accessible_directories()
         self.acknowledge_profile_reload()
@@ -391,12 +385,9 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent, context, directory, prompt, or account profile changes."""
+        """Schedule an `app_server` restart on the next idle boundary when subagent, compaction, directory, prompt, or account profile changes."""
         self.sync_profile_reload_if_needed()
-        current_context = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
+        current_context = self.agent_config.auto_compact_tokens
         if self.launched_context_settings != current_context:
             self.launched_auto_compact_tokens = None
         if self.app_server is not None and (
@@ -718,8 +709,7 @@ class CodexAgentRuntime(AgentRuntime):
             native,
             codex_home,
             active_model,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
+            auto_compact_tokens=self.agent_config.auto_compact_tokens,
         )
 
     @classmethod
@@ -778,8 +768,7 @@ class CodexAgentRuntime(AgentRuntime):
             thread_id=existing,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
+            auto_compact_tokens=self.agent_config.auto_compact_tokens,
         )
         self.launched_auto_compact_tokens = server.last_auto_compact_tokens
         if existing is None:
@@ -876,8 +865,7 @@ class CodexAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
-        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
@@ -898,8 +886,7 @@ class CodexAgentRuntime(AgentRuntime):
             native,
             codex_home,
             model or fallback_model,
-            context_window_tokens=context_window_tokens,
-            auto_compact_percent=auto_compact_percent,
+            auto_compact_tokens=auto_compact_tokens,
         )
         context_args: list[str] = []
         for key, value in context_overrides.items():
