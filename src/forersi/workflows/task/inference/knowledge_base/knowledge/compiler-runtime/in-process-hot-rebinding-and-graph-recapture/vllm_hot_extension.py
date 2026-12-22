@@ -92,8 +92,15 @@ class ForeRSIHotWorkerExtension:
                 if reg_cls is not None and isinstance(reg_dict, dict):
                     guards.append((reg_cls, "register", reg_dict))
 
+        extra_prefixes = tuple(
+            str(p).strip() for p in (payload.get("extra_package_prefixes") or ()) if str(p).strip()
+        )
         tx = HotRebindTransaction(alias_package_prefixes=("vllm", "vllm_ascend"))
-        summary = tx.apply(list(payload.get("modules") or []), registry_guards=guards)
+        summary = tx.apply(
+            list(payload.get("modules") or []),
+            registry_guards=guards,
+            extra_package_prefixes=extra_prefixes,
+        )
 
         recaptured = False
         cleared_wrappers = 0
@@ -236,16 +243,27 @@ def main(argv: list[str] | None = None) -> int:
 
     p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
     p_app.add_argument("--url", default="http://127.0.0.1:8000")
-    p_app.add_argument("--base-dir", type=Path, required=True)
-    p_app.add_argument("--candidate-dir", type=Path, required=True)
+    p_app.add_argument("--base-dir", type=Path, action="append", required=True)
+    p_app.add_argument("--candidate-dir", type=Path, action="append", required=True)
+    p_app.add_argument("--extra-package-prefixes", default="")
     p_app.add_argument("--no-recapture", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "apply":
-        modules = diff_python_modules(args.base_dir.resolve(), args.candidate_dir.resolve())
+        if len(args.base_dir) != len(args.candidate_dir):
+            parser.error("Pass the same number of --base-dir and --candidate-dir arguments.")
+        base_roots = [p.resolve() for p in args.base_dir]
+        cand_roots = [p.resolve() for p in args.candidate_dir]
+        extra_prefixes = [
+            part.strip()
+            for part in str(args.extra_package_prefixes).replace(":", ",").split(",")
+            if part.strip()
+        ]
+        modules = diff_python_modules(base_roots, cand_roots)
         cmd_payload: dict[str, Any] = {
             "action": "hot_code",
             "modules": modules,
+            "extra_package_prefixes": extra_prefixes,
             "recapture_graphs": not args.no_recapture,
         }
     elif args.cmd == "rollback":

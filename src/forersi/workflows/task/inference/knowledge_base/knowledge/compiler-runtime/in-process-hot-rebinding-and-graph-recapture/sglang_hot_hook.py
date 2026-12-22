@@ -13,6 +13,7 @@ check `call_counts` for dead edits, and roll back atomically.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import importlib.abc
 import importlib.machinery
@@ -22,6 +23,7 @@ import sys
 import time
 import traceback
 import urllib.request
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -30,16 +32,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ast_hot_rebind import ColdRestartRequiredError, HotRebindTransaction
+from ast_hot_rebind import ColdRestartRequiredError, HotRebindTransaction, ProcessStateGuard
 
 __all__ = [
     "LazySchedulerHookFinder",
+    "diff_python_modules",
     "install_sglang_worker_hook",
     "main",
 ]
 
 CONTROL_KEY = "__forersi_hot_cmd__"
+REGISTERED_CUSTOM_AR_ENV = "SGLANG_HOT_HOOK_REGISTERED_CUSTOM_AR"
 ACTIVE_TRANSACTIONS: list[tuple[HotRebindTransaction, bool]] = []
+_STATE_GUARD = ProcessStateGuard()
 
 
 class LazySchedulerHookFinder(importlib.abc.MetaPathFinder):
@@ -133,8 +138,25 @@ def main(argv: list[str] | None = None) -> int:
 
     p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
     p_app.add_argument("--url", default="http://127.0.0.1:30000")
-    p_app.add_argument("--base-dir", type=Path, required=True)
-    p_app.add_argument("--candidate-dir", type=Path, required=True)
+    p_app.add_argument(
+        "--base-dir",
+        type=Path,
+        action="append",
+        required=True,
+        help="Baseline source root (repeatable for engine + external plugin directories)",
+    )
+    p_app.add_argument(
+        "--candidate-dir",
+        type=Path,
+        action="append",
+        required=True,
+        help="Candidate source root matching each --base-dir in order",
+    )
+    p_app.add_argument(
+        "--extra-package-prefixes",
+        default="",
+        help="Comma-separated extra top-level package names for cross-module alias sweeping",
+    )
     p_app.add_argument("--no-recapture", action="store_true")
     p_app.add_argument("--scratch-dir", type=Path, default=default_scratch)
     p_app.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
@@ -146,10 +168,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "apply":
-        modules = diff_python_modules(args.base_dir.resolve(), args.candidate_dir.resolve())
+        if len(args.base_dir) != len(args.candidate_dir):
+            parser.error("Pass the same number of --base-dir and --candidate-dir arguments.")
+        base_roots = [p.resolve() for p in args.base_dir]
+        cand_roots = [p.resolve() for p in args.candidate_dir]
+        extra_prefixes = [
+            part.strip()
+            for part in str(args.extra_package_prefixes).replace(":", ",").split(",")
+            if part.strip()
+        ]
+        modules = diff_python_modules(base_roots, cand_roots)
         payload: dict[str, Any] = {
             "action": "hot_code",
             "modules": modules,
+            "extra_package_prefixes": extra_prefixes,
             "recapture_graphs": not args.no_recapture,
         }
     elif args.cmd == "policy":
@@ -217,7 +249,11 @@ def execute_worker_command(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any
         elif action == "rollback":
             result = rollback_last_transaction(scheduler, all_transactions=bool(payload.get("all")))
         elif action == "commit":
+            model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
+            model = getattr(model_runner, "model", None)
+            _STATE_GUARD.verify_parameter_layout(model)
             ACTIVE_TRANSACTIONS.clear()
+            _STATE_GUARD._reference_state = _STATE_GUARD.snapshot_process_state()
             result = {"ok": True, "committed": True}
         else:
             result = {"ok": False, "error": f"Unknown hot action {action!r}"}
@@ -253,10 +289,14 @@ def make_state_response(recv_req: Any, *, ok: bool, info: dict[str, Any]) -> Any
 
 def apply_hot_policy(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Update live out-of-graph scheduler attributes and expand request/logit pools in place."""
+    if _STATE_GUARD.tainted_reason:
+        raise ColdRestartRequiredError(_STATE_GUARD.tainted_reason)
     updates = dict(payload.get("updates") or {})
     tx = HotRebindTransaction()
     server_args = getattr(scheduler, "server_args", None)
     model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
+    if not ACTIVE_TRANSACTIONS:
+        _STATE_GUARD.ensure_reference(getattr(model_runner, "model", None))
 
     if "max_running_requests" in updates and model_runner is not None:
         expand_pool_in_place(scheduler, model_runner, int(updates["max_running_requests"]), tx)
@@ -334,17 +374,48 @@ def expand_pool_in_place(
 
 
 def apply_hot_code(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    """Hot-rebind modified module definitions and optionally recapture SGLang CUDA Graphs."""
+    """Hot-rebind modified module definitions across engine/plugins and recapture CUDA Graphs."""
+    if _STATE_GUARD.tainted_reason:
+        raise ColdRestartRequiredError(_STATE_GUARD.tainted_reason)
+    model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
+    model = getattr(model_runner, "model", None)
+    if not ACTIVE_TRANSACTIONS:
+        _STATE_GUARD.ensure_reference(model)
+
+    extra_prefixes = tuple(
+        str(p).strip() for p in (payload.get("extra_package_prefixes") or ()) if str(p).strip()
+    )
     tx = HotRebindTransaction(alias_package_prefixes=("sglang",))
-    summary = tx.apply(list(payload.get("modules") or []))
+    summary = tx.apply(
+        list(payload.get("modules") or []),
+        extra_package_prefixes=extra_prefixes,
+    )
+    try:
+        _STATE_GUARD.verify_parameter_layout(model)
+    except ColdRestartRequiredError as exc:
+        tx.rollback()
+        _STATE_GUARD.tainted_reason = str(exc)
+        raise
+
     recapture = bool(payload.get("recapture_graphs", True))
     recaptured = False
     if recapture and summary["rebound_symbols"]:
-        model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
         try:
             recaptured = recapture_sglang_graphs(model_runner, scheduler)
-        except Exception:
+            _STATE_GUARD.verify_parameter_layout(model)
+        except Exception as exc:
             tx.rollback()
+            with contextlib.suppress(Exception):
+                recapture_sglang_graphs(model_runner, scheduler)
+            if isinstance(exc, ColdRestartRequiredError):
+                _STATE_GUARD.tainted_reason = str(exc)
+                raise
+            if not ACTIVE_TRANSACTIONS:
+                try:
+                    _STATE_GUARD.verify_process_state()
+                except ColdRestartRequiredError as drift_exc:
+                    _STATE_GUARD.tainted_reason = str(drift_exc)
+                    raise drift_exc from exc
             raise
     ACTIVE_TRANSACTIONS.append((tx, recaptured))
     return {
@@ -356,66 +427,220 @@ def apply_hot_code(scheduler: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
-    """Release existing SGLang CUDA Graph pools and recapture target, draft, and supergraph runners."""
+    """Release existing SGLang CUDA Graph pools and recapture target, draft, and supergraph runners.
+
+    Temporarily sets `enable_register_for_capturing = False` across Custom AllReduce instances
+    during recapture so dozens of hot recaptures never overflow the fixed IPC rank-data buffer.
+    """
     if model_runner is None:
         return False
     import gc
 
     import torch
-    from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-        drop_elastic_cuda_graph_state,
-    )
 
     draft_worker = getattr(scheduler, "draft_worker", None)
-    if draft_worker is not None:
-        if getattr(draft_worker, "_cycle_supergraph_runner", None) is not None:
-            super_runner = draft_worker._cycle_supergraph_runner
-            draft_worker._cycle_supergraph_runner = None
-            del super_runner
-        if isinstance(getattr(draft_worker, "_conf_states", None), dict):
-            draft_worker._conf_states.clear()
-        inner_draft = getattr(draft_worker, "_draft_worker", None) or draft_worker
-        for attr in ("cuda_graph_runner", "cuda_graph_runner_for_draft_extend"):
-            if getattr(inner_draft, attr, None) is not None:
-                setattr(inner_draft, attr, None)
-
     eager = getattr(model_runner, "eager_runner", None)
     prefill = getattr(model_runner, "prefill_cuda_graph_runner", None)
     decode = getattr(model_runner, "decode_cuda_graph_runner", None)
     had_prefill = prefill is not None and prefill is not eager
-    if had_prefill:
-        drop_elastic_cuda_graph_state(decode_runner=prefill, eager_runner=eager)
-        model_runner.prefill_cuda_graph_runner = eager
-    if decode is not None and decode is not eager:
-        drop_elastic_cuda_graph_state(decode_runner=decode, eager_runner=eager)
-        model_runner.decode_cuda_graph_runner = None
+
+    with _temporary_custom_allreduce_copy_in(model_runner, scheduler):
+        # Fast native path when decode-only recapture is available and no prefill/draft graphs exist.
+        if (
+            draft_worker is None
+            and not had_prefill
+            and callable(getattr(model_runner, "recapture_decode_cuda_graph", None))
+        ):
+            with torch.no_grad():
+                model_runner.recapture_decode_cuda_graph()
+            return True
+
+        if draft_worker is not None:
+            if getattr(draft_worker, "_cycle_supergraph_runner", None) is not None:
+                super_runner = draft_worker._cycle_supergraph_runner
+                _cleanup_graph_runner(super_runner, None)
+                draft_worker._cycle_supergraph_runner = None
+                del super_runner
+            if isinstance(getattr(draft_worker, "_conf_states", None), dict):
+                draft_worker._conf_states.clear()
+            inner_draft = getattr(draft_worker, "_draft_worker", None) or draft_worker
+            inner_mr = getattr(inner_draft, "model_runner", None)
+            for holder in (inner_draft, inner_mr):
+                if holder is None:
+                    continue
+                holder_eager = getattr(holder, "eager_runner", None)
+                for attr in (
+                    "cuda_graph_runner",
+                    "decode_cuda_graph_runner",
+                    "cuda_graph_runner_for_draft_extend",
+                ):
+                    old_runner = getattr(holder, attr, None)
+                    if old_runner is not None and old_runner is not holder_eager:
+                        _cleanup_graph_runner(old_runner, holder_eager)
+                        setattr(holder, attr, None)
+
+        if had_prefill:
+            _release_sglang_graph_state(prefill, eager)
+            model_runner.prefill_cuda_graph_runner = eager
+        if decode is not None and decode is not eager:
+            _release_sglang_graph_state(decode, eager)
+            model_runner.decode_cuda_graph_runner = None
+
+        legacy_cg = getattr(model_runner, "cuda_graph_runner", None)
+        if legacy_cg is not None and legacy_cg is not decode and legacy_cg is not eager:
+            _release_sglang_graph_state(legacy_cg, eager)
+            model_runner.cuda_graph_runner = None
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        with torch.no_grad():
+            if had_prefill:
+                if callable(getattr(model_runner, "init_prefill_cuda_graph", None)):
+                    model_runner.init_prefill_cuda_graph()
+                else:
+                    from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                        capture_prefill_graph,
+                    )
+
+                    model_runner.prefill_cuda_graph_runner = capture_prefill_graph(
+                        model_runner=model_runner,
+                        eager_runner=eager,
+                    ).runner
+
+            if callable(getattr(model_runner, "init_decode_cuda_graph", None)):
+                model_runner.init_decode_cuda_graph()
+            elif callable(getattr(model_runner, "init_cuda_graphs", None)):
+                model_runner.init_cuda_graphs()
+
+            if draft_worker is not None:
+                if hasattr(draft_worker, "init_cuda_graphs"):
+                    draft_worker.init_cuda_graphs()
+                elif hasattr(draft_worker, "_capture_cuda_graphs"):
+                    draft_worker._capture_cuda_graphs()
+    return True
+
+
+def _cleanup_graph_runner(runner: Any, eager_runner: Any) -> None:
+    """Release backend graph exec handles and break runner <-> backend reference cycles."""
+    if runner is None or runner is eager_runner:
+        return
+    backend = getattr(runner, "backend", None)
+    if backend is not None and callable(getattr(backend, "cleanup", None)):
+        backend.cleanup()
+    elif callable(getattr(runner, "close", None)):
+        runner.close()
+    graphs_dict = getattr(runner, "graphs", None)
+    if isinstance(graphs_dict, dict):
+        graphs_dict.clear()
+
+
+def _release_sglang_graph_state(runner: Any, eager_runner: Any) -> None:
+    """Release SGLang CUDA Graph pools cleanly across upstream and MetaX MACA SGLang versions."""
+    import gc
+
+    import torch
+
+    with contextlib.suppress(ImportError):
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            drop_elastic_cuda_graph_state,
+        )
+
+        drop_elastic_cuda_graph_state(decode_runner=runner, eager_runner=eager_runner)
+        return
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    _cleanup_graph_runner(runner, eager_runner)
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    for mod_name in (
+        "sglang.srt.model_executor.runner",
+        "sglang.srt.model_executor.runner.base_cuda_graph_runner",
+        "sglang.srt.model_executor.cuda_graph_runner",
+    ):
+        mod = sys.modules.get(mod_name)
+        reset_pool = getattr(mod, "set_global_graph_memory_pool", None) if mod is not None else None
+        if callable(reset_pool):
+            reset_pool(None)
+            break
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    with torch.no_grad():
-        if had_prefill:
-            from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-                capture_prefill_graph,
-            )
 
-            model_runner.prefill_cuda_graph_runner = capture_prefill_graph(
-                model_runner=model_runner,
-                eager_runner=eager,
-            ).runner
+@contextlib.contextmanager
+def _temporary_custom_allreduce_copy_in(model_runner: Any, scheduler: Any) -> Iterator[None]:
+    """Disable Custom AllReduce IPC buffer registration during hot CUDA Graph recapture."""
+    if os.environ.get(REGISTERED_CUSTOM_AR_ENV, "0").strip() == "1":
+        yield
+        return
+    comms = _discover_custom_allreduce_comms(model_runner, scheduler)
+    previous = [(comm, bool(comm.enable_register_for_capturing)) for comm in comms]
+    try:
+        for comm, _ in previous:
+            comm.enable_register_for_capturing = False
+        yield
+    finally:
+        for comm, prev_flag in previous:
+            comm.enable_register_for_capturing = prev_flag
 
-        model_runner.init_decode_cuda_graph()
-        if draft_worker is not None:
-            if hasattr(draft_worker, "init_cuda_graphs"):
-                draft_worker.init_cuda_graphs()
-            elif hasattr(draft_worker, "_capture_cuda_graphs"):
-                draft_worker._capture_cuda_graphs()
-    return True
+
+def _discover_custom_allreduce_comms(model_runner: Any, scheduler: Any) -> list[Any]:
+    """Collect active Custom AllReduce instances across `parallel_state` and runner TP groups."""
+    found: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def add_comm(candidate_group_or_comm: Any) -> None:
+        if candidate_group_or_comm is None:
+            return
+        obj = (
+            candidate_group_or_comm()
+            if callable(candidate_group_or_comm)
+            else candidate_group_or_comm
+        )
+        if obj is None:
+            return
+        comm = (
+            obj if hasattr(obj, "enable_register_for_capturing") else getattr(obj, "ca_comm", None)
+        )
+        if (
+            comm is None
+            or getattr(comm, "disabled", True)
+            or not hasattr(comm, "enable_register_for_capturing")
+            or id(comm) in seen_ids
+        ):
+            return
+        seen_ids.add(id(comm))
+        found.append(comm)
+
+    parallel_state = sys.modules.get("sglang.srt.distributed.parallel_state")
+    if parallel_state is not None:
+        groups_dict = getattr(parallel_state, "_groups", None)
+        if isinstance(groups_dict, dict):
+            for ref in tuple(groups_dict.values()):
+                add_comm(ref)
+        for attr in ("_TP", "_WORLD", "_ATTN_TP"):
+            add_comm(getattr(parallel_state, attr, None))
+
+    draft_worker = getattr(scheduler, "draft_worker", None)
+    inner_draft = getattr(draft_worker, "_draft_worker", None) or draft_worker
+    draft_mr = getattr(inner_draft, "model_runner", None) if inner_draft is not None else None
+    for holder in (scheduler, model_runner, draft_worker, inner_draft, draft_mr):
+        if holder is not None:
+            add_comm(getattr(holder, "tp_group", None))
+            add_comm(getattr(holder, "ca_comm", None))
+    return found
 
 
 def rollback_last_transaction(scheduler: Any, *, all_transactions: bool = False) -> dict[str, Any]:
-    """Revert the latest (or all) hot transactions and recapture baseline CUDA Graphs if dirtied."""
+    """Revert the latest (or all) hot transactions, recapture graphs, and verify baseline state."""
+    model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
+    model = getattr(model_runner, "model", None)
     if not ACTIVE_TRANSACTIONS:
+        _STATE_GUARD.verify_parameter_layout(model)
+        _STATE_GUARD.verify_process_state()
         return {"ok": True, "rolled_back": 0, "graph_recaptured": False}
     need_recapture = False
     count = 0
@@ -428,24 +653,37 @@ def rollback_last_transaction(scheduler: Any, *, all_transactions: bool = False)
             break
     recaptured = False
     if need_recapture:
-        model_runner = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
         recaptured = recapture_sglang_graphs(model_runner, scheduler)
+    try:
+        _STATE_GUARD.verify_parameter_layout(model)
+        if not ACTIVE_TRANSACTIONS:
+            _STATE_GUARD.verify_process_state()
+    except ColdRestartRequiredError as exc:
+        _STATE_GUARD.tainted_reason = str(exc)
+        raise
     return {"ok": True, "rolled_back": count, "graph_recaptured": recaptured}
 
 
 def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
-    """Aggregate execution counts and dead-symbol flags across active hot transactions."""
+    """Aggregate execution counts, dead-symbol flags, and process-state drift diagnostics."""
     merged_counts: dict[str, int] = {}
     dead: list[str] = []
     for tx, _ in ACTIVE_TRANSACTIONS:
         for sym, cnt in tx.call_counts.items():
             merged_counts[sym] = merged_counts.get(sym, 0) + cnt
         dead.extend(tx.dead_symbols())
+    drift = _STATE_GUARD.state_drift()
     return {
-        "ok": True,
+        "ok": _STATE_GUARD.tainted_reason is None,
         "active_transactions": len(ACTIVE_TRANSACTIONS),
         "call_counts": merged_counts,
         "dead_symbols": sorted(set(dead)),
+        "state_drift": drift,
+        **(
+            {"cold_restart_required": True, "tainted_reason": _STATE_GUARD.tainted_reason}
+            if _STATE_GUARD.tainted_reason
+            else {}
+        ),
     }
 
 
@@ -454,42 +692,90 @@ def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
 # ------------------------------------------------------------------
 
 
-def diff_python_modules(base_dir: Path, candidate_dir: Path) -> list[dict[str, str]]:
-    """Collect modified `.py` files between `base_dir` and `candidate_dir` without requiring `.git`."""
-    base_files = list_python_files(base_dir)
-    cand_files = list_python_files(candidate_dir)
+def diff_python_modules(
+    base_dir: Path | Sequence[Path],
+    candidate_dir: Path | Sequence[Path],
+) -> list[dict[str, str]]:
+    """Collect modified `.py` files across one or more `(base_dir, candidate_dir)` roots.
 
-    for rel in sorted(set(base_files) - set(cand_files)):
-        raise ColdRestartRequiredError(f"Deleted Python file {rel} requires a worker restart.")
+    Automatically strips `pythonpath/`, `python/`, and `src/` source-container prefixes (and
+    recovers enclosing package names when pointing directly at a package directory with
+    `__init__.py`) so both engine core trees and out-of-tree plugins (`SGLANG_EXTERNAL_MODEL_PACKAGE`)
+    resolve to their exact importable `sys.modules` names without requiring `.git`.
+    """
+    base_roots = [base_dir] if isinstance(base_dir, Path) else list(base_dir)
+    cand_roots = [candidate_dir] if isinstance(candidate_dir, Path) else list(candidate_dir)
+    if len(base_roots) != len(cand_roots):
+        raise ValueError(
+            f"base_dir count ({len(base_roots)}) must match candidate_dir count ({len(cand_roots)})."
+        )
 
     modules: list[dict[str, str]] = []
-    for rel in sorted(cand_files):
-        cand_fp = cand_files[rel]
-        base_fp = base_files.get(rel)
-        if base_fp is not None:
-            cand_st, base_st = cand_fp.stat(), base_fp.stat()
-            if (cand_st.st_dev, cand_st.st_ino) == (base_st.st_dev, base_st.st_ino):
-                continue
-            if cand_st.st_size == base_st.st_size and cand_fp.read_bytes() == base_fp.read_bytes():
-                continue
+    seen_modules: set[str] = set()
+    for b_root, c_root in zip(base_roots, cand_roots, strict=True):
+        b_resolved = b_root.resolve()
+        c_resolved = c_root.resolve()
+        base_files = list_python_files(b_resolved)
+        cand_files = list_python_files(c_resolved)
 
-        mod_rel = rel
-        for prefix in ("python/", "src/"):
-            if mod_rel.startswith(prefix):
-                mod_rel = mod_rel[len(prefix) :]
-                break
-        if mod_rel.endswith("/__init__.py"):
-            mod_name = mod_rel[: -len("/__init__.py")].replace("/", ".")
-        else:
-            mod_name = mod_rel[:-3].replace("/", ".")
-        entry: dict[str, str] = {
-            "module_name": mod_name,
-            "new_source": cand_fp.read_text(encoding="utf-8"),
-        }
-        if base_fp is not None:
-            entry["original_source"] = base_fp.read_text(encoding="utf-8")
-        modules.append(entry)
+        for rel in sorted(set(base_files) - set(cand_files)):
+            raise ColdRestartRequiredError(f"Deleted Python file {rel} requires a worker restart.")
+
+        for rel in sorted(cand_files):
+            cand_fp = cand_files[rel]
+            base_fp = base_files.get(rel)
+            if base_fp is not None:
+                cand_st, base_st = cand_fp.stat(), base_fp.stat()
+                if (cand_st.st_dev, cand_st.st_ino) == (base_st.st_dev, base_st.st_ino):
+                    continue
+                if (
+                    cand_st.st_size == base_st.st_size
+                    and cand_fp.read_bytes() == base_fp.read_bytes()
+                ):
+                    continue
+
+            mod_name = _infer_module_name(c_resolved, rel)
+            if mod_name in seen_modules:
+                raise ValueError(f"Duplicate modified module {mod_name!r} across candidate roots.")
+            seen_modules.add(mod_name)
+
+            entry: dict[str, str] = {
+                "module_name": mod_name,
+                "new_source": cand_fp.read_text(encoding="utf-8"),
+            }
+            if base_fp is not None:
+                entry["original_source"] = base_fp.read_text(encoding="utf-8")
+            modules.append(entry)
     return modules
+
+
+def _infer_module_name(root: Path, rel_posix: str) -> str:
+    """Resolve importable dotted `module_name` from `root` and relative POSIX path `rel_posix`."""
+    parts = [seg for seg in rel_posix.split("/") if seg and seg != "."]
+    if (root / "__init__.py").is_file():
+        pkg_chain: list[str] = []
+        cur = root
+        while (cur / "__init__.py").is_file():
+            pkg_chain.append(cur.name)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        parts = [*reversed(pkg_chain), *parts]
+    else:
+        lower_dirs = [seg.lower() for seg in parts[:-1]]
+        if "pythonpath" in lower_dirs:
+            last_idx = max(idx for idx, seg in enumerate(lower_dirs) if seg == "pythonpath")
+            parts = parts[last_idx + 1 :]
+        elif len(parts) > 1 and parts[0] in ("python", "src"):
+            parts = parts[1:]
+
+    if parts[-1] == "__init__.py":
+        mod_parts = parts[:-1]
+        if not mod_parts:
+            return root.name
+        return ".".join(mod_parts)
+    parts[-1] = parts[-1][:-3]
+    return ".".join(parts)
 
 
 def list_python_files(root: Path) -> dict[str, Path]:

@@ -25,16 +25,16 @@ Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building 
 ## Inputs and startup discovery
 
 - Task specification: Target model ID, precision and context-window constraints, concurrency regimes (`c=1` interactivity vs high-concurrency throughput), hardware unit limits, and server plus benchmark commands (see [SGLang Throughput Optimization](../../../../../tasks/inference/sglang-throughput.md)).
-- Startup profiles: Before multi-branch iteration, `Explorer` maps model dimensions, hybrid/MoE layer layout, KV capacity, and roofline bounds into `shared/target_profile.md`, while `Experimenter` verifies GPU SKUs, interconnects, dynamic device leases, and warm-server startup in `shared/experiment_runbook.md`.
+- Startup profiles: Before multi-branch iteration, `Explorer` maps model dimensions, hybrid/MoE layer layout, stage-split `EXTEND` and `DECODE` source hotspots, and Roofline bounds into `shared/target_profile.md`, while `Experimenter` verifies accelerator SKUs (`nvidia-smi` or MetaX `mx-smi`), interconnects, dynamic device leases, persistent host compiler-cache mounts, and Rank-0 sublayer captures in `shared/experiment_runbook.md`.
 - Reference reuse: Compatible `--reference` sessions can seed `#0` directly or share verified profiles and runbooks when hardware capacity and constraints match.
 
 ## Outputs and caches
 
 - Customized serving codebase: Verified kernel, scheduler, graph, and runtime changes isolated under `workspaces/<id>-<slug>/` and summarized in `report.md` and `explorations/frontier_brief.md`.
-- Persistent compiler and weight caches: Shared per-workflow directory at `<cache-dir>/workflows/task-inference/` (`HF_HOME`, Triton, TorchInductor, FlashInfer, and pre-warmed page-cache/IPC weight helpers) preserved across `forersi delete`.
-- Serving knowledge: Topic-indexed `knowledge_base/` articles covering attention/recurrent state, MoE execution, speculative decoding, quantization, graph runtimes, collectives, KV storage, and steady-state evaluation.
+- Persistent compiler, weight, and sublayer-capture caches: Shared per-workflow directory at `<cache-dir>/workflows/task-inference/` preserving host-mounted JIT/FX/TileLang/Triton/FlashInfer compiler caches, pre-warmed PageCache or IPC weight helpers, stage trace inventories, and Rank-0 sublayer `.pt` snapshots across `forersi delete`.
+- Fast-screening toolkit and serving knowledge: Topic-indexed `knowledge_base/` articles and zero-dependency Python tools for `<5 s` single-GPU captured-sublayer replay, CUDA and MetaX MACA stage-split trace attribution, engine and external-plugin AST hot-rebinding, two-stage HTTP numerical parity gates, and anytime-valid sequential early stopping.
 
 ## Operating boundaries
 
 - Fixed constraints hold end to end: Declared precision/quantization limits, context lengths, lossless attention/state semantics, and quality checks (such as `GSM8K` or teacher-forced token parity) cannot be relaxed for speed.
-- Screening vs promotion parity: Standalone 1-GPU kernel probes, dummy-weight dry runs, and trimmed CUDA Graph screening runs record `status="reference"` only; `status="valid"` promotion requires a clean cached server run completing 100% of the `#0` workload with zero errors, zero grace-period cancellations, and flushed caches between concurrencies.
+- Screening vs promotion parity: Single-GPU `<5 s` captured-sublayer replays, dummy-weight dry runs, resident hot-swapped worker checks, and early-stopped streaming sweeps record `status="reference"` only; `status="valid"` promotion requires a clean cached server run completing 100% of the `#0` workload with zero errors, zero grace-period cancellations, and flushed caches between concurrencies.
