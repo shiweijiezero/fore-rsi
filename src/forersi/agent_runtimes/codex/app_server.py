@@ -6,7 +6,9 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncGenerator, Callable, Sequence
+import tomllib
+from collections import OrderedDict
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
@@ -36,6 +38,10 @@ __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
     "codex_context_config_overrides",
+    "configured_codex_model",
+    "load_codex_toml_config",
+    "read_codex_effective_config",
+    "resolve_cached_or_toml_codex_config",
     "resolve_codex_auto_compact_tokens",
 ]
 
@@ -238,6 +244,7 @@ class CodexAppServer:
         """
         cwd = str(Path.cwd())
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
+        store_cached_codex_config(self.codex_home, Path(cwd), native)
         active_model = await self.resolve_active_model(
             native, thread_id=thread_id, requested_model=model
         )
@@ -837,13 +844,13 @@ class CodexAppServer:
         requested_model: str | None,
     ) -> str | None:
         """Return the model slug that will execute turns on this member's Codex thread."""
-        if requested_model:
-            return requested_model
+        if requested_model and requested_model.strip():
+            return requested_model.strip()
         if thread_id is not None:
             existing = (await self.request("thread/read", {"threadId": thread_id}))["thread"]
             if isinstance(existing_model := existing.get("model"), str) and existing_model:
                 return existing_model
-        if isinstance(configured := native.get("model"), str) and configured:
+        if configured := configured_codex_model(native):
             return configured
         models = (await self.request("model/list", {"limit": 50})).get("data") or []
         for entry in models:
@@ -864,6 +871,188 @@ class CodexAppServer:
 
 
 DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT = 95
+MAX_CODEX_CONFIG_CACHE_ENTRIES = 32
+CODEX_EFFECTIVE_CONFIG_CACHE: OrderedDict[
+    tuple[str, str],
+    tuple[tuple[tuple[str, int, int], ...], dict[str, Any]],
+] = OrderedDict()
+
+
+def configured_codex_model(
+    native: Mapping[str, Any],
+    requested_model: str | None = None,
+) -> str | None:
+    """Return `requested_model` when non-empty, else the non-empty `model` from `native`."""
+    if requested_model and requested_model.strip():
+        return requested_model.strip()
+    raw_default = native.get("model")
+    return raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+
+
+async def read_codex_effective_config(
+    executable: Path,
+    *,
+    codex_home: Path,
+    cwd: Path,
+) -> dict[str, Any]:
+    """Read Codex's resolved config via `app-server` `config/read` (mtime-cached, TOML fallback)."""
+    resolved_home = codex_home.expanduser().resolve()
+    resolved_cwd = cwd.expanduser().resolve()
+    cache_key = (str(resolved_home), str(resolved_cwd))
+    signature = codex_config_mtime_signature(resolved_home, resolved_cwd)
+    cached = CODEX_EFFECTIVE_CONFIG_CACHE.get(cache_key)
+    if cached is not None and cached[0] == signature:
+        CODEX_EFFECTIVE_CONFIG_CACHE.move_to_end(cache_key)
+        return dict(cached[1])
+
+    server = CodexAppServer()
+    try:
+        await server.start(executable, [], codex_home=str(resolved_home))
+        native = (await server.request("config/read", {"cwd": str(resolved_cwd)}))["config"]
+        if isinstance(native, dict):
+            store_cached_codex_config(resolved_home, resolved_cwd, native, signature=signature)
+            return dict(native)
+    except (OSError, ValueError, TimeoutError, WebSocketException, CodexAppServerError):
+        pass
+    finally:
+        await server.close()
+    return load_codex_toml_config(resolved_home, resolved_cwd)
+
+
+def resolve_cached_or_toml_codex_config(codex_home: Path, cwd: Path) -> dict[str, Any]:
+    """Return a fresh `config/read` cache hit for `(codex_home, cwd)` or deep-merged TOML config."""
+    resolved_home = codex_home.expanduser().resolve()
+    resolved_cwd = cwd.expanduser().resolve()
+    cache_key = (str(resolved_home), str(resolved_cwd))
+    signature = codex_config_mtime_signature(resolved_home, resolved_cwd)
+    cached = CODEX_EFFECTIVE_CONFIG_CACHE.get(cache_key)
+    if cached is not None and cached[0] == signature:
+        CODEX_EFFECTIVE_CONFIG_CACHE.move_to_end(cache_key)
+        return dict(cached[1])
+    return load_codex_toml_config(resolved_home, resolved_cwd)
+
+
+def store_cached_codex_config(
+    codex_home: Path,
+    cwd: Path,
+    native: Mapping[str, Any],
+    *,
+    signature: tuple[tuple[str, int, int], ...] | None = None,
+) -> None:
+    """Record a resolved `config/read` snapshot in `CODEX_EFFECTIVE_CONFIG_CACHE`."""
+    resolved_home = codex_home.expanduser().resolve()
+    resolved_cwd = cwd.expanduser().resolve()
+    cache_key = (str(resolved_home), str(resolved_cwd))
+    sig = (
+        signature
+        if signature is not None
+        else codex_config_mtime_signature(resolved_home, resolved_cwd)
+    )
+    CODEX_EFFECTIVE_CONFIG_CACHE[cache_key] = (sig, dict(native))
+    CODEX_EFFECTIVE_CONFIG_CACHE.move_to_end(cache_key)
+    while len(CODEX_EFFECTIVE_CONFIG_CACHE) > MAX_CODEX_CONFIG_CACHE_ENTRIES:
+        CODEX_EFFECTIVE_CONFIG_CACHE.popitem(last=False)
+
+
+def codex_config_mtime_signature(
+    codex_home: Path,
+    cwd: Path,
+) -> tuple[tuple[str, int, int], ...]:
+    """Build a `(path, mtime_ns, size)` fingerprint across user, profile, and ancestor configs."""
+    candidates: list[Path] = [codex_home / "config.toml"]
+    if codex_home.is_dir():
+        with suppress(OSError):
+            candidates.extend(sorted(codex_home.glob("*.config.toml")))
+    for ancestor in reversed((cwd, *cwd.parents)):
+        candidates.append(ancestor / ".codex" / "config.toml")
+    entries: list[tuple[str, int, int]] = []
+    for candidate in dict.fromkeys(candidates):
+        with suppress(OSError):
+            if candidate.is_file():
+                stat = candidate.stat()
+                entries.append((str(candidate), stat.st_mtime_ns, stat.st_size))
+    return tuple(entries)
+
+
+def load_codex_toml_config(codex_home: Path, cwd: Path) -> dict[str, Any]:
+    """Deep-merge `$CODEX_HOME/config.toml`, active profile config, and trusted `.codex/config.toml`."""
+    resolved_home = codex_home.expanduser().resolve()
+    resolved_cwd = cwd.expanduser().resolve()
+    merged = read_toml_dict(resolved_home / "config.toml")
+
+    trusted_roots = resolve_trusted_codex_roots(merged.get("projects"))
+    for ancestor in codex_project_config_ancestors(resolved_cwd):
+        project_cfg = ancestor / ".codex" / "config.toml"
+        if project_cfg.is_file() and is_trusted_codex_project(ancestor, trusted_roots):
+            merged = deep_merge_toml_dicts(merged, read_toml_dict(project_cfg))
+
+    profile_name = merged.get("profile")
+    if isinstance(profile_name, str) and profile_name.strip():
+        clean_profile = profile_name.strip()
+        profile_file = resolved_home / f"{clean_profile}.config.toml"
+        if profile_file.is_file():
+            merged = deep_merge_toml_dicts(merged, read_toml_dict(profile_file))
+        profiles_table = merged.get("profiles")
+        if isinstance(profiles_table, dict) and isinstance(
+            profile_table := profiles_table.get(clean_profile), dict
+        ):
+            merged = deep_merge_toml_dicts(merged, profile_table)
+    return merged
+
+
+def read_toml_dict(path: Path) -> dict[str, Any]:
+    """Parse `path` as a TOML dictionary, returning `{}` when absent or malformed."""
+    if not path.is_file():
+        return {}
+    with suppress(OSError, tomllib.TOMLDecodeError):
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def deep_merge_toml_dicts(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
+    """Recursively merge `overlay` onto `base` so nested TOML tables preserve sibling keys."""
+    result: dict[str, Any] = dict(base)
+    for key, value in overlay.items():
+        prior = result.get(key)
+        if isinstance(prior, Mapping) and isinstance(value, Mapping):
+            result[key] = deep_merge_toml_dicts(prior, value)
+        else:
+            result[key] = value
+    return result
+
+
+def codex_project_config_ancestors(cwd: Path) -> tuple[Path, ...]:
+    """Return project directories from enclosing Git root down to `cwd` (or `(cwd,)` outside Git)."""
+    chain: list[Path] = []
+    for candidate in (cwd, *cwd.parents):
+        chain.append(candidate)
+        git_marker = candidate / ".git"
+        if git_marker.is_file() or (git_marker / "HEAD").is_file():
+            return tuple(reversed(chain))
+    return (cwd,)
+
+
+def resolve_trusted_codex_roots(projects: object) -> tuple[Path, ...]:
+    """Extract resolved directory roots marked `trust_level = "trusted"` in `config.toml`."""
+    if not isinstance(projects, Mapping):
+        return ()
+    roots: list[Path] = []
+    for raw_path, meta in projects.items():
+        if (
+            isinstance(raw_path, str)
+            and isinstance(meta, Mapping)
+            and meta.get("trust_level") == "trusted"
+        ):
+            with suppress(OSError):
+                roots.append(Path(raw_path).expanduser().resolve())
+    return tuple(roots)
+
+
+def is_trusted_codex_project(directory: Path, trusted_roots: Sequence[Path]) -> bool:
+    """Return whether `directory` lies within a trusted Codex project root."""
+    return any(directory == root or directory.is_relative_to(root) for root in trusted_roots)
 
 
 def codex_context_config_overrides(
@@ -875,14 +1064,16 @@ def codex_context_config_overrides(
 ) -> dict[str, int]:
     """Return Codex config overrides unlocking catalog capacity and setting the compaction limit."""
     overrides: dict[str, int] = {}
-    max_capacity, effective_pct = resolve_codex_model_window_spec(native, codex_home, active_model)
+    max_capacity, effective_pct, allow_window_unlock = resolve_codex_model_window_spec(
+        native, codex_home, active_model
+    )
     explicit_window = native.get("model_context_window")
     has_explicit_window = (
         isinstance(explicit_window, int)
         and not isinstance(explicit_window, bool)
         and explicit_window > 0
     )
-    if not has_explicit_window and max_capacity is not None:
+    if not has_explicit_window and allow_window_unlock and max_capacity is not None:
         overrides["model_context_window"] = max_capacity
     if (
         native.get("model_auto_compact_token_limit") is None
@@ -907,7 +1098,9 @@ def resolve_codex_auto_compact_tokens(
     auto_compact_tokens: int,
 ) -> int:
     """Compute Codex's effective auto-compaction trigger threshold from `native` config and catalogs."""
-    max_capacity, effective_pct = resolve_codex_model_window_spec(native, codex_home, active_model)
+    max_capacity, effective_pct, _ = resolve_codex_model_window_spec(
+        native, codex_home, active_model
+    )
     explicit_window = native.get("model_context_window")
     window = (
         explicit_window
@@ -917,9 +1110,7 @@ def resolve_codex_auto_compact_tokens(
         else max_capacity
     )
     effective_window = (
-        max(1, window * effective_pct // 100)
-        if isinstance(window, int) and window > 0
-        else None
+        max(1, window * effective_pct // 100) if isinstance(window, int) and window > 0 else None
     )
     explicit_limit = native.get("model_auto_compact_token_limit")
     if (
@@ -949,33 +1140,40 @@ def resolve_codex_model_window_spec(
     native: dict[str, Any],
     codex_home: Path,
     active_model: str | None,
-) -> tuple[int | None, int]:
-    """Return `(max_context_window, effective_context_window_percent)` for `active_model`."""
+) -> tuple[int | None, int, bool]:
+    """Return `(max_context_window, effective_context_window_percent, allow_window_unlock)`."""
     if catalog_setting := native.get("model_catalog_json"):
         catalog_path = Path(str(catalog_setting)).expanduser()
         if not catalog_path.is_absolute():
             catalog_path = codex_home / catalog_path
         effective_slug = active_model or default_catalog_model_slug(catalog_path)
-        return catalog_window_spec(catalog_path, effective_slug)
+        capacity, pct = catalog_window_spec(catalog_path, effective_slug)
+        return capacity, pct, True
 
     providers = native.get("model_providers")
     provider_name = native.get("model_provider")
     provider_config = (
         providers.get(provider_name) if isinstance(providers, dict) and provider_name else None
     ) or {}
+    has_custom_endpoint = isinstance(provider_config, dict) and bool(
+        provider_config.get("base_url") or provider_config.get("model_catalog_url")
+    )
     uses_openai_catalog = (
-        provider_name in (None, "openai", "openai-http")
-        and isinstance(provider_config, dict)
-        and not provider_config.get("base_url")
-        and not provider_config.get("model_catalog_url")
+        provider_name in (None, "openai", "openai-http") and not has_custom_endpoint
     )
     if uses_openai_catalog:
         cache_path = codex_home / "models_cache.json"
         effective_slug = active_model or default_catalog_model_slug(cache_path)
         capacity, pct = catalog_window_spec(cache_path, effective_slug)
         if capacity is not None:
-            return capacity, pct
-    return infer_model_context_capacity(active_model), DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT
+            return capacity, pct, True
+    if isinstance(provider_config, dict) and provider_config.get("model_catalog_url"):
+        return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT, False
+    return (
+        infer_model_context_capacity(active_model),
+        DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT,
+        not has_custom_endpoint,
+    )
 
 
 def default_catalog_model_slug(catalog_path: Path) -> str | None:
@@ -989,11 +1187,7 @@ def default_catalog_model_slug(catalog_path: Path) -> str | None:
     if not isinstance(models, list):
         return None
     for entry in models:
-        if (
-            isinstance(entry, dict)
-            and isinstance(slug := entry.get("slug"), str)
-            and slug.strip()
-        ):
+        if isinstance(entry, dict) and isinstance(slug := entry.get("slug"), str) and slug.strip():
             return slug.strip()
     return None
 

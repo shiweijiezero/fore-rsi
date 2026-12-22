@@ -19,7 +19,7 @@ from subprocess import CalledProcessError
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.pricing import (
@@ -226,28 +226,6 @@ class AgentTeam(BaseModel):
         ),
     )
     team_comments: list[str]
-
-    @model_validator(mode="before")
-    @classmethod
-    def migrate_legacy_compaction_fields(cls, data: object) -> object:
-        """Translate legacy saved `context_window_tokens` / `auto_compact_percent` revisions."""
-        if not isinstance(data, Mapping) or "auto_compact_tokens" in data:
-            return data
-        if "context_window_tokens" not in data and "auto_compact_percent" not in data:
-            return data
-        updated = dict(data)
-        legacy_window = updated.pop("context_window_tokens", None)
-        legacy_pct = updated.pop("auto_compact_percent", None)
-        if isinstance(legacy_window, int) and not isinstance(legacy_window, bool):
-            pct = (
-                legacy_pct
-                if isinstance(legacy_pct, int)
-                and not isinstance(legacy_pct, bool)
-                and 10 <= legacy_pct <= 100
-                else 100
-            )
-            updated["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
-        return updated
 
     @property
     def effective_auto_compact_tokens(self) -> int:
@@ -623,7 +601,7 @@ class Task:
         loaded: TaskRevision | None = None
         while (path := self.directory / f"revision_{next_num}.json").is_file():
             try:
-                submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
+                submission = load_persisted_task_submission(path)
             except (OSError, ValueError):
                 break
             loaded = TaskRevision(next_num, path, submission)
@@ -916,7 +894,7 @@ class Task:
         """Populate revisions, `recorded_stop`, cumulative usage, and `base_elapsed_seconds` from disk."""
         revision_number = 1
         while (path := self.directory / f"revision_{revision_number}.json").is_file():
-            submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
+            submission = load_persisted_task_submission(path)
             self.task_revisions.append(TaskRevision(revision_number, path, submission))
             revision_number += 1
         self.recorded_stop = read_task_stop(self.session_directory)
@@ -1044,6 +1022,33 @@ def find_unpriced_budget_models(
             unpriced.append(model_name)
             seen_slugs.update(slugs)
     return tuple(unpriced)
+
+
+def load_persisted_task_submission(path: Path) -> TaskSubmission:
+    """Load `revision_<N>.json` from disk, migrating pre-`auto_compact_tokens` saved revisions."""
+    raw_text = path.read_text(encoding="utf-8")
+    raw = json.loads(raw_text)
+    if (
+        isinstance(raw, dict)
+        and isinstance(team := raw.get("agent_team"), dict)
+        and ("context_window_tokens" in team or "auto_compact_percent" in team)
+    ):
+        updated_team = dict(team)
+        legacy_window = updated_team.pop("context_window_tokens", None)
+        legacy_pct = updated_team.pop("auto_compact_percent", None)
+        if "auto_compact_tokens" not in updated_team and (
+            isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
+        ):
+            pct = (
+                legacy_pct
+                if isinstance(legacy_pct, int)
+                and not isinstance(legacy_pct, bool)
+                and 10 <= legacy_pct <= 100
+                else 100
+            )
+            updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
+        raw_text = json.dumps({**raw, "agent_team": updated_team})
+    return TaskSubmission.model_validate_json(raw_text)
 
 
 def format_usd_bound(amount: float) -> str:

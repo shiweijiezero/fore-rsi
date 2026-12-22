@@ -39,10 +39,19 @@ CLAUDE_OUTPUT_RESERVE_TOKENS = 20_000
 CLAUDE_COMPACT_BUFFER_TOKENS = 13_000
 CLAUDE_AUTOCOMPACT_RESERVE_TOKENS = CLAUDE_OUTPUT_RESERVE_TOKENS + CLAUDE_COMPACT_BUFFER_TOKENS
 
-CLAUDE_ALIASES = frozenset({"default", "best", "fable", "sonnet", "opus", "haiku", "opusplan"})
 CLAUDE_META_ALIASES = frozenset({"default", "best", "opusplan"})
-CLAUDE_1M_CAPABLE_ALIASES = frozenset({"default", "best", "opusplan", "fable", "opus", "sonnet"})
-CLAUDE_1M_CAPABLE_SLUGS = frozenset({"claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-4-5"})
+CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES = frozenset({"opus"})
+CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES = frozenset({"sonnet"})
+CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS = frozenset({"claude-opus-4-6"})
+CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS = frozenset({"claude-sonnet-4-6", "claude-sonnet-4-5"})
+CLAUDE_1M_OPT_IN_SLUGS = CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS | CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS
+CLAUDE_1M_CAPABLE_ALIASES = (
+    CLAUDE_META_ALIASES
+    | frozenset({"fable"})
+    | CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES
+    | CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES
+)
+CLAUDE_ALIASES = CLAUDE_1M_CAPABLE_ALIASES | frozenset({"haiku"})
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 SUBSCRIPTION_OPUS_1M_ORGS = frozenset(
     {"claude_max", "claude_ultra", "claude_team", "claude_enterprise"}
@@ -200,14 +209,14 @@ def upgrade_claude_1m_variant(
         return stripped
 
     full_1m_access, opus_4_6_included = claude_1m_entitlements(effective_env, oauth_account)
-    if lowered == "opus":
+    if lowered in CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES:
         return f"{stripped}[1m]" if opus_4_6_included else stripped
-    if lowered == "sonnet":
+    if lowered in CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES:
         return f"{stripped}[1m]" if full_1m_access else stripped
     slug = normalize_model_slug(stripped)
-    if slug == "claude-opus-4-6" and opus_4_6_included:
+    if slug in CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS and opus_4_6_included:
         return f"{stripped}[1m]"
-    if slug in {"claude-sonnet-4-6", "claude-sonnet-4-5"} and full_1m_access:
+    if slug in CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS and full_1m_access:
         return f"{stripped}[1m]"
     return stripped
 
@@ -220,7 +229,7 @@ def resolve_claude_autocompact_ceiling(
     if model is None:
         return 1_000_000
     base = model.strip().lower().removesuffix("[1m]").strip()
-    if base in CLAUDE_1M_CAPABLE_ALIASES or normalize_model_slug(base) in CLAUDE_1M_CAPABLE_SLUGS:
+    if base in CLAUDE_1M_CAPABLE_ALIASES or normalize_model_slug(base) in CLAUDE_1M_OPT_IN_SLUGS:
         return 1_000_000
     return capacity
 
@@ -232,13 +241,13 @@ def resolve_claude_context_capacity(model: str | None) -> int | None:
     lowered = model.strip().lower()
     if "[1m]" in lowered:
         return 1_000_000
-    if lowered in {"opus", "sonnet", "haiku"}:
-        return 200_000
-    if normalize_model_slug(lowered) in {
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
-        "claude-sonnet-4-5",
-    }:
+    if (
+        lowered
+        in (
+            CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES | CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES | {"haiku"}
+        )
+        or normalize_model_slug(lowered) in CLAUDE_1M_OPT_IN_SLUGS
+    ):
         return 200_000
     return infer_model_context_capacity(model)
 
@@ -313,7 +322,7 @@ def resolve_claude_effective_compact_tokens(
             "[1m]" not in clean_live.lower()
             and is_sub_1m_default
             and (launch_model is None or launch_model.lower() in CLAUDE_META_ALIASES)
-            and normalize_model_slug(clean_live) == "claude-opus-4-6"
+            and normalize_model_slug(clean_live) in CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS
         )
         active_model: str | None = (
             f"{clean_live}[1m]" if inherits_launch_1m or inherits_sub_default_1m else clean_live
