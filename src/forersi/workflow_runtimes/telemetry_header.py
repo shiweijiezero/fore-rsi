@@ -8,11 +8,11 @@ numbness with zero LLM token overhead:
   1. `build_zero_prose_telemetry_header(...)` feeds `Checker`, `Watchdog`, and `RsiDefaultWorkflow`
      a clear, conversational human-lead situational briefing grounded 100% in raw on-disk facts
      (zero author self-praise): worker vs oversight LLM spend share (`Watchdog` + `Checker` +
-     outer `Supervisor`), `#0` vs frontier vs external floor/target gaps (calling out any untouched
-     stronger external floor or cloned repo), workspace and `shared/` code footprint, per-node
-     duration/token/USD and multi-anchor measurements (`vs #0`, `vs parent`, `vs Floor`,
-     `vs Target`), raw `git diff --numstat` + untracked files, and live `InFlightPulseMonitor`
-     context-compaction, unprobed-write, and tool-error streaks.
+     outer `Supervisor`), cumulative `#0 -> frontier mature` and live `Base -> Current` active-slot
+     code-footprint deltas, workflow-aware frozen slice & verification ledgers on repository-slice
+     worktree sessions vs `#0`/external floor/target benchmark gaps on evaluation-pool sessions,
+     per-node duration/token/USD, raw `git diff --numstat` + untracked files, and live
+     `InFlightPulseMonitor` unsettled step age, tool-call churn, compactions, and error streaks.
   2. `build_global_situation_snapshot(...)` projects the shared on-disk Stigmergy state onto a
      readable live team status note for `Coordinator` whenever the human operator interacts or
      tasks are revised, without placing `Coordinator` in the critical path of worker slots.
@@ -43,6 +43,7 @@ from forersi.utils.research_fetch import (
     count_cached_corpus_entries,
     extract_session_untested_leads,
 )
+from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
@@ -85,6 +86,7 @@ from forersi.workflow_runtimes.oversight_spend import (
     read_checkpoint_json,
     resolve_effective_session_budget_and_usage,
 )
+from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task_state import (
     REFERENCE_LANDMARKS_FILENAME,
@@ -101,6 +103,7 @@ from forersi.workflow_runtimes.workspace_change_ledger import (
     collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
 )
+from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
@@ -109,6 +112,7 @@ __all__ = [
     "build_global_situation_snapshot",
     "build_zero_prose_telemetry_header",
     "collect_session_telemetry_metrics",
+    "resolve_cache_subdirs",
     "summarize_full_evaluation_durations",
 ]
 
@@ -118,6 +122,16 @@ _SETTLED_FILE_DELTAS_CACHE: OrderedDict[tuple[object, ...], tuple[tuple[str, int
     OrderedDict()
 )
 _SETTLED_NUMSTAT_CACHE: OrderedDict[tuple[object, ...], tuple[str, ...]] = OrderedDict()
+_SETTLED_LARGEST_MODULE_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_WORKFLOW_SLICE_MODE_CACHE: dict[str, bool] = {}
+_SLICE_CHECKPOINT_KEYS: frozenset[str] = frozenset(
+    {
+        "planned_slices",
+        "completed_slice_ids",
+        "candidate_base_revisions",
+        "slice_relay_count",
+    }
+)
 
 
 def _immutable_item_fingerprint(item: ExplorationItem | None) -> str | None:
@@ -126,6 +140,56 @@ def _immutable_item_fingerprint(item: ExplorationItem | None) -> str | None:
         return None
     fp = (item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint or "").strip()
     return fp or None
+
+
+def _settled_diff_cache_key(
+    item: ExplorationItem,
+    *,
+    ws_path: Path | None,
+    parent_item: ExplorationItem | None,
+    base_ws: Path | None,
+    base_fp: str | None,
+    archived_patch_path: Path | None,
+    extra: tuple[object, ...] = (),
+) -> tuple[tuple[object, ...] | None, Path | None]:
+    """Build an immutable settled-node diff cache key and resolved `archived_patch_path`."""
+    node_fp = _immutable_item_fingerprint(item)
+    parent_fp = _immutable_item_fingerprint(parent_item)
+    can_cache = bool(node_fp) and (parent_item is None or bool(parent_fp))
+    ws_alive = bool(ws_path is not None and ws_path.is_dir())
+    base_alive = bool(base_ws is not None and base_ws.is_dir())
+    patch_file = (
+        archived_patch_path
+        if (archived_patch_path is not None and archived_patch_path.is_file())
+        else None
+    )
+    if not can_cache or (not ws_alive and patch_file is None):
+        return None, patch_file
+    patch_mtime = 0
+    if not ws_alive and patch_file is not None:
+        with suppress(OSError):
+            patch_mtime = patch_file.stat().st_mtime_ns
+    key = (
+        str(ws_path) if ws_path is not None else "",
+        ws_alive,
+        node_fp,
+        str(base_ws) if base_ws is not None else "",
+        base_alive,
+        parent_fp or (base_fp or ""),
+        str(patch_file) if patch_file is not None else "",
+        patch_mtime,
+        *extra,
+    )
+    return key, patch_file
+
+
+def _lru_cache_put[KeyT, ValT](cache: OrderedDict[KeyT, ValT], key: KeyT, value: ValT) -> None:
+    """Insert `key -> value` into `cache` under `_SETTLED_CACHE_LOCK` with bounded LRU eviction."""
+    with _SETTLED_CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _SETTLED_CACHE_MAXSIZE:
+            cache.popitem(last=False)
 
 
 def _workspace_file_deltas(
@@ -138,37 +202,19 @@ def _workspace_file_deltas(
     archived_patch_path: Path | None,
 ) -> tuple[tuple[str, int, int], ...]:
     """Compute `(relative_path, added_lines, deleted_lines)` with O(1) memoization on immutable settled nodes."""
-    node_fp = _immutable_item_fingerprint(item)
-    parent_fp = _immutable_item_fingerprint(parent_item)
-    can_cache = bool(node_fp) and (parent_item is None or bool(parent_fp))
-    ws_alive = bool(ws_path is not None and ws_path.is_dir())
-    base_alive = bool(base_ws is not None and base_ws.is_dir())
-    patch_file = (
-        archived_patch_path
-        if (archived_patch_path is not None and archived_patch_path.is_file())
-        else None
+    cache_key, patch_file = _settled_diff_cache_key(
+        item,
+        ws_path=ws_path,
+        parent_item=parent_item,
+        base_ws=base_ws,
+        base_fp=base_fp,
+        archived_patch_path=archived_patch_path,
     )
-    cache_key: tuple[object, ...] | None = None
-    if can_cache and (ws_alive or patch_file is not None):
-        patch_mtime = 0
-        if not ws_alive and patch_file is not None:
-            with suppress(OSError):
-                patch_mtime = patch_file.stat().st_mtime_ns
-        cache_key = (
-            str(ws_path) if ws_path is not None else "",
-            ws_alive,
-            node_fp,
-            str(base_ws) if base_ws is not None else "",
-            base_alive,
-            parent_fp or (base_fp or ""),
-            str(patch_file) if patch_file is not None else "",
-            patch_mtime,
-        )
+    if cache_key is not None:
         with _SETTLED_CACHE_LOCK:
             if (cached := _SETTLED_FILE_DELTAS_CACHE.get(cache_key)) is not None:
                 _SETTLED_FILE_DELTAS_CACHE.move_to_end(cache_key)
                 return cached
-
     computed = collect_workspace_file_deltas(
         ws_path,
         baseline_workspace_path=base_ws,
@@ -176,11 +222,7 @@ def _workspace_file_deltas(
         archived_patch_path=patch_file,
     )
     if cache_key is not None:
-        with _SETTLED_CACHE_LOCK:
-            _SETTLED_FILE_DELTAS_CACHE[cache_key] = computed
-            _SETTLED_FILE_DELTAS_CACHE.move_to_end(cache_key)
-            while len(_SETTLED_FILE_DELTAS_CACHE) > _SETTLED_CACHE_MAXSIZE:
-                _SETTLED_FILE_DELTAS_CACHE.popitem(last=False)
+        _lru_cache_put(_SETTLED_FILE_DELTAS_CACHE, cache_key, computed)
     return computed
 
 
@@ -195,38 +237,20 @@ def _workspace_numstat_lines(
     baseline_label: str,
 ) -> list[str]:
     """Render per-file `+added/-deleted` numstat lines with O(1) memoization on immutable settled nodes."""
-    node_fp = _immutable_item_fingerprint(item)
-    parent_fp = _immutable_item_fingerprint(parent_item)
-    can_cache = bool(node_fp) and (parent_item is None or bool(parent_fp))
-    ws_alive = ws_path.is_dir()
-    base_alive = bool(base_ws is not None and base_ws.is_dir())
-    patch_file = (
-        archived_patch_path
-        if (archived_patch_path is not None and archived_patch_path.is_file())
-        else None
+    cache_key, patch_file = _settled_diff_cache_key(
+        item,
+        ws_path=ws_path,
+        parent_item=parent_item,
+        base_ws=base_ws,
+        base_fp=base_fp,
+        archived_patch_path=archived_patch_path,
+        extra=(baseline_label,),
     )
-    cache_key: tuple[object, ...] | None = None
-    if can_cache and (ws_alive or patch_file is not None):
-        patch_mtime = 0
-        if not ws_alive and patch_file is not None:
-            with suppress(OSError):
-                patch_mtime = patch_file.stat().st_mtime_ns
-        cache_key = (
-            str(ws_path),
-            ws_alive,
-            node_fp,
-            str(base_ws) if base_ws is not None else "",
-            base_alive,
-            parent_fp or (base_fp or ""),
-            str(patch_file) if patch_file is not None else "",
-            patch_mtime,
-            baseline_label,
-        )
+    if cache_key is not None:
         with _SETTLED_CACHE_LOCK:
             if (cached := _SETTLED_NUMSTAT_CACHE.get(cache_key)) is not None:
                 _SETTLED_NUMSTAT_CACHE.move_to_end(cache_key)
                 return list(cached)
-
     rendered = collect_workspace_numstat_lines(
         ws_path,
         baseline_workspace_path=base_ws,
@@ -235,11 +259,7 @@ def _workspace_numstat_lines(
         baseline_label=baseline_label,
     )
     if cache_key is not None:
-        with _SETTLED_CACHE_LOCK:
-            _SETTLED_NUMSTAT_CACHE[cache_key] = tuple(rendered)
-            _SETTLED_NUMSTAT_CACHE.move_to_end(cache_key)
-            while len(_SETTLED_NUMSTAT_CACHE) > _SETTLED_CACHE_MAXSIZE:
-                _SETTLED_NUMSTAT_CACHE.popitem(last=False)
+        _lru_cache_put(_SETTLED_NUMSTAT_CACHE, cache_key, tuple(rendered))
     return rendered
 
 
@@ -270,6 +290,20 @@ def build_zero_prose_telemetry_header(
         with suppress(OSError, sqlite3.Error, ValueError):
             pool = ExplorationPool(resolved, read_only=True)
             items = pool.list()
+    checkpoint_data = read_checkpoint_json(resolved)
+    is_slice_mode = _is_slice_worktree_session(resolved, checkpoint_data)
+    raw_revs = checkpoint_data.get("candidate_base_revisions")
+    base_revisions = (
+        {
+            str(cid).strip().lstrip("#"): str(rev).strip()
+            for cid, rev in raw_revs.items()
+            if str(cid).strip() and isinstance(rev, str) and rev.strip()
+        }
+        if isinstance(raw_revs, Mapping)
+        else {}
+    )
+    agent_state_by_member = _read_agent_states_by_member(resolved)
+
     usage = collect_richer_session_usage(resolved, items=items)
     eff_budget = resolve_effective_session_budget_and_usage(resolved, own_usage=usage)
     spend_split = compute_oversight_spend_breakdown(
@@ -308,21 +342,28 @@ def build_zero_prose_telemetry_header(
         if wake_reasons
         else ""
     )
+    evidence_hint = (
+        "please open the complete candidate modules and verification outputs directly before "
+        "reading any author narrative"
+        if is_slice_mode
+        else "please open the raw code and `artifacts/` directly before reading any author narrative"
+    )
     lines = [
-        f"Here is the live on-disk picture for session `{resolved.name}` (please open the raw "
-        f"code and `artifacts/` directly before reading any author narrative).{wake_clause}",
+        f"Here is the live on-disk picture for session `{resolved.name}` ({evidence_hint}).{wake_clause}",
     ]
 
     # Block 1 (Screen-1 Top): Subsystem structural footprint, touched-directory sibling density,
-    # parent baseline line delta, upstream/downstream symbol callers, and tree-digest delta.
-    baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    # cumulative frontier vs `#0` delta, active slot `Base -> Current` deltas, and symbol callers.
+    baseline_item = items_by_id.get(BASELINE_ID)
     base_ws_lines: int | None = None
+    base_ws_files: int = 0
     if baseline_item and baseline_item.code_workspace_path:
         base_fp = collect_workspace_code_footprint(
             Path(baseline_item.code_workspace_path),
             workspace_fingerprint=_immutable_item_fingerprint(baseline_item),
         )
-        if coerce_int(base_fp["source_files"]) > 0:
+        base_ws_files = coerce_int(base_fp["source_files"])
+        if base_ws_files > 0:
             base_ws_lines = coerce_int(base_fp["total_lines"])
     lead_item = next(
         (
@@ -344,18 +385,10 @@ def build_zero_prose_telemetry_header(
     )
     if lead_item is not None and lead_item.code_workspace_path:
         lead_ws = Path(lead_item.code_workspace_path)
-        lead_parent_id = lead_item.provisioned_from_parent_id or (
-            lead_item.parent_exploration_ids[0] if lead_item.parent_exploration_ids else None
-        )
-        lead_parent = (
-            items_by_id.get(lead_parent_id)
-            if lead_parent_id
-            else (baseline_item if lead_item.exploration_id != BASELINE_ID else None)
-        )
-        parent_ws = (
-            Path(lead_parent.code_workspace_path)
-            if lead_parent is not None and lead_parent.code_workspace_path
-            else None
+        lead_parent, parent_ws, parent_ref_fp, _ = _resolve_item_parent_baseline(
+            lead_item,
+            items_by_id=items_by_id,
+            candidate_base_revisions=base_revisions,
         )
         parent_ws_lines: int | None = None
         if parent_ws is not None and parent_ws.is_dir():
@@ -371,9 +404,7 @@ def build_zero_prose_telemetry_header(
                 ws_path=lead_ws,
                 parent_item=lead_parent,
                 base_ws=parent_ws,
-                base_fp=(
-                    lead_parent.verified_workspace_fingerprint if lead_parent is not None else None
-                ),
+                base_fp=parent_ref_fp,
                 archived_patch_path=None,
             )
             if lead_item.exploration_id != BASELINE_ID
@@ -395,6 +426,13 @@ def build_zero_prose_telemetry_header(
             else "none"
         )
         delta_clauses: list[str] = []
+        if lead_deltas:
+            lead_add = sum(add for _, add, _ in lead_deltas)
+            lead_rem = sum(rem for _, _, rem in lead_deltas)
+            lead_net = lead_add - lead_rem
+            delta_clauses.append(
+                f"Base -> Current +{lead_add}/-{lead_rem} lines (net {'+' if lead_net >= 0 else ''}{lead_net}L)"
+            )
         parent_delta_val = fp.get("delta_vs_parent_lines")
         if (
             isinstance(parent_delta_val, int)
@@ -402,11 +440,13 @@ def build_zero_prose_telemetry_header(
             and lead_parent.exploration_id != BASELINE_ID
         ):
             delta_clauses.append(
-                f"{'+' if parent_delta_val >= 0 else ''}{parent_delta_val} lines vs parent `#{lead_parent.exploration_id}`"
+                f"{'+' if parent_delta_val >= 0 else ''}{parent_delta_val} total lines vs parent `#{lead_parent.exploration_id}`"
             )
         delta_val = fp["delta_vs_baseline_lines"]
         if isinstance(delta_val, int):
-            delta_clauses.append(f"{'+' if delta_val >= 0 else ''}{delta_val} lines vs `#0`")
+            delta_clauses.append(
+                f"{'+' if delta_val >= 0 else ''}{delta_val} total lines vs `#0`"
+            )
         delta_txt = f" ({', '.join(delta_clauses)})" if delta_clauses else ""
         lines.append(
             f"- Codebase footprint on lead checkout `#{lead_item.exploration_id}`: "
@@ -457,12 +497,44 @@ def build_zero_prose_telemetry_header(
                     + " | ".join(graph_parts)
                     + "."
                 )
-    elif shared_dir.is_dir():
-        fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
-        lines.append(
-            f"- Shared directory footprint: {fp['shared_files']} file(s) "
-            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
-        )
+    else:
+        if is_slice_mode:
+            raw_repo = str(checkpoint_data.get("repository_root") or "").strip()
+            repo_note = f" on repository `{raw_repo}`" if raw_repo else ""
+            lines.append(
+                f"- Worktree footprint (`Base -> Current` delta){repo_note}: no candidate Git "
+                "worktree allocated yet (Stage-1 `scope_and_design` freezes planned slices before "
+                "allocating `workspaces/<id>-<slug>/` to track `+added/-removed` net line deltas "
+                "and untracked files against `<expected_net_direction>`)."
+            )
+        if shared_dir.is_dir():
+            fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
+            lines.append(
+                f"- Shared directory footprint: {fp['shared_files']} file(s) "
+                f"({fp['shared_total_lines']} lines){recent_shared_txt}."
+            )
+
+    frontier_footprint_line = _format_cumulative_frontier_footprint_line(
+        pool=pool,
+        baseline_item=baseline_item,
+        base_ws_lines=base_ws_lines,
+        base_ws_files=base_ws_files,
+        mature_candidates=mature_candidates,
+        candidate_base_revisions=base_revisions,
+    )
+    if frontier_footprint_line:
+        lines.append(frontier_footprint_line)
+
+    active_slot_delta_line = _format_active_slot_footprint_deltas_line(
+        items=items,
+        items_by_id=items_by_id,
+        pulses=pulses,
+        candidate_base_revisions=base_revisions,
+        checkpoint_data=checkpoint_data,
+        is_slice_mode=is_slice_mode,
+    )
+    if active_slot_delta_line:
+        lines.append(active_slot_delta_line)
 
     if review_tree_delta:
         cur_digest = str(review_tree_delta.get("tree_digest") or "")
@@ -516,80 +588,18 @@ def build_zero_prose_telemetry_header(
         f"Settled candidate promotions: {promo_rate}."
     )
 
-    formal_eval_nodes = [
-        it
-        for it in items
-        if any(m.value is not None for m in it.measurements) or bool(it.prior_stage_evaluations)
-    ]
-    non_base_eval_nodes = [it for it in formal_eval_nodes if it.exploration_id != BASELINE_ID]
-    last_eval_at = max(
-        (
-            float(it.measured_at_seconds)
-            for it in formal_eval_nodes
-            if it.measured_at_seconds is not None
-        ),
-        default=None,
-    )
-    last_mature_at = max(
-        (
-            float(it.completed_at_seconds or it.measured_at_seconds or 0.0)
-            for it in mature_candidates
-            if (it.completed_at_seconds is not None or it.measured_at_seconds is not None)
-        ),
-        default=None,
-    )
     cur_elapsed = float(eff_budget.effective_elapsed_seconds or usage.active_seconds or 0.0)
-    if not formal_eval_nodes:
-        lines.append(
-            f"- Cumulative evaluation ledger (unmasked since session start): 0 formal `Experimenter` "
-            f"evaluations recorded across the entire session ({int(cur_elapsed)}s elapsed, "
-            f"{format_usd(eff_budget.combined_usage.total.cost_usd)} combined spent with zero scored nodes)."
-        )
-    else:
-        since_eval_s = (
-            max(0, int(cur_elapsed - last_eval_at))
-            if last_eval_at is not None
-            else int(cur_elapsed)
-        )
-        since_mature_txt = (
-            f"{max(0, int(cur_elapsed - last_mature_at))}s since last promoted `mature` candidate"
-            if last_mature_at is not None
-            else f"0 non-baseline `mature` promotions across {int(cur_elapsed)}s total runtime"
-        )
-        lines.append(
-            f"- Cumulative evaluation ledger (unmasked since session start): {len(formal_eval_nodes)} "
-            f"scored node(s) total ({len(non_base_eval_nodes)} non-baseline), {since_eval_s}s elapsed "
-            f"since last formal evaluation, {since_mature_txt}."
-        )
-
-    if prior_expectation:
-        lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
-
     budget_left = coerce_int(metrics["budget_remaining_seconds"])
     budget_left_txt = f"{budget_left}s remaining" if budget_left >= 0 else "unbounded time budget"
     slot_comp = (
         ", ".join(f"{p.member} ({p.compaction_events}x)" for p in pulses if p.compaction_events > 0)
         or "none"
     )
-    _, full_eval_durations_clause = summarize_full_evaluation_durations(
-        items,
-        active_seconds=usage.active_seconds,
-    )
     distinct_touched_files, recent_file_touches_txt = summarize_settled_file_touches(
         pool,
         settled_candidates,
         items_by_id=items_by_id,
-    )
-    recent_promotions_txt = summarize_recent_promotion_gains(
-        mature_candidates,
-        items_by_id=items_by_id,
-        baselines_by_key=baselines_by_key,
-    )
-    profile_path = resolved / SHARED_DIR_NAME / "target_profile.md"
-    profile_summary = (
-        format_shared_file_footprint(profile_path, "shared/target_profile.md")
-        if profile_path.is_file()
-        else "`shared/target_profile.md` not written yet"
+        candidate_base_revisions=base_revisions,
     )
     intent_path = resolved / SHARED_DIR_NAME / "operator_intent.md"
     intent_summary = (
@@ -597,67 +607,183 @@ def build_zero_prose_telemetry_header(
         if intent_path.is_file()
         else "`shared/operator_intent.md` missing"
     )
-    corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
-    corpus_summary = (
-        f", {format_shared_file_footprint(corpus_path, 'shared/research_corpus.md')}"
-        if corpus_path.is_file()
-        else ""
+    unsettled_step_summary = _summarize_unsettled_steps(
+        pulses=pulses,
+        agent_state_by_member=agent_state_by_member,
+        cur_elapsed=cur_elapsed,
     )
-    runbook_path = resolved / SHARED_DIR_NAME / "experiment_runbook.md"
-    runbook_summary = (
-        f", {format_shared_file_footprint(runbook_path, 'shared/experiment_runbook.md')}"
-        if runbook_path.is_file()
-        else ""
-    )
-    shared_landmarks_path = resolved / SHARED_DIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    if landmarks:
-        source_tag = (
-            "from task charter + `shared/reference_landmarks.json`"
-            if shared_landmarks_path.is_file()
-            else "from task charter"
-        )
-        landmarks_summary = f"{len(landmarks)} external reference anchor(s) ({source_tag})"
-    else:
-        landmarks_summary = "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
 
-    self_retire_streak = coerce_int(metrics.get("local_self_retire_streak"))
-    self_retire_clause = (
-        f"{self_retire_streak} consecutive unilateral self-retirement(s) without Checker review, "
-        if self_retire_streak > 0
-        else ""
-    )
-    zero_hw_streak = coerce_int(metrics.get("zero_hardware_retire_streak"))
-    zero_hw_clause = (
-        f"{zero_hw_streak} trailing zero-hardware local self-retirement(s) (`has_experiment=False`), "
-        if zero_hw_streak > 0
-        else ""
-    )
-    has_unbeaten_milestone = has_unmet_floor_or_leaderboard_target(items, landmarks)
-    advance_label = (
-        "settled node(s) without crossing an unbeaten floor/leaderboard target"
-        if has_unbeaten_milestone
-        else "settled node(s) since last primary frontier advance"
-    )
-    lines.extend(
-        [
-            f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
-            f"settling {metrics['pace_settled_per_min']} node(s)/min with median node duration "
-            f"{metrics['node_duration_p50_sec']}s ({full_eval_durations_clause}); "
-            f"in-flight context compactions: {slot_comp}.",
-            f"- Primary research and shared anchors (network is `{metrics['network_reachability']}`): "
-            f"{metrics['study_rounds']} study round(s) completed, {metrics['cached_fulltext_papers']} "
-            f"unpacked full-text paper(s) in `cache/literature/`, {metrics['cached_external_repos']} "
-            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}"
-            f"{corpus_summary}{runbook_summary}, and {landmarks_summary}.",
-            f"- Exploration file-touch diversity and promotion momentum: {distinct_touched_files} "
-            f"distinct workspace file(s) modified across {len(settled_candidates)} settled candidate(s), "
-            f"{metrics['mature_non_baseline']} promoted non-baseline node(s) ({recent_promotions_txt}), "
-            f"{metrics['settled_since_primary_advance']} {advance_label}, "
-            f"{self_retire_clause}{zero_hw_clause}{metrics['untested_corpus_leads']} untested "
-            f"lead(s) still waiting in `shared/research_corpus.md`; "
-            f"recent settled file touches: {recent_file_touches_txt}.",
+    if is_slice_mode:
+        lines.append(
+            _format_slice_plan_ledger_line(
+                resolved,
+                checkpoint_data=checkpoint_data,
+                mature_count=len(mature_candidates),
+                cur_elapsed=cur_elapsed,
+                combined_cost_usd=eff_budget.combined_usage.total.cost_usd,
+            )
+        )
+        if prior_expectation:
+            lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
+        ext_refs_raw = checkpoint_data.get("external_primary_references")
+        ext_refs = (
+            [str(r).strip() for r in ext_refs_raw if str(r).strip()]
+            if isinstance(ext_refs_raw, list)
+            else []
+        )
+        proto_raw = str(checkpoint_data.get("readonly_prototype_path") or "").strip()
+        proto_clause = f", read-only prototype `{proto_raw}`" if proto_raw else ""
+        allow_remote = bool(checkpoint_data.get("allow_remote_pr_actions", False))
+        lines.extend(
+            [
+                f"- Unsettled step age, pacing, and context health: {metrics['elapsed_seconds']}s "
+                f"elapsed ({budget_left_txt}), active in-step status: {unsettled_step_summary}; "
+                f"settling {metrics['pace_settled_per_min']} candidate(s)/min (median duration "
+                f"{metrics['node_duration_p50_sec']}s); in-flight context compactions: {slot_comp}.",
+                f"- Charter, primary references, and remote guard (network is `{metrics['network_reachability']}`): "
+                f"{intent_summary}, {len(ext_refs)} recorded primary external reference(s), "
+                f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`, "
+                f"{metrics['cached_external_repos']} cloned external repo(s) in `cache/repos/`"
+                f"{proto_clause}, `allow_remote_pr_actions={allow_remote}`.",
+                f"- Worktree file-touch diversity and promotion momentum: {distinct_touched_files} "
+                f"distinct repository file(s) modified across {len(settled_candidates)} settled "
+                f"candidate worktree(s), {metrics['mature_non_baseline']} promoted non-baseline "
+                f"`mature` worktree(s); recent settled worktree touches: {recent_file_touches_txt}.",
+            ]
+        )
+    else:
+        formal_eval_nodes = [
+            it
+            for it in items
+            if any(m.value is not None for m in it.measurements)
+            or bool(it.prior_stage_evaluations)
         ]
-    )
+        non_base_eval_nodes = [it for it in formal_eval_nodes if it.exploration_id != BASELINE_ID]
+        last_eval_at = max(
+            (
+                float(it.measured_at_seconds)
+                for it in formal_eval_nodes
+                if it.measured_at_seconds is not None
+            ),
+            default=None,
+        )
+        last_mature_at = max(
+            (
+                float(it.completed_at_seconds or it.measured_at_seconds or 0.0)
+                for it in mature_candidates
+                if (it.completed_at_seconds is not None or it.measured_at_seconds is not None)
+            ),
+            default=None,
+        )
+        if not formal_eval_nodes:
+            lines.append(
+                f"- Cumulative evaluation ledger (unmasked since session start): 0 formal `Experimenter` "
+                f"evaluations recorded across the entire session ({int(cur_elapsed)}s elapsed, "
+                f"{format_usd(eff_budget.combined_usage.total.cost_usd)} combined spent with zero scored nodes)."
+            )
+        else:
+            since_eval_s = (
+                max(0, int(cur_elapsed - last_eval_at))
+                if last_eval_at is not None
+                else int(cur_elapsed)
+            )
+            since_mature_txt = (
+                f"{max(0, int(cur_elapsed - last_mature_at))}s since last promoted `mature` candidate"
+                if last_mature_at is not None
+                else f"0 non-baseline `mature` promotions across {int(cur_elapsed)}s total runtime"
+            )
+            lines.append(
+                f"- Cumulative evaluation ledger (unmasked since session start): {len(formal_eval_nodes)} "
+                f"scored node(s) total ({len(non_base_eval_nodes)} non-baseline), {since_eval_s}s elapsed "
+                f"since last formal evaluation, {since_mature_txt}."
+            )
+
+        if prior_expectation:
+            lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
+
+        _, full_eval_durations_clause = summarize_full_evaluation_durations(
+            items,
+            active_seconds=usage.active_seconds,
+        )
+        recent_promotions_txt = summarize_recent_promotion_gains(
+            mature_candidates,
+            items_by_id=items_by_id,
+            baselines_by_key=baselines_by_key,
+        )
+        profile_path = resolved / SHARED_DIR_NAME / "target_profile.md"
+        profile_summary = (
+            format_shared_file_footprint(profile_path, "shared/target_profile.md")
+            if profile_path.is_file()
+            else "`shared/target_profile.md` not written yet"
+        )
+        corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
+        corpus_summary = (
+            f", {format_shared_file_footprint(corpus_path, 'shared/research_corpus.md')}"
+            if corpus_path.is_file()
+            else ""
+        )
+        runbook_path = resolved / SHARED_DIR_NAME / "experiment_runbook.md"
+        runbook_summary = (
+            f", {format_shared_file_footprint(runbook_path, 'shared/experiment_runbook.md')}"
+            if runbook_path.is_file()
+            else ""
+        )
+        shared_landmarks_path = resolved / SHARED_DIR_NAME / REFERENCE_LANDMARKS_FILENAME
+        if landmarks:
+            source_tag = (
+                "from task charter + `shared/reference_landmarks.json`"
+                if shared_landmarks_path.is_file()
+                else "from task charter"
+            )
+            landmarks_summary = f"{len(landmarks)} external reference anchor(s) ({source_tag})"
+        else:
+            landmarks_summary = (
+                "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
+            )
+
+        self_retire_streak = coerce_int(metrics.get("local_self_retire_streak"))
+        self_retire_clause = (
+            f"{self_retire_streak} consecutive unilateral self-retirement(s) without Checker review, "
+            if self_retire_streak > 0
+            else ""
+        )
+        zero_hw_streak = coerce_int(metrics.get("zero_hardware_retire_streak"))
+        zero_hw_clause = (
+            f"{zero_hw_streak} trailing zero-hardware local self-retirement(s) (`has_experiment=False`), "
+            if zero_hw_streak > 0
+            else ""
+        )
+        has_unbeaten_milestone = has_unmet_floor_or_leaderboard_target(items, landmarks)
+        advance_label = (
+            "settled node(s) without crossing an unbeaten floor/leaderboard target"
+            if has_unbeaten_milestone
+            else "settled node(s) since last primary frontier advance"
+        )
+        unsettled_clause = (
+            f"; active unsettled steps: {unsettled_step_summary}"
+            if unsettled_step_summary != "no unsettled worker step in flight"
+            else ""
+        )
+        lines.extend(
+            [
+                f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
+                f"settling {metrics['pace_settled_per_min']} node(s)/min with median node duration "
+                f"{metrics['node_duration_p50_sec']}s ({full_eval_durations_clause}); "
+                f"in-flight context compactions: {slot_comp}{unsettled_clause}.",
+                f"- Primary research and shared anchors (network is `{metrics['network_reachability']}`): "
+                f"{metrics['study_rounds']} study round(s) completed, {metrics['cached_fulltext_papers']} "
+                f"unpacked full-text paper(s) in `cache/literature/`, {metrics['cached_external_repos']} "
+                f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}"
+                f"{corpus_summary}{runbook_summary}, and {landmarks_summary}.",
+                f"- Exploration file-touch diversity and promotion momentum: {distinct_touched_files} "
+                f"distinct workspace file(s) modified across {len(settled_candidates)} settled candidate(s), "
+                f"{metrics['mature_non_baseline']} promoted non-baseline node(s) ({recent_promotions_txt}), "
+                f"{metrics['settled_since_primary_advance']} {advance_label}, "
+                f"{self_retire_clause}{zero_hw_clause}{metrics['untested_corpus_leads']} untested "
+                f"lead(s) still waiting in `shared/research_corpus.md`; "
+                f"recent settled file touches: {recent_file_touches_txt}.",
+            ]
+        )
 
     reanchor_members = [p.member for p in pulses if p.compactions_since_principle_read >= 1]
     if reanchor_members:
@@ -690,12 +816,13 @@ def build_zero_prose_telemetry_header(
             "slot(s) are still draining."
         )
 
-    lines.append(
-        "\nWhere the numbers stand against `#0` and external floors/targets:"
-        if landmarks
-        else "\nWhere the numbers stand against `#0` baseline:"
-    )
-    lines.extend(frontier_rows)
+    if not is_slice_mode or any(it.measurements for it in items):
+        lines.append(
+            "\nWhere the numbers stand against `#0` and external floors/targets:"
+            if landmarks
+            else "\nWhere the numbers stand against `#0` baseline:"
+        )
+        lines.extend(frontier_rows)
 
     target_set = {str(cid) for cid in candidate_ids if str(cid).strip()}
     inspected_items = (
@@ -704,9 +831,12 @@ def build_zero_prose_telemetry_header(
         else [it for it in items if it.status in ACTIVE_EXPLORATION_STATUSES or it in items[-4:]]
     )
     if inspected_items and pool is not None:
-        lines.append(
-            "\nNodes to inspect directly on disk (spend, measurements, and raw file changes):"
+        inspect_heading = (
+            "\nCandidate worktrees to inspect directly on disk (spend and raw file changes):"
+            if is_slice_mode and not any(it.measurements for it in inspected_items)
+            else "\nNodes to inspect directly on disk (spend, measurements, and raw file changes):"
         )
+        lines.append(inspect_heading)
         for item in inspected_items:
             eid = item.exploration_id or "?"
             node_usage = usage.by_node.get(eid)
@@ -721,46 +851,40 @@ def build_zero_prose_telemetry_header(
             dur_s = item.node_duration_seconds(usage.active_seconds)
             dur_txt = f"{dur_s:.1f}s" if dur_s is not None else "0.0s"
             parents_txt = ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids) or "none"
-            adopted_txt = (
-                ", ".join(f"`{c}`" for c in item.adopted_conditions)
-                if item.adopted_conditions
-                else "none (stepping-stone / unpromoted)"
+            adopted_clause = (
+                ""
+                if is_slice_mode and not item.adopted_conditions
+                else (
+                    ", adopted conditions: "
+                    + (
+                        ", ".join(f"`{c}`" for c in item.adopted_conditions)
+                        if item.adopted_conditions
+                        else "none (stepping-stone / unpromoted)"
+                    )
+                )
             )
             lines.append(
-                f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}, "
-                f"adopted conditions: {adopted_txt}): {dur_txt} active work, {tok_txt} tokens, "
+                f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}"
+                f"{adopted_clause}): {dur_txt} active work, {tok_txt} tokens, "
                 f"{format_usd(usd_val)}{cost_per_pct}."
             )
-            lines.extend(
-                format_candidate_evaluation_lines(
-                    pool,
-                    item,
-                    items_by_id=items_by_id,
-                    baselines_by_key=baselines_by_key,
-                    landmarks=landmarks,
+            if not is_slice_mode or item.measurements or item.prior_stage_evaluations:
+                lines.extend(
+                    format_candidate_evaluation_lines(
+                        pool,
+                        item,
+                        items_by_id=items_by_id,
+                        baselines_by_key=baselines_by_key,
+                        landmarks=landmarks,
+                    )
                 )
-            )
             if item.code_workspace_path:
-                parent_id = item.provisioned_from_parent_id or (
-                    item.parent_exploration_ids[0] if item.parent_exploration_ids else None
-                )
-                parent_item = (
-                    items_by_id.get(parent_id)
-                    if parent_id
-                    else (items_by_id.get(BASELINE_ID) if eid != BASELINE_ID else None)
-                )
-                baseline_workspace = (
-                    Path(parent_item.code_workspace_path)
-                    if parent_item is not None and parent_item.code_workspace_path
-                    else None
-                )
-                baseline_fingerprint = (
-                    parent_item.verified_workspace_fingerprint if parent_item is not None else None
-                )
-                baseline_tag = (
-                    f"#{parent_item.exploration_id}"
-                    if parent_item is not None and parent_item.exploration_id
-                    else "HEAD"
+                parent_item, baseline_workspace, baseline_fingerprint, baseline_tag = (
+                    _resolve_item_parent_baseline(
+                        item,
+                        items_by_id=items_by_id,
+                        candidate_base_revisions=base_revisions,
+                    )
                 )
                 archived_patch = pool.item_file(
                     eid,
@@ -792,6 +916,7 @@ def build_zero_prose_telemetry_header(
                     root_fp = (
                         root_baseline.verified_workspace_fingerprint
                         or root_baseline.submitted_workspace_fingerprint
+                        or (f"git:{base_revisions[eid]}" if eid in base_revisions else None)
                     )
                     if (root_ws is not None and root_ws.is_dir()) or root_fp:
                         for cum_line in _workspace_numstat_lines(
@@ -825,10 +950,19 @@ def build_zero_prose_telemetry_header(
                 if pulse.transcript_path
                 else ""
             )
+            raw_started = (agent_state_by_member.get(pulse.member) or {}).get(
+                "turn_started_at_seconds"
+            )
+            step_age_clause = (
+                f"{max(0, int(cur_elapsed - float(raw_started)))}s in current step, "
+                if isinstance(raw_started, int | float) and not isinstance(raw_started, bool)
+                else ""
+            )
             lines.append(
                 f"- `{pulse.member}` is `{pulse.state}` on step `{pulse.step}` (items: {active_items})"
-                f"{degraded_tag}: {format_token_count(pulse.active_tokens)} active tokens "
-                f"({format_usd(pulse.active_cost_usd)}) across {pulse.call_count} calls "
+                f"{degraded_tag}: {step_age_clause}{format_token_count(pulse.active_tokens)} active tokens "
+                f"({format_usd(pulse.active_cost_usd)}) across {pulse.tool_calls_total} tool call(s) / "
+                f"{pulse.call_count} LLM call(s) "
                 f"(reads={pulse.read_calls}, writes={pulse.write_calls}, execs={pulse.exec_calls}), "
                 f"{pulse.compaction_events} compaction(s), "
                 f"{pulse.writes_since_last_exec} file write(s) since last shell execution, "
@@ -886,25 +1020,19 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
     )
 
     agent_lines: list[str] = []
-    states_file = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-    if states_file.is_file():
-        with suppress(OSError, json.JSONDecodeError):
-            payload = json.loads(states_file.read_text(encoding="utf-8"))
-            raw_agents = payload.get("members") if isinstance(payload, Mapping) else None
-            if isinstance(raw_agents, list):
-                for entry in raw_agents:
-                    if isinstance(entry, Mapping) and entry.get("role") != "Coordinator":
-                        raw_items = entry.get("item_ids")
-                        items_txt = (
-                            ", ".join(f"`#{i}`" for i in raw_items)
-                            if isinstance(raw_items, list) and raw_items
-                            else "none"
-                        )
-                        agent_lines.append(
-                            f"- `{entry.get('workgroup')}/{entry.get('agent')}` "
-                            f"({entry.get('role')}): `{entry.get('state')}` at step "
-                            f"`{entry.get('step') or 'idle'}` (items: {items_txt})"
-                        )
+    for member_key, entry in _read_agent_states_by_member(session_dir).items():
+        if entry.get("role") == "Coordinator":
+            continue
+        raw_items = entry.get("item_ids")
+        items_txt = (
+            ", ".join(f"`#{i}`" for i in raw_items)
+            if isinstance(raw_items, list) and raw_items
+            else "none"
+        )
+        agent_lines.append(
+            f"- `{member_key}` ({entry.get('role')}): `{entry.get('state')}` at step "
+            f"`{entry.get('step') or 'idle'}` (items: {items_txt})"
+        )
 
     kb = KnowledgeBase(session_dir, builtin_roots=workflow.knowledge_base_dirs)
     session_kb_entries = len(kb.list_session("knowledge")) + len(kb.list_session("meta-knowledge"))
@@ -922,12 +1050,29 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
     ]
     if stop is not None:
         lines.append(f"- Recorded stop state: `{stop.cause}` ({stop.reason}).")
-    lines.append(
-        "\nCurrent scores against `#0` and external reference anchors:"
-        if landmarks
-        else "\nCurrent scores against `#0` baseline:"
-    )
-    lines.extend(frontier_rows)
+    checkpoint_data = read_checkpoint_json(session_dir)
+    if _is_slice_worktree_session(session_dir, checkpoint_data) and not any(
+        it.measurements for it in items
+    ):
+        mature_count = sum(
+            1 for it in items if it.exploration_id != BASELINE_ID and it.status == "mature"
+        )
+        lines.append(
+            _format_slice_plan_ledger_line(
+                session_dir,
+                checkpoint_data=checkpoint_data,
+                mature_count=mature_count,
+                cur_elapsed=float(eff_budget.effective_elapsed_seconds),
+                combined_cost_usd=effective_usage.total.cost_usd,
+            )
+        )
+    else:
+        lines.append(
+            "\nCurrent scores against `#0` and external reference anchors:"
+            if landmarks
+            else "\nCurrent scores against `#0` baseline:"
+        )
+        lines.extend(frontier_rows)
     if agent_lines:
         lines.append("\nLive team members and what each slot is doing:")
         lines.extend(agent_lines)
@@ -1359,6 +1504,34 @@ def format_candidate_evaluation_lines(
     return out
 
 
+def _lookup_ancestor_metric_value(
+    ref_id: str,
+    measurement: ExperimentMetricResult,
+    *,
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline],
+) -> float | None:
+    """Resolve `ref_id`'s valid measured value for `measurement` from controls, `#0`, or pool items."""
+    explicit = next((c.value for c in measurement.parents if c.exploration_id == ref_id), None)
+    if explicit is not None:
+        return explicit
+    m_key = comparison_key(measurement)
+    if ref_id == BASELINE_ID:
+        base = baselines_by_key.get(m_key)
+        return base.value if base is not None else None
+    parent_item = items_by_id.get(ref_id)
+    if parent_item is None:
+        return None
+    return next(
+        (
+            pm.value
+            for pm in parent_item.measurements
+            if comparison_key(pm) == m_key and pm.status == "valid" and pm.value is not None
+        ),
+        None,
+    )
+
+
 def resolve_parent_delta_clauses(
     item: ExplorationItem,
     measurement: ExperimentMetricResult,
@@ -1369,9 +1542,7 @@ def resolve_parent_delta_clauses(
     """Format `vs parent #<pid>` percentage deltas across direct parents (exposing multi-parent merges)."""
     if measurement.status != "valid" or measurement.value is None:
         return []
-    m_key = comparison_key(measurement)
     unit_suffix = f" {measurement.unit}" if measurement.unit else ""
-    explicit_controls = {ctrl.exploration_id: ctrl.value for ctrl in measurement.parents}
     unique_parents = list(dict.fromkeys(item.parent_exploration_ids))
     has_non_baseline_parent = any(pid != BASELINE_ID for pid in unique_parents)
 
@@ -1379,25 +1550,12 @@ def resolve_parent_delta_clauses(
     for pid in unique_parents:
         if pid == BASELINE_ID and has_non_baseline_parent:
             continue
-        parent_val: float | None = explicit_controls.get(pid)
-        if parent_val is None:
-            if pid == BASELINE_ID:
-                base = baselines_by_key.get(m_key)
-                if base is not None:
-                    parent_val = base.value
-            elif (parent_item := items_by_id.get(pid)) is not None:
-                matched_m = next(
-                    (
-                        pm
-                        for pm in parent_item.measurements
-                        if comparison_key(pm) == m_key
-                        and pm.status == "valid"
-                        and pm.value is not None
-                    ),
-                    None,
-                )
-                if matched_m is not None:
-                    parent_val = matched_m.value
+        parent_val = _lookup_ancestor_metric_value(
+            pid,
+            measurement,
+            items_by_id=items_by_id,
+            baselines_by_key=baselines_by_key,
+        )
         if parent_val is not None:
             pct = relative_improvement_percent(measurement, parent_val)
             if pct is not None:
@@ -1533,24 +1691,12 @@ def summarize_recent_promotion_gains(
         ref_id = item.provisioned_from_parent_id or (
             item.parent_exploration_ids[0] if item.parent_exploration_ids else BASELINE_ID
         )
-        ref_val: float | None = next(
-            (ctrl.value for ctrl in primary.parents if ctrl.exploration_id == ref_id),
-            None,
+        ref_val = _lookup_ancestor_metric_value(
+            ref_id,
+            primary,
+            items_by_id=items_by_id,
+            baselines_by_key=baselines_by_key,
         )
-        if ref_val is None:
-            if ref_id == BASELINE_ID and (base := baselines_by_key.get(m_key)) is not None:
-                ref_val = base.value
-            elif (parent_item := items_by_id.get(ref_id)) is not None:
-                ref_val = next(
-                    (
-                        pm.value
-                        for pm in parent_item.measurements
-                        if comparison_key(pm) == m_key
-                        and pm.status == "valid"
-                        and pm.value is not None
-                    ),
-                    None,
-                )
         if ref_val is None and (base := baselines_by_key.get(m_key)) is not None:
             ref_id = base.source.exploration_id
             ref_val = base.value
@@ -1573,6 +1719,7 @@ def summarize_settled_file_touches(
     settled_candidates: Sequence[ExplorationItem],
     *,
     items_by_id: Mapping[str, ExplorationItem],
+    candidate_base_revisions: Mapping[str, str] | None = None,
     limit: int = 5,
 ) -> tuple[int, str]:
     """Return `(distinct_touched_file_count, recent_settled_touches_summary)` from raw workspace diffs."""
@@ -1583,20 +1730,16 @@ def summarize_settled_file_touches(
     recent_ids = {
         it.exploration_id for it in settled_candidates[-limit:] if it.exploration_id is not None
     }
+    base_revs = candidate_base_revisions or {}
     for item in settled_candidates:
         eid = item.exploration_id
         if not eid:
             continue
-        parent_id = item.provisioned_from_parent_id or (
-            item.parent_exploration_ids[0] if item.parent_exploration_ids else BASELINE_ID
+        parent_item, base_ws, base_fp, _ = _resolve_item_parent_baseline(
+            item,
+            items_by_id=items_by_id,
+            candidate_base_revisions=base_revs,
         )
-        parent_item = items_by_id.get(parent_id) or items_by_id.get(BASELINE_ID)
-        base_ws = (
-            Path(parent_item.code_workspace_path)
-            if parent_item is not None and parent_item.code_workspace_path
-            else None
-        )
-        base_fp = parent_item.verified_workspace_fingerprint if parent_item is not None else None
         patch_path = pool.item_file(eid, WORKSPACE_PATCH_FILENAME, name=item.name)
         ws_path = Path(item.code_workspace_path) if item.code_workspace_path else None
         deltas = _workspace_file_deltas(
@@ -1617,6 +1760,493 @@ def summarize_settled_file_touches(
             else:
                 recent_summaries.append(f"#{eid} [{item.status}]: 0 files (+0/-0)")
     return len(distinct_files), ("; ".join(recent_summaries) if recent_summaries else "none yet")
+
+
+# ------------------------------------------------------------------
+# Workflow-neutral slice-mode & Screen-1 code-footprint delta helpers
+# ------------------------------------------------------------------
+
+
+def _is_slice_worktree_session(
+    session_dir: Path,
+    checkpoint_data: Mapping[str, object],
+) -> bool:
+    """Return `True` when `session_dir` runs a repository-slice Git-worktree workflow without `Experimenter`."""
+    if any(key in checkpoint_data for key in _SLICE_CHECKPOINT_KEYS):
+        return True
+    wf_runtime_dir = (
+        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    )
+    if wf_runtime_dir.is_dir():
+        with suppress(OSError):
+            if any(wf_runtime_dir.glob("plan_cycle_*.json")):
+                return True
+
+    raw_spec = ""
+    session_record = read_session_workflow_record(session_dir)
+    if isinstance(session_record, Mapping):
+        raw_spec = str(
+            session_record.get("workflow_spec") or session_record.get("workflow_name") or ""
+        ).strip()
+    elif session_dir.name.startswith("check-"):
+        raw_spec = session_dir.name.removeprefix("check-").strip()
+
+    if raw_spec and raw_spec != "generic":
+        if (cached := _WORKFLOW_SLICE_MODE_CACHE.get(raw_spec)) is not None:
+            return cached
+        detected: bool | None = None
+        with suppress(Exception):
+            wf_cls = loader.load_workflow_class(loader.canonicalize_workflow_spec(raw_spec))
+            agent_roles = getattr(wf_cls, "agent_roles", {})
+            has_experimenter = isinstance(agent_roles, Mapping) and "Experimenter" in agent_roles
+            ckpt_cls = getattr(wf_cls, "checkpoint_cls", None)
+            ckpt_fields = getattr(ckpt_cls, "model_fields", {}) if ckpt_cls is not None else {}
+            has_slice_fields = isinstance(ckpt_fields, Mapping) and bool(
+                _SLICE_CHECKPOINT_KEYS & set(ckpt_fields)
+            )
+            binds_repo_cwd = bool(getattr(wf_cls, "binds_launch_repository_cwd", False))
+            detected = (not has_experimenter) and (has_slice_fields or binds_repo_cwd)
+        if detected is not None:
+            _WORKFLOW_SLICE_MODE_CACHE[raw_spec] = detected
+            return detected
+
+    latest_rev = read_latest_task_revision(session_dir)
+    if isinstance(latest_rev, Mapping):
+        team = latest_rev.get("agent_team")
+        roles = team.get("roles") if isinstance(team, Mapping) else None
+        if isinstance(roles, Mapping) and "Maintainer" in roles and "Experimenter" not in roles:
+            return True
+    observed_roles = {
+        str(entry.get("role") or "") for entry in _read_agent_states_by_member(session_dir).values()
+    }
+    return "Maintainer" in observed_roles and "Experimenter" not in observed_roles
+
+
+def _resolve_item_parent_baseline(
+    item: ExplorationItem,
+    *,
+    items_by_id: Mapping[str, ExplorationItem],
+    candidate_base_revisions: Mapping[str, str],
+) -> tuple[ExplorationItem | None, Path | None, str | None, str]:
+    """Resolve `(parent_item, base_workspace_path, base_fingerprint, baseline_label)` for `item`."""
+    eid = (item.exploration_id or "").strip()
+    if eid == BASELINE_ID:
+        return None, None, None, "HEAD"
+    parent_id = item.provisioned_from_parent_id or (
+        item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+    )
+    parent_item = items_by_id.get(parent_id) if parent_id else items_by_id.get(BASELINE_ID)
+    base_ws = (
+        Path(parent_item.code_workspace_path)
+        if parent_item is not None and parent_item.code_workspace_path
+        else None
+    )
+    base_fp = (
+        parent_item.verified_workspace_fingerprint
+        or parent_item.submitted_workspace_fingerprint
+        or None
+        if parent_item is not None
+        else None
+    )
+    recorded_sha = candidate_base_revisions.get(eid)
+    if (
+        base_fp is None
+        and recorded_sha
+        and (parent_item is None or parent_item.exploration_id == BASELINE_ID)
+    ):
+        base_fp = f"git:{recorded_sha}"
+    baseline_tag = (
+        f"#{parent_item.exploration_id}"
+        if parent_item is not None and parent_item.exploration_id
+        else (recorded_sha[:8] if recorded_sha else "HEAD")
+    )
+    return parent_item, base_ws, base_fp, baseline_tag
+
+
+def _format_cumulative_frontier_footprint_line(
+    *,
+    pool: ExplorationPool | None,
+    baseline_item: ExplorationItem | None,
+    base_ws_lines: int | None,
+    base_ws_files: int,
+    mature_candidates: Sequence[ExplorationItem],
+    candidate_base_revisions: Mapping[str, str],
+) -> str:
+    """Format cumulative `#0 -> frontier mature` net LOC delta and largest modified module growth."""
+    if baseline_item is None:
+        return ""
+    frontier_item = next(
+        (it for it in reversed(mature_candidates) if it.adopted_conditions),
+        mature_candidates[-1] if mature_candidates else None,
+    )
+    if frontier_item is None or not frontier_item.exploration_id:
+        if base_ws_lines is None:
+            return ""
+        return (
+            f"- Cumulative frontier footprint vs `#0`: baseline `#0` holds {base_ws_lines} lines "
+            f"across {base_ws_files} source file(s) (0 promoted non-baseline `mature` nodes yet)."
+        )
+
+    fid = frontier_item.exploration_id
+    frontier_ws = (
+        Path(frontier_item.code_workspace_path) if frontier_item.code_workspace_path else None
+    )
+    base_ws = (
+        Path(baseline_item.code_workspace_path) if baseline_item.code_workspace_path else None
+    )
+    base_ref_fp = (
+        baseline_item.verified_workspace_fingerprint
+        or baseline_item.submitted_workspace_fingerprint
+        or (f"git:{candidate_base_revisions[fid]}" if fid in candidate_base_revisions else None)
+    )
+    frontier_patch = (
+        pool.item_file(fid, WORKSPACE_PATCH_FILENAME, name=frontier_item.name)
+        if pool is not None
+        else None
+    )
+    cum_deltas = _workspace_file_deltas(
+        frontier_item,
+        ws_path=frontier_ws,
+        parent_item=baseline_item,
+        base_ws=base_ws,
+        base_fp=base_ref_fp,
+        archived_patch_path=frontier_patch,
+    )
+    cum_added = sum(add for _, add, _ in cum_deltas)
+    cum_removed = sum(rem for _, _, rem in cum_deltas)
+    cum_net = cum_added - cum_removed
+    cum_net_txt = f"{'+' if cum_net >= 0 else ''}{cum_net}L"
+
+    frontier_ws_lines: int | None = None
+    if frontier_ws is not None and frontier_ws.is_dir():
+        frontier_fp_stats = collect_workspace_code_footprint(
+            frontier_ws,
+            workspace_fingerprint=_immutable_item_fingerprint(frontier_item),
+        )
+        if coerce_int(frontier_fp_stats["source_files"]) > 0:
+            frontier_ws_lines = coerce_int(frontier_fp_stats["total_lines"])
+
+    if base_ws_lines is not None and frontier_ws_lines is not None:
+        total_delta = frontier_ws_lines - base_ws_lines
+        loc_clause = (
+            f"{base_ws_lines}L -> {frontier_ws_lines}L ({'+' if total_delta >= 0 else ''}{total_delta}L total LOC; "
+            f"+{cum_added}/-{cum_removed} diff lines, net {cum_net_txt} across {len(cum_deltas)} file(s))"
+        )
+    else:
+        loc_clause = (
+            f"net {cum_net_txt} (+{cum_added}/-{cum_removed} lines across {len(cum_deltas)} file(s))"
+        )
+
+    if not cum_deltas:
+        largest_mod_clause = "largest modified module: none (0 file diffs vs `#0`)"
+    else:
+        frontier_fp = _immutable_item_fingerprint(frontier_item)
+        base_fp = _immutable_item_fingerprint(baseline_item)
+        mod_cache_key = (frontier_fp, base_fp) if (frontier_fp and base_fp) else None
+        cached_mod: str | None = None
+        if mod_cache_key is not None:
+            with _SETTLED_CACHE_LOCK:
+                if (hit := _SETTLED_LARGEST_MODULE_CACHE.get(mod_cache_key)) is not None:
+                    _SETTLED_LARGEST_MODULE_CACHE.move_to_end(mod_cache_key)
+                    cached_mod = hit
+        if cached_mod is not None:
+            largest_mod_clause = cached_mod
+        else:
+            ws_alive = frontier_ws is not None and frontier_ws.is_dir()
+            base_alive = base_ws is not None and base_ws.is_dir()
+            best_mod: tuple[int, int, str, int | None, int | None, int, int] | None = None
+            for rel, add, rem in cum_deltas:
+                cur_l: int | None = None
+                if ws_alive and frontier_ws is not None and (cand_f := frontier_ws / rel).is_file():
+                    with suppress(OSError):
+                        if cand_f.stat().st_size <= 2 * 1024 * 1024:
+                            cur_l = cand_f.read_bytes().count(b"\n")
+                orig_l: int | None = None
+                if base_alive and base_ws is not None and (orig_f := base_ws / rel).is_file():
+                    with suppress(OSError):
+                        if orig_f.stat().st_size <= 2 * 1024 * 1024:
+                            orig_l = orig_f.read_bytes().count(b"\n")
+                if orig_l is None and cur_l is not None:
+                    orig_l = max(0, cur_l - (add - rem))
+                rank_l = cur_l if cur_l is not None else max(0, add - rem)
+                cand_tuple = (rank_l, add + rem, rel, orig_l, cur_l, add, rem)
+                if best_mod is None or cand_tuple[:2] > best_mod[:2]:
+                    best_mod = cand_tuple
+            assert best_mod is not None
+            _, _, rel_p, orig_lines, cur_lines, add_n, rem_n = best_mod
+            net_n = add_n - rem_n
+            net_mod_txt = f"{'+' if net_n >= 0 else ''}{net_n}L"
+            largest_mod_clause = (
+                f"largest modified module: `{rel_p}` ({orig_lines}L -> {cur_lines}L, net {net_mod_txt}, +{add_n}/-{rem_n})"
+                if (orig_lines is not None and cur_lines is not None)
+                else f"largest modified module: `{rel_p}` (net {net_mod_txt}, +{add_n}/-{rem_n})"
+            )
+            if mod_cache_key is not None and ws_alive:
+                _lru_cache_put(_SETTLED_LARGEST_MODULE_CACHE, mod_cache_key, largest_mod_clause)
+
+    return (
+        f"- Cumulative frontier footprint vs `#0` (frontier `mature` `#{fid}`): "
+        f"{loc_clause}; {largest_mod_clause}."
+    )
+
+
+def _format_active_slot_footprint_deltas_line(
+    *,
+    items: Sequence[ExplorationItem],
+    items_by_id: Mapping[str, ExplorationItem],
+    pulses: Sequence[MemberInFlightPulse],
+    candidate_base_revisions: Mapping[str, str],
+    checkpoint_data: Mapping[str, object],
+    is_slice_mode: bool,
+) -> str:
+    """Render live `Base -> Current` `+added/-removed` line deltas and untracked files per active slot."""
+    pulse_by_item: dict[str, MemberInFlightPulse] = {}
+    for pulse in pulses:
+        for iid in pulse.item_ids:
+            pulse_by_item.setdefault(iid, pulse)
+
+    expected_dir_clause = ""
+    raw_planned = checkpoint_data.get("planned_slices")
+    if is_slice_mode and isinstance(raw_planned, list):
+        expected_dirs = list(
+            dict.fromkeys(
+                str(entry.get("expected_net_direction") or "").strip()
+                for entry in raw_planned
+                if isinstance(entry, Mapping)
+                and str(entry.get("expected_net_direction") or "").strip()
+            )
+        )
+        if expected_dirs:
+            expected_dir_clause = f" vs expected {', '.join(f'`{d}`' for d in expected_dirs)}"
+
+    entries: list[str] = []
+    covered_members: set[str] = set()
+    for item in items:
+        eid = item.exploration_id
+        if not eid or eid == BASELINE_ID or item.status not in ACTIVE_EXPLORATION_STATUSES:
+            continue
+        ws_path = Path(item.code_workspace_path) if item.code_workspace_path else None
+        if ws_path is None or not ws_path.is_dir():
+            continue
+        bound_pulse = pulse_by_item.get(eid)
+        if bound_pulse is not None:
+            covered_members.add(bound_pulse.member)
+        _, base_ws, base_fp, base_tag = _resolve_item_parent_baseline(
+            item,
+            items_by_id=items_by_id,
+            candidate_base_revisions=candidate_base_revisions,
+        )
+        deltas = collect_workspace_file_deltas(
+            ws_path,
+            baseline_workspace_path=base_ws,
+            baseline_fingerprint=base_fp,
+            archived_patch_path=None,
+        )
+        added = sum(add for _, add, _ in deltas)
+        removed = sum(rem for _, _, rem in deltas)
+        net = added - removed
+        posture = "net_subtraction" if net < 0 else ("net_addition" if net > 0 else "net_zero")
+
+        untracked = 0
+        used_pulse_untracked = False
+        if bound_pulse is not None and bound_pulse.workspace_path:
+            with suppress(OSError):
+                if Path(bound_pulse.workspace_path).resolve() == ws_path.resolve():
+                    untracked = int(bound_pulse.workspace_untracked_files)
+                    used_pulse_untracked = True
+        if not used_pulse_untracked and (ws_path / ".git").exists():
+            with suppress(OSError, ValueError):
+                proc = run_git(ws_path, ["ls-files", "--others", "--exclude-standard"], timeout=4.0)
+                if proc.returncode == 0:
+                    untracked = sum(1 for line in proc.stdout.splitlines() if line.strip())
+
+        owner_txt = (
+            f"`{bound_pulse.member}` on `#{eid}` (`{item.status}`)"
+            if bound_pulse is not None
+            else f"`#{eid}` (`{item.status}`)"
+        )
+        top_delta = max(deltas, key=lambda row: (row[1] + row[2], row[0]), default=None)
+        top_clause = (
+            f", top file `{top_delta[0]}` (+{top_delta[1]}/-{top_delta[2]})"
+            if top_delta is not None
+            else ""
+        )
+        entries.append(
+            f"{owner_txt} vs `{base_tag}`: +{added}/-{removed} lines "
+            f"(net {'+' if net >= 0 else ''}{net}L, `{posture}`{expected_dir_clause}, "
+            f"{len(deltas)} file(s), +{untracked} untracked{top_clause})"
+        )
+
+    for pulse in pulses:
+        if pulse.member in covered_members:
+            continue
+        if any(
+            (
+                pulse.workspace_files_changed,
+                pulse.workspace_added_lines,
+                pulse.workspace_deleted_lines,
+                pulse.workspace_untracked_files,
+            )
+        ):
+            net = pulse.workspace_added_lines - pulse.workspace_deleted_lines
+            posture = "net_subtraction" if net < 0 else ("net_addition" if net > 0 else "net_zero")
+            item_tag = (
+                f" on {', '.join(f'`#{iid}`' for iid in pulse.item_ids)}" if pulse.item_ids else ""
+            )
+            entries.append(
+                f"`{pulse.member}`{item_tag} (`{pulse.step or pulse.state}`): "
+                f"+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} lines "
+                f"(net {'+' if net >= 0 else ''}{net}L, `{posture}`{expected_dir_clause}, "
+                f"{pulse.workspace_files_changed} file(s), +{pulse.workspace_untracked_files} untracked)"
+            )
+
+    return "- Active slot `Base -> Current` code deltas: " + "; ".join(entries) + "." if entries else ""
+
+
+def _format_slice_plan_ledger_line(
+    session_dir: Path,
+    *,
+    checkpoint_data: Mapping[str, object],
+    mature_count: int,
+    cur_elapsed: float,
+    combined_cost_usd: float,
+) -> str:
+    """Format frozen `PlannedMaintenanceSlice` progress, `expected_net_direction`, and local verification state."""
+    mode = str(checkpoint_data.get("active_mode") or "evolve").strip()
+    scope = str(checkpoint_data.get("active_scope") or "major_structural").strip()
+    stage = str(checkpoint_data.get("current_stage") or "scope_and_design").strip()
+    relays = coerce_int(checkpoint_data.get("slice_relay_count"))
+
+    raw_planned = checkpoint_data.get("planned_slices")
+    planned_entries = (
+        [entry for entry in raw_planned if isinstance(entry, Mapping)]
+        if isinstance(raw_planned, list)
+        else []
+    )
+    if not planned_entries:
+        wf_runtime = (
+            session_dir
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        )
+        if wf_runtime.is_dir():
+            plan_files = sorted(wf_runtime.glob("plan_cycle_*.json"))
+            if plan_files:
+                with suppress(OSError, json.JSONDecodeError):
+                    plan_obj = json.loads(plan_files[-1].read_text(encoding="utf-8"))
+                    if isinstance(plan_obj, Mapping) and isinstance(
+                        plan_obj.get("planned_slices"), list
+                    ):
+                        planned_entries = [
+                            e for e in plan_obj["planned_slices"] if isinstance(e, Mapping)
+                        ]
+
+    raw_completed = checkpoint_data.get("completed_slice_ids")
+    completed_set = (
+        {str(sid).strip() for sid in raw_completed if str(sid).strip()}
+        if isinstance(raw_completed, list)
+        else set()
+    )
+
+    pending_cycle = checkpoint_data.get("pending_cycle_state")
+    latest_exec = pending_cycle.get("execution") if isinstance(pending_cycle, Mapping) else None
+    verif_txt = "not run yet"
+    probes_clause = ""
+    if isinstance(latest_exec, Mapping):
+        if isinstance(latest_exec.get("local_verification_passed"), bool):
+            verif_txt = "passed" if latest_exec["local_verification_passed"] else "failed"
+        raw_probes = latest_exec.get("fast_probe_commands_executed")
+        probe_cnt = len(raw_probes) if isinstance(raw_probes, list) else 0
+        raw_defects = latest_exec.get("unresolved_defects")
+        defect_cnt = len(raw_defects) if isinstance(raw_defects, list) else 0
+        probes_clause = (
+            f", {probe_cnt} `<3s` fast probe(s) executed, {defect_cnt} unresolved defect(s)"
+        )
+    elif mature_count > 0:
+        verif_txt = "passed on promoted mature worktree"
+
+    if not planned_entries:
+        return (
+            f"- Frozen slice plan and verification ledger (unmasked since session start): "
+            f"0/0 `PlannedMaintenanceSlice` items frozen yet (stage=`{stage}`, mode=`{mode}`, "
+            f"scope=`{scope}`, `local_verification_passed`: {verif_txt}; "
+            f"{int(cur_elapsed)}s elapsed, {format_usd(combined_cost_usd)} spent, "
+            f"{mature_count} promoted `mature` worktree(s))."
+        )
+
+    slice_badges: list[str] = []
+    done_count = 0
+    for entry in planned_entries:
+        sid = str(entry.get("slice_id") or "?").strip()
+        exp_dir = str(entry.get("expected_net_direction") or "unspecified").strip()
+        is_done = sid in completed_set
+        done_count += int(is_done)
+        slice_badges.append(f"`{sid}` [{'done' if is_done else 'pending'}, expected=`{exp_dir}`]")
+    shown_slices = ", ".join(slice_badges[:6])
+    extra_slices = f" (+{len(slice_badges) - 6} more)" if len(slice_badges) > 6 else ""
+    relay_clause = f", {relays} clean slice relay(s)" if relays > 0 else ""
+    return (
+        f"- Frozen slice plan and verification ledger: {done_count}/{len(planned_entries)} "
+        f"slice(s) completed ({shown_slices}{extra_slices}); stage=`{stage}`, mode=`{mode}`, "
+        f"scope=`{scope}`, `local_verification_passed`: {verif_txt}{probes_clause}{relay_clause}."
+    )
+
+
+def _read_agent_states_by_member(session_dir: Path) -> dict[str, Mapping[str, object]]:
+    """Read `<session>/runtime/agent_states.json` indexed by `<workgroup>/<agent>`."""
+    states_file = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+    if not states_file.is_file():
+        return {}
+    out: dict[str, Mapping[str, object]] = {}
+    with suppress(OSError, json.JSONDecodeError):
+        payload = json.loads(states_file.read_text(encoding="utf-8"))
+        raw_members = payload.get("members") if isinstance(payload, Mapping) else None
+        if isinstance(raw_members, list):
+            for entry in raw_members:
+                if not isinstance(entry, Mapping):
+                    continue
+                wg = str(entry.get("workgroup") or "").strip()
+                ag = str(entry.get("agent") or "").strip()
+                if wg and ag:
+                    out[f"{wg}/{ag}"] = entry
+    return out
+
+
+def _summarize_unsettled_steps(
+    *,
+    pulses: Sequence[MemberInFlightPulse],
+    agent_state_by_member: Mapping[str, Mapping[str, object]],
+    cur_elapsed: float,
+) -> str:
+    """Summarize unsettled step duration and in-step tool-call counts across running workers."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for pulse in pulses:
+        seen.add(pulse.member)
+        raw_started = (agent_state_by_member.get(pulse.member) or {}).get(
+            "turn_started_at_seconds"
+        )
+        age_txt = (
+            f"{max(0, int(cur_elapsed - float(raw_started)))}s in step, "
+            if isinstance(raw_started, int | float) and not isinstance(raw_started, bool)
+            else ""
+        )
+        parts.append(
+            f"`{pulse.member}` on `{pulse.step or pulse.state}` "
+            f"({age_txt}{pulse.tool_calls_total} tool call(s), {pulse.call_count} LLM call(s))"
+        )
+    for member_name, entry in agent_state_by_member.items():
+        if member_name in seen or entry.get("role") == "Coordinator" or entry.get("state") != "running":
+            continue
+        step_name = str(entry.get("step") or "active_turn")
+        raw_started = entry.get("turn_started_at_seconds")
+        age_txt = (
+            f"{max(0, int(cur_elapsed - float(raw_started)))}s in step"
+            if isinstance(raw_started, int | float) and not isinstance(raw_started, bool)
+            else "running"
+        )
+        parts.append(f"`{member_name}` on `{step_name}` ({age_txt})")
+    return "; ".join(parts) if parts else "no unsettled worker step in flight"
 
 
 def format_shared_file_footprint(file_path: Path, display_label: str) -> str:
