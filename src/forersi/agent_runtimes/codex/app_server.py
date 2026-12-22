@@ -6,8 +6,6 @@
 import asyncio
 import json
 import os
-import tomllib
-from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
@@ -39,9 +37,7 @@ __all__ = [
     "CodexAppServerError",
     "codex_context_config_overrides",
     "configured_codex_model",
-    "load_codex_toml_config",
     "read_codex_effective_config",
-    "resolve_cached_or_toml_codex_config",
     "resolve_codex_auto_compact_tokens",
 ]
 
@@ -120,6 +116,7 @@ class CodexAppServer:
         self.in_flight_items: dict[str, str] = {}
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
+        self.native_config: dict[str, Any] | None = None
         self.last_auto_compact_tokens: int | None = None
         self.collab_running_threads: set[str] = set()
         self.known_subagent_threads: set[str] = set()
@@ -244,7 +241,7 @@ class CodexAppServer:
         """
         cwd = str(Path.cwd())
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
-        store_cached_codex_config(self.codex_home, Path(cwd), native)
+        self.native_config = dict(native) if isinstance(native, dict) else None
         active_model = await self.resolve_active_model(
             native, thread_id=thread_id, requested_model=model
         )
@@ -871,11 +868,6 @@ class CodexAppServer:
 
 
 DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT = 95
-MAX_CODEX_CONFIG_CACHE_ENTRIES = 32
-CODEX_EFFECTIVE_CONFIG_CACHE: OrderedDict[
-    tuple[str, str],
-    tuple[tuple[tuple[str, int, int], ...], dict[str, Any]],
-] = OrderedDict()
 
 
 def configured_codex_model(
@@ -895,164 +887,20 @@ async def read_codex_effective_config(
     codex_home: Path,
     cwd: Path,
 ) -> dict[str, Any]:
-    """Read Codex's resolved config via `app-server` `config/read` (mtime-cached, TOML fallback)."""
+    """Read Codex's resolved config via `app-server` `config/read` (`{}` if unavailable)."""
     resolved_home = codex_home.expanduser().resolve()
     resolved_cwd = cwd.expanduser().resolve()
-    cache_key = (str(resolved_home), str(resolved_cwd))
-    signature = codex_config_mtime_signature(resolved_home, resolved_cwd)
-    cached = CODEX_EFFECTIVE_CONFIG_CACHE.get(cache_key)
-    if cached is not None and cached[0] == signature:
-        CODEX_EFFECTIVE_CONFIG_CACHE.move_to_end(cache_key)
-        return dict(cached[1])
-
     server = CodexAppServer()
     try:
         await server.start(executable, [], codex_home=str(resolved_home))
         native = (await server.request("config/read", {"cwd": str(resolved_cwd)}))["config"]
         if isinstance(native, dict):
-            store_cached_codex_config(resolved_home, resolved_cwd, native, signature=signature)
             return dict(native)
     except (OSError, ValueError, TimeoutError, WebSocketException, CodexAppServerError):
         pass
     finally:
         await server.close()
-    return load_codex_toml_config(resolved_home, resolved_cwd)
-
-
-def resolve_cached_or_toml_codex_config(codex_home: Path, cwd: Path) -> dict[str, Any]:
-    """Return a fresh `config/read` cache hit for `(codex_home, cwd)` or deep-merged TOML config."""
-    resolved_home = codex_home.expanduser().resolve()
-    resolved_cwd = cwd.expanduser().resolve()
-    cache_key = (str(resolved_home), str(resolved_cwd))
-    signature = codex_config_mtime_signature(resolved_home, resolved_cwd)
-    cached = CODEX_EFFECTIVE_CONFIG_CACHE.get(cache_key)
-    if cached is not None and cached[0] == signature:
-        CODEX_EFFECTIVE_CONFIG_CACHE.move_to_end(cache_key)
-        return dict(cached[1])
-    return load_codex_toml_config(resolved_home, resolved_cwd)
-
-
-def store_cached_codex_config(
-    codex_home: Path,
-    cwd: Path,
-    native: Mapping[str, Any],
-    *,
-    signature: tuple[tuple[str, int, int], ...] | None = None,
-) -> None:
-    """Record a resolved `config/read` snapshot in `CODEX_EFFECTIVE_CONFIG_CACHE`."""
-    resolved_home = codex_home.expanduser().resolve()
-    resolved_cwd = cwd.expanduser().resolve()
-    cache_key = (str(resolved_home), str(resolved_cwd))
-    sig = (
-        signature
-        if signature is not None
-        else codex_config_mtime_signature(resolved_home, resolved_cwd)
-    )
-    CODEX_EFFECTIVE_CONFIG_CACHE[cache_key] = (sig, dict(native))
-    CODEX_EFFECTIVE_CONFIG_CACHE.move_to_end(cache_key)
-    while len(CODEX_EFFECTIVE_CONFIG_CACHE) > MAX_CODEX_CONFIG_CACHE_ENTRIES:
-        CODEX_EFFECTIVE_CONFIG_CACHE.popitem(last=False)
-
-
-def codex_config_mtime_signature(
-    codex_home: Path,
-    cwd: Path,
-) -> tuple[tuple[str, int, int], ...]:
-    """Build a `(path, mtime_ns, size)` fingerprint across user, profile, and ancestor configs."""
-    candidates: list[Path] = [codex_home / "config.toml"]
-    if codex_home.is_dir():
-        with suppress(OSError):
-            candidates.extend(sorted(codex_home.glob("*.config.toml")))
-    for ancestor in reversed((cwd, *cwd.parents)):
-        candidates.append(ancestor / ".codex" / "config.toml")
-    entries: list[tuple[str, int, int]] = []
-    for candidate in dict.fromkeys(candidates):
-        with suppress(OSError):
-            if candidate.is_file():
-                stat = candidate.stat()
-                entries.append((str(candidate), stat.st_mtime_ns, stat.st_size))
-    return tuple(entries)
-
-
-def load_codex_toml_config(codex_home: Path, cwd: Path) -> dict[str, Any]:
-    """Deep-merge `$CODEX_HOME/config.toml`, active profile config, and trusted `.codex/config.toml`."""
-    resolved_home = codex_home.expanduser().resolve()
-    resolved_cwd = cwd.expanduser().resolve()
-    merged = read_toml_dict(resolved_home / "config.toml")
-
-    trusted_roots = resolve_trusted_codex_roots(merged.get("projects"))
-    for ancestor in codex_project_config_ancestors(resolved_cwd):
-        project_cfg = ancestor / ".codex" / "config.toml"
-        if project_cfg.is_file() and is_trusted_codex_project(ancestor, trusted_roots):
-            merged = deep_merge_toml_dicts(merged, read_toml_dict(project_cfg))
-
-    profile_name = merged.get("profile")
-    if isinstance(profile_name, str) and profile_name.strip():
-        clean_profile = profile_name.strip()
-        profile_file = resolved_home / f"{clean_profile}.config.toml"
-        if profile_file.is_file():
-            merged = deep_merge_toml_dicts(merged, read_toml_dict(profile_file))
-        profiles_table = merged.get("profiles")
-        if isinstance(profiles_table, dict) and isinstance(
-            profile_table := profiles_table.get(clean_profile), dict
-        ):
-            merged = deep_merge_toml_dicts(merged, profile_table)
-    return merged
-
-
-def read_toml_dict(path: Path) -> dict[str, Any]:
-    """Parse `path` as a TOML dictionary, returning `{}` when absent or malformed."""
-    if not path.is_file():
-        return {}
-    with suppress(OSError, tomllib.TOMLDecodeError):
-        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
     return {}
-
-
-def deep_merge_toml_dicts(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
-    """Recursively merge `overlay` onto `base` so nested TOML tables preserve sibling keys."""
-    result: dict[str, Any] = dict(base)
-    for key, value in overlay.items():
-        prior = result.get(key)
-        if isinstance(prior, Mapping) and isinstance(value, Mapping):
-            result[key] = deep_merge_toml_dicts(prior, value)
-        else:
-            result[key] = value
-    return result
-
-
-def codex_project_config_ancestors(cwd: Path) -> tuple[Path, ...]:
-    """Return project directories from enclosing Git root down to `cwd` (or `(cwd,)` outside Git)."""
-    chain: list[Path] = []
-    for candidate in (cwd, *cwd.parents):
-        chain.append(candidate)
-        git_marker = candidate / ".git"
-        if git_marker.is_file() or (git_marker / "HEAD").is_file():
-            return tuple(reversed(chain))
-    return (cwd,)
-
-
-def resolve_trusted_codex_roots(projects: object) -> tuple[Path, ...]:
-    """Extract resolved directory roots marked `trust_level = "trusted"` in `config.toml`."""
-    if not isinstance(projects, Mapping):
-        return ()
-    roots: list[Path] = []
-    for raw_path, meta in projects.items():
-        if (
-            isinstance(raw_path, str)
-            and isinstance(meta, Mapping)
-            and meta.get("trust_level") == "trusted"
-        ):
-            with suppress(OSError):
-                roots.append(Path(raw_path).expanduser().resolve())
-    return tuple(roots)
-
-
-def is_trusted_codex_project(directory: Path, trusted_roots: Sequence[Path]) -> bool:
-    """Return whether `directory` lies within a trusted Codex project root."""
-    return any(directory == root or directory.is_relative_to(root) for root in trusted_roots)
 
 
 def codex_context_config_overrides(

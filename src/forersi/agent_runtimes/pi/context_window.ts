@@ -71,6 +71,14 @@ export async function applyContextWindow(pi: ExtensionAPI, context: ExtensionCon
   if (await pi.setModel({ ...model, contextWindow: window })) pi.setThinkingLevel(effort);
 }
 
+/** Return Pi's effective native auto-compaction trigger threshold (`contextWindow - reserveTokens`). */
+export function resolveEffectiveAutoCompactTokens(
+  pi: ExtensionAPI,
+  model: NonNullable<ExtensionContext["model"]>,
+): number {
+  return Math.max(1, model.contextWindow - resolveReserveTokens(pi, model));
+}
+
 /** Return Pi's effective `compaction.reserveTokens` for `model` (`shouldCompact` triggers at `window - reserve`). */
 function resolveReserveTokens(
   pi: ExtensionAPI,

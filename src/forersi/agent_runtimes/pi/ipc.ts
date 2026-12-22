@@ -11,7 +11,7 @@ import {
   SettingsManager,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import configureContextWindow from "./context_window.ts";
+import configureContextWindow, { resolveEffectiveAutoCompactTokens } from "./context_window.ts";
 
 type MessageDeliveryMode = "queue" | "steer";
 
@@ -37,7 +37,6 @@ export default function serveIpc(pi: ExtensionAPI): void {
   let server: Server | undefined;
   let socketPath: string | undefined;
   let settledSequence = 0;
-  let settling = false;
   let aborted = false;
   let completedStepAbort = false;
   let preemptSteerAbort = false;
@@ -103,7 +102,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
         : undefined;
     }
   });
-  pi.on("agent_settled", async (event) => {
+  pi.on("agent_settled", (event) => {
     const wasCompletedStep = completedStepAbort;
     const wasPreemptSteer = preemptSteerAbort;
     completedStepAbort = false;
@@ -117,7 +116,6 @@ export default function serveIpc(pi: ExtensionAPI): void {
       return;
     }
     settledSequence++;
-    settling = false;
     aborted = event.aborted && !wasCompletedStep && !wasPreemptSteer;
     settledError = lastRunError;
     notifyWaiters();
@@ -158,7 +156,11 @@ export default function serveIpc(pi: ExtensionAPI): void {
       }
       if (request.method === "GET" && request.url === "/state") {
         sendJson(response, 200, {
-          record_file: context.sessionManager.getSessionFile(), session_id: context.sessionManager.getSessionId(),
+          record_file: context.sessionManager.getSessionFile(),
+          session_id: context.sessionManager.getSessionId(),
+          auto_compact_tokens: context.model
+            ? resolveEffectiveAutoCompactTokens(pi, context.model)
+            : null,
         });
         return;
       }
@@ -168,7 +170,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
       ) {
         try {
           const after = Number(new URL(request.url, "http://pi").searchParams.get("after") ?? NaN);
-          if (!Number.isSafeInteger(after) || after < 0 || after > settledSequence + Number(settling)) {
+          if (!Number.isSafeInteger(after) || after < 0 || after > settledSequence) {
             throw new Error("Invalid settle sequence for this session.");
           }
           if (settledSequence > after) {
@@ -186,7 +188,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
         return;
       }
       if (request.method === "POST" && request.url === "/complete-step") {
-        if (!context.isIdle() && !settling && inFlightTools.size === 0) {
+        if (!context.isIdle() && inFlightTools.size === 0) {
           completedStepAbort = true;
           context.abort();
           sendJson(response, 200, { aborted_in_place: true });
@@ -202,12 +204,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
             sendJson(response, 409, { error: inputRequired });
             return;
           }
-          if (!context.isIdle() || settling) {
+          if (!context.isIdle()) {
             pendingPreemptMessages.push(message);
             preemptSteerAbort = true;
-            if (!context.isIdle() && !settling) {
-              context.abort();
-            }
+            context.abort();
             sendJson(response, 202, { after: settledSequence, preempted: true });
           } else {
             const after = settledSequence;
@@ -226,8 +226,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
             sendJson(response, 409, { error: inputRequired });
             return;
           }
-          // Pi defers messages sent from the settled boundary to a new run.
-          const after = settledSequence + Number(settling);
+          const after = settledSequence;
           pi.sendUserMessage(message, { deliverAs: mode === "queue" ? "followUp" : "steer" });
           sendJson(response, 202, { after });
         } catch (error) {

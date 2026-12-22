@@ -16,6 +16,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
@@ -43,7 +44,6 @@ from forersi.agent_runtimes.codex.app_server import (
     codex_context_config_overrides,
     configured_codex_model,
     read_codex_effective_config,
-    resolve_cached_or_toml_codex_config,
     resolve_codex_auto_compact_tokens,
 )
 from forersi.agent_runtimes.codex.threads import (
@@ -144,6 +144,8 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_max_subagents: int | None = agent_config.max_subagents
         self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_auto_compact_tokens: int | None = None
+        self.last_native_config: dict[str, Any] | None = None
+        self.last_codex_home: Path | None = None
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
@@ -389,7 +391,10 @@ class CodexAgentRuntime(AgentRuntime):
 
     def refresh_agent_config(self) -> None:
         """Schedule an `app_server` restart on the next idle boundary when subagent, compaction, directory, prompt, or account profile changes."""
-        self.sync_profile_reload_if_needed()
+        if self.sync_profile_reload_if_needed():
+            self.launched_auto_compact_tokens = None
+            self.last_native_config = None
+            self.last_codex_home = None
         current_context = self.agent_config.auto_compact_tokens
         if self.launched_context_settings != current_context:
             self.launched_auto_compact_tokens = None
@@ -692,24 +697,31 @@ class CodexAgentRuntime(AgentRuntime):
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Invalidate cached `app-server` compact budget when the active Codex model changes live."""
         prior_model = self.live_model_selection[0] if self.live_model_selection else None
-        super().record_model_selection(model, effort)
-        current_model = self.live_model_selection[0] if self.live_model_selection else None
-        if current_model != prior_model:
+        cleaned = model.strip() if isinstance(model, str) else ""
+        if (
+            cleaned
+            and not (cleaned.startswith("<") and cleaned.endswith(">"))
+            and cleaned != prior_model
+        ):
             self.launched_auto_compact_tokens = None
+        super().record_model_selection(model, effort)
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return Codex's effective auto-compaction token budget from `app-server` or `config.toml`."""
+        """Return Codex's effective auto-compaction threshold from `config/read`, or the target."""
         if self.launched_auto_compact_tokens is not None:
             return self.launched_auto_compact_tokens
-        codex_home = resolve_profile_config_dir("codex")
-        native = resolve_cached_or_toml_codex_config(codex_home, Path.cwd())
-        active_model = configured_codex_model(native, self.model_selection()[0])
-        return resolve_codex_auto_compact_tokens(
-            native,
-            codex_home,
-            active_model,
-            auto_compact_tokens=self.agent_config.auto_compact_tokens,
-        )
+        if self.last_native_config is not None:
+            codex_home = self.last_codex_home or resolve_profile_config_dir("codex")
+            active_model = configured_codex_model(
+                self.last_native_config, self.model_selection()[0]
+            )
+            return resolve_codex_auto_compact_tokens(
+                self.last_native_config,
+                codex_home,
+                active_model,
+                auto_compact_tokens=self.agent_config.auto_compact_tokens,
+            )
+        return super().effective_auto_compact_tokens()
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
@@ -769,6 +781,8 @@ class CodexAgentRuntime(AgentRuntime):
             effort=self.agent_config.effort,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
         )
+        self.last_native_config = server.native_config
+        self.last_codex_home = server.codex_home
         self.launched_auto_compact_tokens = server.last_auto_compact_tokens
         if existing is None:
             try:
