@@ -307,18 +307,28 @@ class ExplorationItem(ExplorationSubmission):
         )
 
     def total_experiment_seconds(self) -> int:
-        """Return measured benchmark wall-clock seconds for this node."""
-        return max(0, self.experiment_duration_seconds or 0)
+        """Return cumulative measured benchmark wall-clock seconds across all evaluations on this node."""
+        prior_seconds = sum(
+            stage.duration_seconds
+            for stage in self.prior_stage_evaluations
+            if stage.duration_seconds > 0
+        )
+        return prior_seconds + max(0, self.experiment_duration_seconds or 0)
 
     def total_experiment_unit_seconds(self) -> int:
-        """Return measured resource-unit-seconds for this node."""
+        """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
         unit_scale = max(1, self.required_units)
+        prior_units = sum(
+            stage.duration_seconds * unit_scale
+            for stage in self.prior_stage_evaluations
+            if stage.duration_seconds > 0
+        )
         latest_units = (
             self.experiment_unit_seconds
             if self.experiment_unit_seconds is not None
             else (self.experiment_duration_seconds or 0) * unit_scale
         )
-        return max(0, latest_units)
+        return prior_units + max(0, latest_units)
 
     def node_lifespan_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return session-clock lifespan from node creation to settlement (or live clock)."""
@@ -460,8 +470,9 @@ def progress_markdown(item: ExplorationItem) -> str:
     timing_details: list[str] = []
     if item.estimated_seconds is not None:
         timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-    if item.experiment_duration_seconds is not None:
-        timing_details.append(f"actual: {format_seconds(item.experiment_duration_seconds)}")
+    exp_secs = item.total_experiment_seconds()
+    if item.experiment_duration_seconds is not None or exp_secs > 0:
+        timing_details.append(f"actual: {format_seconds(exp_secs)}")
     timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
