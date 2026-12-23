@@ -1263,6 +1263,7 @@ class ExperimenterAgent(BaseAgent):
         self.workflow = workflow
         self.settled_in_turn: set[str] = set()
         self.tracked_in_turn: set[str] = set()
+        self.completed_infra_ready: bool = True
 
         tools = [
             register_agent_tool(self.complete_environment_study),
@@ -1331,9 +1332,9 @@ class ExperimenterAgent(BaseAgent):
         return tuple(lines)
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
-        """Wake `ExperimentLeaseTable` immediately when an inbox or idle steer notice arrives."""
+        """Wake `ExperimentLeaseTable` and re-arm idle infra iteration when an inbox or steer notice arrives."""
         _ = sender
-        self.workflow.experiments.notify_queue()
+        self.workflow.experiments.mark_proactive_infra_dirty()
 
     async def list_experiments(self) -> dict[str, object]:
         """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
@@ -1376,8 +1377,17 @@ class ExperimenterAgent(BaseAgent):
         self,
         resource_units: dict[str, str] | None = None,
         summary: str = "",
+        *,
+        infra_ready: bool = True,
     ) -> dict[str, object]:
-        """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`."""
+        """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
+
+        Pass `infra_ready=False` during idle `proactive_frontier_infra` turns when additional
+        evaluation-acceleration work (such as warm-server hot-reload hooks, sublayer replay
+        snapshots, or missing `#0` fast-screen reference baselines) still remains to iterate on
+        while units are free; pass `infra_ready=True` once the evaluation flywheel and `#0`
+        reference baselines are complete so `Experimenter` parks at zero tokens.
+        """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
             raise ToolError(
@@ -1392,11 +1402,13 @@ class ExperimenterAgent(BaseAgent):
                     "`resource_units` must contain at least one non-empty unit ID and description when supplied."
                 )
             self.workflow.experiments.update_resource_units(clean)
+        self.completed_infra_ready = bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
         self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
         return {
             "runbook_ready": True,
+            "infra_ready": self.completed_infra_ready,
             "units": list(self.workflow.experiments.resource_units),
             "summary": summary.strip(),
         }

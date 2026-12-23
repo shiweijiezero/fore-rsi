@@ -4,12 +4,15 @@
 """Durable SQLite exploration lineage store, typed domain models, and frontier queries."""
 
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
+    SynthesisCadenceSummary,
     collect_workspace_code_footprint,
     compute_settled_since_primary_advance,
     count_trailing_local_self_retirements,
     count_trailing_zero_hardware_retirements,
+    format_synthesis_cadence_summary,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
+    summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
@@ -39,6 +42,7 @@ __all__ = [
     "ExplorationPool",
     "ExplorationSubmission",
     "SessionProgress",
+    "SynthesisCadenceSummary",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_local_self_retirements",
@@ -46,7 +50,9 @@ __all__ = [
     "database_commit_token",
     "format_compact_duration",
     "format_seconds",
+    "format_synthesis_cadence_summary",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
+    "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
 ]

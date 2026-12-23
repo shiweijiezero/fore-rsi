@@ -84,6 +84,7 @@ class ExperimentLeaseTable:
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
         self.last_infra_frontier_id: str | None = None
+        self.proactive_infra_ready: bool = False
         self.saved_agent_names: list[str] = []
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
@@ -278,7 +279,17 @@ class ExperimentLeaseTable:
                     if (
                         proactive_frontier is not None
                         and proactive_frontier.exploration_id is not None
-                        and proactive_frontier.exploration_id != self.last_infra_frontier_id
+                    ):
+                        target_frontier_id = proactive_frontier.exploration_id
+                        if target_frontier_id != self.last_infra_frontier_id:
+                            self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = False
+                            self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = False
+                    if (
+                        proactive_frontier is not None
+                        and proactive_frontier.exploration_id is not None
+                        and not self.proactive_infra_ready
                     ):
                         target_frontier_id = proactive_frontier.exploration_id
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
@@ -292,6 +303,7 @@ class ExperimentLeaseTable:
                             )
                             if self.has_claimable_queued_experiment() or bool(agent.inbox):
                                 continue
+                            agent.completed_infra_ready = True
                             self._proactive_infra_agent = agent
                             rev = self.workflow.task.current_task
                             assert rev is not None
@@ -328,8 +340,13 @@ class ExperimentLeaseTable:
                                     "`complete_environment_study` directly without repeating prose."
                                 ),
                             )
+                            infra_settled = not self._proactive_infra_preempted and bool(
+                                agent.completed_infra_ready
+                            )
                             self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = infra_settled
                             self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = infra_settled
                             self.workflow.save_checkpoint()
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 ExperimenterStep.STUDY_ENVIRONMENT,
@@ -976,11 +993,21 @@ class ExperimentLeaseTable:
         self._live_worker_agents.clear()
         self._pending_handoff_by_worker.clear()
 
+    def mark_proactive_infra_dirty(self) -> None:
+        """Re-allow idle `proactive_frontier_infra` iteration after new messages, steers, or revisions."""
+        if self.proactive_infra_ready or self.workflow.checkpoint.proactive_infra_ready:
+            self.proactive_infra_ready = False
+            self.workflow.checkpoint.proactive_infra_ready = False
+        self.notify_queue()
+
     def restore_from_checkpoint(self) -> None:
         """Reconstruct `fifo_queue`, `active_leases`, `resource_units`, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
         self.last_infra_frontier_id = self.workflow.checkpoint.last_infra_frontier_id
+        self.proactive_infra_ready = bool(
+            self.last_infra_frontier_id and self.workflow.checkpoint.proactive_infra_ready
+        )
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
         for eid, saved in self.workflow.checkpoint.interrupted_runs.items():
             with suppress(FileNotFoundError):
