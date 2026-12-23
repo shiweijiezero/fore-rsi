@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentAllocation",
     "AgentScheduler",
+    "ModelSettings",
     "Quota",
     "Slot",
     "infer_model_family",
@@ -417,14 +418,19 @@ class AgentScheduler:
                     return False
             else:
                 limit = self.quotas.get(role, {}).get(settings, 0)
+                effective_limit: Quota = (
+                    "unlimited"
+                    if limit == "unlimited"
+                    else (int(limit) * 2 if self.is_role_elastic(role) else int(limit))
+                )
                 occupied = Counter(self.active_agents.values())
-                if limit != "unlimited" and occupied[role, settings] >= limit:
+                if effective_limit != "unlimited" and occupied[role, settings] >= effective_limit:
                     return False
             self.active_agents[agent] = self.dormant_agents.pop(agent)
             self.scheduler_condition.notify_all()
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
-        await agent.set_state(AgentState.SLEEPING)
+        await agent.set_state(agent.idle_state)
         return True
 
     async def release(self, agent: BaseAgent) -> bool:
@@ -1117,7 +1123,12 @@ class AgentScheduler:
                 if self.is_pair_exhausted(settings[0], settings[1])
                 else self.quotas.get(role, {}).get(settings, 0)
             )
-            if limit != "unlimited" and count > limit:
+            effective_limit: Quota = (
+                "unlimited"
+                if limit == "unlimited"
+                else (int(limit) * 2 if self.is_role_elastic(role) else int(limit))
+            )
+            if effective_limit != "unlimited" and count > effective_limit:
                 over_quota.add(slot)
 
         retiring = idle_groups[-1] if capacity is not None and len(idle_groups) > capacity else None
@@ -1157,7 +1168,16 @@ class AgentScheduler:
                 if request.settings is not None and request.settings != settings:
                     continue
                 cur = occupied[request.role, settings]
-                if not request.allow_over_quota and limit != "unlimited" and cur >= limit:
+                effective_limit: Quota = (
+                    "unlimited"
+                    if limit == "unlimited"
+                    else (int(limit) * 2 if self.is_role_elastic(request.role) else int(limit))
+                )
+                if (
+                    not request.allow_over_quota
+                    and effective_limit != "unlimited"
+                    and cur >= effective_limit
+                ):
                     continue
                 zero_limit_penalty = 1 if limit == 0 else 0
                 harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)

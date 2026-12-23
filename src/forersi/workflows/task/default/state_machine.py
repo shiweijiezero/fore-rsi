@@ -318,6 +318,8 @@ def compute_desired_active_explorers(
     in_flight_bound_slots: int,
     parallel_cold_start_baseline: bool = False,
     mid_run_study_slots: int = 0,
+    base_role_quota: int | None = None,
+    passive_waiting_slots: int = 0,
 ) -> int:
     """Compute the live desired active `Explorer` slot count (`1..authorized_max_slots`).
 
@@ -328,12 +330,13 @@ def compute_desired_active_explorers(
          keep `--reference` ceiling refresh and fallback `#0` calibration single-slot until
          `foundation_ready` holds. Mid-run single-writer restudy (`mid_run_study_slots`) never
          freezes healthy peer exploration slots.
-      3. Hardware queue saturation throttle: when `queued_for_experiment` already fills all
-         `total_experiment_units`, avoid waking new uncommitted slots to pile up unmeasured code.
-      4. Dynamic scale-out (`1 -> 2..K`) with 1-slot lookahead pipeline headroom: when foundation
-         is solid and `queued_experiments_count < total_experiment_units`, allow 1 lookahead
-         coding slot beyond free execution units so single-GPU multi-slot runs double-buffer
-         direction selection and implementation without a startup bubble.
+      3. Elastic passive-wait expansion: slots parked at zero LLM tokens in `AWAIT_EXPERIMENT` or
+         `BLIND_CHECK` (`passive_waiting_slots`) add onto the active coding target up to `cap`
+         when `--elastic-slots` is enabled (`cap > base_role_quota`), keeping full coding
+         concurrency active while earlier candidates await GPU measurement or blind review.
+      4. Queue backlog ceiling: throttle waking new unbound `Explorer` slots only when
+         `queued_experiments_count` reaches `queue_backlog_cap`, preventing unbounded unmeasured
+         draft accumulation when all hardware units are saturated by long full sweeps.
     """
     cap = max(1, int(authorized_max_slots))
     if cap == 1:
@@ -344,22 +347,24 @@ def compute_desired_active_explorers(
 
     study_extra = max(0, int(mid_run_study_slots))
     unit_cap = max(1, int(total_experiment_units))
-    if queued_experiments_count >= unit_cap:
-        return min(cap, max(1, in_flight_bound_slots + study_extra))
-
-    default_parallel = min(cap, max(2, unit_cap))
+    quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
+    passive_waiting = max(0, min(int(in_flight_bound_slots), int(passive_waiting_slots)))
+    default_parallel = min(cap, max(2, unit_cap + 1, quota_floor))
     ai_tracks = (
-        max(default_parallel, suggested_orthogonal_tracks)
+        max(default_parallel, int(suggested_orthogonal_tracks))
         if suggested_orthogonal_tracks > 0
         else default_parallel
     )
-    demand = max(
-        1,
-        ai_tracks + study_extra,
-        requested_directions_count + in_flight_bound_slots + study_extra,
+    active_coding_target = max(ai_tracks, int(requested_directions_count))
+    demand = min(
+        cap,
+        max(
+            1,
+            active_coding_target + passive_waiting + study_extra,
+            int(in_flight_bound_slots) + study_extra,
+        ),
     )
-    hardware_headroom = max(
-        1,
-        unit_cap + 1 - queued_experiments_count + in_flight_bound_slots + study_extra,
-    )
-    return max(1, min(cap, demand, hardware_headroom))
+    queue_backlog_cap = max(unit_cap + 1, unit_cap * 2, demand)
+    if queued_experiments_count >= queue_backlog_cap:
+        return min(cap, max(1, int(in_flight_bound_slots) + study_extra))
+    return max(1, demand)

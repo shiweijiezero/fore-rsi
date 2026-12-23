@@ -511,6 +511,84 @@ class BaseWorkflow(ABC):
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
         return set()
 
+    def saved_live_member_states(self) -> dict[tuple[str, str], str]:
+        """Return `(workgroup_name, agent_name) -> state` for active checkpointed members on resume."""
+        return {}
+
+    def uninstantiated_member_state_entries(
+        self,
+        *,
+        paused_all: bool = False,
+    ) -> Sequence[dict[str, object]]:
+        """Return `agent_states.json` member entries for active checkpointed members not yet instantiated."""
+        _ = paused_all
+        return ()
+
+    def build_saved_member_state_entry(
+        self,
+        *,
+        workgroup: str,
+        agent_name: str,
+        role_name: str,
+        state: str,
+        step: str | None = None,
+        item_ids: Sequence[str] = (),
+        paused_all: bool = False,
+    ) -> dict[str, object]:
+        """Build one `agent_states.json` member entry for an uninstantiated checkpointed member."""
+        from forersi.agent_runtimes import (
+            find_saved_member_harnesses,
+            get_agent_runtime_class,
+        )
+        from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+
+        role_configs = self.saved_standby_role_configs()
+        role_cfg = role_configs.get(role_name)
+        saved_harnesses = find_saved_member_harnesses(self.session_directory, workgroup, agent_name)
+        raw_harness = (
+            saved_harnesses[0]
+            if saved_harnesses
+            else (
+                (role_cfg.harness if role_cfg is not None else None)
+                or self.default_agent_config.harness
+            )
+        )
+        harness_name = get_agent_runtime_class(raw_harness).harness_name
+        role_cls = self.agent_roles.get(role_name)
+        activity_kind: str = (
+            role_cls.activity_kind
+            if role_cls is not None
+            else self.declared_role_activity_kinds().get(role_name, "execution")
+        )
+        transcript_files = list_saved_member_transcript_files(
+            self.session_directory, workgroup, agent_name
+        )
+        effective_state = "paused" if (paused_all and state not in ("failed", "retired")) else state
+        max_subagents = (
+            role_cfg.max_subagents
+            if (role_cfg is not None and role_cfg.max_subagents is not None)
+            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        )
+        return {
+            "workgroup": workgroup,
+            "agent": agent_name,
+            "role": role_name,
+            "activity_kind": activity_kind,
+            "harness": harness_name,
+            "state": effective_state,
+            "step": None if paused_all else step,
+            "turn_started_at_seconds": None,
+            "item_ids": [] if paused_all else [nid for nid in item_ids if nid],
+            "model": role_cfg.model if role_cfg is not None else None,
+            "effort": role_cfg.effort if role_cfg is not None else None,
+            "active_subagents": 0,
+            "max_subagents": max_subagents,
+            "native_session_id": None,
+            "transcript_path": str(transcript_files[-1]) if transcript_files else None,
+            "compaction_events": 0,
+            "rotation_recommended": False,
+        }
+
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
         """Return saved member names belonging to `workgroup_name` awaiting lazy re-instantiation."""
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
@@ -706,7 +784,40 @@ class BaseWorkflow(ABC):
         )
 
     @classmethod
-    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+    async def cleanup_stopped_session_resources(
+        cls,
+        session_directory: Path,
+        *,
+        reason: str,
+        retire: bool = False,
+    ) -> None:
+        """Release persisted background or external session resources on explicit stop or delete."""
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if not sub_root.is_dir():
+            return
+        resolved_self = (
+            session_directory.resolve() if session_directory.exists() else session_directory
+        )
+        with suppress(OSError):
+            child_dirs = [
+                entry
+                for entry in sorted(sub_root.iterdir())
+                if entry.is_dir() and not entry.is_symlink()
+            ]
+        for child_dir in child_dirs:
+            if child_dir.resolve() == resolved_self:
+                continue
+            child_cls = WorkflowRunner.resolve_saved_workflow_class(child_dir)
+            await child_cls.cleanup_stopped_session_resources(
+                child_dir,
+                reason=reason,
+                retire=retire,
+            )
+
+    @classmethod
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user terminates it from the UI."""
         from forersi.workflow_runtimes.exploration_pool import (
             ACTIVE_EXPLORATION_STATUSES,
@@ -737,26 +848,37 @@ class BaseWorkflow(ABC):
                     "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
                 )
                 pool.update(item.exploration_id, status=status, branch_stop_reason=stop.reason)
-        reclaim_retired_workspaces(
-            pool,
-            session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
+        await cls.cleanup_stopped_session_resources(
+            session_directory,
+            reason=f"Workflow finalized (operator): {stop.reason}",
+            retire=True,
         )
-        record_path = (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        if record_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                record["state"] = WorkflowState.STOPPED.value
-                record["stop_reason"] = stop.reason
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
-        cls.render_session_report(
-            pool,
-            task.current_task.task_submission.goal,
-            outcome=stop.reason,
-            knowledge_base=KnowledgeBase(session_directory, builtin_roots=builtin_roots),
-        )
+
+        def _finalize_on_disk() -> None:
+            reclaim_retired_workspaces(
+                pool,
+                session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
+            )
+            record_path = (
+                WorkflowRunner.runtime_directory(session_directory)
+                / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            if record_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    record["state"] = WorkflowState.STOPPED.value
+                    record["stop_reason"] = stop.reason
+                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+            builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
+            assert task.current_task is not None
+            cls.render_session_report(
+                pool,
+                task.current_task.task_submission.goal,
+                outcome=stop.reason,
+                knowledge_base=KnowledgeBase(session_directory, builtin_roots=builtin_roots),
+            )
+
+        await asyncio.to_thread(_finalize_on_disk)
 
     def collect_usage(
         self,
@@ -1257,6 +1379,45 @@ class BaseWorkflow(ABC):
                 if caller is not None:
                     entry["is_self"] = agent is caller
                 members.append(entry)
+        seen_pairs = {(str(m["workgroup"]), str(m["agent"])) for m in members}
+        for saved_entry in self.uninstantiated_member_state_entries(paused_all=self.standby):
+            wg_val = str(saved_entry.get("workgroup") or "")
+            ag_val = str(saved_entry.get("agent") or "")
+            role_val = str(saved_entry.get("role") or "")
+            state_val = str(saved_entry.get("state") or "")
+            if not wg_val or not ag_val or (wg_val, ag_val) in seen_pairs:
+                continue
+            if not include_retired and state_val == AgentState.RETIRED.value:
+                continue
+            if workgroup_filter is not None and wg_val != workgroup_filter:
+                continue
+            if role_filter is not None and role_val.lower() != role_filter:
+                continue
+            raw_nodes = saved_entry.get("item_ids")
+            saved_nodes = (
+                [str(nid) for nid in raw_nodes if nid] if isinstance(raw_nodes, list) else []
+            )
+            if node_filter is not None and node_filter not in saved_nodes:
+                continue
+            seen_pairs.add((wg_val, ag_val))
+            listed: dict[str, object] = {
+                "member": f"{wg_val}/{ag_val}",
+                "workgroup": wg_val,
+                "agent": ag_val,
+                "role": role_val,
+                "harness": saved_entry.get("harness"),
+                "model": saved_entry.get("model"),
+                "state": state_val,
+                "active_step": saved_entry.get("step"),
+                "active_node_ids": saved_nodes,
+                "active_subagents": 0,
+                "max_subagents": saved_entry.get("max_subagents"),
+                "native_session_id": None,
+                "transcript_path": saved_entry.get("transcript_path"),
+            }
+            if caller is not None:
+                listed["is_self"] = False
+            members.append(listed)
         return members
 
     async def deliver_agent_notice(
@@ -1546,7 +1707,7 @@ class BaseWorkflow(ABC):
             return "auth_required"
         if raw == "paused":
             return raw
-        if raw == "sleeping" and (
+        if raw in ("sleeping", "waiting") and (
             agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
         ):
             return "ready"
@@ -1596,6 +1757,69 @@ class BaseWorkflow(ABC):
                 await agent.agent_runtime.publish_agent_state_to_pane(
                     self.effective_sidebar_state(agent)
                 )
+        await self.sync_uninstantiated_member_panes()
+
+    async def sync_uninstantiated_member_panes(self) -> None:
+        """Synchronize sidebar `forersi_state` badges for active checkpointed members without live runtimes."""
+        if not self.active_workspace_id or self.shutting_down:
+            return
+        if self.standby:
+            raw_states = {pair: "paused" for pair in self.paused_checkpoint_members()}
+        else:
+            raw_states = dict(self.saved_live_member_states())
+        if not raw_states:
+            return
+        desired_by_key: dict[str, str] = {}
+        from forersi.agent_runtimes.base_runtime import (
+            AGENT_STATE_METADATA_KEY,
+            member_pane_key,
+        )
+
+        for (wg_name, ag_name), desired_state in raw_states.items():
+            group = self.workgroups.workgroups_by_name.get(wg_name)
+            if group is not None and ag_name in group.agents:
+                continue
+            base_key = member_pane_key(wg_name, ag_name)
+            pane_key = (
+                f"forersi.inner.{self.subworkflow_pane_prefix}.{base_key}"
+                if self.subworkflow_pane_prefix
+                else base_key
+            )
+            desired_by_key[pane_key] = desired_state
+        if not desired_by_key:
+            return
+
+        from forersi.utils.terminal import list_terminal_panes, report_terminal_metadata
+
+        with suppress(OSError, ValueError, RuntimeError, CalledProcessError):
+            panes = await list_terminal_panes(self.terminal_session_name)
+            if not panes:
+                return
+            updates = []
+            for pane in panes:
+                managed_key = pane.get("managed_key")
+                pane_id = pane.get("pane_id")
+                if not isinstance(managed_key, str) or not isinstance(pane_id, str) or not pane_id:
+                    continue
+                target_state = desired_by_key.get(managed_key)
+                if not target_state:
+                    continue
+                tokens = pane.get("tokens")
+                current_state = (
+                    tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
+                )
+                if current_state == target_state:
+                    continue
+                updates.append(
+                    report_terminal_metadata(
+                        self.terminal_session_name,
+                        "pane",
+                        pane_id,
+                        {AGENT_STATE_METADATA_KEY: target_state},
+                    )
+                )
+            if updates:
+                await asyncio.gather(*updates, return_exceptions=True)
 
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
@@ -1613,7 +1837,7 @@ class BaseWorkflow(ABC):
                 )
                 state_val = (
                     "paused"
-                    if (paused_all and agent.state.value != "failed")
+                    if (paused_all and agent.state.value not in ("failed", "retired"))
                     else self.effective_sidebar_state(agent)
                 )
                 rotation_due = (not paused_all) and (
@@ -1657,8 +1881,18 @@ class BaseWorkflow(ABC):
                         "rotation_recommended": rotation_due,
                     }
                 )
+        live_keys = {(str(m["workgroup"]), str(m["agent"])) for m in members}
+        for extra_entry in self.uninstantiated_member_state_entries(
+            paused_all=paused_all or self.standby
+        ):
+            extra_key = (
+                str(extra_entry.get("workgroup") or ""),
+                str(extra_entry.get("agent") or ""),
+            )
+            if extra_key[0] and extra_key[1] and extra_key not in live_keys:
+                live_keys.add(extra_key)
+                members.append(extra_entry)
         if self.standby and states_file.is_file():
-            live_keys = {(m["workgroup"], m["agent"]) for m in members}
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 existing = json.loads(states_file.read_text(encoding="utf-8"))
                 raw_members = existing.get("members") if isinstance(existing, dict) else None
@@ -1668,7 +1902,7 @@ class BaseWorkflow(ABC):
                             isinstance(entry, dict)
                             and (entry.get("workgroup"), entry.get("agent")) not in live_keys
                         ):
-                            if paused_all and entry.get("state") != "failed":
+                            if paused_all and entry.get("state") not in ("failed", "retired"):
                                 entry["state"] = "paused"
                             if paused_all:
                                 entry["turn_started_at_seconds"] = None
@@ -1682,7 +1916,7 @@ class BaseWorkflow(ABC):
                 if isinstance(raw_members, list) and raw_members:
                     for entry in raw_members:
                         if isinstance(entry, dict):
-                            if entry.get("state") != "failed":
+                            if entry.get("state") not in ("failed", "retired"):
                                 entry["state"] = "paused"
                             entry["step"] = None
                             entry["turn_started_at_seconds"] = None
@@ -2139,7 +2373,11 @@ class BaseWorkflow(ABC):
             workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
             if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
                 return
-            paused_set = discover_saved_members(self.session_directory) if paused else set()
+            paused_set = (
+                (self.paused_checkpoint_members() or discover_saved_members(self.session_directory))
+                if paused
+                else set()
+            )
             await mount_saved_member_panes(
                 session_name,
                 self.session_directory,
