@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
@@ -184,11 +185,9 @@ class ExplorerPoolDriver:
                             record_draft=record_draft,
                             spec_draft=spec_draft,
                         )
-                if slot.agent is not None and slot.agent.state != slot.agent.idle_state:
-                    await slot.agent.set_state(slot.agent.idle_state)
-                elif slot.agent is None:
-                    self.workflow.publish_agent_states()
-                    await self.workflow.sync_uninstantiated_member_panes()
+                self.workflow.publish_agent_states()
+                if slot.agent is None:
+                    await sync_workflow_sidebar_panes(self.workflow)
                 async with self.wake_condition:
                     await self.workflow.wait_for_first_signal(
                         self.wake_condition.wait(),
@@ -201,19 +200,17 @@ class ExplorerPoolDriver:
                 assert slot.active_item_id is not None
                 if slot.agent is not None:
                     slot.agent.step_next_state = None
-                    if slot.agent.state != slot.agent.idle_state:
-                        await slot.agent.set_state(slot.agent.idle_state)
-                else:
+                elif not slot.saved_agent_name:
+                    with suppress(FileNotFoundError):
+                        bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
+                        slot.saved_agent_name = (
+                            bound_item.explorer_name or f"explorer-{slot.slot_index + 1}"
+                        )
                     if not slot.saved_agent_name:
-                        with suppress(FileNotFoundError):
-                            bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
-                            slot.saved_agent_name = (
-                                bound_item.explorer_name or f"explorer-{slot.slot_index + 1}"
-                            )
-                        if not slot.saved_agent_name:
-                            slot.saved_agent_name = f"explorer-{slot.slot_index + 1}"
-                    self.workflow.publish_agent_states()
-                    await self.workflow.sync_uninstantiated_member_panes()
+                        slot.saved_agent_name = f"explorer-{slot.slot_index + 1}"
+                self.workflow.publish_agent_states()
+                if slot.agent is None:
+                    await sync_workflow_sidebar_panes(self.workflow)
                 await self.workflow.experiments.wait_until_measured(slot.active_item_id)
                 if self.workflow.should_stop_execution():
                     return
@@ -278,12 +275,10 @@ class ExplorerPoolDriver:
                 spec_draft.unlink(missing_ok=True)
 
             if slot.state == ExplorerStep.BLIND_CHECK:
-                if agent.state != agent.idle_state:
-                    await agent.set_state(agent.idle_state)
+                self.workflow.publish_agent_states()
                 await self.execute_blind_check_step(slot, agent)
-                if agent.state != agent.idle_state:
-                    await agent.set_state(agent.idle_state)
                 self.workflow.save_checkpoint()
+                self.workflow.publish_agent_states()
                 await agent.rotate_conversation_if_needed()
                 continue
 
@@ -426,12 +421,7 @@ class ExplorerPoolDriver:
             1 if (self.primary_study_owner_slot is not None and not foundation_study) else 0
         )
         in_flight_bound = sum(1 for s in self.slots if s.active_item_id is not None)
-        passive_waiting = sum(
-            1
-            for s in self.slots
-            if s.active_item_id is not None
-            and s.state in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
-        )
+        passive_waiting = sum(1 for s in self.slots if s.is_waiting_externally)
         raw_base_quota = self.workflow.agent_scheduler.max_concurrent_role(ExplorerAgent)
         base_quota = (
             max_slots
@@ -445,7 +435,6 @@ class ExplorerPoolDriver:
             suggested_orthogonal_tracks=self.workflow.checkpoint.suggested_orthogonal_tracks,
             requested_directions_count=len(self.workflow.checkpoint.requested_directions),
             total_experiment_units=len(self.workflow.experiments.resource_units),
-            queued_experiments_count=len(self.workflow.experiments.fifo_queue),
             in_flight_bound_slots=in_flight_bound,
             parallel_cold_start_baseline=parallel_cold_start,
             mid_run_study_slots=mid_run_study_slots,
@@ -1606,8 +1595,8 @@ class ExplorerPoolDriver:
             "status": "mature",
             "adopted_conditions": [],
             "analysis_summary": analysis_summary,
-            "checker_name": item.experimenter_name or "experimenter-verified",
-            "checker_model": item.experimenter_model,
+            "checker_name": None,
+            "checker_model": None,
         }
         if reusable_contributions is not None:
             mature_updates["reusable_contributions"] = list(reusable_contributions)
@@ -1618,8 +1607,9 @@ class ExplorerPoolDriver:
             title=item.name,
             outcome="mature",
             rationale=(
-                f"Unmodified baseline `#0` measured by `{item.experimenter_name}` and promoted "
-                f"directly: {analysis_summary}"
+                f"Unmodified baseline `#0` measured with valid metrics by "
+                f"`{item.experimenter_name}` and fast-promoted directly without independent "
+                f"Checker blind review: {analysis_summary}"
             ),
         )
         self.workflow.checkpoint.baseline_settled = True
@@ -2009,6 +1999,8 @@ class ExplorerPoolDriver:
         self,
         slot: ExplorerSlot,
         workspace_id: str,
+        *,
+        park_idle: bool = False,
     ) -> ExplorerAgent:
         """Ensure one live quota-eligible `ExplorerAgent` bound to `slot`."""
         async with self._agent_lock:
@@ -2021,12 +2013,18 @@ class ExplorerPoolDriver:
                 and not await self._retire_slot_agent_if_over_quota(slot)
             ):
                 return existing
+            initial_state = (
+                AgentState.WAITING
+                if slot.is_waiting_externally
+                else (AgentState.SLEEPING if park_idle else None)
+            )
             created = await self.workflow.agent_scheduler.create_agent(
                 agent_class=ExplorerAgent,
                 workgroup=group,
                 workflow=self.workflow,
                 workspace_id=workspace_id,
                 is_entry_agent=False,
+                initial_state=initial_state,
                 saved_agent_name=slot.saved_agent_name,
             )
             if slot.pending_failover_briefing_member:
@@ -2040,6 +2038,7 @@ class ExplorerPoolDriver:
             slot.saved_agent_name = created.agent_name
             created.bound_slot = slot
             self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
             return created
 
     async def rotate_over_quota_idle_agents(self) -> None:
@@ -2066,9 +2065,7 @@ class ExplorerPoolDriver:
             )
             if should_replace:
                 assert workspace_id is not None
-                replaced = await self.ensure_slot_agent(slot, workspace_id)
-                if replaced.state != replaced.idle_state:
-                    await replaced.set_state(replaced.idle_state)
+                await self.ensure_slot_agent(slot, workspace_id, park_idle=True)
             else:
                 async with self._agent_lock:
                     await self._retire_slot_agent_if_over_quota(slot)

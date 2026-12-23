@@ -46,6 +46,11 @@ class ExplorerStep(StrEnum):
     CONCLUDE_EXPLORATION = "conclude_exploration"
     BLIND_CHECK = "blind_check"
 
+    @property
+    def is_external_wait(self) -> bool:
+        """Return `True` for zero-token passive waits on `Experimenter` or blind `Checker`."""
+        return self in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
+
 
 class ExperimenterStep(StrEnum):
     """Explicit small-step cognitive states for each `Experimenter` worker."""
@@ -286,6 +291,26 @@ class ExplorerSlot:
     latest_working_mode_reflection: str = ""
     dead_ends: list[DeadEndAutopsy] = field(default_factory=list)
 
+    def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
+        """Return `True` when bound to an in-flight candidate at an external wait `step`."""
+        active_step = self.state if step is None else step
+        return self.active_item_id is not None and active_step.is_external_wait
+
+    @property
+    def is_waiting_externally(self) -> bool:
+        """Return `True` when bound to an in-flight candidate in `AWAIT_EXPERIMENT` or `BLIND_CHECK`."""
+        return self.is_waiting_externally_at()
+
+    @staticmethod
+    def is_checkpoint_waiting_externally(step_state: str, item_id: str | None) -> bool:
+        """Return `True` when a serialized `(step_state, item_id)` checkpoint row is waiting externally."""
+        if item_id is None:
+            return False
+        try:
+            return ExplorerStep(step_state).is_external_wait
+        except ValueError:
+            return False
+
 
 @dataclass(slots=True)
 class ActiveExperimentLease:
@@ -314,7 +339,6 @@ def compute_desired_active_explorers(
     suggested_orthogonal_tracks: int,
     requested_directions_count: int,
     total_experiment_units: int,
-    queued_experiments_count: int,
     in_flight_bound_slots: int,
     parallel_cold_start_baseline: bool = False,
     mid_run_study_slots: int = 0,
@@ -334,9 +358,6 @@ def compute_desired_active_explorers(
          `BLIND_CHECK` (`passive_waiting_slots`) add onto the active coding target up to `cap`
          when `--elastic-slots` is enabled (`cap > base_role_quota`), keeping full coding
          concurrency active while earlier candidates await GPU measurement or blind review.
-      4. Queue backlog ceiling: throttle waking new unbound `Explorer` slots only when
-         `queued_experiments_count` reaches `queue_backlog_cap`, preventing unbounded unmeasured
-         draft accumulation when all hardware units are saturated by long full sweeps.
     """
     cap = max(1, int(authorized_max_slots))
     if cap == 1:
@@ -356,7 +377,7 @@ def compute_desired_active_explorers(
         else default_parallel
     )
     active_coding_target = max(ai_tracks, int(requested_directions_count))
-    demand = min(
+    return min(
         cap,
         max(
             1,
@@ -364,7 +385,3 @@ def compute_desired_active_explorers(
             int(in_flight_bound_slots) + study_extra,
         ),
     )
-    queue_backlog_cap = max(unit_cap + 1, unit_cap * 2, demand)
-    if queued_experiments_count >= queue_backlog_cap:
-        return min(cap, max(1, int(in_flight_bound_slots) + study_extra))
-    return max(1, demand)

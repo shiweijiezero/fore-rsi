@@ -135,8 +135,6 @@ class ExperimentLeaseTable:
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     await self._retire_worker_agent_if_over_quota(worker_index, agent)
                     agent = None
-                if agent is not None and agent.state != agent.idle_state:
-                    await agent.set_state(agent.idle_state)
                 await self.workflow.wait_for_first_signal(
                     wake_signal.wait(),
                     self.workflow.stop_requested.wait(),
@@ -155,8 +153,6 @@ class ExperimentLeaseTable:
                     and not self.reference_adoption_resolved
                     and not self.workflow.has_baseline_item()
                 ):
-                    if agent is not None and agent.state != agent.idle_state:
-                        await agent.set_state(agent.idle_state)
                     await self.workflow.wait_for_first_signal(
                         wake_signal.wait(),
                         self.workflow.stop_requested.wait(),
@@ -253,7 +249,12 @@ class ExperimentLeaseTable:
                         worker_index < desired_workers
                         and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
                     ):
-                        agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
+                        agent = await self.ensure_worker_agent(
+                            worker_index,
+                            workspace_id,
+                            agent,
+                            park_idle=True,
+                        )
                         has_inbox = bool(agent.inbox)
                     else:
                         await self._retire_worker_agent_if_over_quota(worker_index, agent)
@@ -342,8 +343,6 @@ class ExperimentLeaseTable:
                             self.study_in_progress = False
                         continue
 
-                    if agent is not None and agent.state != agent.idle_state:
-                        await agent.set_state(agent.idle_state)
                     await self.workflow.wait_for_first_signal(
                         wake_signal.wait(),
                         self.workflow.stop_requested.wait(),
@@ -1056,6 +1055,7 @@ class ExperimentLeaseTable:
                 self.fifo_queue.appendleft(eid)
             else:
                 self.fifo_queue.append(eid)
+        self.workflow.publish_agent_states()
         self.notify_queue()
         infra_agent = self._proactive_infra_agent
         if (
@@ -1334,9 +1334,6 @@ class ExperimentLeaseTable:
             if self.has_claimable_queued_experiment():
                 return
 
-            if agent is not None and agent.state != agent.idle_state:
-                await agent.set_state(agent.idle_state)
-
             earliest_due = min(
                 (
                     lease.due_at_monotonic
@@ -1421,6 +1418,8 @@ class ExperimentLeaseTable:
         worker_index: int,
         workspace_id: str,
         current: ExperimenterAgent | None,
+        *,
+        park_idle: bool = False,
     ) -> ExperimenterAgent:
         """Return a live quota-eligible `ExperimenterAgent` for `worker_index`, preserving active leases."""
         async with self._agent_lock:
@@ -1447,12 +1446,27 @@ class ExperimentLeaseTable:
                 )
                 else None
             )
+            max_exp = self.workflow.authorized_experimenter_slots()
+            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 1
+            has_pending_wait = bool(
+                self.owned_lease_ids_for_worker(
+                    worker_index,
+                    None,
+                    desired_workers=desired_workers,
+                )
+            ) or bool(self.fifo_queue and self.active_leases)
+            initial_state = (
+                AgentState.WAITING
+                if has_pending_wait
+                else (AgentState.SLEEPING if park_idle else None)
+            )
             created = await self.workflow.agent_scheduler.create_agent(
                 agent_class=ExperimenterAgent,
                 workgroup=group,
                 workflow=self.workflow,
                 workspace_id=workspace_id,
                 is_entry_agent=False,
+                initial_state=initial_state,
                 saved_agent_name=saved_name,
             )
             self._live_worker_agents[worker_index] = created
@@ -1462,8 +1476,6 @@ class ExperimentLeaseTable:
                 while len(self.saved_agent_names) < worker_index:
                     self.saved_agent_names.append("")
                 self.saved_agent_names.append(created.agent_name)
-            max_exp = self.workflow.authorized_experimenter_slots()
-            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 1
             for adopted_eid in self.owned_lease_ids_for_worker(
                 worker_index,
                 created,
@@ -1502,9 +1514,12 @@ class ExperimentLeaseTable:
                 and w_idx < desired_workers
                 and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
             ):
-                replaced = await self.ensure_worker_agent(w_idx, workspace_id, current_agent)
-                if replaced.state != replaced.idle_state:
-                    await replaced.set_state(replaced.idle_state)
+                await self.ensure_worker_agent(
+                    w_idx,
+                    workspace_id,
+                    current_agent,
+                    park_idle=True,
+                )
             else:
                 async with self._agent_lock:
                     retired, _, _ = await self._retire_worker_agent_if_over_quota(

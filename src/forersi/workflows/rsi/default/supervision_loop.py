@@ -244,14 +244,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 continue
 
             workflow.operator_interrupt.clear()
-            sup_group = workflow.workgroups.workgroups_by_name.get(workflow.lead_workgroup_name)
-            live_sup = (
-                next(iter(sup_group.members_of_role(SupervisorAgent)), None)
-                if sup_group is not None
-                else None
-            )
-            if live_sup is not None and live_sup.state != live_sup.idle_state:
-                await live_sup.set_state(live_sup.idle_state)
+            workflow.publish_agent_states()
             sleep_inner_dir = resolve_active_inner_dir(workflow)
             macro_wave_target = max(
                 workflow.default_outer_wave_events(sleep_inner_dir),
@@ -723,14 +716,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
         state = RsiStep.BLIND_CHECK
         supervisor.awaiting_blind_check = True
-        if supervisor.state != supervisor.idle_state:
-            await supervisor.set_state(supervisor.idle_state)
+        workflow.publish_agent_states()
         try:
             checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
         finally:
             supervisor.awaiting_blind_check = False
-            if supervisor.state != supervisor.idle_state:
-                await supervisor.set_state(supervisor.idle_state)
+            workflow.publish_agent_states()
         cid = decision.candidate_id
 
         if verdict.approved:

@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.step_tools import StepModelValidator
@@ -909,7 +910,8 @@ class LeadCheckerPoolWorkflow[
                 obs_cid = getattr(self.checkpoint, "observing_candidate_id", None)
                 item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
                 entries.append(
-                    self.build_saved_member_state_entry(
+                    build_saved_member_state_entry(
+                        self,
                         workgroup=self.lead_workgroup_name,
                         agent_name=lead_name,
                         role_name=self.lead_role_cls.role_name,
@@ -922,7 +924,8 @@ class LeadCheckerPoolWorkflow[
             checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
             if checker_group is None or checker_name not in checker_group.agents:
                 entries.append(
-                    self.build_saved_member_state_entry(
+                    build_saved_member_state_entry(
+                        self,
                         workgroup=self.checker_workgroup_name,
                         agent_name=checker_name,
                         role_name=self.checker_role_cls.role_name,

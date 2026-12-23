@@ -58,6 +58,10 @@ from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
     evict_dynamic_workflow_package,
 )
+from forersi.workflow_runtimes.member_state_snapshot import (
+    build_saved_member_state_entry,
+    sync_workflow_sidebar_panes,
+)
 from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -432,7 +436,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self._pool_tasks_changed.clear()
         self.ensure_worker_pool_capacity()
         self.publish_agent_states()
-        await self.sync_uninstantiated_member_panes()
+        await sync_workflow_sidebar_panes(self)
         self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
         for extra_coro in self.extra_subflow_workers(workspace_id, revision):
             self.spawn_pool_worker_task(extra_coro)
@@ -806,10 +810,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Collect `(workgroup, agent_name, role_name, live_state, step, item_ids)` across active slots."""
         specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
         seen: set[tuple[str, str]] = set()
-        passive_steps = {
-            ExplorerStep.AWAIT_EXPERIMENT.value,
-            ExplorerStep.BLIND_CHECK.value,
-        }
         if self.explorers.slots:
             for slot in self.explorers.slots:
                 if slot.agent is not None:
@@ -825,7 +825,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     continue
                 seen.add(pair)
                 step_val = str(slot.state)
-                is_waiting = slot.active_item_id is not None and step_val in passive_steps
+                is_waiting = slot.is_waiting_externally
                 live_state = "waiting" if is_waiting else "sleeping"
                 item_ids = (slot.active_item_id,) if slot.active_item_id else ()
                 specs.append(
@@ -846,7 +846,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if pair in seen:
                     continue
                 seen.add(pair)
-                is_waiting = saved.item_id is not None and saved.step_state in passive_steps
+                is_waiting = ExplorerSlot.is_checkpoint_waiting_externally(
+                    saved.step_state, saved.item_id
+                )
                 live_state = "waiting" if is_waiting else "sleeping"
                 item_ids = (saved.item_id,) if saved.item_id else ()
                 specs.append(
@@ -952,7 +954,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if group is not None and ag_name in group.agents:
                 continue
             entries.append(
-                self.build_saved_member_state_entry(
+                build_saved_member_state_entry(
+                    self,
                     workgroup=wg_name,
                     agent_name=ag_name,
                     role_name=role_name,

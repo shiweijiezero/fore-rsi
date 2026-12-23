@@ -384,11 +384,9 @@ class ExplorerAgent(BaseAgent):
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while waiting at zero tokens on `Experimenter` or blind `Checker`."""
-        slot = self.bound_slot
-        if slot is None or not slot.active_item_id:
-            return False
-        effective_step = self.step_next_state if self.step_next_state is not None else slot.state
-        return effective_step in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
+        return self.bound_slot is not None and self.bound_slot.is_waiting_externally_at(
+            self.step_next_state
+        )
 
     def read_draft_text(self, draft_path: Path | None) -> str:
         """Read and strip text written to a temporary step draft path if present."""

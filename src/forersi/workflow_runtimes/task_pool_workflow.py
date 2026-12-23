@@ -74,6 +74,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import (
     read_parent_outer_session_dir,
@@ -791,7 +792,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.active_event.set()
         self.save_checkpoint()
         self.publish_agent_states()
-        await self.sync_uninstantiated_member_panes()
+        await sync_workflow_sidebar_panes(self)
 
     async def wait_until_active(self) -> None:
         """Block until `active_event` or `stop_requested` fires."""
