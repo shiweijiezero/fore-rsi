@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +47,7 @@ __all__ = [
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
     "format_synthesis_cadence_summary",
+    "is_multi_parent_synthesis",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
     "summarize_synthesis_cadence",
@@ -473,6 +474,41 @@ def _unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
     )
 
 
+def _is_settled_mature_or_baseline_parent(
+    parent_id: str,
+    items_by_id: Mapping[str, ExplorationItem],
+) -> bool:
+    """Return `True` when `parent_id` is a `mature` node or settled `#0` baseline anchor."""
+    parent_item = items_by_id.get(parent_id)
+    if parent_item is None:
+        return False
+    return parent_item.status == "mature" or (
+        parent_id == BASELINE_ID and parent_item.status in ("mature", "retired")
+    )
+
+
+def is_multi_parent_synthesis(
+    raw_parent_ids: Sequence[str],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> bool:
+    """Return `True` when `raw_parent_ids` merges `>= 2` settled `mature` (or `#0` baseline) branches.
+
+    Single-anchor continuations pairing one `mature`/`#0` anchor with `retired` or imported
+    non-mature `--reference` snapshots (`['0', '2']` or `['12', '10']` where `#2`/`#10` is
+    `retired`) represent single-trunk inheritance plus historical salvage rather than a
+    multi-parent frontier synthesis.
+    """
+    unique_parents = dict.fromkeys(
+        cleaned
+        for raw in raw_parent_ids
+        if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+    )
+    mature_anchor_count = sum(
+        1 for pid in unique_parents if _is_settled_mature_or_baseline_parent(pid, items_by_id)
+    )
+    return mature_anchor_count >= 2
+
+
 def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
     """Return `True` when `item` was retired pre-hardware purely via queue supersession."""
     if not is_zero_hardware_local_retirement(item):
@@ -483,6 +519,7 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
 
 def summarize_synthesis_cadence(items: Sequence[ExplorationItem]) -> SynthesisCadenceSummary:
     """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
+    items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
     mature_merges: list[tuple[str, tuple[str, ...]]] = []
     counted_session_nodes: list[tuple[str, bool]] = []
@@ -492,7 +529,7 @@ def summarize_synthesis_cadence(items: Sequence[ExplorationItem]) -> SynthesisCa
         if not eid or eid == BASELINE_ID:
             continue
         parents = _unique_parent_ids(item)
-        is_merge = len(parents) > 1
+        is_merge = is_multi_parent_synthesis(parents, items_by_id)
         if item.status in ACTIVE_EXPLORATION_STATUSES and is_merge:
             active_merges.append((eid, parents, item.status))
         elif item.status == "mature" and is_merge:

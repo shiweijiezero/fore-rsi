@@ -381,9 +381,7 @@ def publish_workflow_agent_states(
             if isinstance(raw_members, list) and raw_members:
                 for entry in raw_members:
                     if isinstance(entry, dict):
-                        if entry.get("state") not in (
-                            TERMINAL_PANE_STATES | {"quota_exhausted"}
-                        ):
+                        if entry.get("state") not in (TERMINAL_PANE_STATES | {"quota_exhausted"}):
                             entry["state"] = "paused"
                         entry["step"] = None
                         entry["turn_started_at_seconds"] = None

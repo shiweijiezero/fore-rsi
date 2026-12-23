@@ -528,6 +528,8 @@ class ExplorerPoolDriver:
             "record_draft_path": record_draft,
             "spec_draft_path": spec_draft,
             "feedback": slot.feedback,
+            "member_specialty": agent.specialty,
+            "mounted_skills": agent.mounted_skills(),
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
             "replenish_full_principles": replenish_due,

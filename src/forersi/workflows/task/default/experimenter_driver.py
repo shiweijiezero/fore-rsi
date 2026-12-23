@@ -428,13 +428,7 @@ class ExperimentLeaseTable:
                             direct_id = BASELINE_ID
                             self.workflow.save_checkpoint()
 
-                    menu_ids = [
-                        eid
-                        for eid in list(self.fifo_queue)
-                        if eid not in self.deferred_until_queue_change
-                        and self.workflow.exploration_pool.get(eid).status
-                        == "queued_for_experiment"
-                    ]
+                    menu_ids = self._ordered_queued_ids(exclude_deferred=True)
                     if direct_id is None and not menu_ids:
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
                             state, ExperimenterStep.AWAIT_QUEUE
@@ -600,7 +594,7 @@ class ExperimentLeaseTable:
                             "due_runs": due_runs,
                             "other_active_runs": other_active_runs,
                             "peer_active_experiments": peer_active,
-                            "queued_experiments": list(self.fifo_queue),
+                            "queued_experiments": self._ordered_queued_ids(),
                             "comparison_catalog": self.workflow.comparison_catalog_summary(),
                             "tool": "submit_experiment_report",
                             "track_tool": "track_experiment",
@@ -810,10 +804,26 @@ class ExperimentLeaseTable:
             "estimated_seconds": lease.estimated_seconds if lease else None,
         }
 
+    def _ordered_queued_ids(self, *, exclude_deferred: bool = False) -> list[str]:
+        """Return `queued_for_experiment` IDs with `evaluation_mode=='screen'` stably prioritized first."""
+        eligible: list[str] = []
+        for eid in list(self.fifo_queue):
+            if exclude_deferred and eid in self.deferred_until_queue_change:
+                continue
+            with suppress(FileNotFoundError):
+                if self.workflow.exploration_pool.get(eid).status == "queued_for_experiment":
+                    eligible.append(eid)
+        return sorted(
+            eligible,
+            key=lambda eid: (
+                0 if eid == BASELINE_ID else (1 if self.queued_modes.get(eid) == "screen" else 2)
+            ),
+        )
+
     def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
         """Return structured status for `list_experiments` MCP tool calls."""
         queued_entries = []
-        for eid in list(self.fifo_queue):
+        for eid in self._ordered_queued_ids():
             with suppress(FileNotFoundError):
                 entry = self.build_item_prompt_entry(eid)
                 queued_entries.append(
@@ -866,6 +876,8 @@ class ExperimentLeaseTable:
         """Render `common/user.j2` + `template` for `agent`."""
         compacted_now = agent.reanchor_due
         enriched = dict(context)
+        enriched.setdefault("member_specialty", agent.specialty)
+        enriched.setdefault("mounted_skills", agent.mounted_skills())
         enriched.setdefault("compaction_reanchor_due", compacted_now)
         enriched.setdefault(
             "principle_reanchor_paths",
@@ -1081,7 +1093,7 @@ class ExperimentLeaseTable:
         event = self.item_events.setdefault(eid, asyncio.Event())
         event.clear()
         if eid not in self.fifo_queue and eid not in self.active_leases:
-            if eid == BASELINE_ID or evaluation_mode == "screen":
+            if eid == BASELINE_ID:
                 self.fifo_queue.appendleft(eid)
             else:
                 self.fifo_queue.append(eid)
@@ -1546,9 +1558,7 @@ class ExperimentLeaseTable:
             and self.saved_agent_names[worker_index] == prior_short
         ):
             self.saved_agent_names[worker_index] = (
-                agent.workgroup.allocate_successor_member_name(prior_short)
-                if preserve_seat
-                else ""
+                agent.workgroup.allocate_successor_member_name(prior_short) if preserve_seat else ""
             )
         for lease in self.active_leases.values():
             if lease.owner == prior_short:
