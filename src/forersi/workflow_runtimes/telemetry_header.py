@@ -2091,6 +2091,15 @@ def _build_inspected_nodes_lines(
                         out.append(
                             f"    * `{m.condition} / {m.metric}` ({m.status}): `{val_txt}`{comp_txt} (raw evidence: {m.evidence})"
                         )
+            if eid != BASELINE_ID and item.target_metrics:
+                _, _, sub_parent_targets = mc.evaluate_target_vs_strongest_parent(
+                    item, ctx.items_by_id
+                )
+                if sub_parent_targets:
+                    out.append(
+                        f"  - sub-parent expected target(s): "
+                        f"{mc.format_sub_parent_targets_summary(sub_parent_targets)}."
+                    )
         if not item.code_workspace_path:
             continue
 

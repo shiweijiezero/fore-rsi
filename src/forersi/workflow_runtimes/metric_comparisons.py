@@ -45,6 +45,7 @@ __all__ = [
     "Observation",
     "ParentComparisonSummary",
     "ParentMetricAnchor",
+    "SubParentTarget",
     "build_reference_match_tokens",
     "comparable_groups",
     "comparison_baseline",
@@ -52,8 +53,10 @@ __all__ = [
     "compute_ancestors_map",
     "count_nodes_referencing_token",
     "evaluate_landmark_gaps",
+    "evaluate_target_vs_strongest_parent",
     "format_improvement_percent",
     "format_landmark_number",
+    "format_sub_parent_targets_summary",
     "group_measurements",
     "improvement_percent",
     "match_active_landmarks_for_key",
@@ -216,6 +219,38 @@ class ParentComparisonSummary:
     anchors: tuple[ParentMetricAnchor, ...] = ()
     by_direct_parent: Mapping[str, ParentMetricAnchor] = field(default_factory=dict)
     strongest_parent: ParentMetricAnchor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubParentTarget:
+    """One declared `MetricTarget.expected_value` strictly worse than its strongest measured parent."""
+
+    condition: str
+    metric: str
+    unit: str
+    direction: str
+    expected_value: float
+    strongest_parent_id: str
+    strongest_parent_value: float
+    signed_delta: float
+    relative_vs_parent_pct: float | None
+
+    def format_clause(self) -> str:
+        """Format a compact sub-parent expectation clause in plain English."""
+        unit_suffix = f" {self.unit}" if self.unit else ""
+        exp_txt = format_landmark_number(self.expected_value)
+        par_txt = format_landmark_number(self.strongest_parent_value)
+        delta_txt = format_landmark_number(self.signed_delta, signed=True)
+        pct_txt = (
+            format_improvement_percent(self.relative_vs_parent_pct)
+            if self.relative_vs_parent_pct is not None
+            else "n/a"
+        )
+        return (
+            f"`{self.condition} / {self.metric}`: expected {exp_txt}{unit_suffix} vs "
+            f"parent #{self.strongest_parent_id} {par_txt}{unit_suffix} "
+            f"({delta_txt}{unit_suffix} / {pct_txt})"
+        )
 
 
 WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
@@ -904,3 +939,89 @@ def resolve_parent_metric_anchors(
         by_direct_parent=by_direct,
         strongest_parent=strongest,
     )
+
+
+def evaluate_target_vs_strongest_parent(
+    item: ExplorationItem,
+    items_by_id: Mapping[str, ExplorationItem],
+) -> tuple[int, int, tuple[SubParentTarget, ...]]:
+    """Compare declared `MetricTarget.expected_value`s on `item` against each key's strongest parent.
+
+    Returns `(comparable_count, improving_count, sub_parent_targets)`:
+      - `comparable_count`: targets with a finite `expected_value` and a resolved non-`#0` parent
+        `"valid"` measurement on the same `ComparisonKey`.
+      - `improving_count`: comparable targets whose `expected_value` strictly beats the strongest
+        parent beyond rounding tolerance.
+      - `sub_parent_targets`: comparable targets whose `expected_value` is strictly worse than the
+        strongest parent beyond rounding tolerance, ordered worst-first.
+    """
+    if item.exploration_id == BASELINE_ID or not item.target_metrics or not item.parent_exploration_ids:
+        return 0, 0, ()
+
+    comparable = 0
+    improving = 0
+    sub_parent: list[SubParentTarget] = []
+    seen_keys: set[ComparisonKey] = set()
+    for target in item.target_metrics:
+        if target.expected_value is None or not math.isfinite(target.expected_value):
+            continue
+        key = target.comparison_key()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        summary = resolve_parent_metric_anchors(
+            item,
+            key,
+            items_by_id,
+            allow_reference=False,
+        )
+        parent = summary.strongest_parent
+        if parent is None or not math.isfinite(parent.value):
+            continue
+        comparable += 1
+        expected = float(target.expected_value)
+        parent_val = float(parent.value)
+        signed_delta = expected - parent_val
+        oriented_delta = signed_delta if target.direction == "higher" else -signed_delta
+        tol = _anchor_rounding_tolerance(parent_val)
+        if oriented_delta > tol:
+            improving += 1
+        elif oriented_delta < -tol:
+            denom = abs(parent_val)
+            rel_pct = (oriented_delta / denom * 100.0) if denom > 0.0 else None
+            sub_parent.append(
+                SubParentTarget(
+                    condition=target.condition,
+                    metric=target.metric,
+                    unit=target.unit,
+                    direction=target.direction,
+                    expected_value=expected,
+                    strongest_parent_id=parent.resolved_id,
+                    strongest_parent_value=parent_val,
+                    signed_delta=signed_delta,
+                    relative_vs_parent_pct=rel_pct,
+                )
+            )
+
+    sub_parent.sort(
+        key=lambda row: (
+            row.relative_vs_parent_pct if row.relative_vs_parent_pct is not None else 0.0,
+            row.condition.lower(),
+            row.metric.lower(),
+        )
+    )
+    return comparable, improving, tuple(sub_parent)
+
+
+def format_sub_parent_targets_summary(
+    targets: Sequence[SubParentTarget],
+    *,
+    max_items: int = 3,
+) -> str:
+    """Format `SubParentTarget`s into one concise warning line for tools and telemetry."""
+    if not targets:
+        return ""
+    shown = [target.format_clause() for target in targets[:max_items]]
+    if len(targets) > max_items:
+        shown.append(f"+{len(targets) - max_items} more")
+    return "; ".join(shown)

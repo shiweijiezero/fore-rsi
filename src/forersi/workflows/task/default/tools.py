@@ -40,6 +40,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
+from forersi.workflow_runtimes.metric_comparisons import (
+    evaluate_target_vs_strongest_parent,
+    format_sub_parent_targets_summary,
+)
 from forersi.workflow_runtimes.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -715,6 +719,48 @@ class ExplorerAgent(BaseAgent):
             self.step_next_state = ExplorerStep.PREPARE_BASELINE
         return {"adopted_ids": committed_ids, "checker": checker_name}
 
+    def _check_sub_parent_targets(
+        self,
+        *,
+        exploration_id: str,
+        name: str,
+        description: str,
+        parent_ids: list[str],
+        target_metrics: list[MetricTarget],
+        items_by_id: dict[str, ExplorationItem] | None = None,
+    ) -> str:
+        """Reject strictly sub-parent target sets and return a warning summary for partial trade-offs."""
+        resolved_by_id = (
+            items_by_id
+            if items_by_id is not None
+            else {
+                item_id: existing_item
+                for existing_item in self.workflow.exploration_pool.list()
+                if (item_id := (existing_item.exploration_id or "").strip())
+            }
+        )
+        probe = ExplorationItem(
+            exploration_id=exploration_id,
+            name=name,
+            description=description,
+            parent_exploration_ids=parent_ids,
+            target_metrics=target_metrics,
+        )
+        comp_n, imp_n, sub_parent_targets = evaluate_target_vs_strongest_parent(
+            probe, resolved_by_id
+        )
+        if not sub_parent_targets:
+            return ""
+        warning = format_sub_parent_targets_summary(sub_parent_targets)
+        if comp_n > 0 and imp_n == 0:
+            raise ToolError(
+                f"Every comparable `target_metrics.expected_value` is at or below your strongest "
+                f"measured parent, with strict regression(s): {warning}. Anchor `expected_value` "
+                f"on the strongest parent (not a weaker sibling) or declare parity cleanly for a "
+                f"pure stepping stone."
+            )
+        return warning
+
     async def submit_exploration_item(
         self,
         name: str,
@@ -786,6 +832,7 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         validated_supersede_ids: tuple[str, ...] = ()
+        sub_parent_warning = ""
         if not is_baseline:
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
@@ -793,6 +840,15 @@ class ExplorerAgent(BaseAgent):
                 for existing_item in pool_items_now
                 if (item_id := (existing_item.exploration_id or "").strip())
             }
+            if sub.target_metrics:
+                sub_parent_warning = self._check_sub_parent_targets(
+                    exploration_id="pending",
+                    name=sub.name,
+                    description=sub.description,
+                    parent_ids=parents,
+                    target_metrics=sub.target_metrics,
+                    items_by_id=items_by_id,
+                )
             if supersede_queued_ids:
                 validated_supersede_ids = self._validate_direction_supersede_ids(
                     supersede_queued_ids,
@@ -931,11 +987,17 @@ class ExplorerAgent(BaseAgent):
         slot.feedback = None
         self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
         self.workflow.explorers.wake_all()
-        return {
+        response: dict[str, object] = {
             "exploration_id": eid,
             "provisioned_from_parent_id": chosen_parent,
             "code_workspace_path": str(target_ws),
         }
+        if sub_parent_warning:
+            response["sub_parent_target_warning"] = (
+                f"Some expected_value targets trail your strongest measured parent ({sub_parent_warning}); "
+                "verify this trade-off is intentional rather than anchoring on a weaker parent."
+            )
+        return response
 
     async def switch_primary_parent(
         self,
@@ -967,6 +1029,15 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(f"Parent `#{chosen_primary}` has no reconstructible checkout.")
         updates: dict[str, Any] = {"provisioned_from_parent_id": chosen_primary}
         if target_metrics is not None:
+            switch_eid = exploration_id.strip()
+            if switch_eid != BASELINE_ID and target_metrics:
+                self._check_sub_parent_targets(
+                    exploration_id=switch_eid,
+                    name=item.name,
+                    description=item.description,
+                    parent_ids=list(item.parent_exploration_ids),
+                    target_metrics=target_metrics,
+                )
             updates["target_metrics"] = target_metrics
         try:
             self.workflow.exploration_pool.update(exploration_id.strip(), updates)
@@ -1025,6 +1096,19 @@ class ExplorerAgent(BaseAgent):
         )
         updates: dict[str, Any] = {"required_units": normalized_units}
         if target_metrics is not None:
+            if eid != BASELINE_ID and target_metrics:
+                update_parents = (
+                    list(parent_exploration_ids)
+                    if parent_exploration_ids is not None
+                    else list(item.parent_exploration_ids)
+                )
+                self._check_sub_parent_targets(
+                    exploration_id=eid,
+                    name=item.name,
+                    description=item.description,
+                    parent_ids=update_parents,
+                    target_metrics=target_metrics,
+                )
             updates["target_metrics"] = target_metrics
         if mechanism_family is not None:
             updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
