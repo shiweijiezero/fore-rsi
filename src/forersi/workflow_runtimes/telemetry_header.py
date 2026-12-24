@@ -1806,6 +1806,10 @@ def summarize_frontier_ledger(
                     best_gains[obs.exploration_id] = og
 
     rows.extend(heads_up)
+    if lag_summary := mc.format_condition_lag_summary(mc.detect_multi_condition_lag(item_list)):
+        rows.append(
+            f"- Heads-up (condition_gain_skew across sibling conditions): {lag_summary}."
+        )
     if session_directory is not None:
         _, repos_dir = resolve_cache_subdirs(session_directory)
         if repos_dir.is_dir():
@@ -2091,6 +2095,14 @@ def _build_inspected_nodes_lines(
                         out.append(
                             f"    * `{m.condition} / {m.metric}` ({m.status}): `{val_txt}`{comp_txt} (raw evidence: {m.evidence})"
                         )
+                    if eid != BASELINE_ID and (
+                        exp_summary := mc.format_expectation_gaps_summary(
+                            mc.evaluate_expectation_gaps(item),
+                            max_missed=3,
+                            max_hits=2,
+                        )
+                    ):
+                        out.append(f"  - expectation vs. actual: {exp_summary}.")
         if not item.code_workspace_path:
             continue
 

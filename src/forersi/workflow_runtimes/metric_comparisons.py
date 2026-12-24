@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-neutral baseline and multi-anchor reference comparison primitives.
+"""Workflow-neutral baseline, reference-landmark, expectation-gap, and condition-lag primitives.
 
 Owns the `(condition, metric, unit, direction)` comparison primitives, external landmark gap
-evaluation (`AnchorGapSummary`, `evaluate_landmark_gaps`), and `<session>/explorations/` artifact
+evaluation (`AnchorGapSummary`, `evaluate_landmark_gaps`), candidate expectation-vs-actual checks
+(`ExpectationGap`, `evaluate_expectation_gaps`), sibling-condition lag detection
+(`ConditionLagAlert`, `detect_multi_condition_lag`), and `<session>/explorations/` artifact
 filename constants shared between `workflow_runtimes` (`ExplorationPool`, `SessionMonitor`,
 `TaskPoolWorkflow`, `telemetry_header`) and read-only presentation layers (`reporting`, `ui/tui`,
 `ui/web`), so `workflow_runtimes` never imports backward from `forersi.reporting`.
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
 
 type ComparisonKey = tuple[str, str, str, str]
 type AnchorVerdict = Literal["BEAT", "MATCHED", "BEHIND", "GAP"]
+type ExpectationVerdict = Literal["EXCEEDED", "MET", "MISSED"]
 
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
 
@@ -41,6 +44,9 @@ __all__ = [
     "AnchorGapSummary",
     "AnchorVerdict",
     "ComparisonKey",
+    "ConditionLagAlert",
+    "ExpectationGap",
+    "ExpectationVerdict",
     "MeasuredBaseline",
     "Observation",
     "ParentComparisonSummary",
@@ -51,7 +57,11 @@ __all__ = [
     "comparison_key",
     "compute_ancestors_map",
     "count_nodes_referencing_token",
+    "detect_multi_condition_lag",
+    "evaluate_expectation_gaps",
     "evaluate_landmark_gaps",
+    "format_condition_lag_summary",
+    "format_expectation_gaps_summary",
     "format_improvement_percent",
     "format_landmark_number",
     "group_measurements",
@@ -216,6 +226,75 @@ class ParentComparisonSummary:
     anchors: tuple[ParentMetricAnchor, ...] = ()
     by_direct_parent: Mapping[str, ParentMetricAnchor] = field(default_factory=dict)
     strongest_parent: ParentMetricAnchor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectationGap:
+    """Measured actual value compared against a candidate's upfront `MetricTarget.expected_value`."""
+
+    condition: str
+    metric: str
+    unit: str
+    direction: str
+    status: str
+    expected_value: float
+    actual_value: float
+    signed_delta: float
+    relative_gap_pct: float | None
+    verdict: ExpectationVerdict
+
+    @property
+    def is_missed(self) -> bool:
+        """Return `True` when the measured value fell short of `expected_value`."""
+        return self.verdict == "MISSED"
+
+    def format_clause(self) -> str:
+        """Format a compact expectation-vs-actual clause in plain English."""
+        unit_suffix = f" {self.unit}" if self.unit else ""
+        act_txt = format_landmark_number(self.actual_value)
+        exp_txt = format_landmark_number(self.expected_value)
+        delta_txt = format_landmark_number(self.signed_delta, signed=True)
+        pct_txt = (
+            format_improvement_percent(self.relative_gap_pct)
+            if self.relative_gap_pct is not None
+            else "n/a"
+        )
+        status_tag = " [reference]" if self.status == "reference" else ""
+        if self.verdict == "MET":
+            outcome = "met"
+        elif self.verdict == "EXCEEDED":
+            outcome = f"exceeded by {delta_txt}{unit_suffix} / {pct_txt}"
+        else:
+            outcome = f"missed by {delta_txt}{unit_suffix} / {pct_txt}"
+        return (
+            f"`{self.condition} / {self.metric}`{status_tag}: "
+            f"actual {act_txt}{unit_suffix} vs expected {exp_txt}{unit_suffix} ({outcome})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionLagAlert:
+    """One condition whose frontier gain over `#0` trails a sibling condition on the same metric."""
+
+    metric: str
+    unit: str
+    direction: str
+    lagging_condition: str
+    lagging_gain_pct: float
+    lagging_best_id: str
+    leader_condition: str
+    leader_gain_pct: float
+    leader_best_id: str
+    deficit_pp: float
+
+    def format_clause(self) -> str:
+        """Format a compact sibling-condition lag clause in plain English."""
+        return (
+            f"`{self.lagging_condition}` ({format_improvement_percent(self.lagging_gain_pct)} on "
+            f"#{self.lagging_best_id}) trails `{self.leader_condition}` "
+            f"({format_improvement_percent(self.leader_gain_pct)} on #{self.leader_best_id}) "
+            f"by {self.deficit_pp:.1f}pp"
+        )
 
 
 WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
@@ -904,3 +983,238 @@ def resolve_parent_metric_anchors(
         by_direct_parent=by_direct,
         strongest_parent=strongest,
     )
+
+
+def evaluate_expectation_gaps(item: ExplorationItem) -> tuple[ExpectationGap, ...]:
+    """Compare each upfront `MetricTarget.expected_value` on `item` against measured values.
+
+    Called by `telemetry_header`, `ExplorerPoolDriver`, and diagnostic probes to surface objective
+    shortfalls before reflection or review. Prefers `"valid"` measurements over `"reference"` when
+    both exist for the same `(condition, metric, direction)` and orders shortfalls worst-first.
+    """
+    if not item.target_metrics or not item.measurements:
+        return ()
+
+    measured_by_key: dict[tuple[str, str, str], ExperimentMetricResult] = {}
+    for measurement in item.measurements:
+        if (
+            measurement.value is None
+            or not math.isfinite(measurement.value)
+            or measurement.status not in ("valid", "reference")
+        ):
+            continue
+        key = (
+            measurement.condition.strip().lower(),
+            measurement.metric.strip().lower(),
+            measurement.direction,
+        )
+        previous = measured_by_key.get(key)
+        if previous is None or (previous.status != "valid" and measurement.status == "valid"):
+            measured_by_key[key] = measurement
+
+    gaps: list[ExpectationGap] = []
+    seen_targets: set[tuple[str, str, str]] = set()
+    for target in item.target_metrics:
+        if target.expected_value is None or not math.isfinite(target.expected_value):
+            continue
+        key = (
+            target.condition.strip().lower(),
+            target.metric.strip().lower(),
+            target.direction,
+        )
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        measurement = measured_by_key.get(key)
+        if measurement is None or measurement.value is None:
+            continue
+        expected = float(target.expected_value)
+        actual = float(measurement.value)
+        signed_delta = actual - expected
+        oriented_delta = signed_delta if target.direction == "higher" else -signed_delta
+        denom = abs(expected)
+        relative_pct = (oriented_delta / denom * 100.0) if denom > 0.0 else None
+        tol = _anchor_rounding_tolerance(expected)
+        if abs(oriented_delta) <= tol:
+            verdict: ExpectationVerdict = "MET"
+        elif oriented_delta > 0.0:
+            verdict = "EXCEEDED"
+        else:
+            verdict = "MISSED"
+        gaps.append(
+            ExpectationGap(
+                condition=target.condition,
+                metric=target.metric,
+                unit=measurement.unit or target.unit,
+                direction=target.direction,
+                status=measurement.status,
+                expected_value=expected,
+                actual_value=actual,
+                signed_delta=signed_delta,
+                relative_gap_pct=relative_pct,
+                verdict=verdict,
+            )
+        )
+
+    def _sort_key(gap: ExpectationGap) -> tuple[int, float, str, str]:
+        tier = 0 if gap.verdict == "MISSED" else (1 if gap.verdict == "EXCEEDED" else 2)
+        pct = gap.relative_gap_pct if gap.relative_gap_pct is not None else 0.0
+        magnitude = pct if gap.verdict == "MISSED" else -pct
+        return (tier, magnitude, gap.condition.lower(), gap.metric.lower())
+
+    gaps.sort(key=_sort_key)
+    return tuple(gaps)
+
+
+def format_expectation_gaps_summary(
+    gaps: Sequence[ExpectationGap],
+    *,
+    max_missed: int = 4,
+    max_hits: int = 2,
+) -> str:
+    """Format an objective expectation-vs-actual summary, surfacing worst shortfalls first."""
+    if not gaps:
+        return ""
+    missed = [gap for gap in gaps if gap.is_missed]
+    met_or_exceeded = [gap for gap in gaps if not gap.is_missed]
+    total = len(gaps)
+    clauses: list[str] = []
+    if missed:
+        head = f"{len(missed)}/{total} missed expectation ({len(met_or_exceeded)} met/exceeded)"
+        shown_missed = [gap.format_clause() for gap in missed[:max_missed]]
+        if len(missed) > max_missed:
+            shown_missed.append(f"+{len(missed) - max_missed} more missed")
+        clauses.append(f"{head}: {'; '.join(shown_missed)}")
+        exceeded = [gap for gap in met_or_exceeded if gap.verdict == "EXCEEDED"]
+        if exceeded and max_hits > 0:
+            clauses.append(
+                "exceeded: " + "; ".join(gap.format_clause() for gap in exceeded[:max_hits])
+            )
+    else:
+        head = f"all {total}/{total} met or exceeded expectation"
+        highlighted = [gap for gap in met_or_exceeded if gap.verdict == "EXCEEDED"][:max_hits]
+        if highlighted:
+            clauses.append(f"{head}: {'; '.join(gap.format_clause() for gap in highlighted)}")
+        else:
+            clauses.append(head)
+    return "; ".join(clauses)
+
+
+def detect_multi_condition_lag(
+    items: Sequence[ExplorationItem],
+    *,
+    min_leader_gain_pct: float = 10.0,
+    min_deficit_pp: float = 10.0,
+) -> tuple[ConditionLagAlert, ...]:
+    """Detect sibling conditions sharing `(metric, unit, direction)` whose frontier gain lags sharply.
+
+    Called by `telemetry_header` and `ExplorerPoolDriver` to expose proxy-screen skew (for example,
+    a high-concurrency condition surging `+41.8%` over `#0` while a low-concurrency sibling trails
+    at `+14.4%`) without generating false alarms on unrelated gate metrics such as accuracy.
+    """
+    item_list = list(items)
+    if not item_list:
+        return ()
+    baseline_index, raw_groups = group_measurements(item_list, include_stage_history=False)
+    groups = comparable_groups(item_list, raw_groups)
+
+    by_metric: dict[
+        tuple[str, str, str],
+        list[tuple[str, str, str, str, str, float]],
+    ] = defaultdict(list)
+    for key, observations in groups.items():
+        condition, metric, unit, direction = key
+        valid_obs = [
+            obs
+            for obs in observations
+            if obs.measurement.status == "valid"
+            and obs.measurement.value is not None
+            and math.isfinite(obs.measurement.value)
+        ]
+        if not valid_obs:
+            continue
+        baseline = comparison_baseline(observations, baseline_index)
+        if baseline is None:
+            continue
+        sign = 1.0 if direction == "higher" else -1.0
+        best_obs = max(valid_obs, key=lambda obs: sign * float(obs.measurement.value or 0.0))
+        gain_pct = improvement_percent(best_obs.measurement, baseline)
+        if gain_pct is None or not math.isfinite(gain_pct):
+            continue
+        by_metric[(metric.strip().lower(), unit.strip().lower(), direction)].append(
+            (condition, metric, unit, direction, best_obs.exploration_id, float(gain_pct))
+        )
+
+    alerts: list[ConditionLagAlert] = []
+    for entries in by_metric.values():
+        if len(entries) < 2:
+            continue
+        leader = max(entries, key=lambda entry: entry[5])
+        leader_gain = leader[5]
+        if leader_gain < min_leader_gain_pct:
+            continue
+        for entry in entries:
+            if entry[0] == leader[0]:
+                continue
+            deficit_pp = leader_gain - entry[5]
+            if deficit_pp >= min_deficit_pp and entry[5] < 0.5 * leader_gain:
+                alerts.append(
+                    ConditionLagAlert(
+                        metric=entry[1],
+                        unit=entry[2],
+                        direction=entry[3],
+                        lagging_condition=entry[0],
+                        lagging_gain_pct=entry[5],
+                        lagging_best_id=entry[4],
+                        leader_condition=leader[0],
+                        leader_gain_pct=leader_gain,
+                        leader_best_id=leader[4],
+                        deficit_pp=deficit_pp,
+                    )
+                )
+
+    alerts.sort(key=lambda alert: (-alert.deficit_pp, -alert.leader_gain_pct, alert.metric.lower()))
+    return tuple(alerts)
+
+
+def format_condition_lag_summary(
+    alerts: Sequence[ConditionLagAlert],
+    *,
+    max_metrics: int = 3,
+    max_per_metric: int = 2,
+) -> str:
+    """Group `ConditionLagAlert`s by metric into one concise, high-signal multi-condition summary."""
+    if not alerts:
+        return ""
+    grouped: dict[tuple[str, str, str], list[ConditionLagAlert]] = {}
+    for alert in alerts:
+        grouped.setdefault(
+            (alert.metric.strip().lower(), alert.unit.strip().lower(), alert.direction),
+            [],
+        ).append(alert)
+    ranked_metrics = sorted(
+        grouped.values(),
+        key=lambda metric_alerts: (
+            -max(a.deficit_pp for a in metric_alerts),
+            metric_alerts[0].metric.lower(),
+        ),
+    )
+    parts: list[str] = []
+    for metric_alerts in ranked_metrics[:max_metrics]:
+        leader = metric_alerts[0]
+        laggers = ", ".join(
+            f"`{a.lagging_condition}` ({format_improvement_percent(a.lagging_gain_pct)} on #{a.lagging_best_id})"
+            for a in metric_alerts[:max_per_metric]
+        )
+        extra = (
+            f" (+{len(metric_alerts) - max_per_metric} more)"
+            if len(metric_alerts) > max_per_metric
+            else ""
+        )
+        parts.append(
+            f"`{leader.metric}`: {laggers}{extra} vs leader `{leader.leader_condition}` "
+            f"({format_improvement_percent(leader.leader_gain_pct)} on #{leader.leader_best_id})"
+        )
+    if len(ranked_metrics) > max_metrics:
+        parts.append(f"+{len(ranked_metrics) - max_metrics} more metric(s)")
+    return "; ".join(parts)

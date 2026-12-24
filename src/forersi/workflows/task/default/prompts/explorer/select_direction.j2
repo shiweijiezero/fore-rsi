@@ -12,6 +12,7 @@ Let's pick our next exploration direction for `{{ task_file }}`. Target a bottle
 {% endif %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active sibling Explorer slots: {{ peer_slot_activities | join("; ") }}. Each node runs in an isolated CoW workspace so touching shared spine files or attacking the same major bottleneck with a distinct mechanism is normal; avoid duplicate hypotheses or herding onto low-headroom tweaks while major sinks stay open.
 {% endif %}{% if synthesis_cadence_summary is defined and synthesis_cadence_summary %}- Search-tree synthesis cadence: {{ synthesis_cadence_summary }}.
 {% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores against `#0` and external baselines/targets: {{ comparison_catalog | human_catalog }}.
+{% endif %}{% if condition_lag_summary is defined and condition_lag_summary %}- Lagging condition alert (sibling regimes trailing the leader): {{ condition_lag_summary }}.
 {% endif %}{% if settled_since_primary_advance | default(0) > 0 %}- Recent frontier pace: {{ settled_since_primary_advance }} hardware-evaluated node(s) settled since the last frontier or milestone advance.
 {% endif %}{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary leads in `shared/research_corpus.md`: {{ untested_corpus_leads | human_list(code=true) }}.
 {% endif %}

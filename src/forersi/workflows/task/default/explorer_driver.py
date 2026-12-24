@@ -52,6 +52,12 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.metric_comparisons import (
+    detect_multi_condition_lag,
+    evaluate_expectation_gaps,
+    format_condition_lag_summary,
+    format_expectation_gaps_summary,
+)
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
@@ -756,6 +762,9 @@ class ExplorerPoolDriver:
                         viewer_slot_index=slot.slot_index,
                     ),
                     "synthesis_cadence_summary": format_synthesis_cadence_summary(pool_items_all),
+                    "condition_lag_summary": format_condition_lag_summary(
+                        detect_multi_condition_lag(pool_items_all)
+                    ),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": resolved_leads,
@@ -869,6 +878,12 @@ class ExplorerPoolDriver:
             ctx.update(
                 {
                     "exploration_item": item,
+                    "expectation_gaps_summary": (
+                        format_expectation_gaps_summary(evaluate_expectation_gaps(item))
+                        if slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                        and item.exploration_id != BASELINE_ID
+                        else ""
+                    ),
                     "exploration_record_path": item_dir / item.exploration_record_path,
                     "artifacts_directory": item_dir / ARTIFACTS_DIR_NAME,
                     "experiment_report_json_path": item_dir / EXPERIMENT_REPORT_FILENAME,
