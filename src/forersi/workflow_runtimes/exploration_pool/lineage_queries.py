@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     Observation,
     comparable_groups,
     comparison_baseline,
+    compute_ancestors_map,
     evaluate_landmark_gaps,
     format_improvement_percent,
     group_measurements,
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "QueueStaleness",
     "SynthesisCadenceSummary",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
@@ -48,6 +50,7 @@ __all__ = [
     "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
+    "detect_stale_queued_candidates",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
     "is_genuine_external_reference",
@@ -168,6 +171,25 @@ _SOURCE_FILE_EXTENSIONS = frozenset(
         ".so",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class QueueStaleness:
+    """Lineage-drift signal for one `queued_for_experiment` candidate trailing newer `mature` wins."""
+
+    exploration_id: str
+    newer_mature_ids: tuple[str, ...]
+    superseded_parent_ids: tuple[str, ...] = ()
+
+    def format_note(self, *, max_ids: int = 3) -> str:
+        """Format a compact stale-base note (e.g., `newer mature #5, #12`)."""
+        shown = ", ".join(f"#{mid}" for mid in self.newer_mature_ids[:max_ids])
+        extra = (
+            f" (+{len(self.newer_mature_ids) - max_ids} more)"
+            if len(self.newer_mature_ids) > max_ids
+            else ""
+        )
+        return f"newer mature {shown}{extra}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,6 +852,74 @@ def format_synthesis_cadence_summary(items: Sequence[ExplorationItem]) -> str:
         else ""
     )
     return f"{active_clause}; {spacing_clause}{overlap_clause}"
+
+
+def detect_stale_queued_candidates(
+    items: Sequence[ExplorationItem],
+) -> dict[str, QueueStaleness]:
+    """Identify `queued_for_experiment` candidates whose base trails newer frontier-adopting `mature` wins.
+
+    A queued non-`#0` candidate is flagged when a frontier-adopting `mature` node (`adopted_conditions`
+    non-empty) not already in its parents/ancestors either:
+      1. descends from one of the candidate's non-`#0` parents (direct lineage supersession), or
+      2. settled after the queued candidate started (frontier advanced while waiting in queue).
+
+    Intentional fresh `#0` branches opened *after* existing `mature` nodes are not flagged.
+    """
+    item_list = list(items)
+    if not item_list:
+        return {}
+    ancestors_by_id = compute_ancestors_map(item_list)
+    frontier_mature: list[tuple[str, float | None, frozenset[str]]] = []
+    for item in item_list:
+        mid = (item.exploration_id or "").strip()
+        if (
+            not mid
+            or mid == BASELINE_ID
+            or item.status != "mature"
+            or not item.adopted_conditions
+        ):
+            continue
+        settled_at = (
+            float(item.completed_at_seconds)
+            if item.completed_at_seconds is not None
+            else (float(item.measured_at_seconds) if item.measured_at_seconds is not None else None)
+        )
+        frontier_mature.append((mid, settled_at, ancestors_by_id.get(mid, frozenset())))
+
+    if not frontier_mature:
+        return {}
+
+    stale_by_id: dict[str, QueueStaleness] = {}
+    for item in item_list:
+        qid = (item.exploration_id or "").strip()
+        if not qid or qid == BASELINE_ID or item.status != "queued_for_experiment":
+            continue
+        q_parents = _unique_parent_ids(item)
+        q_lineage = set(q_parents) | set(ancestors_by_id.get(qid, frozenset()))
+        q_started = float(item.started_at_seconds) if item.started_at_seconds is not None else None
+        newer_ids: list[str] = []
+        superseded_parents: set[str] = set()
+        for mid, m_settled_at, m_ancestors in frontier_mature:
+            if mid == qid or mid in q_lineage:
+                continue
+            hit_parents = [pid for pid in q_parents if pid != BASELINE_ID and pid in m_ancestors]
+            advanced_while_waiting = (
+                q_started is not None and m_settled_at is not None and m_settled_at > q_started
+            )
+            if hit_parents or advanced_while_waiting:
+                newer_ids.append(mid)
+                superseded_parents.update(hit_parents)
+        if newer_ids:
+            newer_ids.sort(key=lambda eid: (int(eid) if eid.isdigit() else 10**9, eid), reverse=True)
+            stale_by_id[qid] = QueueStaleness(
+                exploration_id=qid,
+                newer_mature_ids=tuple(newer_ids),
+                superseded_parent_ids=tuple(
+                    sorted(superseded_parents, key=lambda eid: (int(eid) if eid.isdigit() else 10**9, eid))
+                ),
+            )
+    return stale_by_id
 
 
 def compute_settled_since_primary_advance(

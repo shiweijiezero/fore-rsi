@@ -30,6 +30,8 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    QueueStaleness,
+    detect_stale_queued_candidates,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
@@ -598,6 +600,9 @@ class ExperimentLeaseTable:
                             exploration_id=direct_id,
                         )
                     else:
+                        stale_by_id = detect_stale_queued_candidates(
+                            self.workflow.exploration_pool.list()
+                        )
                         run_prompt = self.render_worker_prompt(
                             agent,
                             "experimenter/run_experiment.j2",
@@ -605,7 +610,8 @@ class ExperimentLeaseTable:
                                 **common_ctx,
                                 "menu_mode": True,
                                 "menu_entries": [
-                                    self.build_item_prompt_entry(eid) for eid in menu_ids
+                                    self.build_item_prompt_entry(eid, stale_by_id=stale_by_id)
+                                    for eid in menu_ids
                                 ],
                                 "assigned_entries": [],
                             },
@@ -717,6 +723,11 @@ class ExperimentLeaseTable:
                         if lease.owner and lease.owner != agent.agent_name
                     ]
                     queued_menu_ids = self._ordered_queued_ids(exclude_deferred=True)
+                    stale_by_id = (
+                        detect_stale_queued_candidates(self.workflow.exploration_pool.list())
+                        if queued_menu_ids
+                        else {}
+                    )
                     check_prompt = self.render_worker_prompt(
                         agent,
                         "experimenter/check_experiments.j2",
@@ -733,7 +744,8 @@ class ExperimentLeaseTable:
                             "peer_active_experiments": peer_active,
                             "queued_experiments": self._ordered_queued_ids(),
                             "queued_entries": [
-                                self.build_item_prompt_entry(eid) for eid in queued_menu_ids
+                                self.build_item_prompt_entry(eid, stale_by_id=stale_by_id)
+                                for eid in queued_menu_ids
                             ],
                             "comparison_catalog": self.workflow.comparison_catalog_summary(),
                             "tool": "submit_experiment_report",
@@ -1125,7 +1137,12 @@ class ExperimentLeaseTable:
 
         return gaps
 
-    def build_item_prompt_entry(self, eid: str) -> dict[str, Any]:
+    def build_item_prompt_entry(
+        self,
+        eid: str,
+        *,
+        stale_by_id: dict[str, QueueStaleness] | None = None,
+    ) -> dict[str, Any]:
         """Build template dictionary for one queued or leased experiment item."""
         item = self.workflow.exploration_pool.get(eid)
         item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
@@ -1141,6 +1158,7 @@ class ExperimentLeaseTable:
             2: "screen",
             3: "unscreened_full",
         }
+        stale_info = stale_by_id.get(eid) if stale_by_id is not None else None
         return {
             "exploration_id": eid,
             "name": item.name,
@@ -1158,6 +1176,7 @@ class ExperimentLeaseTable:
             "evaluation_mode": eval_mode,
             "has_prior_screen_evidence": prior_screen,
             "queue_priority_tier": tier_labels.get(tier_num, "unscreened_full"),
+            "stale_frontier_note": stale_info.format_note() if stale_info is not None else "",
             "explorer_model": item.explorer_model,
             "mechanism_family": item.mechanism_family,
             "requested_direction": False,
@@ -1221,9 +1240,10 @@ class ExperimentLeaseTable:
     def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
         """Return structured status for `list_experiments` MCP tool calls."""
         queued_entries = []
+        stale_by_id = detect_stale_queued_candidates(self.workflow.exploration_pool.list())
         for eid in self._ordered_queued_ids():
             with suppress(FileNotFoundError):
-                entry = self.build_item_prompt_entry(eid)
+                entry = self.build_item_prompt_entry(eid, stale_by_id=stale_by_id)
                 queued_entries.append(
                     {
                         "exploration_id": eid,
@@ -1234,6 +1254,7 @@ class ExperimentLeaseTable:
                         "evaluation_mode": entry["evaluation_mode"],
                         "queue_priority_tier": entry["queue_priority_tier"],
                         "has_prior_screen_evidence": entry["has_prior_screen_evidence"],
+                        "stale_frontier_note": entry["stale_frontier_note"],
                     }
                 )
         active_entries = []

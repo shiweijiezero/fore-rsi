@@ -1092,11 +1092,14 @@ def _summarize_evaluation_queue_backlog(
         ),
     )
     est_drain_s = round(len(non_deferred) * per_run_s / exp_workers) if non_deferred else 0
+    stale_by_id = pool_mod.detect_stale_queued_candidates(ctx.items)
+    stale_queued_n = sum(1 for r in non_deferred if r[0] in stale_by_id)
     stats = {
         "exploring_nodes": exploring_n,
         "queued_nodes": len(queue_rows),
         "non_deferred_queued_nodes": len(non_deferred),
         "tier1_queued_nodes": tier1_n,
+        "stale_queued_nodes": stale_queued_n,
         "experimenting_nodes": len(experimenting_ids),
         "total_units": total_units,
         "free_units": free_units,
@@ -1113,7 +1116,12 @@ def _summarize_evaluation_queue_backlog(
             w_tag = f", waiting {wait_s}s" if wait_s is not None else ""
             d_tag = ", deferred" if deferred else ""
             u_tag = f", {req_u}u" if req_u > 1 else ""
-            entry_tags.append(f"`#{qid}` [{tier}, mode={mode}{u_tag}{w_tag}{d_tag}]")
+            s_tag = (
+                f", stale base: {stale_by_id[qid].format_note()}"
+                if qid in stale_by_id
+                else ""
+            )
+            entry_tags.append(f"`#{qid}` [{tier}, mode={mode}{u_tag}{w_tag}{d_tag}{s_tag}]")
         if len(queue_rows) > 8:
             entry_tags.append(f"+{len(queue_rows) - 8} more")
         q_clause = f"{len(queue_rows)} queued ({', '.join(entry_tags)})"
@@ -1134,6 +1142,10 @@ def _summarize_evaluation_queue_backlog(
         gap_lbl = f" for {idle_gap_s}s" if idle_gap_s > 0 else ""
         extra_clauses.append(
             f"IDLE HARDWARE WINDOW: {free_units} free unit(s) sitting unleased{gap_lbl} while {len(non_deferred)} candidate(s) wait in queue"
+        )
+    if stale_queued_n > 0:
+        extra_clauses.append(
+            f"{stale_queued_n} queued candidate(s) based on pre-frontier parents"
         )
     if oldest_wait_s > 0:
         extra_clauses.append(f"oldest queued wait {oldest_wait_s}s")
