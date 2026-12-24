@@ -41,13 +41,16 @@ if TYPE_CHECKING:
 __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "RetiredLesson",
     "SynthesisCadenceSummary",
     "build_comparison_catalog",
+    "collect_retired_lessons",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
+    "format_retired_lessons_summary",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
     "is_genuine_external_reference",
@@ -168,6 +171,33 @@ _SOURCE_FILE_EXTENSIONS = frozenset(
         ".so",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RetiredLesson:
+    """Compact lesson or disproof extracted from a non-superseded retired branch."""
+
+    exploration_id: str
+    name: str
+    mechanism_family: str
+    had_hardware_evaluation: bool
+    reason: str
+    reusable_preview: str = ""
+    reusable_count: int = 0
+
+    @property
+    def kind_label(self) -> str:
+        """Return a short human-readable label distinguishing hardware vs local-probe retirements."""
+        return "hardware-evaluated retired" if self.had_hardware_evaluation else "local-probe retired"
+
+    def format_clause(self) -> str:
+        """Format one compact retired-lesson clause for telemetry briefings."""
+        tag = "hw-retired" if self.had_hardware_evaluation else "probe-retired"
+        fam_txt = f", family `{self.mechanism_family}`" if self.mechanism_family else ""
+        reuse_txt = (
+            f" ({self.reusable_count} reusable asset(s))" if self.reusable_count > 0 else ""
+        )
+        return f"`#{self.exploration_id}` [{tag}] ({self.name}{fam_txt}): {self.reason}{reuse_txt}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,6 +860,90 @@ def format_synthesis_cadence_summary(items: Sequence[ExplorationItem]) -> str:
         else ""
     )
     return f"{active_clause}; {spacing_clause}{overlap_clause}"
+
+
+def _compact_single_line(text: str, *, max_chars: int) -> str:
+    """Collapse whitespace to one clean line and trim with `...` when exceeding `max_chars`."""
+    cleaned = " ".join(text.split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"{cleaned[: max(1, max_chars - 3)].rstrip()}..."
+
+
+def collect_retired_lessons(
+    items: Sequence[ExplorationItem],
+    *,
+    max_items: int = 4,
+) -> tuple[RetiredLesson, ...]:
+    """Select the highest-signal non-superseded retired branches for dead-end recall.
+
+    Called by `ExplorerPoolDriver` (`SELECT_DIRECTION`) and `telemetry_header` so freshly rotated
+    or sibling slots see disproved premises and salvageable findings upfront without re-exploring
+    retired dead ends. Excludes pure queue-supersession drafts, ranking hardware-evaluated retired
+    branches first, followed by local-probe retirements carrying reusable findings, newest first
+    within each tier.
+    """
+    ranked: list[tuple[int, tuple[int, float, int], RetiredLesson]] = []
+    for index, item in enumerate(items):
+        eid = (item.exploration_id or "").strip()
+        if (
+            not eid
+            or eid == BASELINE_ID
+            or item.reused_from is not None
+            or item.status != "retired"
+            or _is_superseded_zero_hw_draft(item)
+        ):
+            continue
+        had_hw = not is_zero_hardware_local_retirement(item)
+        reason = _compact_single_line(
+            item.branch_stop_reason or item.analysis_summary or "",
+            max_chars=180,
+        )
+        reusables = [entry.strip() for entry in item.reusable_contributions if entry and entry.strip()]
+        reusable_preview = _compact_single_line(reusables[0], max_chars=120) if reusables else ""
+        if not reason and not reusable_preview:
+            continue
+        tier = 0 if had_hw else (1 if reusables else 2)
+        order_key = item_settlement_order_key(index, item)
+        ranked.append(
+            (
+                tier,
+                order_key,
+                RetiredLesson(
+                    exploration_id=eid,
+                    name=item.name,
+                    mechanism_family=item.mechanism_family,
+                    had_hardware_evaluation=had_hw,
+                    reason=reason or "retired with reusable findings recorded",
+                    reusable_preview=reusable_preview,
+                    reusable_count=len(reusables),
+                ),
+            )
+        )
+
+    ranked.sort(
+        key=lambda row: (
+            row[0],
+            -row[1][0],
+            -row[1][1],
+            -row[1][2],
+        )
+    )
+    return tuple(row[2] for row in ranked[: max(0, max_items)])
+
+
+def format_retired_lessons_summary(
+    lessons: Sequence[RetiredLesson],
+    *,
+    max_items: int = 3,
+) -> str:
+    """Format `RetiredLesson`s into one concise Screen-1 dead-end and disproof summary."""
+    if not lessons:
+        return ""
+    shown = [lesson.format_clause() for lesson in lessons[:max_items]]
+    if len(lessons) > max_items:
+        shown.append(f"+{len(lessons) - max_items} more")
+    return "; ".join(shown)
 
 
 def compute_settled_since_primary_advance(

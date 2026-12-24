@@ -44,6 +44,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
+    collect_retired_lessons,
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
     format_synthesis_cadence_summary,
@@ -749,6 +750,10 @@ class ExplorerPoolDriver:
                         self.workflow.exploration_pool,
                         pool_items_all,
                         continuation_mature=continuation_mature,
+                    ),
+                    "recent_retired_lessons": _select_retired_lesson_entries(
+                        self.workflow.exploration_pool,
+                        pool_items_all,
                     ),
                     "peer_slot_activities": _collect_peer_slot_activities(
                         self.slots,
@@ -2730,6 +2735,33 @@ def _select_starting_anchor_entries(
                 "reusable_contributions": "; ".join(item.reusable_contributions),
                 "code_workspace_path": checkout_display,
                 "record_path": str(pdir / item.exploration_record_path),
+            }
+        )
+    return entries
+
+
+def _select_retired_lesson_entries(
+    pool: ExplorationPool,
+    pool_items: list[ExplorationItem],
+    *,
+    max_items: int = 4,
+) -> list[dict[str, str]]:
+    """Build compact retired-branch disproof entries with `record.md` paths for `SELECT_DIRECTION`."""
+    items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id is not None}
+    entries: list[dict[str, str]] = []
+    for lesson in collect_retired_lessons(pool_items, max_items=max_items):
+        item = items_by_id.get(lesson.exploration_id)
+        record_name = item.exploration_record_path if item is not None else "record.md"
+        record_path = str(pool.item_directory(lesson.exploration_id, lesson.name) / record_name)
+        entries.append(
+            {
+                "exploration_id": lesson.exploration_id,
+                "name": lesson.name,
+                "kind_label": lesson.kind_label,
+                "mechanism_family": lesson.mechanism_family,
+                "reason": lesson.reason,
+                "reusable_preview": lesson.reusable_preview,
+                "record_path": record_path,
             }
         )
     return entries

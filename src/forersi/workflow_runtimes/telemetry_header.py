@@ -443,6 +443,11 @@ def build_zero_prose_telemetry_header(
         lines.append(
             f"- Search-tree synthesis cadence: {pool_mod.format_synthesis_cadence_summary(ctx.items)}."
         )
+        if retired_lessons := pool_mod.collect_retired_lessons(ctx.items, max_items=4):
+            lines.append(
+                f"- Recent retired lessons and disproofs (avoid repeating disproved premises): "
+                f"{pool_mod.format_retired_lessons_summary(retired_lessons, max_items=3)}."
+            )
 
     if reanchor := [p.member for p in pulses if p.compactions_since_principle_read >= 1]:
         p_txt = "the primary principle guides"
