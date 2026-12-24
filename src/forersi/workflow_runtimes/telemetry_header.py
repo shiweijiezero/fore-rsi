@@ -443,6 +443,12 @@ def build_zero_prose_telemetry_header(
         lines.append(
             f"- Search-tree synthesis cadence: {pool_mod.format_synthesis_cadence_summary(ctx.items)}."
         )
+        if family_portfolio := pool_mod.format_mechanism_family_portfolio_summary(
+            pool_mod.summarize_mechanism_family_portfolio(ctx.items)
+        ):
+            lines.append(
+                f"- Mechanism-family portfolio (reusable short buckets): {family_portfolio}."
+            )
 
     if reanchor := [p.member for p in pulses if p.compactions_since_principle_read >= 1]:
         p_txt = "the primary principle guides"

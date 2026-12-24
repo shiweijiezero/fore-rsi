@@ -40,7 +40,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
+    "MAX_MECHANISM_FAMILY_CHARS",
+    "MAX_MECHANISM_FAMILY_TOKENS",
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "MechanismFamilyStats",
     "SynthesisCadenceSummary",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
@@ -48,19 +51,25 @@ __all__ = [
     "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
+    "format_mechanism_family_portfolio_summary",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
     "is_genuine_external_reference",
     "is_multi_parent_synthesis",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
+    "summarize_mechanism_family_portfolio",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
+    "validate_mechanism_family_label",
 ]
 
 MAX_INFLIGHT_SYNTHESIS_NODES = 2
 MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
+MAX_MECHANISM_FAMILY_CHARS = 48
+MAX_MECHANISM_FAMILY_TOKENS = 5
+_FAMILY_TOKEN_SPLIT_RE = re.compile(r"[\s_\-/+]+")
 _EXTERNAL_REF_HINT_RE = re.compile(
     r"(?:https?://|arxiv:\s*\d{4}\.\d{4,5}|cache/(?:repos|literature)/|openreview\.net)",
     re.IGNORECASE,
@@ -168,6 +177,44 @@ _SOURCE_FILE_EXTENSIONS = frozenset(
         ".so",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class MechanismFamilyStats:
+    """Per-family occupancy and outcome ledger for reusable `mechanism_family` buckets."""
+
+    family: str
+    active_count: int
+    mature_count: int
+    retired_count: int
+    trailing_retired_streak: int = 0
+
+    @property
+    def total_count(self) -> int:
+        """Return total counted active, mature, and retired nodes in this family."""
+        return self.active_count + self.mature_count + self.retired_count
+
+    @property
+    def is_overcrowded(self) -> bool:
+        """Return `True` when this family is heavily crowded in flight or repeatedly retiring without wins."""
+        return (
+            self.active_count >= 3
+            or (self.retired_count >= 3 and self.mature_count == 0)
+            or self.trailing_retired_streak >= 3
+        )
+
+    def format_clause(self) -> str:
+        """Format one concise family-portfolio entry (`family (2 active, 1 mature, 0 retired)`)."""
+        flags: list[str] = []
+        if self.active_count >= 3:
+            flags.append("crowded")
+        if (self.retired_count >= 3 and self.mature_count == 0) or self.trailing_retired_streak >= 3:
+            flags.append(f"{self.trailing_retired_streak} trailing retired")
+        flag_txt = f" [{', '.join(flags)}]" if flags else ""
+        return (
+            f"`{self.family}` ({self.active_count} active, {self.mature_count} mature, "
+            f"{self.retired_count} retired{flag_txt})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,6 +877,137 @@ def format_synthesis_cadence_summary(items: Sequence[ExplorationItem]) -> str:
         else ""
     )
     return f"{active_clause}; {spacing_clause}{overlap_clause}"
+
+
+def validate_mechanism_family_label(
+    raw_label: str,
+    *,
+    existing_families: Sequence[str] = (),
+) -> str | None:
+    """Validate that a submitted `mechanism_family` is a concise, reusable bucket rather than a per-node patch list.
+
+    Returns `None` when empty or valid; returns an actionable error message when `raw_label`
+    exceeds `MAX_MECHANISM_FAMILY_CHARS` or `MAX_MECHANISM_FAMILY_TOKENS`. Legacy SQLite rows
+    up to 120 chars remain readable without validation errors.
+    """
+    cleaned = " ".join(raw_label.split()).strip()
+    if not cleaned:
+        return None
+    tokens = [tok for tok in _FAMILY_TOKEN_SPLIT_RE.split(cleaned) if tok]
+    if len(cleaned) <= MAX_MECHANISM_FAMILY_CHARS and len(tokens) <= MAX_MECHANISM_FAMILY_TOKENS:
+        return None
+
+    valid_existing = [
+        fam
+        for fam in dict.fromkeys(" ".join(f.split()).strip() for f in existing_families if f)
+        if fam
+        and len(fam) <= MAX_MECHANISM_FAMILY_CHARS
+        and len([tok for tok in _FAMILY_TOKEN_SPLIT_RE.split(fam) if tok])
+        <= MAX_MECHANISM_FAMILY_TOKENS
+    ][:8]
+    reuse_hint = (
+        f" Existing reusable families in this session: {', '.join(f'`{f}`' for f in valid_existing)}."
+        if valid_existing
+        else ""
+    )
+    return (
+        f"`mechanism_family` `{cleaned}` ({len(cleaned)} chars, {len(tokens)} tokens) reads like "
+        f"a per-node patch summary rather than a reusable family bucket (keep it <= "
+        f"{MAX_MECHANISM_FAMILY_CHARS} chars and <= {MAX_MECHANISM_FAMILY_TOKENS} words, e.g. "
+        f"`kv_cache_transfer`, `moe_routing`, `prefill_schedule`, `speculative_decoding`, "
+        f"`multi_parent_synthesis`). Reuse an existing short family tag when extending an active "
+        f"approach so diversity and crowding remain observable.{reuse_hint}"
+    )
+
+
+def summarize_mechanism_family_portfolio(
+    items: Sequence[ExplorationItem],
+) -> tuple[MechanismFamilyStats, ...]:
+    """Aggregate active, mature, and retired node counts per reusable `mechanism_family` bucket."""
+    buckets: dict[str, list[tuple[int, ExplorationItem]]] = {}
+    display_name: dict[str, str] = {}
+    for index, item in enumerate(items):
+        eid = (item.exploration_id or "").strip()
+        if (
+            not eid
+            or eid == BASELINE_ID
+            or item.reused_from is not None
+            or item.status == "rejected"
+            or _is_superseded_zero_hw_draft(item)
+        ):
+            continue
+        cleaned = " ".join((item.mechanism_family or "").split()).strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        display_name.setdefault(key, cleaned)
+        buckets.setdefault(key, []).append((index, item))
+
+    stats: list[MechanismFamilyStats] = []
+    for key, entries in buckets.items():
+        active_n = sum(1 for _, it in entries if it.status in ACTIVE_EXPLORATION_STATUSES)
+        mature_n = sum(1 for _, it in entries if it.status == "mature")
+        retired_n = sum(1 for _, it in entries if it.status == "retired")
+        if active_n == 0 and mature_n == 0 and retired_n == 0:
+            continue
+        settled = [
+            (idx, it)
+            for idx, it in entries
+            if it.status in ("mature", "retired")
+        ]
+        settled.sort(key=lambda pair: item_settlement_order_key(pair[0], pair[1]))
+        trailing_retired = 0
+        for _, it in reversed(settled):
+            if it.status == "retired":
+                trailing_retired += 1
+            else:
+                break
+        stats.append(
+            MechanismFamilyStats(
+                family=display_name[key],
+                active_count=active_n,
+                mature_count=mature_n,
+                retired_count=retired_n,
+                trailing_retired_streak=trailing_retired,
+            )
+        )
+
+    stats.sort(
+        key=lambda entry: (
+            -int(entry.is_overcrowded),
+            -entry.active_count,
+            -entry.total_count,
+            -entry.retired_count,
+            entry.family.lower(),
+        )
+    )
+    return tuple(stats)
+
+
+def format_mechanism_family_portfolio_summary(
+    stats: Sequence[MechanismFamilyStats],
+    *,
+    max_families: int = 6,
+) -> str:
+    """Format `MechanismFamilyStats` cleanly, flagging pseudo-unique long-label inflation when present."""
+    if not stats:
+        return ""
+    lengths = sorted(len(entry.family) for entry in stats)
+    median_len = lengths[len(lengths) // 2]
+    if (
+        len(stats) >= 4
+        and all(entry.total_count == 1 for entry in stats)
+        and median_len > MAX_MECHANISM_FAMILY_CHARS
+    ):
+        return (
+            f"{len(stats)}/{len(stats)} labeled nodes minted unique long labels "
+            f"(median {median_len} chars, 0 reused families) — collapse future submissions onto "
+            f"short 2-4 word reusable family tags"
+        )
+    shown = [entry.format_clause() for entry in stats[:max_families]]
+    if len(stats) > max_families:
+        shown.append(f"+{len(stats) - max_families} more family(ies)")
+    return "; ".join(shown)
 
 
 def compute_settled_since_primary_advance(

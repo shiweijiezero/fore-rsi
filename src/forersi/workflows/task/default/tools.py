@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_multi_parent_synthesis,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
+    validate_mechanism_family_label,
 )
 from forersi.workflow_runtimes.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -753,6 +754,16 @@ class ExplorerAgent(BaseAgent):
             record_md = append_working_mode_reflection_block(base_record, cleaned_reflection)
             spec_md = self.read_draft_text(self.spec_draft_path) or None
             clean_family = " ".join(mechanism_family.split())[:120]
+            if not is_baseline and clean_family:
+                existing_families = [
+                    it.mechanism_family
+                    for it in self.workflow.exploration_pool.list()
+                    if it.exploration_id != BASELINE_ID and it.mechanism_family
+                ]
+                if family_err := validate_mechanism_family_label(
+                    clean_family, existing_families=existing_families
+                ):
+                    raise ValueError(family_err)
             clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
             if not is_baseline and clean_refs:
                 invalid_refs = [r for r in clean_refs if not is_genuine_external_reference(r)]
@@ -1027,7 +1038,18 @@ class ExplorerAgent(BaseAgent):
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
         if mechanism_family is not None:
-            updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
+            cleaned_update_family = " ".join(mechanism_family.split())[:120]
+            if eid != BASELINE_ID and cleaned_update_family:
+                existing_families = [
+                    it.mechanism_family
+                    for it in self.workflow.exploration_pool.list()
+                    if it.exploration_id not in (BASELINE_ID, eid) and it.mechanism_family
+                ]
+                if family_err := validate_mechanism_family_label(
+                    cleaned_update_family, existing_families=existing_families
+                ):
+                    raise ToolError(family_err)
+            updates["mechanism_family"] = cleaned_update_family
         if external_refs is not None:
             cleaned_update_refs = [" ".join(r.split()) for r in external_refs if str(r).strip()]
             if eid != BASELINE_ID and cleaned_update_refs:

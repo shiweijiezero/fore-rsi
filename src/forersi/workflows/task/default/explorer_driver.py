@@ -46,9 +46,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
+    format_mechanism_family_portfolio_summary,
     format_synthesis_cadence_summary,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
+    summarize_mechanism_family_portfolio,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
@@ -756,6 +758,9 @@ class ExplorerPoolDriver:
                         viewer_slot_index=slot.slot_index,
                     ),
                     "synthesis_cadence_summary": format_synthesis_cadence_summary(pool_items_all),
+                    "mechanism_family_portfolio": format_mechanism_family_portfolio_summary(
+                        summarize_mechanism_family_portfolio(pool_items_all)
+                    ),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": resolved_leads,
