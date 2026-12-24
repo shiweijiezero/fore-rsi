@@ -177,6 +177,10 @@ def build_zero_prose_telemetry_header(
         *_build_screen1_footprint_lines(ctx, pulses=pulses, review_tree_delta=review_tree_delta),
         f"- Runtime and spend so far: {_format_budget_and_spend_summary(ctx, own_first=True)}. Settled candidate promotions: {promo}.",
     ]
+    if node_spend_txt := spend_mod.format_node_spend_summary(
+        spend_mod.summarize_node_spend_efficiency(ctx.items, ctx.usage)
+    ):
+        lines.append(f"- Per-node spend and sunk cost: {node_spend_txt}.")
 
     cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
     if show_eval:
@@ -591,6 +595,10 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
         f"- Runtime and budgets: {_format_budget_and_spend_summary(ctx, own_first=False)}.",
         f"- Exploration tree: {counts_txt}; {kb_n} session knowledge article(s); {len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
     ]
+    if node_spend_txt := spend_mod.format_node_spend_summary(
+        spend_mod.summarize_node_spend_efficiency(ctx.items, ctx.usage)
+    ):
+        lines.insert(2, f"- Per-node spend and sunk cost: {node_spend_txt}.")
     if ctx.uses_experimenter or any(
         it.measurements or it.prior_stage_evaluations for it in ctx.items
     ):
@@ -688,6 +696,7 @@ def collect_session_telemetry_metrics(
     exec_eff = pool_mod.summarize_execution_efficiency(ctx.items)
     _, ext_grounded, mech_fams, closed_streak = pool_mod.summarize_research_grounding(ctx.items)
     queue_stats, _ = _summarize_evaluation_queue_backlog(ctx)
+    node_spend = spend_mod.summarize_node_spend_efficiency(ctx.items, ctx.usage)
     return {
         "elapsed_seconds": elapsed,
         "budget_remaining_seconds": max(0, int(t_budget - elapsed)) if t_budget is not None else -1,
@@ -736,6 +745,8 @@ def collect_session_telemetry_metrics(
         "oversight_tokens": sp.oversight_usage.total_tokens,
         "oversight_cost_usd": round(sp.oversight_usage.cost_usd, 4),
         "oversight_share_pct": round(sp.oversight_share_pct, 2),
+        "sunk_spend_since_advance_usd": round(node_spend.sunk_spend_since_advance_usd, 4),
+        "zero_hw_retired_spend_usd": round(node_spend.zero_hw_retired_spend_usd, 4),
     }
 
 

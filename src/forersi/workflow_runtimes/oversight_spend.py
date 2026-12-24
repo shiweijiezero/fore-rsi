@@ -54,6 +54,7 @@ __all__ = [
     "OVERSIGHT_ROLE_NAMES",
     "PARENT_OUTER_SESSION_FILENAME",
     "EffectiveSessionBudgetSnapshot",
+    "NodeSpendSnapshot",
     "OversightSpendBreakdown",
     "accumulate_role_spend_buckets",
     "canonicalize_oversight_role_label",
@@ -63,6 +64,7 @@ __all__ = [
     "find_managed_inner_usage",
     "find_outer_supervisor_directory",
     "find_outer_supervisor_usage",
+    "format_node_spend_summary",
     "format_oversight_split_clause",
     "is_outer_supervising_session",
     "parent_outer_session_path",
@@ -70,8 +72,22 @@ __all__ = [
     "read_parent_outer_session_dir",
     "resolve_effective_session_budget_and_usage",
     "resolve_session_reference_directory",
+    "summarize_node_spend_efficiency",
     "write_parent_outer_session_pointer",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class NodeSpendSnapshot:
+    """Per-node spend outliers, sunk spend since last frontier advance, and zero-hardware waste."""
+
+    top_active_nodes: tuple[tuple[str, str, float], ...] = ()
+    sunk_spend_since_advance_usd: float = 0.0
+    sunk_nodes_since_advance_count: int = 0
+    last_advance_id: str | None = None
+    zero_hw_retired_count: int = 0
+    zero_hw_retired_spend_usd: float = 0.0
+    top_overall_node: tuple[str, str, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -690,3 +706,127 @@ def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
         if isinstance(raw, dict):
             return {str(k): v for k, v in raw.items()}
     return {}
+
+
+def _item_order_timestamp(item: ExplorationItem) -> float:
+    """Return the latest recorded session-relative timestamp on `item`, or `0.0` when unset."""
+    for raw in (item.completed_at_seconds, item.measured_at_seconds, item.started_at_seconds):
+        if raw is not None:
+            return float(raw)
+    return 0.0
+
+
+def summarize_node_spend_efficiency(
+    items: Sequence[ExplorationItem],
+    usage: SessionUsageSummary,
+) -> NodeSpendSnapshot:
+    """Compute active node spend outliers, sunk spend since last frontier advance, and zero-hw waste.
+
+    Called by `telemetry_header` to surface token-burn hotspots directly onto Screen-1 briefings
+    for `Watchdog` and `Coordinator` without reading extra files or changing persisted schemas.
+    """
+    by_node = usage.by_node or {}
+    if not items or not by_node:
+        return NodeSpendSnapshot()
+
+    active_statuses = {"exploring", "queued_for_experiment", "experimenting"}
+    session_non_base: list[tuple[int, ExplorationItem, float]] = []
+    for idx, item in enumerate(items):
+        eid = (item.exploration_id or "").strip()
+        if not eid or eid == "0" or item.reused_from is not None:
+            continue
+        node_usage = by_node.get(eid)
+        cost = float(node_usage.cost_usd) if node_usage is not None else 0.0
+        session_non_base.append((idx, item, cost))
+
+    if not session_non_base:
+        return NodeSpendSnapshot()
+
+    frontier_advances = [
+        (idx, item)
+        for idx, item, _ in session_non_base
+        if item.status == "mature" and bool(item.adopted_conditions)
+    ]
+    last_advance_id: str | None = None
+    last_advance_key: tuple[float, int] | None = None
+    if frontier_advances:
+        best_idx, best_item = max(
+            frontier_advances,
+            key=lambda pair: (_item_order_timestamp(pair[1]), pair[0]),
+        )
+        last_advance_id = best_item.exploration_id
+        last_advance_key = (_item_order_timestamp(best_item), best_idx)
+
+    active_rows: list[tuple[str, str, float]] = []
+    sunk_usd = 0.0
+    sunk_count = 0
+    zero_hw_count = 0
+    zero_hw_usd = 0.0
+    top_overall: tuple[str, str, float] | None = None
+
+    for idx, item, cost in session_non_base:
+        eid = (item.exploration_id or "").strip()
+        if cost >= 0.01 and (top_overall is None or cost > top_overall[2]):
+            top_overall = (eid, item.status, cost)
+        if item.status in active_statuses and cost >= 0.01:
+            active_rows.append((eid, item.status, cost))
+        if (
+            item.status == "retired"
+            and not item.experiment_result
+            and not item.measurements
+            and not item.prior_stage_evaluations
+        ):
+            zero_hw_count += 1
+            zero_hw_usd += cost
+        is_frontier_win = item.status == "mature" and bool(item.adopted_conditions)
+        if not is_frontier_win and cost >= 0.01:
+            item_key = (_item_order_timestamp(item), idx)
+            if last_advance_key is None or item_key > last_advance_key:
+                sunk_usd += cost
+                sunk_count += 1
+
+    active_rows.sort(key=lambda row: (-row[2], row[0]))
+    return NodeSpendSnapshot(
+        top_active_nodes=tuple(active_rows),
+        sunk_spend_since_advance_usd=round(sunk_usd, 4),
+        sunk_nodes_since_advance_count=sunk_count,
+        last_advance_id=last_advance_id,
+        zero_hw_retired_count=zero_hw_count,
+        zero_hw_retired_spend_usd=round(zero_hw_usd, 4),
+        top_overall_node=top_overall,
+    )
+
+
+def format_node_spend_summary(
+    snapshot: NodeSpendSnapshot,
+    *,
+    max_active: int = 3,
+) -> str:
+    """Format `NodeSpendSnapshot` into one crisp Screen-1 line for `Watchdog` and `Coordinator`."""
+    clauses: list[str] = []
+    if snapshot.top_active_nodes:
+        active_txt = ", ".join(
+            f"`#{eid}` [{status}] {format_usd(cost)}"
+            for eid, status, cost in snapshot.top_active_nodes[:max_active]
+        )
+        clauses.append(f"top active nodes: {active_txt}")
+    elif snapshot.top_overall_node is not None:
+        eid, status, cost = snapshot.top_overall_node
+        clauses.append(f"highest-spend session node: `#{eid}` [{status}] {format_usd(cost)}")
+
+    if snapshot.sunk_nodes_since_advance_count > 0 and snapshot.sunk_spend_since_advance_usd >= 0.01:
+        anchor = (
+            f"since last frontier win `#{snapshot.last_advance_id}`"
+            if snapshot.last_advance_id
+            else "before any frontier win"
+        )
+        clauses.append(
+            f"sunk spend {anchor}: {format_usd(snapshot.sunk_spend_since_advance_usd)} "
+            f"across {snapshot.sunk_nodes_since_advance_count} non-promoting node(s)"
+        )
+    if snapshot.zero_hw_retired_count > 0 and snapshot.zero_hw_retired_spend_usd >= 0.01:
+        clauses.append(
+            f"zero-hardware retirements: {format_usd(snapshot.zero_hw_retired_spend_usd)} "
+            f"across {snapshot.zero_hw_retired_count} node(s)"
+        )
+    return "; ".join(clauses)
