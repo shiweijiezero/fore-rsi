@@ -14,6 +14,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
@@ -30,6 +32,7 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    map_superseded_parents,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
@@ -604,9 +607,7 @@ class ExperimentLeaseTable:
                             {
                                 **common_ctx,
                                 "menu_mode": True,
-                                "menu_entries": [
-                                    self.build_item_prompt_entry(eid) for eid in menu_ids
-                                ],
+                                "menu_entries": self._queued_menu_entries(menu_ids),
                                 "assigned_entries": [],
                             },
                         )
@@ -732,9 +733,7 @@ class ExperimentLeaseTable:
                             "other_active_runs": other_active_runs,
                             "peer_active_experiments": peer_active,
                             "queued_experiments": self._ordered_queued_ids(),
-                            "queued_entries": [
-                                self.build_item_prompt_entry(eid) for eid in queued_menu_ids
-                            ],
+                            "queued_entries": self._queued_menu_entries(queued_menu_ids),
                             "comparison_catalog": self.workflow.comparison_catalog_summary(),
                             "tool": "submit_experiment_report",
                             "track_tool": "track_experiment",
@@ -1160,8 +1159,6 @@ class ExperimentLeaseTable:
             "queue_priority_tier": tier_labels.get(tier_num, "unscreened_full"),
             "explorer_model": item.explorer_model,
             "mechanism_family": item.mechanism_family,
-            "requested_direction": False,
-            "coalescing_capacity": False,
             "resumed_interrupted": bool(lease and lease.interrupted),
             "interrupted": bool(lease and lease.interrupted),
             "interrupted_note": lease.note if (lease and lease.interrupted) else "",
@@ -1174,6 +1171,16 @@ class ExperimentLeaseTable:
             "experiment_commands": list(lease.experiment_commands) if lease else [],
             "estimated_seconds": lease.estimated_seconds if lease else None,
         }
+
+    def _queued_menu_entries(self, queued_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Build queued-candidate entries carrying each `superseded parent #p -> mature #m` lineage note."""
+        superseded = (
+            map_superseded_parents(self.workflow.exploration_pool.list()) if queued_ids else {}
+        )
+        return [
+            {**self.build_item_prompt_entry(eid), "superseded_parents": superseded.get(eid, "")}
+            for eid in queued_ids
+        ]
 
     @staticmethod
     def _has_prior_screen_evidence(item: ExplorationItem) -> bool:
@@ -1220,22 +1227,20 @@ class ExperimentLeaseTable:
 
     def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
         """Return structured status for `list_experiments` MCP tool calls."""
-        queued_entries = []
-        for eid in self._ordered_queued_ids():
-            with suppress(FileNotFoundError):
-                entry = self.build_item_prompt_entry(eid)
-                queued_entries.append(
-                    {
-                        "exploration_id": eid,
-                        "name": entry["name"],
-                        "required_units": entry["exploration_item"].required_units,
-                        "code_workspace_path": str(entry["code_workspace_path"] or ""),
-                        "exploration_record_path": str(entry["exploration_record_path"]),
-                        "evaluation_mode": entry["evaluation_mode"],
-                        "queue_priority_tier": entry["queue_priority_tier"],
-                        "has_prior_screen_evidence": entry["has_prior_screen_evidence"],
-                    }
-                )
+        queued_entries = [
+            {
+                "exploration_id": entry["exploration_id"],
+                "name": entry["name"],
+                "required_units": entry["exploration_item"].required_units,
+                "code_workspace_path": str(entry["code_workspace_path"] or ""),
+                "exploration_record_path": str(entry["exploration_record_path"]),
+                "evaluation_mode": entry["evaluation_mode"],
+                "queue_priority_tier": entry["queue_priority_tier"],
+                "has_prior_screen_evidence": entry["has_prior_screen_evidence"],
+                "superseded_parents": entry["superseded_parents"],
+            }
+            for entry in self._queued_menu_entries(self._ordered_queued_ids())
+        ]
         active_entries = []
         for eid, lease in list(self.active_leases.items()):
             if lease.owner == agent_name or not lease.owner:
@@ -2411,7 +2416,7 @@ class ExperimentLeaseTable:
 
         # Pass 1: retire excess workers first, then highest-index eligible over-quota workers.
         ordered_workers = sorted(
-            self._live_worker_agents.items(),
+            tuple(self._live_worker_agents.items()),
             key=lambda pair: (pair[0] < desired_workers, -pair[0]),
         )
         for w_idx, current_agent in ordered_workers:
@@ -2452,12 +2457,20 @@ class ExperimentLeaseTable:
             for w_idx in sorted(workers_to_replace):
                 if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
                     break
-                await self.ensure_worker_agent(
-                    w_idx,
-                    workspace_id,
-                    None,
-                    park_idle=True,
-                )
+                try:
+                    await self.ensure_worker_agent(
+                        w_idx,
+                        workspace_id,
+                        None,
+                        park_idle=True,
+                    )
+                except AgentQuotaExhaustedError as quota_err:
+                    logger.warning(
+                        "Deferred idle Experimenter replacement on worker #{} until quota recovers: {}",
+                        w_idx,
+                        quota_err,
+                    )
+                    break
         self.notify_queue()
 
     async def handle_experimenter_quota_failover(
