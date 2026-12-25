@@ -52,6 +52,7 @@ __all__ = [
     "claim_uncovered_active_work_window",
     "format_compact_duration",
     "format_item_execution_efficiency",
+    "format_minute_duration",
     "format_seconds",
     "latest_closed_overlap_end",
     "merge_closed_active_work_interval",
@@ -751,6 +752,18 @@ def format_seconds(seconds: int) -> str:
     return f"{remaining_seconds}s"
 
 
+def format_minute_duration(seconds: int | float) -> str:
+    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 04m`)."""
+    total = max(0, round(float(seconds)))
+    if total < 60:
+        return "<1m"
+    total_minutes = (total + 30) // 60
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m" if minutes > 0 else f"{hours}h"
+    return f"{minutes}m"
+
+
 def format_compact_duration(seconds: int) -> str:
     """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
     total = max(0, int(seconds))
@@ -797,7 +810,7 @@ def progress_markdown(item: ExplorationItem) -> str:
             )
     node_dur = item.node_duration_seconds()
     node_duration_line = (
-        f"- Node duration: {format_seconds(node_dur)}\n"
+        f"- Node duration: {format_minute_duration(node_dur)}\n"
         if node_dur is not None and node_dur > 0
         else ""
     )

@@ -2037,6 +2037,22 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        elif (
+            lease.shared_pipeline
+            and lease.pid is None
+            and not lease.experiment_commands
+            and (pid is not None or bool(experiment_commands))
+        ):
+            now_elapsed = round(self.workflow.sample_active_work_clock(), 3)
+            if lease.started_at_elapsed is not None and now_elapsed > lease.started_at_elapsed:
+                standby_delta = now_elapsed - lease.started_at_elapsed
+                self.workflow.experiments.node_queued_seconds[eid] = round(
+                    self.workflow.experiments.node_queued_seconds.get(eid, 0.0) + standby_delta,
+                    3,
+                )
+            lease.started_at_elapsed = now_elapsed
+            lease.started_at_epoch = time.time()
+            lease.started_at_monotonic = time.monotonic()
         lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()

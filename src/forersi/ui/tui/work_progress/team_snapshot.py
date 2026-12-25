@@ -20,6 +20,7 @@ from forersi.agent_runtimes.usage_store import (
 )
 
 from .canvas_view import LINE_DOWN, LINE_LEFT, LINE_RIGHT, LINE_UP
+from .node_timing import SessionPhaseTimingContext, is_co_lease_standby_node
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -110,8 +111,18 @@ def build_agent_team_snapshot(
     explorer_slots: tuple[int, int | str] | None = None,
     watchdog_review_count: int = 0,
     report_names: Sequence[str] = (),
+    phase_timing_context: SessionPhaseTimingContext | None = None,
 ) -> AgentTeamSnapshot:
     """Merge live `agent_states.json`, `checkpoint.json`, reports, and pool items generically."""
+    standby_ids = (
+        {
+            it.exploration_id
+            for it in items
+            if it.exploration_id and is_co_lease_standby_node(it, phase_timing_context)
+        }
+        if phase_timing_context is not None
+        else set()
+    )
     slot_meta: dict[str, tuple[str | None, str | None]] = {}
     experimenter_items: dict[str, list[str]] = {}
     experimenter_units: dict[str, list[str]] = {}
@@ -241,9 +252,10 @@ def build_agent_team_snapshot(
                 if not agent_name:
                     continue
                 eid_str = str(item_id_key)
-                id_bucket = experimenter_items.setdefault(agent_name, [])
-                if eid_str not in id_bucket:
-                    id_bucket.append(eid_str)
+                if eid_str not in standby_ids:
+                    id_bucket = experimenter_items.setdefault(agent_name, [])
+                    if eid_str not in id_bucket:
+                        id_bucket.append(eid_str)
                 raw_units = run_val.get("units")
                 if isinstance(raw_units, list):
                     unit_bucket = experimenter_units.setdefault(agent_name, [])
@@ -263,7 +275,7 @@ def build_agent_team_snapshot(
             authored_workgroups.append(item.workgroup_name)
         if item.explorer_name:
             experiment_authors[eid] = item.explorer_name
-        if item.status == "queued_for_experiment":
+        if item.status == "queued_for_experiment" or eid in standby_ids:
             queued_ids.append(eid)
             if (
                 eid == "0"

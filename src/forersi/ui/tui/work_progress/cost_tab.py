@@ -40,6 +40,7 @@ from .i18n import (
     localize_role_noun,
     localize_workgroup_name,
 )
+from .node_timing import format_phase_duration
 from .resource_status import ResourceTelemetrySnapshot, read_resource_telemetry
 
 if TYPE_CHECKING:
@@ -322,15 +323,9 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if matched_item is not None:
                 title = app.tr("Baseline") if node_id == BASELINE_ID else matched_item.name
                 label = f"#{node_id} {title}".strip()
-                duration_elapsed = (
-                    summary.active_seconds
-                    if app.show_live_progress
-                    or matched_item.active_work_started_at_seconds is not None
-                    else None
-                )
-                duration_seconds = matched_item.node_duration_seconds(duration_elapsed)
-                if duration_seconds is not None and duration_seconds > 0:
-                    node_durations[label] = format_seconds(duration_seconds)
+                timings = app.resolve_item_phase_timings(matched_item)
+                if timings.total_seconds > 0 or timings.active_phase is not None:
+                    node_durations[label] = format_phase_duration(timings.total_seconds)
                 elif matched_item.reused_from:
                     node_durations[label] = app.tr("Reused")
             else:

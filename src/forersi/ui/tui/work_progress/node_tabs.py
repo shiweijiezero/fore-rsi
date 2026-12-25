@@ -61,7 +61,12 @@ from .i18n import (
     resolve_node_display_color,
     resolve_node_role_model,
 )
-from .node_timing import ActiveNodePhase, NodePhaseTimings, format_phase_duration
+from .node_timing import (
+    ActiveNodePhase,
+    NodePhaseTimings,
+    format_estimated_duration,
+    format_phase_duration,
+)
 from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
 from .subworkflow_sessions import NodeInnerSession
 
@@ -508,7 +513,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
     elif status == "queued_for_experiment" and not inactive:
-        parts.append(Text(app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
+        parts.append(Text(app.tr("Queued"), style=f"bold {COLOR_AMBER}"))
     elif not item.measurements and not item.experiment_result:
         parts.append(Text(app.tr("No experiment result yet"), style="dim"))
 
@@ -1230,28 +1235,32 @@ def format_node_phase_timing_line(
         ("reviewing", app.tr("Review"), timings.review_seconds, timings.has_review_history),
     )
 
+    is_zh = app.language == "zh"
     line = Text()
     for idx, (phase_key, label, secs, has_history) in enumerate(phase_entries):
         if idx > 0:
             line.append("   ")
         is_active = timings.active_phase == phase_key
+        est_clause = ""
+        if (
+            phase_key == "experimenting"
+            and timings.estimated_experiment_seconds
+            and (is_active or (status == "experimenting" and not timings.co_lease_standby))
+        ):
+            est_txt = format_estimated_duration(timings.estimated_experiment_seconds)
+            est_clause = f" (预计 {est_txt})" if is_zh else f" (est. {est_txt})"
         if is_active:
             p_style = active_colors[phase_key]
             val = format_phase_duration(secs)
-            if phase_key == "experimenting" and timings.estimated_experiment_seconds:
-                val = f"{val} / ~{format_phase_duration(timings.estimated_experiment_seconds)}"
-            line.append(f"{label} ", style=p_style)
-            line.append(val, style=p_style)
+            line.append(f"{label} {val}", style=p_style)
+            if est_clause:
+                line.append(est_clause, style=COLOR_SKY)
         elif has_history:
             val = format_phase_duration(secs)
-            if (
-                phase_key == "experimenting"
-                and status == "experimenting"
-                and timings.estimated_experiment_seconds
-            ):
-                val = f"{val} / ~{format_phase_duration(timings.estimated_experiment_seconds)}"
             line.append(f"{label} ", style="dim")
             line.append(val, style="")
+            if est_clause:
+                line.append(est_clause, style="dim")
         else:
             line.append(f"{label} —", style="dim")
 
