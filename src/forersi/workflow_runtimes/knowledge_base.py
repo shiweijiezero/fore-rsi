@@ -1198,7 +1198,12 @@ def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> i
                             continue
                         dest_asset.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         shutil.copy2(src_asset, dest_asset)
-                dest_kb.record(kind, entry.relative_path, entry.summary)
+                dest_kb.record(
+                    kind,
+                    entry.relative_path,
+                    entry.summary,
+                    category_title=entry.category_title,
+                )
                 imported += 1
             except (OSError, ValueError) as error:
                 target_path.unlink(missing_ok=True)

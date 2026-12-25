@@ -1232,7 +1232,9 @@ class ExplorerAgent(BaseAgent):
 
         if knowledge_note is not None:
             try:
-                knowledge_note.validated_markdown()
+                knowledge_note.validated_markdown(
+                    kind_directory=self.workflow.knowledge_base.kind_directory(knowledge_note.kind)
+                )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(f"Invalid `knowledge_note`: {error}") from error
 

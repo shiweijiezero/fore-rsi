@@ -21,7 +21,12 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list, merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.knowledge_base import KnowledgeKind, validate_knowledge_markdown
+from forersi.workflow_runtimes.knowledge_base import (
+    KnowledgeKind,
+    normalize_summary,
+    resolve_session_entry_path,
+    validate_knowledge_markdown,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
@@ -97,9 +102,19 @@ class KnowledgeNoteProposal(BaseModel):
         description="5-section bold-free knowledge article Markdown (`# Title`, Motivation, Principles and Analysis, Method, Results and Boundaries, References)."
     )
 
-    def validated_markdown(self) -> str:
-        """Validate 5-section article structure before blind review or atomic KB commit."""
-        validate_knowledge_markdown(self.body_markdown, kind=self.kind)
+    def validated_markdown(self, *, kind_directory: Path | None = None) -> str:
+        """Validate path shape, summary, `# Title` parity, and 5-section Markdown before blind review or commit."""
+        rel_clean = self.relative_path.strip().lstrip("/")
+        if not rel_clean.endswith(".md"):
+            rel_clean = f"{rel_clean}.md"
+        base_dir = kind_directory if kind_directory is not None else Path("/__knowledge_kind__")
+        resolve_session_entry_path(base_dir, rel_clean, require_file=False)
+        normalize_summary(self.summary)
+        actual_title = validate_knowledge_markdown(self.body_markdown, kind=self.kind)
+        if " ".join(self.title.split()) != " ".join(actual_title.split()):
+            raise ValueError(
+                f"Proposal `title` ({self.title!r}) must match the Markdown `# {actual_title}` heading."
+            )
         return self.body_markdown
 
 

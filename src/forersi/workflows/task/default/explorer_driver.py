@@ -44,7 +44,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
-from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+from forersi.workflow_runtimes.knowledge_base import resolve_session_entry_path
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.pool_handoff import (
@@ -3283,38 +3283,36 @@ def commit_approved_knowledge_note(
     workflow: TaskDefaultWorkflow,
     proposal: KnowledgeNoteProposal,
 ) -> Path:
-    """Atomically write a blind-Checker-approved `KnowledgeNoteProposal` into `<session>/knowledge_base/`."""
-    kb_root = workflow.knowledge_base.directory
-    kind_dir = (kb_root / proposal.kind).resolve()
+    """Atomically write a blind-Checker-approved `KnowledgeNoteProposal` via `KnowledgeBase.record()`."""
+    kind_dir = workflow.knowledge_base.kind_directory(proposal.kind).resolve()
+    validated_body = proposal.validated_markdown(kind_directory=kind_dir)
     rel_clean = proposal.relative_path.strip().lstrip("/")
     if not rel_clean.endswith(".md"):
         rel_clean = f"{rel_clean}.md"
-    article_path = (kind_dir / rel_clean).resolve()
-    if not article_path.is_relative_to(kind_dir) or article_path.name == "index.md":
-        raise ValueError(f"Invalid knowledge article relative_path: {proposal.relative_path!r}")
-
-    validated_body = proposal.validated_markdown()
-    article_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    category, slug, article_path = resolve_session_entry_path(
+        kind_dir,
+        rel_clean,
+        require_file=False,
+    )
+    previous_bytes = article_path.read_bytes() if article_path.is_file() else None
     write_private_text(article_path, validated_body.rstrip() + "\n")
-
-    index_path = kind_dir / "index.md"
-    heading = (
-        "# Session Domain Knowledge" if proposal.kind == "knowledge" else "# Session Meta-Knowledge"
-    )
-    bullet = f"- [{proposal.title}]({rel_clean}): {proposal.summary}"
-    existing_lines = (
-        index_path.read_text(encoding="utf-8").splitlines()
-        if index_path.is_file()
-        else [heading, "", "## Verified Findings", ""]
-    )
-    filtered = [line for line in existing_lines if f"]({rel_clean})" not in line]
-    if not any(line.startswith("# ") for line in filtered):
-        filtered = [heading, "", *filtered]
-    filtered.append(bullet)
-    write_private_text(index_path, "\n".join(filtered).rstrip() + "\n")
-    validate_knowledge_tree(kb_root, source="session")
+    try:
+        entry = workflow.knowledge_base.record(
+            proposal.kind,
+            f"{category}/{slug}.md",
+            proposal.summary,
+        )
+    except BaseException:
+        if previous_bytes is None:
+            article_path.unlink(missing_ok=True)
+            category_dir = kind_dir / category
+            if category_dir.is_dir() and not any(category_dir.iterdir()):
+                category_dir.rmdir()
+        else:
+            article_path.write_bytes(previous_bytes)
+        raise
     workflow.request_report_refresh()
-    return article_path
+    return entry.path
 
 
 def _select_starting_anchor_entries(
