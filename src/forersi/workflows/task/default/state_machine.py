@@ -172,7 +172,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.BLIND_CHECK,
-            purpose="Fresh cross-family blind Checker verification of code, parity, stop condition, and optional KnowledgeNote.",
+            purpose="Fresh cross-family blind Checker verification of code, parity, and stop condition.",
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
@@ -264,7 +264,6 @@ class PendingConclusionSubmission:
     analysis_summary: str
     adopted_conditions: tuple[str, ...]
     publish: bool
-    knowledge_note: Any = None
     working_mode_reflection: str = ""
     reusable_contributions: tuple[str, ...] | None = None
 

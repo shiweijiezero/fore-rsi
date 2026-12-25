@@ -37,6 +37,7 @@ from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
+from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
 from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
@@ -117,24 +118,24 @@ class AgentAllocation(BaseModel):
             "of this allocation; leave empty to mount all session skills."
         ),
     )
-    knowledge_bases: tuple[str, ...] = Field(
+    knowledge: tuple[str, ...] = Field(
         default=(),
         description=(
-            "Optional subset of session or discoverable knowledge-base package slugs or names "
-            "mounted specifically onto members of this allocation (alongside the shared writable "
-            "`<session>/knowledge_base/`); leave empty to mount all session knowledge bases."
+            "Optional subset of session or discoverable knowledge package names or "
+            "`<package>/<category>` subtopic slices mounted onto members of this allocation "
+            "(alongside `<session>/knowledge/`); leave empty to mount all session knowledge."
         ),
     )
 
 
 @dataclass(frozen=True, slots=True)
 class RoleAllocationProfile:
-    """Per-allocation `(quota, specialty, skills, knowledge_bases)` shard metadata within a `(role, settings)` slot."""
+    """Per-allocation `(quota, specialty, skills, knowledge)` shard metadata within a `(role, settings)` slot."""
 
     quota: Quota
     specialty: str = ""
     skills: tuple[str, ...] = ()
-    knowledge_bases: tuple[str, ...] = ()
+    knowledge: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -194,7 +195,8 @@ class AgentScheduler:
         self.allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
         self._declared_allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
         self.available_session_skill_names: frozenset[str] = frozenset()
-        self.available_session_knowledge_base_names: frozenset[str] = frozenset()
+        self.available_session_knowledge_names: frozenset[str] = frozenset()
+        self.available_session_knowledge_categories: dict[str, frozenset[str]] = {}
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
@@ -411,7 +413,7 @@ class AgentScheduler:
                     slot_max_subagents = agent_config.max_subagents
                 else:
                     slot_max_subagents = AgentConfig.DEFAULT_MAX_SUBAGENTS
-                chosen_specialty, chosen_skills, chosen_knowledge_bases = (
+                chosen_specialty, chosen_skills, chosen_knowledge = (
                     self._select_allocation_profile(
                         slot_key,
                         agent_config=agent_config,
@@ -427,7 +429,7 @@ class AgentScheduler:
                     auto_compact_tokens=self.auto_compact_tokens,
                     specialty=chosen_specialty,
                     skills=chosen_skills,
-                    knowledge_bases=chosen_knowledge_bases,
+                    knowledge=chosen_knowledge,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -685,30 +687,42 @@ class AgentScheduler:
                         )
                 clean_kbs = tuple(
                     dict.fromkeys(
-                        kb.strip() for kb in allocation.knowledge_bases if kb and kb.strip()
+                        kb.strip() for kb in allocation.knowledge if kb and kb.strip()
                     )
                 )
                 if clean_kbs:
                     available_kbs_lower = {
-                        item.lower() for item in self.available_session_knowledge_base_names
+                        item.lower() for item in self.available_session_knowledge_names
                     }
                     if not available_kbs_lower:
                         raise ValueError(
-                            f"Role {name!r} allocation requested knowledge_bases {list(clean_kbs)}, "
+                            f"Role {name!r} allocation requested knowledge {list(clean_kbs)}, "
                             "but no session knowledge packages are mounted (pass --knowledge, "
-                            "extra_knowledge_bases, or leave knowledge_bases empty)."
+                            "extra_knowledge, or leave knowledge empty)."
                         )
-                    unknown_kbs = [
-                        kb
-                        for kb in clean_kbs
-                        if kb not in self.available_session_knowledge_base_names
-                        and kb.lower() not in available_kbs_lower
-                    ]
+                    unknown_kbs: list[str] = []
+                    for kb in clean_kbs:
+                        pkg_tok, sub_tok = parse_knowledge_slice_spec(kb)
+                        if (
+                            pkg_tok not in self.available_session_knowledge_names
+                            and pkg_tok.lower() not in available_kbs_lower
+                        ):
+                            unknown_kbs.append(kb)
+                            continue
+                        if sub_tok is not None:
+                            avail_cats = self.available_session_knowledge_categories.get(
+                                pkg_tok.lower(), frozenset()
+                            )
+                            if sub_tok not in avail_cats:
+                                raise ValueError(
+                                    f"Unknown knowledge subtopic {kb!r} in role {name!r} allocation; "
+                                    f"available categories under {pkg_tok!r}: {sorted(avail_cats)}."
+                                )
                     if unknown_kbs:
                         raise ValueError(
-                            f"Unknown knowledge_base(s) {unknown_kbs} in role {name!r} allocation; "
-                            "available session knowledge bases: "
-                            f"{sorted(self.available_session_knowledge_base_names)}."
+                            f"Unknown knowledge package(s) {unknown_kbs} in role {name!r} allocation; "
+                            "available session knowledge: "
+                            f"{sorted(self.available_session_knowledge_names)}."
                         )
                 if allocation.elastic_slots is not None:
                     saw_explicit_elastic = True
@@ -745,7 +759,7 @@ class AgentScheduler:
                             quota=allocation.quota,
                             specialty=allocation.specialty.strip(),
                             skills=clean_skills,
-                            knowledge_bases=clean_kbs,
+                            knowledge=clean_kbs,
                         )
                     )
                 if allocation.max_subagents is not None:
@@ -1109,14 +1123,14 @@ class AgentScheduler:
         agent_config: AgentConfig | None,
         preferred_profile: AllocationProfileTuple | None = None,
     ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-        """Choose `(specialty, skills, knowledge_bases)` for the next member launched on `slot_key`."""
+        """Choose `(specialty, skills, knowledge)` for the next member launched on `slot_key`."""
         if agent_config is not None and (
-            agent_config.specialty or agent_config.skills or agent_config.knowledge_bases
+            agent_config.specialty or agent_config.skills or agent_config.knowledge
         ):
             return (
                 agent_config.specialty.strip(),
                 agent_config.skills,
-                agent_config.knowledge_bases,
+                agent_config.knowledge,
             )
         profiles = self.allocation_profiles.get(slot_key, ())
         if not profiles:
@@ -1125,7 +1139,7 @@ class AgentScheduler:
         for member, occupied_slot in tuple(self.active_agents.items()):
             if occupied_slot == slot_key:
                 cfg = member.agent_runtime.agent_config
-                active_counts[member.specialty, cfg.skills, cfg.knowledge_bases] += 1
+                active_counts[member.specialty, cfg.skills, cfg.knowledge] += 1
         if preferred_profile is not None:
             pref_kbs = tuple(preferred_profile[2]) if len(preferred_profile) >= 3 else ()
             pref_sig = (
@@ -1136,7 +1150,7 @@ class AgentScheduler:
             total_for_pref: Quota = 0
             saw_pref = False
             for profile in profiles:
-                if (profile.specialty, profile.skills, profile.knowledge_bases) == pref_sig:
+                if (profile.specialty, profile.skills, profile.knowledge) == pref_sig:
                     saw_pref = True
                     if profile.quota == "unlimited" or total_for_pref == "unlimited":
                         total_for_pref = "unlimited"
@@ -1149,13 +1163,13 @@ class AgentScheduler:
                 return pref_sig
         remaining = dict(active_counts)
         for profile in profiles:
-            sig = (profile.specialty, profile.skills, profile.knowledge_bases)
+            sig = (profile.specialty, profile.skills, profile.knowledge)
             used = remaining.get(sig, 0)
             if profile.quota == "unlimited" or used < profile.quota:
-                return profile.specialty, profile.skills, profile.knowledge_bases
+                return profile.specialty, profile.skills, profile.knowledge
             remaining[sig] = used - profile.quota
         fallback = profiles[-1]
-        return fallback.specialty, fallback.skills, fallback.knowledge_bases
+        return fallback.specialty, fallback.skills, fallback.knowledge
 
     async def report_harness_exhausted(self, harness_name: str, reason: str) -> bool:
         """Mark all slots on `harness_name` budget-depleted and fail over quotas to healthy harnesses."""

@@ -162,7 +162,10 @@ _RUNTIME_INJECTED_TEMPLATE_VARS: frozenset[str] = frozenset(
         "session_dir",
         "shared_dir",
         "workspace_dir",
-        "knowledge_base_dir",
+        "knowledge_dir",
+        "knowledge_store",
+        "session_knowledge",
+        "mounted_knowledge",
         "role_name",
         "agent_id",
         "turn_index",
@@ -766,7 +769,9 @@ def _discover_known_mcp_tool_universe() -> frozenset[str]:
         if not root.is_dir():
             continue
         for py_file in root.rglob("*.py"):
-            if "knowledge_base" in py_file.parts or "workflow_check" in py_file.parts:
+            if "knowledge" in py_file.parts and sub != "workflows":
+                continue
+            if "workflow_check" in py_file.parts:
                 continue
             with suppress(OSError, UnicodeError):
                 src = py_file.read_text(encoding="utf-8")
@@ -2534,8 +2539,7 @@ def _collect_workflow_python_modules(
         resolved_pkg = package_dir.resolve()
         seen_dirs.add(resolved_pkg)
         for p in sorted(resolved_pkg.rglob("*.py")):
-            if "knowledge_base" not in p.parts:
-                py_files.append(p.resolve())
+            py_files.append(p.resolve())
 
     for base_cls in inspect.getmro(type(workflow_obj)):
         if base_cls in (object, BaseWorkflow):

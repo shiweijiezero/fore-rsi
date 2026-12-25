@@ -111,8 +111,6 @@ _STANDARD_SHARED_DOCS = frozenset(
         "target_profile.md",
         "experiment_runbook.md",
         "operator_intent.md",
-        "decision_ledger.md",
-        "research_corpus.md",
         "reference_landmarks.json",
         "upstream_graduation.md",
     }
@@ -1786,7 +1784,7 @@ class ExperimentLeaseTable:
         enriched.setdefault("member_specialty", agent.specialty)
         enriched.setdefault("mounted_skills", agent.mounted_skills())
         for kb_key, kb_val in agent.seat_prompt_knowledge_context(
-            self.workflow.knowledge_base
+            self.workflow.knowledge_store
         ).items():
             enriched.setdefault(kb_key, kb_val)
         enriched.setdefault("compaction_reanchor_due", compacted_now)
@@ -2852,7 +2850,7 @@ class ExperimentLeaseTable:
             )
             self._preferred_worker_settings[worker_index] = (
                 prior_settings,
-                (agent.specialty, cfg.skills, cfg.knowledge_bases),
+                (agent.specialty, cfg.skills, cfg.knowledge),
             )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
             briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
@@ -3081,7 +3079,7 @@ class ExperimentLeaseTable:
             target_w_idx = 0 if matched_worker_idx is None else matched_worker_idx
             self._preferred_worker_settings[target_w_idx] = (
                 prior_settings,
-                (agent.specialty, cfg.skills, cfg.knowledge_bases),
+                (agent.specialty, cfg.skills, cfg.knowledge),
             )
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:

@@ -23,7 +23,7 @@ Pick between the three primary task and evolution workflows based on what you ar
 | `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`shared/target_profile.md` and `shared/experiment_runbook.md`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
 | `rsi-default` (default when omitted) | Long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches and supervises an inner `task-default` or `task-inference` session (sharing one combined budget) and updates workflow prompts and hooks live when recurring process bottlenecks appear |
 
-ForeRSI also ships `forersi-maintain` for repository maintenance and standalone `sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge` workflows for offline verification, pool repair, and knowledge curation.
+ForeRSI also ships `forersi-maintain` for repository maintenance alongside `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys.
 
 Launch `task-inference` directly in a single layer when you want every token focused on your serving cluster:
 
@@ -191,25 +191,27 @@ Describe per-group focus areas and skill assignments plainly under `## Agent tea
 
 ## Mount custom and private knowledge
 
-Pass `--knowledge` on the command line to snapshot read-only knowledge packages into `<session>/runtime/knowledge/`, keeping curated domain and methodology references separate from the session's writable `<output-dir>/<session>/knowledge_base/` output folder. The Coordinator also discovers unmounted packages under `local/knowledge/` and `knowledge/` so your task file can request them dynamically, and `--reference` continuations inherit snapshotted packages automatically. Built-in workflows pre-mount their matching packages through `BaseWorkflow.knowledge_bases` (`task-default` mounts `task-default`, and `task-inference` mounts `task-inference` and `task-default`).
+Pass `--knowledge` on the command line to snapshot read-only knowledge packages or `<pkg>/<category>` subtopic slices into `<session>/runtime/knowledge/`, keeping reusable domain references separate from the session's `<output-dir>/<session>/knowledge/` folder maintained live by `sidecar-knowledge-live`. The Coordinator also discovers unmounted packages under `local/knowledge/` and `knowledge/` so your task file can request them dynamically, and `--reference` continuations inherit snapshotted packages automatically. Built-in workflows pre-mount their matching domain packages through `BaseWorkflow.knowledge` (`task-default` mounts `general`, `task-inference` mounts `general` and `inference`, and `rsi-default` and `forersi-maintain` mount `workflows`).
 
-ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the two-branch `knowledge/index.md` and `meta-knowledge/index.md` article structure):
+Execution roles treat every knowledge article, mounted `SKILL.md`, external paper, and prior node record as a conditioned falsifiable hypothesis rather than dogma: they check an article's setup and boundary sections against active hardware and bottleneck shares, test transferred ideas with a `< 15 s` local probe on current code, re-probe prior dead ends whenever their failure precondition changes, and cite counter-evidence so `Knowledge` (`knowledge-1`) updates or deletes disproved cards in place.
+
+ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the flat frontmatter-free nine-section `index.md` layout):
 
 | Location | Git tracking | Typical use |
 | --- | --- | --- |
-| Explicit path (`./my-kb` or `/abs/path/to/kbs`) | Caller-managed | Mount a local knowledge package or expand a parent category folder to all leaf packages inside it |
+| Explicit path (`./my-kb` or `/abs/path/to/kb`) | Caller-managed | Mount a local knowledge package directory directly |
 | `local/knowledge/` | Ignored by `.gitignore` | Store proprietary hardware bounds, internal architecture notes, and private lessons without committing them (overrides same-named public packages) |
 | `knowledge/` (project checkout) | Caller-managed | Share team knowledge packages inside your own project repository |
 | `~/.config/forersi/knowledge/` (`%APPDATA%\forersi\knowledge` on Windows) | Outside repo | Reuse personal or team private knowledge packages across projects on one machine |
-| Packaged `knowledge/` | Bundled with ForeRSI | Built-in `task-default`, `task-inference`, `rsi-default`, and `forersi-maintain` packages |
+| Packaged `knowledge/` | Bundled with ForeRSI | Built-in `general`, `inference`, `quantum`, and `workflows` domain packages |
 
-Mount extra knowledge packages at launch or append new ones onto a saved session during `forersi resume`:
+Mount whole packages or `<pkg>/<category>` subtopic slices at launch, or append new ones onto a saved session during `forersi resume`:
 
 ```bash
 forersi --session serving-opt \
   --workflow task-inference \
   --task my-task.md \
-  --knowledge sm90-serving \
+  --knowledge inference/kernels \
   --knowledge ./project-kb \
   --detach
 ```
@@ -220,18 +222,18 @@ forersi resume --session serving-opt --knowledge ./new-comm-kb --detach
 
 ### Differentiate knowledge across Explorer groups
 
-Just like skills, the Coordinator can shard mounted knowledge packages across working seats (`Checker` blind reviews and `forersi check` walkthroughs stay unmounted):
+Just like skills, the Coordinator can shard mounted knowledge packages and `<pkg>/<category>` slices across working seats (`Checker` blind reviews and `forersi check` walkthroughs stay unmounted):
 
-- Unfiltered seats see every session package: Leaving a role or `Explorer` group without a knowledge filter exposes all session-mounted knowledge indexes alongside `<session>/knowledge_base/`.
-- Filtered seats focus on assigned packages: Listing specific package names on an `Explorer` group restricts its Turn-1 briefing and step-prompt built-in knowledge views to only those assigned packages plus `<session>/knowledge_base/`, preventing unrelated large catalogs from crowding that seat's context and carrying the assignment forward across `-2` and `-3` context rotations.
+- Unfiltered seats see every session package: Leaving a role or `Explorer` group without a knowledge filter exposes all session-mounted knowledge indexes alongside `<session>/knowledge/`.
+- Filtered seats focus on assigned slices: Listing specific package names or `<pkg>/<category>` subpaths on an `Explorer` group restricts its Turn-1 briefing and step-prompt knowledge views to only those assigned slices plus `<session>/knowledge/`, preventing unrelated catalogs from crowding that seat's context and carrying the assignment forward across `-2` and `-3` context rotations.
 
 State per-group knowledge assignments alongside skills under `## Agent team`:
 
 ```markdown
 ## Agent team
 - Explorer (3 slots):
-    - 1 first-principles slot: mount only `task-default` knowledge package
-    - 1 kernel slot: mount `task-inference` and `sm90-serving` knowledge packages
+    - 1 first-principles slot: mount only `general` knowledge package
+    - 1 kernel slot: mount `inference/kernels` and `sm90-serving` knowledge
     - 1 full-context synthesis slot: mount all session knowledge packages
 ```
 
@@ -380,8 +382,8 @@ forersi --session sglang-round2 \
 
 ForeRSI mounts every `--reference` target read-only so prior sessions are never altered:
 
-- Task workflow continuation: When constraints and evaluation rules match, the new team can seed `#0` directly from a verified frontier node in a compatible reference run, or import complementary prior branches as read-only snapshots to open clean child branches on top while reusing `shared/` notes and `knowledge_base/` articles across multiple references.
-- Workflow evolution and sidecars: `rsi-default` and `sidecar-*` inspect the referenced exploration graph, workspace diffs, and raw transcripts directly to diagnose workflow bottlenecks, blind-check nodes, or curate knowledge.
+- Task workflow continuation: When constraints and evaluation rules match, the new team can seed `#0` directly from a verified frontier node in a compatible reference run, or import complementary `mature` branches as read-only snapshots to open clean child branches on top without copying prior single-run profiles or uncurated session notes automatically (use `sidecar-knowledge-distill` whenever you want transferable findings promoted into a persistent knowledge package).
+- Workflow evolution and sidecars: `rsi-default` and `sidecar-*` inspect the referenced exploration graph, workspace diffs, and raw transcripts directly to diagnose workflow bottlenecks, blind-check nodes, or distill transferable knowledge.
 
 To move a session onto a larger machine, copy `<output-dir>/<session>/` and resume by directory path:
 
@@ -397,7 +399,7 @@ You do not need to wait for a round to finish before changing course. Message th
 
 - Shift exploration priorities: Ask the Coordinator to retire low-yield branches, queue new technical leads (available Explorers pick them up in order as slots free up), or toggle elastic concurrency slots.
 - Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, role concurrency, assigned models, or quota auto-resume without restarting active agents (or ask the Coordinator in chat).
-- Built-in oversight and on-demand sidecars: Watchdog sleeps at zero idle tokens during healthy runs and wakes on physical progress anomalies to inspect raw diffs and exit codes, steer healthy slots with new facts, reset drifted turns with clean Turn-1 briefings, and repair invalid pool records, while breakthrough knowledge notes are co-verified by Checker during promotion. You can also run `sidecar-watchdog` externally with `--reference`, or run `sidecar-knowledge` standalone to curate findings offline.
+- Built-in oversight and knowledge sidecars: Watchdog sleeps at zero idle tokens during healthy runs and wakes on physical progress anomalies to inspect raw diffs and exit codes, steer healthy slots with new facts, reset drifted turns with clean Turn-1 briefings, and repair invalid pool records, while `sidecar-knowledge-live` synthesizes settled trajectories into `<session>/knowledge/` on a configurable batch interval (verified by `sidecar-checker` and flushable on demand through Coordinator or Watchdog). You can also run `sidecar-watchdog` externally with `--reference`, distill completed sessions into a persistent package with `sidecar-knowledge-distill`, or survey upstream repositories and papers into a package with `sidecar-knowledge-survey`.
 
 <details>
 <summary>Run manual external experiments or clear unconfirmed cleanup</summary>
@@ -471,7 +473,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `h` / `l` or `[` / `]` | Pan horizontally across the graph; hold Shift (`H` / `L`) for larger steps |
 | `y` / `Y` | Cycle the chart and Overview Y-axis scale across Raw, Gain %, and Multiple × |
 | `x` / `X` | Cycle the Progress charts X-axis across active runtime, step, USD cost, calls, tokens, and compute |
-| `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Task knowledge (selecting a card adds Proposal, Experiments, or Watchdog report tabs) |
+| `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Knowledge (selecting a card adds Proposal, Experiments, or Watchdog report tabs) |
 | `b` or `a` | Open the Accounts & Budgets modal |
 | `d` | Open or close the full pause and fault diagnostic modal when an alert has extended details |
 | `r` or `R` | Resume a paused or interrupted session from its latest checkpoint, or confirm an in-place conversation refresh when a live idle Coordinator reaches the compaction rotation threshold |

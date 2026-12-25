@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-inference`
 
-`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines around a fixed model architecture, accelerator chip, and cluster workload state. It pairs the packaged `knowledge/task-inference/` and `knowledge/task-default/` packages (`knowledge_bases = ("task-inference", "task-default")`, snapshotted into `<session>/runtime/knowledge/`) with the five packaged `skills/inference/` experiment-acceleration skills (`skills = ("inference",)`, snapshotted into `<session>/runtime/skills/`) so parallel branches optimize kernels, CUDA/HIP/MACA/ACL graphs, KV scheduling, speculative drafters, and collective paths while preserving output parity.
+`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines around a fixed model architecture, accelerator chip, and cluster workload state. It pairs the packaged `knowledge/general/` and `knowledge/inference/` packages (`knowledge = ("general", "inference")`, snapshotted into `<session>/runtime/knowledge/`) with the five packaged `skills/inference/` experiment-acceleration skills (`skills = ("inference",)`, snapshotted into `<session>/runtime/skills/`) so parallel branches optimize kernels, CUDA/HIP/MACA/ACL graphs, KV scheduling, speculative drafters, and collective paths while preserving output parity.
 
 Pass `--workflow task-inference` when launching a direct single-layer serving optimization session, or specify it inside a task passed to default `rsi-default` when you want outer workflow supervision over the inference run.
 
@@ -20,7 +20,7 @@ forersi --session sglang-throughput \
   --task tasks/inference/sglang-throughput.md
 ```
 
-Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building custom serving workflows that need the built-in inference prompt overlays, `task-inference` and `task-default` knowledge packages, default `skills/inference/` acceleration toolkit, and `inference_cache_dir` template variable.
+Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building custom serving workflows that need the built-in inference prompt overlays, `general` and `inference` knowledge packages, default `skills/inference/` acceleration toolkit, and `inference_cache_dir` template variable.
 
 ## Inputs and startup discovery
 
@@ -32,7 +32,7 @@ Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building 
 
 - Customized serving codebase: Verified kernel, scheduler, graph, speculative-decoding, and runtime changes isolated under `workspaces/<id>-<slug>/` and summarized in `report.md` and `explorations/frontier_brief.md`.
 - Persistent compiler, weight, and sublayer-capture caches: Shared per-workflow directory at `<cache-dir>/workflows/task-inference/` preserving host-mounted JIT/FX/TileLang/Triton/FlashInfer compiler caches (isolated per `<hostname>` and build slot when shared across NFS/Lustre nodes, sharing only read-only weights and captures), pre-warmed PageCache or IPC weight helpers, stage trace inventories, and Rank-0 sublayer `.pt` snapshots across `forersi delete`.
-- Snapshotted five-stage acceleration skills and serving knowledge: Topic-indexed pure-Markdown `task-inference` and `task-default` knowledge packages snapshotted under `<session>/runtime/knowledge/` (shardable per `Explorer` seat via `AgentAllocation.knowledge_bases`) paired with the five zero-dependency skills snapshotted under `<session>/runtime/skills/` (`cache-compile-and-warm-load`, `profile-stage-bottlenecks`, `replay-layer-in-seconds`, `hot-reload-live-server`, and `fast-screen-and-kl-verify`).
+- Snapshotted five-stage acceleration skills and serving knowledge: Flat 9-section pure-Markdown `general` and `inference` knowledge packages snapshotted under `<session>/runtime/knowledge/` (shardable per `Explorer` seat via `<pkg>` or `<pkg>/<category>` slices on `AgentAllocation.knowledge`) paired with the five zero-dependency skills snapshotted under `<session>/runtime/skills/` (`cache-compile-and-warm-load`, `profile-stage-bottlenecks`, `replay-layer-in-seconds`, `hot-reload-live-server`, and `fast-screen-and-kl-verify`).
 
 ## Operating boundaries
 

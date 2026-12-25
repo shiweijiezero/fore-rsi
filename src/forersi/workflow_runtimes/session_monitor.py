@@ -1320,7 +1320,7 @@ def build_monitored_session_context(
             "operator_intent_path": str(intent_file) if intent_file.is_file() else None,
             "coordinator_transcript_paths": coord_transcripts,
             "all_transcript_paths": all_transcript_paths,
-            "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
+            "knowledge_directory": str((session_dir / "knowledge").resolve()),
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "report_path": str((session_dir / "report.md").resolve()),
             "report_assets_directory": str((session_dir / "report_assets").resolve()),
@@ -1382,8 +1382,8 @@ def collect_target_accessible_directories(
     if target_dir is None:
         return ()
     from forersi.workflow_runtimes.knowledge import (
-        load_snapshotted_session_knowledge_bases,
-        session_knowledge_bases_root,
+        load_snapshotted_session_knowledge,
+        session_knowledge_snapshots_root,
     )
     from forersi.workflow_runtimes.skills import (
         load_snapshotted_session_skills,
@@ -1398,10 +1398,10 @@ def collect_target_accessible_directories(
         for snap_skill in load_snapshotted_session_skills(resolved_target):
             if snap_skill.directory.is_dir():
                 directories.append(snap_skill.directory.resolve())
-    kbs_root = session_knowledge_bases_root(resolved_target)
+    kbs_root = session_knowledge_snapshots_root(resolved_target)
     if kbs_root.is_dir():
         directories.append(kbs_root.resolve())
-        for snap_kb in load_snapshotted_session_knowledge_bases(resolved_target):
+        for snap_kb in load_snapshotted_session_knowledge(resolved_target):
             if snap_kb.directory.is_dir():
                 directories.append(snap_kb.directory.resolve())
     effective_pool = pool

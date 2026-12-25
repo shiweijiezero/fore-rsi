@@ -495,7 +495,7 @@ class WorkflowRunner:
         """Validate `runtime/workflow.json`, harness name, and cross-workflow stores in `session_directory`.
 
         Called by `resolve_reference_sessions` (`--reference`, which reads session stores,
-        `workspaces/`, `shared/`, and `knowledge_base/` read-only without loading `checkpoint.json`)
+        `workspaces/`, `shared/`, and `knowledge/` read-only without loading `checkpoint.json`)
         and by `validate_saved_session_directory` ahead of workflow-specific checkpoint validation.
         """
         # Break import cycle with agent_runtimes and workflow_runtimes.base_workflow.
@@ -552,8 +552,12 @@ class WorkflowRunner:
                             or "managed_inner_sessions" in checkpoint
                         ):
                             return "rsi-default"
-                        if "curator_name" in checkpoint or "sync_target_dir" in checkpoint:
-                            return "sidecar-knowledge"
+                        if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
+                            return "sidecar-knowledge-live"
+                        if "survey_screening_completed" in checkpoint:
+                            return "sidecar-knowledge-survey"
+                        if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
+                            return "sidecar-knowledge-distill"
                         if "active_candidate_id" in checkpoint:
                             return "forersi-maintain"
                         if "verification_number" in checkpoint:
@@ -916,22 +920,22 @@ class WorkflowRunner:
                     conflicts.append("--skill")
         if "--knowledge" in supplied_options:
             from forersi.workflow_runtimes.knowledge import (
-                load_snapshotted_session_knowledge_bases,
-                resolve_knowledge_base_specs,
+                load_snapshotted_session_knowledge,
+                resolve_knowledge_specs,
             )
 
             saved_kb_slugs = tuple(
-                kb.slug for kb in load_snapshotted_session_knowledge_bases(session_root)
+                kb.slug for kb in load_snapshotted_session_knowledge(session_root)
             )
-            if not saved_kb_slugs and isinstance(record.get("knowledge_bases"), list):
+            if not saved_kb_slugs and isinstance(record.get("knowledge"), list):
                 saved_kb_slugs = tuple(
-                    str(entry).strip() for entry in record["knowledge_bases"] if str(entry).strip()
+                    str(entry).strip() for entry in record["knowledge"] if str(entry).strip()
                 )
             try:
                 requested_kb_slugs = tuple(
                     kb.slug
-                    for kb in resolve_knowledge_base_specs(
-                        requested.knowledge_bases,
+                    for kb in resolve_knowledge_specs(
+                        requested.knowledge,
                         working_directory=Path.cwd(),
                     )
                 )
@@ -1119,9 +1123,7 @@ class WorkflowRunner:
             task=resolved_task,
             references=saved_refs,
             skills=overrides.skills if "--skill" in supplied_options else (),
-            knowledge_bases=(
-                overrides.knowledge_bases if "--knowledge" in supplied_options else ()
-            ),
+            knowledge=(overrides.knowledge if "--knowledge" in supplied_options else ()),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
                 overrides.entry_model
@@ -1726,13 +1728,13 @@ class WorkflowRunner:
             ]
         if self.workflow.session_skills:
             record["skills"] = [skill.slug for skill in self.workflow.session_skills]
-        if self.workflow.session_knowledge_bases:
-            record["knowledge_bases"] = [kb.slug for kb in self.workflow.session_knowledge_bases]
+        if self.workflow.session_knowledge:
+            record["knowledge"] = [kb.slug for kb in self.workflow.session_knowledge]
         custom_kb_dirs = [
-            str(Path(p).resolve()) for p in getattr(self.workflow, "custom_knowledge_base_dirs", ())
+            str(Path(p).resolve()) for p in getattr(self.workflow, "custom_knowledge_dirs", ())
         ]
         if custom_kb_dirs:
-            record["knowledge_base_dirs"] = custom_kb_dirs
+            record["knowledge_dirs"] = custom_kb_dirs
         if state != WorkflowState.RUNNING:
             if self.workflow.stop_reason:
                 record["stop_reason"] = self.workflow.stop_reason

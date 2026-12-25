@@ -1,0 +1,23 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% include "principles/periodic_principles_refresh.j2" -%}
+{% if steering_feedback %}
+Operator steering update:
+{{ steering_feedback }}
+
+{% endif -%}
+Live curation turn #{{ curation_turn_number }} is ready for `{{ target_session_directory }}` targeting `{{ target_knowledge_dir }}` (current index: `{{ target_index_path }}`; style and verification guides: {{ principle_paths | human_list(code=true) }}).
+
+- Newly settled empirical nodes in this batch: {{ batch_node_ids | human_list(code=true) }} (previously curated nodes: `{{ processed_node_ids | length }}`)
+- Full-lifecycle `0..N` multi-role empirical dossier on disk: `{{ dossier_path }}`
+
+Work through this batch in three crisp steps:
+1. Open `{{ target_index_path }}` (and relevant existing cards in `{{ target_knowledge_dir }}`) alongside `{{ dossier_path }}`, then inspect the `0..N` primary evidence directly in parallel: `Explorer`, `Experimenter`, `Checker`, and `Watchdog` transcripts/verdicts, candidate workspace diffs, `experiment_report.json`, and raw `artifacts/`.
+2. Decide strictly from verified primary evidence:
+   - If any existing card in `{{ target_knowledge_dir }}` was disproved, narrowed, or superseded by raw `artifacts/` or code findings (check any counter-evidence cues flagged in `record.md`), edit or `rm` that card in place first and keep sibling `../<category>/<slug>.md` relative links intact.
+   - Distill verified breakthrough mechanisms, reusable diagnostic methods, or sharp physical failure boundaries into cohesive 9-section `<category>/<slug>.md` cards (merging overlapping observations into existing cards rather than spawning near-duplicate fragments, and leaving `{{ target_knowledge_dir }}` untouched if this batch contains no new generalizable mechanism or boundary revision).
+   - Ensure every touched card opens derivations with a 2-to-4-sentence mental model before equations/code, keeps prose sentences to at most 1-2 inline backtick landmarks with zero 100-word bullet walls and zero `**` bold markers (`ui_and_copy.md`), embeds compact (`<= 60-80` lines) runnable mechanisms inline in Section 4, and places larger multi-module implementations, kernels, diagnostic scripts, or test vectors into `<category>/<slug>/` linked via `./<slug>/<file>` alongside a directly runnable `<15s` verification probe (`code_quality.md`).
+3. Talk through your causal reasoning and primary evidence verification naturally in plain prose, then call `{{ tool }}` at the end of this same turn.

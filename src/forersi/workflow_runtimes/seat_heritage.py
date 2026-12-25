@@ -5,7 +5,7 @@
 
 Owns zero-truncation, tool-noise-stripped Markdown heritage files across all four CLI harnesses
 (`agy`, `codex`, `claude_code`, `pi`) and all non-blind roles (`Coordinator`, `Explorer`,
-`Experimenter`, `Watchdog`, `Supervisor`, `Curator`, `Maintainer`), while strictly returning empty
+`Experimenter`, `Watchdog`, `Supervisor`, `Knowledge`, `Maintainer`), while strictly returning empty
 paths for zero-poisoning blind `Checker` verification and directional `kick_and_respawn` resets:
   - Immediate shift heritage (`<session>/runtime/briefings/<seat>_shift_heritage.md`)
   - Cumulative multi-shift lineage (`<session>/runtime/briefings/<seat_base>_lineage_heritage.md`)
@@ -39,8 +39,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.pool_handoff import extract_recent_retired_ledger_entries
-from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.turn1_briefing import BRIEFINGS_DIR_NAME
 from forersi.workflow_runtimes.working_register import (
     build_and_persist_working_register,
@@ -469,19 +467,9 @@ def _collect_pool_lineage_context(
                             )
                 if item.status == "retired" and (item.branch_stop_reason or item.analysis_summary):
                     why = " ".join((item.branch_stop_reason or item.analysis_summary or "").split())
-                    if why:
+                    if why and (eid, " ".join(item.name.split()).lower()) not in seen_falsified_keys:
                         seen_falsified_keys.add((eid, " ".join(item.name.split()).lower()))
                         falsified_lines.append(f"- `#{eid}` ({item.name}): {why[:320]}")
-    ledger_dead_ends = [
-        formatted
-        for cand_id, title, _, formatted in extract_recent_retired_ledger_entries(
-            target_session_dir / SHARED_DIR_NAME / "decision_ledger.md",
-            max_entries=24,
-        )
-        if (cand_id, " ".join(title.split()).lower()) not in seen_falsified_keys
-    ]
-    if ledger_dead_ends:
-        falsified_lines = [*ledger_dead_ends, *falsified_lines]
     return node_lines, falsified_lines
 
 

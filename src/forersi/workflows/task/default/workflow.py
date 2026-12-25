@@ -11,7 +11,8 @@ and `<session>/runtime/.workflow-switch` with `<1ms` automatic fault rollback:
         --> ExplorerPoolDriver (EXPLORER_STATE_GRAPH slots)
             +-- ExperimentLeaseTable (EXPERIMENTER_STATE_GRAPH workers & unit leases)
             +-- AttachedCheckerSidecar (fresh cross-family blind promotion & stop checks)
-            +-> AttachedWatchdogSidecar (anomaly-triggered steer, kick_and_respawn & pool repair)
+            +-- AttachedWatchdogSidecar (anomaly-triggered steer, kick_and_respawn & pool repair)
+            +-> AttachedKnowledgeLiveSidecar (zero-idle-token empirical knowledge curation)
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
 )
 from forersi.workflow_runtimes.knowledge import (
-    snapshot_session_knowledge_bases,
+    snapshot_session_knowledge,
 )
 from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,
@@ -82,13 +83,12 @@ from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
     TaskPoolWorkflow,
-    append_decision_ledger_entry,
-    decision_ledger_file_path,
     operator_intent_file_path,
     record_operator_intent,
 )
 from forersi.workflow_runtimes.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     ExplorationCadencePolicy,
@@ -120,9 +120,10 @@ from forersi.workflow_runtimes.workspace_reclamation import (
     reclaim_retired_workspaces,
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
+from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
-from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
+from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
     EXPLORERS_WORKGROUP_NAME,
@@ -191,7 +192,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     workflow_name = "task-default"
     TARGET_PROFILE_FILENAME: ClassVar[str] = "target_profile.md"
-    RESEARCH_CORPUS_FILENAME: ClassVar[str] = "research_corpus.md"
     REFERENCE_LANDMARKS_FILENAME: ClassVar[str] = "reference_landmarks.json"
     RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
     MATURE_PROMOTION_HOOK_FILENAME: ClassVar[str] = MATURE_PROMOTION_HOOK_FILENAME
@@ -202,11 +202,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS
     )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
-    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("task-default",)
-    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    knowledge: ClassVar[tuple[str | Path, ...]] = ("general",)
+    knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
-    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog"})
+    companion_role_names: ClassVar[frozenset[str]] = frozenset(
+        {"Checker", "Watchdog", "Knowledge"}
+    )
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
         {
@@ -232,14 +234,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.node_overlays: dict[str, WorkflowOverlay | None] = {}
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
-        self.research_corpus_path = (
-            self.shared_directory / self.RESEARCH_CORPUS_FILENAME
-        ).resolve()
         self.reference_landmarks_path = (
             self.shared_directory / self.REFERENCE_LANDMARKS_FILENAME
         ).resolve()
         self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
-        self.reference_profile_needs_refresh = False
         self.checkpoint = TaskDefaultWorkflowCheckpoint()
         self.coordinator: CoordinatorAgent | None = None
 
@@ -252,8 +250,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 for p in getattr(cls, "prompts_dirs", ())
             )
         ) or (PROMPTS_DIR.resolve(),)
-        self.base_knowledge_roots = self.effective_knowledge_base_roots() or tuple(
-            Path(p).resolve() for p in self.knowledge_base_dirs
+        self.base_knowledge_roots = self.effective_knowledge_roots() or tuple(
+            Path(p).resolve() for p in self.knowledge_dirs
         )
 
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
@@ -283,6 +281,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     publish=publish,
                 )
             ),
+        )
+        self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(
+            self,
+            checker_sidecar=self.checker_sidecar,
         )
         self.experiments = ExperimentLeaseTable(self)
         self.explorers = ExplorerPoolDriver(self)
@@ -401,6 +403,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
+        self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
         for extra_coro in self.extra_subflow_workers(workspace_id, revision):
             self.spawn_pool_worker_task(extra_coro)
 
@@ -467,6 +470,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     requeue=task_stop is None or task_stop.is_budget_limit,
                 )
             await self.promotion_hooks.drain()
+            await self.knowledge_live_sidecar.close()
             await self.checker_sidecar.close(completed=self.is_concluding_as_completed(active_exc))
 
         return await self.finalize_run_outcome()
@@ -705,11 +709,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Latch `target_profile_baseline_calibrated` once `target_profile.md` is written or updated after `#0` is measured."""
         if self.checkpoint.target_profile_baseline_calibrated:
             return True
-        if (
-            self.reference_profile_needs_refresh
-            or self.checkpoint.reference_profile_needs_refresh
-            or self.checkpoint.baseline_measured_profile_sha256 is None
-        ):
+        if self.checkpoint.baseline_measured_profile_sha256 is None:
             return False
         current_sha = self._current_target_profile_sha256()
         if current_sha and current_sha != self.checkpoint.baseline_measured_profile_sha256:
@@ -765,7 +765,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return min(ratios) if ratios else None
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
-        """Resolve active synthesis concurrency, merge spacing, and impasse-restudy thresholds."""
+        """Resolve active synthesis concurrency, merge spacing, impasse-restudy, and knowledge thresholds."""
         rev = self.task.current_task
         constraints = rev.task_submission.constraints if rev is not None else None
         base_max = (
@@ -783,21 +783,30 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if constraints is not None
             else DEFAULT_IMPASSE_RESTUDY_STREAK
         )
+        base_kb = (
+            int(constraints.knowledge_curation_interval)
+            if constraints is not None
+            else DEFAULT_KNOWLEDGE_CURATION_INTERVAL
+        )
         ovr_max = self.checkpoint.max_inflight_syntheses_override
         ovr_gap = self.checkpoint.min_non_merge_nodes_between_syntheses_override
         ovr_streak = self.checkpoint.impasse_restudy_streak_override
+        ovr_kb = self.checkpoint.knowledge_curation_interval_override
         eff_max = max(0, int(ovr_max)) if ovr_max is not None else max(0, base_max)
         eff_gap = max(0, int(ovr_gap)) if ovr_gap is not None else max(0, base_gap)
         eff_streak = max(1, int(ovr_streak)) if ovr_streak is not None else max(1, base_streak)
+        eff_kb = max(0, int(ovr_kb)) if ovr_kb is not None else max(0, base_kb)
         has_overrides = (
             (ovr_max is not None and eff_max != base_max)
             or (ovr_gap is not None and eff_gap != base_gap)
             or (ovr_streak is not None and eff_streak != base_streak)
+            or (ovr_kb is not None and eff_kb != base_kb)
         )
         return ExplorationCadencePolicy(
             max_inflight_syntheses=eff_max,
             min_non_merge_nodes_between_syntheses=eff_gap,
             impasse_restudy_streak=eff_streak,
+            knowledge_curation_interval=eff_kb,
             has_overrides=has_overrides,
         )
 
@@ -816,6 +825,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ckpt.max_inflight_syntheses_override is not None
             or ckpt.min_non_merge_nodes_between_syntheses_override is not None
             or ckpt.impasse_restudy_streak_override is not None
+            or ckpt.knowledge_curation_interval_override is not None
         )
         if not has_any_override:
             ckpt.exploration_policy_revision = 0
@@ -847,11 +857,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ckpt.min_non_merge_nodes_between_syntheses_override = None
             if prev_c.impasse_restudy_streak != curr_c.impasse_restudy_streak:
                 ckpt.impasse_restudy_streak_override = None
+            if prev_c.knowledge_curation_interval != curr_c.knowledge_curation_interval:
+                ckpt.knowledge_curation_interval_override = None
 
         still_has_override = (
             ckpt.max_inflight_syntheses_override is not None
             or ckpt.min_non_merge_nodes_between_syntheses_override is not None
             or ckpt.impasse_restudy_streak_override is not None
+            or ckpt.knowledge_curation_interval_override is not None
         )
         ckpt.exploration_policy_revision = rev.revision_number if still_has_override else 0
 
@@ -861,8 +874,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis cadence and impasse-restudy overrides."""
+        """Atomically persist Watchdog-tuned synthesis, restudy, and live-knowledge cadence overrides."""
         applied: dict[str, int] = {}
         if max_inflight_syntheses is not None:
             clean_max = max(0, int(max_inflight_syntheses))
@@ -876,14 +890,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             clean_streak = max(1, int(impasse_restudy_streak))
             self.checkpoint.impasse_restudy_streak_override = clean_streak
             applied["impasse_restudy_streak"] = clean_streak
+        if knowledge_curation_interval is not None:
+            clean_kb = max(0, int(knowledge_curation_interval))
+            self.checkpoint.knowledge_curation_interval_override = clean_kb
+            applied["knowledge_curation_interval"] = clean_kb
         if not applied:
             return {}
         rev = self.task.current_task
         self.checkpoint.exploration_policy_revision = rev.revision_number if rev is not None else 1
         self.save_checkpoint()
+        if "knowledge_curation_interval" in applied:
+            self.notify_knowledge_curation_progress()
         self.explorers.wake_all()
         self.request_report_refresh()
         return applied
+
+    def notify_knowledge_curation_progress(self) -> None:
+        """Wake `AttachedKnowledgeLiveSidecar` to check settled empirical nodes against the active interval."""
+        if not self.shutting_down:
+            self.knowledge_live_sidecar.notify_progress()
+
+    def request_knowledge_curation_flush(self, *, reason: str = "") -> None:
+        """Request an immediate `AttachedKnowledgeLiveSidecar` curation pass over pending empirical nodes."""
+        _ = reason
+        if not self.shutting_down:
+            self.knowledge_live_sidecar.request_flush()
 
     def _iter_active_saved_member_specs(
         self,
@@ -1175,7 +1206,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "free_experiment_units": len(self.experiments.free_units()),
             "last_hardware_busy_epoch": last_busy,
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
-            "control_pools": ["watchdogs", "checkers"],
+            "control_pools": ["watchdogs", "checkers", "knowledge"],
         }
 
     def pace_telemetry(self) -> dict[str, object] | None:
@@ -1308,9 +1339,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         priority = [
             path
             for path in (
-                decision_ledger_file_path(self.session_directory),
                 self.target_profile_path,
-                self.research_corpus_path,
+                self.knowledge_store.session_index_path,
                 self.reference_landmarks_path,
                 self.runbook_path,
                 self.frontier_brief_path,
@@ -1429,6 +1459,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             if pref_profile is not None
                             else (base_cfg.skills if base_cfg is not None else ())
                         ),
+                        knowledge=(
+                            pref_profile[2]
+                            if pref_profile is not None and len(pref_profile) >= 3
+                            else (base_cfg.knowledge if base_cfg is not None else ())
+                        ),
                     )
         elif role_name == ExperimenterAgent.role_name:
             role_quotas = self.agent_scheduler.quotas.get(ExperimenterAgent, {})
@@ -1450,6 +1485,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
                     specialty=base_cfg.specialty if base_cfg is not None else "",
                     skills=base_cfg.skills if base_cfg is not None else (),
+                    knowledge=base_cfg.knowledge if base_cfg is not None else (),
                 )
         return base_cfg
 
@@ -1567,13 +1603,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.pending_stop_condition = None
             self.checkpoint.pending_stop_evidence = None
             self.checkpoint.pending_closeout_is_finish = False
-            append_decision_ledger_entry(
-                self.session_directory,
-                candidate_id=cid or "closeout",
-                title="Coordinator closeout verification",
-                outcome="approved_closeout",
-                rationale=summary,
-            )
+            await self.knowledge_live_sidecar.flush_tail_before_closeout()
             if self.task.recorded_stop is None:
                 rev = self.task.current_task
                 merged_evidence = (
@@ -1604,14 +1634,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checkpoint.pending_closeout_is_finish = False
         cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
         self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
-        append_decision_ledger_entry(
-            self.session_directory,
-            candidate_id=cid or "closeout",
-            title="Coordinator closeout verification",
-            outcome="rejected_closeout",
-            rationale=summary,
-            invariant_note="; ".join(cleaned_dirs),
-        )
         record_operator_intent(
             self.session_directory,
             source="Coordinator closeout follow-up",
@@ -1708,6 +1730,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.checker_sidecar.subworkflow.agent_scheduler.sync_exhaustion_from(
                 self.agent_scheduler
             )
+        if self.knowledge_live_sidecar.subworkflow is not None:
+            await self.knowledge_live_sidecar.subworkflow.agent_scheduler.sync_exhaustion_from(
+                self.agent_scheduler
+            )
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
@@ -1725,6 +1751,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.sync_exploration_policy_from_revision(previous=previous, current=current)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(current)
+        self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
         if not self.same_task_requirements(previous, current):
@@ -1749,6 +1776,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(revision)
+        self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
@@ -2181,13 +2209,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             status="retired",
                             branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
                         )
-                        append_decision_ledger_entry(
-                            self.session_directory,
-                            candidate_id=eid,
-                            title=item.name,
-                            outcome="retired (watchdog respawn)",
-                            rationale=reason,
-                        )
+                        self.notify_knowledge_curation_progress()
                 slot.active_item_id = None
                 slot.pending_conclusion = None
                 slot.prose_fix_used = False
@@ -2302,6 +2324,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.explorers.wake_all()
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
+        if demoted:
+            self.notify_knowledge_curation_progress()
         return {
             "invalidated": invalidated,
             "demoted": demoted,
@@ -2498,7 +2522,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 --> [on subsequent hook/template fault]: rollback_overlay() in <1ms to fallback stack
         """
         overlay = await asyncio.to_thread(compile_workflow_overlay, self, candidate_dir)
-        if overlay.resolved_extra_knowledge_bases or overlay.resolved_extra_skills:
+        if overlay.resolved_extra_knowledge or overlay.resolved_extra_skills:
             await asyncio.to_thread(self._snapshot_overlay_packages, overlay)
         switched_at = round(self.task.elapsed_seconds, 3)
         with suppress(OSError):
@@ -2576,26 +2600,26 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
-    def on_session_knowledge_bases_refreshed(self) -> None:
+    def on_session_knowledge_refreshed(self) -> None:
         """Sync `base_knowledge_roots`, active overlay assets, idle worker prompts, and `report.md`."""
-        self.base_knowledge_roots = self.effective_knowledge_base_roots() or tuple(
-            Path(p).resolve() for p in self.knowledge_base_dirs
+        self.base_knowledge_roots = self.effective_knowledge_roots() or tuple(
+            Path(p).resolve() for p in self.knowledge_dirs
         )
-        super().on_session_knowledge_bases_refreshed()
+        super().on_session_knowledge_refreshed()
         if hasattr(self, "explorers"):
             self.apply_active_overlay_assets()
 
     def _snapshot_overlay_packages(self, overlay: WorkflowOverlay) -> None:
-        """Materialize pre-resolved overlay `knowledge_bases` and `skills` into session snapshots."""
-        if overlay.resolved_extra_knowledge_bases:
-            self.session_knowledge_bases = snapshot_session_knowledge_bases(
+        """Materialize pre-resolved overlay `knowledge` and `skills` into session snapshots."""
+        if overlay.resolved_extra_knowledge:
+            self.session_knowledge = snapshot_session_knowledge(
                 self.session_directory,
-                overlay.resolved_extra_knowledge_bases,
+                overlay.resolved_extra_knowledge,
                 additive=True,
             )
-            self._sync_scheduler_available_knowledge_bases()
+            self._sync_scheduler_available_knowledge()
             self.base_knowledge_roots = (
-                self.effective_knowledge_base_roots() or self.base_knowledge_roots
+                self.effective_knowledge_roots() or self.base_knowledge_roots
             )
         if overlay.resolved_extra_skills:
             self.session_skills = snapshot_session_skills(
@@ -2606,14 +2630,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self._sync_scheduler_available_skills()
 
     def apply_active_overlay_assets(self) -> None:
-        """Sync `knowledge_base.builtin_roots`, `explorer_quota_cap`, extra tools, and system prompts."""
+        """Sync `knowledge_store.package_roots`, `explorer_quota_cap`, extra tools, and system prompts."""
         overlay = self.active_overlay
         if overlay is None:
-            self.knowledge_base.builtin_roots = self.base_knowledge_roots
+            self.knowledge_store.package_roots = self.base_knowledge_roots
             cap = type(self).explorer_quota_cap
         else:
-            self.knowledge_base.builtin_roots = tuple(
-                dict.fromkeys((*overlay.knowledge_base_dirs, *self.base_knowledge_roots))
+            self.knowledge_store.package_roots = tuple(
+                dict.fromkeys((*overlay.knowledge_dirs, *self.base_knowledge_roots))
             )
             raw_cap = getattr(overlay.workflow_cls, "explorer_quota_cap", None)
             cap = (
@@ -3056,9 +3080,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "shared_cache": self.shared_cache,
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
-            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "target_profile_path": self.target_profile_path,
-            "research_corpus_path": self.research_corpus_path,
             "reference_landmarks_path": self.reference_landmarks_path,
             "runbook_path": self.runbook_path,
             "network_reachability": (
@@ -3066,16 +3088,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 or os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
                 or "unknown"
             ),
-            "knowledge_base": self.knowledge_base,
+            "knowledge_store": self.knowledge_store,
             "reference_sessions": self.reference_sessions,
             "session_skills": self.session_skills,
             "session_skills_directory": (
                 (self.session_skills_root / "skills").resolve() if self.session_skills else None
             ),
-            "session_knowledge_bases": self.session_knowledge_bases,
-            "session_knowledge_bases_directory": (
-                self.session_knowledge_bases_root.resolve()
-                if self.session_knowledge_bases
+            "session_knowledge": self.session_knowledge,
+            "session_knowledge_directory": (
+                self.session_knowledge_root.resolve()
+                if self.session_knowledge
                 else None
             ),
             "pace_telemetry": self.pace_telemetry(),
@@ -3084,6 +3106,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
+            "knowledge_curation_interval": policy.knowledge_curation_interval,
         }
 
     def active_prompt_context(self, exploration_id: str | None = None) -> dict[str, object]:
@@ -3117,8 +3140,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
             merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
             merged.setdefault(
-                "discoverable_knowledge_bases",
-                self.discoverable_optional_knowledge_bases(),
+                "discoverable_knowledge",
+                self.discoverable_optional_knowledge(),
             )
         if overlay is not None:
             try:

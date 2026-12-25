@@ -81,10 +81,6 @@ _MAX_INDEX_BYTES = 12_000
 _SKIP_MOUNT_NAMES: frozenset[str] = frozenset(
     {"__pycache__", ".pytest_cache", ".ruff_cache", ".git", ".DS_Store"}
 )
-_COMPANION_SIDECAR_MAP: Mapping[str, str] = {
-    "Checker": "sidecar-checker",
-    "Watchdog": "sidecar-watchdog",
-}
 _META_SUPERVISION_TOOL_MARKERS: frozenset[str] = frozenset(
     {"attach_inner_session", "replace_inner_watchdog", "switch_inner_workflow"}
 )
@@ -112,7 +108,7 @@ def verify_workflow_contracts(
     reference_directories: Sequence[Path] = (),
     reference_dir: Path | None = None,
     skills: Sequence[str] = (),
-    knowledge_bases: Sequence[str] = (),
+    knowledge: Sequence[str] = (),
     inner_workflow_spec: str | Path | None = None,
 ) -> WorkflowCheckBundle:
     """Verify any ForeRSI workflow package inside an isolated temporary sandbox (0 LLM tokens)."""
@@ -137,7 +133,7 @@ def verify_workflow_contracts(
                 inline_task_text=task_text,
                 reference_directories=effective_refs,
                 skills=skills,
-                knowledge_bases=knowledge_bases,
+                knowledge=knowledge,
                 inner_workflow_spec=inner_workflow_spec,
                 allow_inner_coupling=True,
             ).bundle
@@ -362,7 +358,7 @@ def _verify_loaded_workflow(
     inline_task_text: str | None = None,
     reference_directories: Sequence[Path] = (),
     skills: Sequence[str] = (),
-    knowledge_bases: Sequence[str] = (),
+    knowledge: Sequence[str] = (),
     inner_workflow_spec: str | Path | None = None,
     allow_inner_coupling: bool = True,
     layer_prefix: str = "primary",
@@ -445,7 +441,7 @@ def _verify_loaded_workflow(
         task_path=sandbox_task_path,
         reference_names=tuple(reference_names),
         skills=tuple(skills),
-        knowledge_bases=tuple(knowledge_bases),
+        knowledge=tuple(knowledge),
         outputs_dir=outputs_dir,
         cache_dir=cache_dir,
     )
@@ -462,11 +458,18 @@ def _verify_loaded_workflow(
     role_prefixes: dict[str, tuple[str, ...]] = {}
 
     for role_name, role_cls in workflow_obj.agent_roles.items():
-        workgroup = (
-            workflow_obj.workgroups.global_workgroup
-            if role_name == "Coordinator"
-            else workflow_obj.workgroups.ensure(f"{role_name.lower()}s")
-        )
+        if role_name == "Coordinator":
+            workgroup = workflow_obj.workgroups.global_workgroup
+        else:
+            lead_cls = getattr(workflow_obj, "lead_role_cls", None)
+            lead_wg = getattr(workflow_obj, "lead_workgroup_name", None)
+            if lead_cls is not None and role_cls is lead_cls and lead_wg:
+                wg_name = str(lead_wg)
+            elif role_name == "Knowledge":
+                wg_name = "knowledge"
+            else:
+                wg_name = f"{role_name.lower()}s"
+            workgroup = workflow_obj.workgroups.ensure(wg_name)
         try:
             inst = role_cls(
                 f"{role_name.lower()}-1",
@@ -568,7 +571,7 @@ def _verify_loaded_workflow(
                 inline_task_text=inline_task_text,
                 reference_directories=valid_ref_dirs,
                 skills=(*skills, *(str(s.directory) for s in workflow_obj.session_skills)),
-                knowledge_bases=knowledge_bases,
+                knowledge=knowledge,
                 fallback_on_reference_error=(inner_workflow_spec is None),
             )
             advisories.extend(coupled_warn)
@@ -621,7 +624,9 @@ def _verify_loaded_workflow(
         "shared_docs",
         "shared_cache",
         "reference_sessions",
-        "knowledge_base",
+        "knowledge_store",
+        "session_knowledge",
+        "mounted_knowledge",
         "overview_report_path",
         "frontier_brief_path",
         "operator_intent_path",
@@ -848,7 +853,7 @@ def _instantiate_sandbox_workflow(
     task_path: Path,
     reference_names: tuple[str, ...],
     skills: tuple[str, ...] = (),
-    knowledge_bases: tuple[str, ...] = (),
+    knowledge: tuple[str, ...] = (),
     outputs_dir: Path,
     cache_dir: Path,
 ) -> BaseWorkflow:
@@ -860,7 +865,7 @@ def _instantiate_sandbox_workflow(
                 task=task_path,
                 references=reference_names,
                 skills=skills,
-                knowledge_bases=knowledge_bases,
+                knowledge=knowledge,
             ),
             f"check-{workflow_name}",
             outputs_dir,
@@ -882,7 +887,7 @@ def _instantiate_sandbox_workflow(
                 task=task_path,
                 references=("synthetic-ref",),
                 skills=skills,
-                knowledge_bases=knowledge_bases,
+                knowledge=knowledge,
             ),
             f"check-{workflow_name}",
             outputs_dir,
@@ -908,12 +913,13 @@ def _mount_companion_sidecars(
     mounted: list[CompanionSidecarSpec] = []
     violations: list[str] = []
     advisories: list[str] = []
+    mounted_sidecar_names: set[str] = set()
 
-    for role_name in ("Checker", "Watchdog", *sorted(str(r) for r in declared_roles)):
+    for role_name in ("Checker", "Watchdog", "Knowledge", *sorted(str(r) for r in declared_roles)):
         if role_name not in declared_roles or role_name in role_schemas:
             continue
-        sidecar_name = _COMPANION_SIDECAR_MAP.get(role_name)
-        if sidecar_name is None:
+        sidecar_name = loader.companion_sidecar_workflow_name(role_name)
+        if sidecar_name is None or sidecar_name in mounted_sidecar_names:
             continue
         with suppress(Exception):
             sidecar_cls = loader.load_workflow_class(sidecar_name)
@@ -931,89 +937,133 @@ def _mount_companion_sidecars(
             if hasattr(sidecar_obj, "parent_prompts_dirs"):
                 dyn.parent_prompts_dirs = prompts_dirs
 
-            lead_cls = getattr(sidecar_obj, "lead_role_cls", None) or next(
-                (
-                    cls
-                    for name, cls in sidecar_obj.agent_roles.items()
-                    if name == role_name or name != "Coordinator"
-                ),
-                None,
-            )
-            if lead_cls is None:
+            candidate_roles: list[tuple[str, type[BaseAgent]]] = []
+            lead_cls = getattr(sidecar_obj, "lead_role_cls", None)
+            if role_name in sidecar_obj.agent_roles:
+                candidate_roles.append((role_name, sidecar_obj.agent_roles[role_name]))
+            elif lead_cls is not None:
+                candidate_roles.append((role_name, lead_cls))
+            for extra_role_name, extra_role_cls in sidecar_obj.agent_roles.items():
+                if (
+                    extra_role_name != "Coordinator"
+                    and extra_role_name not in role_schemas
+                    and all(existing != extra_role_name for existing, _ in candidate_roles)
+                ):
+                    candidate_roles.append((extra_role_name, extra_role_cls))
+            if not candidate_roles:
                 continue
 
-            wg_name = getattr(sidecar_obj, "lead_workgroup_name", f"{role_name.lower()}s")
-            workgroup = sidecar_obj.workgroups.ensure(str(wg_name))
-            inst = lead_cls(
-                f"{role_name.lower()}-1",
-                workgroup,
-                probe_agent_config,
-                workflow=sidecar_obj,
-            )
-            refresh_fn = getattr(inst, "refresh_system_prompt", None)
-            if callable(refresh_fn):
-                refresh_fn()
-
-            schemas, s_issues = extract_and_lint_mcp_schemas(
-                f"{workflow_name}[{sidecar_name}]", role_name, inst
-            )
-            violations.extend(s_issues)
-            role_schemas[role_name] = schemas
-
-            cont_kind, _, _ = infer_role_continuity_policy(
-                workflow_obj=sidecar_obj,
-                package_dir=sidecar_pkg_dir,
-                role_name=role_name,
-                agent_instance=inst,
-                role_tools=set(schemas),
-            )
-            cls_pfx = lead_cls.__name__.removesuffix("Agent").lower()
-            pfxs = tuple(dict.fromkeys((role_name.lower(), cls_pfx)))
+            mounted_sidecar_names.add(sidecar_name)
             only_dirs = tuple(
                 Path(p).resolve() for p in sidecar_obj.prompts_dirs if Path(p).is_dir()
             )
             combined_dirs = tuple(dict.fromkeys((*prompts_dirs, *only_dirs)))
-            tpl_c, br_c, ast_v, ast_a = verify_workflow_templates_ast(
-                sidecar_name,
-                only_dirs,
-                {p: schemas for p in pfxs},
-                include_prefixes=frozenset(pfxs),
-                extra_search_dirs=prompts_dirs,
-                uses_resident_coordinator=False,
+            sc_graphs = discover_workflow_state_graphs(
+                sidecar_cls, sidecar_pkg_dir, workflow_obj=sidecar_obj
             )
-            violations.extend(ast_v)
-            advisories.extend(ast_a)
+            sc_prompt_env = get_cached_prompt_environment(combined_dirs)
 
-            sc_bindings = extract_prompt_call_site_bindings(
-                workflow_obj=sidecar_obj,
-                package_dir=sidecar_pkg_dir,
-                state_graphs=(),
-                role_schemas={role_name: schemas},
-                role_prefixes={role_name: pfxs},
-            )
-            g_sum = summarize_companion_turn_gates(
-                lead_cls=lead_cls,
-                role_name=role_name,
-                sidecar_name=sidecar_name,
-                only_sidecar_dirs=only_dirs,
-                prefixes=pfxs,
-                continuity_kind=cont_kind,
-            )
-            mounted.append(
-                CompanionSidecarSpec(
-                    role_name=role_name,
-                    sidecar_name=sidecar_name,
-                    sidecar_obj=sidecar_obj,
-                    agent_instance=inst,
-                    prompts_dirs=combined_dirs,
-                    prompt_prefixes=pfxs,
-                    templates_checked=tpl_c,
-                    branches_checked=br_c,
-                    graph_summary=g_sum,
-                    package_dir=sidecar_pkg_dir,
-                    call_site_bindings=sc_bindings,
+            for sc_role_name, sc_role_cls in candidate_roles:
+                if sc_role_name in role_schemas:
+                    continue
+                lead_wg = getattr(sidecar_obj, "lead_workgroup_name", None)
+                if lead_cls is not None and sc_role_cls is lead_cls and lead_wg:
+                    wg_name = str(lead_wg)
+                elif sc_role_name == "Knowledge":
+                    wg_name = "knowledge"
+                else:
+                    wg_name = f"{sc_role_name.lower()}s"
+                workgroup = sidecar_obj.workgroups.ensure(wg_name)
+                inst = sc_role_cls(
+                    f"{sc_role_name.lower()}-1",
+                    workgroup,
+                    probe_agent_config,
+                    workflow=sidecar_obj,
                 )
-            )
+                refresh_fn = getattr(inst, "refresh_system_prompt", None)
+                if callable(refresh_fn):
+                    refresh_fn()
+
+                schemas, s_issues = extract_and_lint_mcp_schemas(
+                    f"{workflow_name}[{sidecar_name}]", sc_role_name, inst
+                )
+                violations.extend(s_issues)
+                role_schemas[sc_role_name] = schemas
+
+                cont_kind, _, _ = infer_role_continuity_policy(
+                    workflow_obj=sidecar_obj,
+                    package_dir=sidecar_pkg_dir,
+                    role_name=sc_role_name,
+                    agent_instance=inst,
+                    role_tools=set(schemas),
+                )
+                cls_pfx = sc_role_cls.__name__.removesuffix("Agent").lower()
+                pfxs = tuple(dict.fromkeys((sc_role_name.lower(), cls_pfx)))
+                tpl_c, br_c, ast_v, ast_a = verify_workflow_templates_ast(
+                    sidecar_name,
+                    only_dirs,
+                    {p: schemas for p in pfxs},
+                    include_prefixes=frozenset(pfxs),
+                    extra_search_dirs=prompts_dirs,
+                    uses_resident_coordinator=False,
+                )
+                violations.extend(ast_v)
+                advisories.extend(ast_a)
+
+                matched_graph = None
+                for sc_g in sc_graphs:
+                    m_role, _ = match_role_for_graph(sc_g, {sc_role_name: schemas})
+                    if m_role == sc_role_name:
+                        matched_graph = sc_g
+                        break
+                if matched_graph is not None:
+                    violations.extend(
+                        verify_state_graph(
+                            matched_graph,
+                            set(schemas),
+                            prompt_env=sc_prompt_env,
+                        )
+                    )
+                    base_sum = summarize_state_graph(matched_graph, sc_role_name, sidecar_name)
+                    g_sum = StateGraphSummary(
+                        graph_name=base_sum.graph_name,
+                        role_name=base_sum.role_name,
+                        reset_origins=base_sum.reset_origins,
+                        steps=base_sum.steps,
+                        source_workflow=sidecar_name,
+                        is_companion=True,
+                    )
+                else:
+                    g_sum = summarize_companion_turn_gates(
+                        lead_cls=sc_role_cls,
+                        role_name=sc_role_name,
+                        sidecar_name=sidecar_name,
+                        only_sidecar_dirs=only_dirs,
+                        prefixes=pfxs,
+                        continuity_kind=cont_kind,
+                    )
+                sc_bindings = extract_prompt_call_site_bindings(
+                    workflow_obj=sidecar_obj,
+                    package_dir=sidecar_pkg_dir,
+                    state_graphs=(g_sum,) if g_sum is not None else (),
+                    role_schemas={sc_role_name: schemas},
+                    role_prefixes={sc_role_name: pfxs},
+                )
+                mounted.append(
+                    CompanionSidecarSpec(
+                        role_name=sc_role_name,
+                        sidecar_name=sidecar_name,
+                        sidecar_obj=sidecar_obj,
+                        agent_instance=inst,
+                        prompts_dirs=combined_dirs,
+                        prompt_prefixes=pfxs,
+                        templates_checked=tpl_c,
+                        branches_checked=br_c,
+                        graph_summary=g_sum,
+                        package_dir=sidecar_pkg_dir,
+                        call_site_bindings=sc_bindings,
+                    )
+                )
     return tuple(mounted), violations, advisories
 
 
@@ -1123,7 +1173,7 @@ def _instantiate_coupled_inner_verification(
     inline_task_text: str | None,
     reference_directories: Sequence[Path],
     skills: Sequence[str],
-    knowledge_bases: Sequence[str] = (),
+    knowledge: Sequence[str] = (),
     fallback_on_reference_error: bool,
 ) -> tuple[_LoadedVerification | None, list[str]]:
     warnings: list[str] = []
@@ -1149,7 +1199,7 @@ def _instantiate_coupled_inner_verification(
                 inline_task_text=inline_task_text,
                 reference_directories=reference_directories,
                 skills=skills,
-                knowledge_bases=knowledge_bases,
+                knowledge=knowledge,
                 allow_inner_coupling=False,
                 layer_prefix="inner",
             )

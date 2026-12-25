@@ -115,7 +115,7 @@ _WORKGROUP_SLOT_OFFSETS: dict[str, int] = {
     "experimenters": 1,
     "supervisors": 1,
     "checkers": 2,
-    "curators": 2,
+    "knowledge": 2,
     "watchdogs": 3,
     "auditors": 3,
 }

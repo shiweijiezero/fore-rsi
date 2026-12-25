@@ -12,7 +12,7 @@
 ForeRSI is a command-line tool and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one team. Agents work in isolated Git worktrees to research primary sources, edit code, and run real benchmarks, advancing only after an independent blind reviewer confirms the measured gains. It is built for unattended multi-hour or multi-day algorithm competitions, LLM serving optimization, and large-scale engineering refactors.
 
 <p align="center">
-  <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and task knowledge" width="840">
+  <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and knowledge" width="840">
 </p>
 
 ## Quick start
@@ -183,7 +183,7 @@ Resume a stopped or paused session from saved checkpoints (add `--detach` to res
 forersi resume --session house-prices
 ```
 
-When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets), or raise the cap in chat after `forersi resume`. To start a fresh round that inherits a prior session's verified frontier and knowledge read-only, pass `--reference house-prices`.
+When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets), or raise the cap in chat after `forersi resume`. To start a fresh round that inherits a prior session's verified frontier nodes read-only, pass `--reference house-prices`.
 
 Delete a session's outputs and agent logs while preserving your cross-session cache:
 
@@ -218,15 +218,16 @@ Inside each task session, the team cycles through three stages:
 2. Execute: Implement the change in an isolated workspace, test its capability headroom and intermediate observables with a fast local probe beyond basic smoke checks, and define full benchmark conditions.
 3. Experiment: Train and run full evaluations on shared hardware slots to the expected target level, dissect raw output behavior and loss breakdowns across stages or sample buckets, and promote only after blind review.
 
-Five built-in roles divide that work:
+Six built-in roles divide that work:
 
 | Role | Scope | Responsibility |
 | --- | --- | --- |
 | Coordinator | Session entry | Parses goals and constraints, updates team size and budgets live, and relays user directions |
-| Explorer | Exploration pool | Studies external primary sources, implements one hypothesis per branch, and concludes branches from measurements |
-| Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and stop conditions in a fresh context |
+| Explorer | Exploration pool | Studies external primary sources and mounted knowledge, probes hypotheses in isolated workspaces, and concludes branches from measurements |
+| Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, knowledge diffs, and stop conditions in a fresh context |
 | Experimenter | Experiment pool | Manages shared hardware slots, runs benchmarks, and confirms processes and devices are released |
 | Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer healthy slots, reset drifted turns with clean handoff briefings, and repair invalid pool records |
+| Knowledge | Knowledge pool | Synthesizes settled empirical trajectories and primary sources into verified 9-section articles, updating or removing disproved claims in place |
 
 ### Built-in workflows and sidecars
 
@@ -240,7 +241,9 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 | `forersi-maintain` | Infrastructure layer | Repository maintenance workflow for evolving ForeRSI runtimes, terminal, built-in workflows, and docs in Git worktrees |
 | `sidecar-checker` | Reusable sidecar | Fresh-context cross-family blind verification (attached automatically or run standalone with `--reference`) |
 | `sidecar-watchdog` | Reusable sidecar | Anomaly-triggered oversight and pool repair for live or saved sessions (attached or standalone with `--reference`) |
-| `sidecar-knowledge` | Reusable sidecar | Curates papers, upstream repositories, and prior session findings into deduplicated knowledge articles |
+| `sidecar-knowledge-live` | Reusable sidecar | Continuously synthesizes settled empirical trajectories into `<session>/knowledge/` during live task runs |
+| `sidecar-knowledge-distill` | Reusable sidecar | Distills transferable mechanisms and boundaries from a `--reference` session into a reusable knowledge package |
+| `sidecar-knowledge-survey` | Reusable sidecar | Surveys upstream source repositories, papers, and issue histories into a verified domain knowledge package |
 | Local directory or Python target | Custom workflow | Custom Python workflow package, script file, or `module:ClassName` built on top-level `forersi` exports |
 
 See [Custom Workflows](docs/workflows.md) for the built-in workflow package map and the complete custom workflow tutorial.

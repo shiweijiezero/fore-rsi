@@ -21,7 +21,10 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list, merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.knowledge_base import KnowledgeKind, validate_knowledge_markdown
+from forersi.workflow_runtimes.knowledge_store import (
+    IGNORED_KNOWLEDGE_ASSET_NAMES,
+    KnowledgeTurnDiff,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
@@ -52,6 +55,7 @@ if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
 type RejectionKind = Literal["none", "prose_only", "premise_or_bloat"]
+type KnowledgeReviewMode = Literal["live", "distill", "survey"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
 
 __all__ = [
@@ -59,7 +63,9 @@ __all__ = [
     "CheckerAgent",
     "ConclusionValidator",
     "CoordinatorAgent",
-    "KnowledgeNoteProposal",
+    "KnowledgeCheckVerdict",
+    "KnowledgeReviewMode",
+    "KnowledgeReviewSpec",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
@@ -74,33 +80,9 @@ UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
 
 SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
     ("Target bottleneck & capability-probe profile", "target_profile.md"),
-    ("Primary external research & floor corpus", "research_corpus.md"),
     ("Calibrated external reference landmarks", "reference_landmarks.json"),
     ("Verified execution environment & canonical evaluation runbook", "experiment_runbook.md"),
 )
-
-
-class KnowledgeNoteProposal(BaseModel):
-    """Optional first-hand knowledge article proposed by an Explorer on a breakthrough settlement."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: KnowledgeKind = "knowledge"
-    relative_path: SingleLineText = Field(
-        description="Relative Markdown path under `<kind>/` (for example `kernels/tiling-ceiling.md`)."
-    )
-    title: SingleLineText = Field(description="Concise technical article title.")
-    summary: SingleLineText = Field(
-        description="1-line index summary stating target sub-problem, applicability premises, and reuse payoff."
-    )
-    body_markdown: RequiredText = Field(
-        description="5-section bold-free knowledge article Markdown (`# Title`, Motivation, Principles and Analysis, Method, Results and Boundaries, References)."
-    )
-
-    def validated_markdown(self) -> str:
-        """Validate 5-section article structure before blind review or atomic KB commit."""
-        validate_knowledge_markdown(self.body_markdown, kind=self.kind)
-        return self.body_markdown
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,8 +96,19 @@ class PublicationCandidateSpec:
     requested_adopted_conditions: tuple[str, ...]
     author_claim_headline: str
     verification_workspace: Path | None = None
-    knowledge_note: KnowledgeNoteProposal | None = None
     working_mode_reflection: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeReviewSpec:
+    """Immutable inputs describing one in-place `knowledge-1` turn submitted for blind `Checker` review."""
+
+    mode: KnowledgeReviewMode
+    target_knowledge_dir: Path
+    turn_diff: KnowledgeTurnDiff
+    author_summary: str
+    evidence_paths: tuple[Path, ...] = ()
+    dossier_path: Path | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -136,10 +129,6 @@ class PublicationVerdict(BaseModel):
     made_progress: bool = False
     adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     invalidate_measurements: bool = False
-    approve_knowledge_note: bool = Field(
-        default=True,
-        description="Whether to commit the candidate's attached `KnowledgeNoteProposal` (if any) into `<session>/knowledge_base/`.",
-    )
     falsified_landmark_labels: list[SingleLineText] = Field(
         default_factory=list,
         description=(
@@ -190,6 +179,23 @@ class ReferenceCheckDecision(BaseModel):
     reason: RequiredText
 
 
+class KnowledgeCheckVerdict(BaseModel):
+    """Blind verification verdict on a `knowledge-1` add/edit/merge/delete turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approved: bool
+    inspected_primary_paths: list[RequiredText] = Field(min_length=1)
+    independent_reconstruction: RequiredText = Field(
+        description=(
+            "Concise summary of the primary artifacts/sources verified on disk, whether Sections 4-6 "
+            "and prose craft met `code_quality.md` and `ui_and_copy.md`, and whether any disproved "
+            "existing cards were revised or deleted accurately."
+        )
+    )
+    reason: RequiredText
+
+
 @dataclass(slots=True)
 class _PublicationReviewRequest:
     """Request-scoped immutable candidate specs and verdict sink for one `verify_publication_batch` call."""
@@ -204,6 +210,14 @@ class _ReferenceReviewRequest:
     """Request-scoped verdict sink for one `verify_reference_adoption` call."""
 
     decision: ReferenceCheckDecision | None = None
+
+
+@dataclass(slots=True)
+class _KnowledgeReviewRequest:
+    """Request-scoped spec and verdict sink for one `verify_knowledge_turn` call."""
+
+    spec: KnowledgeReviewSpec
+    verdict: KnowledgeCheckVerdict | None = None
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -283,7 +297,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
-    mounts_session_knowledge_bases = False
+    mounts_session_knowledge = False
     allows_team_messaging = False
     turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0
@@ -295,6 +309,10 @@ class CheckerAgent(BaseAgent):
     publication_tools = ExpectedToolCalls(
         step="check_publication",
         tools=frozenset({"submit_publication_check"}),
+    )
+    knowledge_tools = ExpectedToolCalls(
+        step="check_knowledge",
+        tools=frozenset({"submit_knowledge_check"}),
     )
 
     def __init__(
@@ -309,10 +327,12 @@ class CheckerAgent(BaseAgent):
         self._review_lock = asyncio.Lock()
         self._active_publication_request: _PublicationReviewRequest | None = None
         self._active_reference_request: _ReferenceReviewRequest | None = None
+        self._active_knowledge_request: _KnowledgeReviewRequest | None = None
 
         tools = [
             register_agent_tool(self.submit_reference_check),
             register_agent_tool(self.submit_publication_check),
+            register_agent_tool(self.submit_knowledge_check),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
@@ -420,12 +440,6 @@ class CheckerAgent(BaseAgent):
                     "experiment_report_json_path": item_dir / "experiment_report.json",
                     "claim_file_path": claim_file,
                     "exploration_record_path": item_dir / item.exploration_record_path,
-                    "knowledge_note_kind": (
-                        spec.knowledge_note.kind if spec.knowledge_note is not None else ""
-                    ),
-                    "knowledge_note_rel_path": (
-                        spec.knowledge_note.relative_path if spec.knowledge_note is not None else ""
-                    ),
                 }
             )
         primary_eid = specs[0].exploration_id if len(specs) == 1 else None
@@ -569,6 +583,85 @@ class CheckerAgent(BaseAgent):
                 if self._active_reference_request is request:
                     self._active_reference_request = None
 
+    async def verify_knowledge_turn(self, spec: KnowledgeReviewSpec) -> KnowledgeCheckVerdict:
+        """Run a fresh zero-context blind check on an in-place `knowledge-1` add/edit/merge/delete turn."""
+        async with self._review_lock:
+            target_dir = self.workflow.resolve_target_session_dir()
+            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+                self,
+                target_dir,
+            )
+            await self._prepare_fresh_blind_conversation()
+            self.refresh_system_prompt()
+            request = _KnowledgeReviewRequest(spec=spec)
+            self._active_knowledge_request = request
+            try:
+                claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
+                claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                claim_file = (claims_dir / f"knowledge-{spec.mode}-claim.md").resolve()
+                write_private_text(
+                    claim_file,
+                    (
+                        f"# Untrusted Knowledge Turn Summary (`{spec.mode}`)\n\n"
+                        "Verify every modified or deleted card directly against raw `artifacts/`, "
+                        "workspace diffs, or primary cached papers/repositories before reading this summary.\n\n"
+                        f"{spec.author_summary.strip() or '(none supplied)'}\n"
+                    ),
+                )
+                diff_file = (claims_dir / f"knowledge-{spec.mode}-turn.diff").resolve()
+                write_private_text(diff_file, (spec.turn_diff.unified_diff or "").rstrip() + "\n")
+                standards = ", ".join(
+                    f"`{p}`"
+                    for p in resolve_principle_paths(
+                        ("code_review", "ui_copy", "code_style", "eval")
+                    )
+                )
+                touched_files = await asyncio.to_thread(
+                    _collect_touched_knowledge_files,
+                    spec.target_knowledge_dir,
+                    (*spec.turn_diff.added, *spec.turn_diff.modified),
+                )
+                prompt = self.workflow.render_role_prompt(
+                    "checker/verify_knowledge.j2",
+                    {
+                        "mode": spec.mode,
+                        "target_session_directory": target_dir,
+                        "target_knowledge_dir": spec.target_knowledge_dir.resolve(),
+                        "operator_intent_path": operator_intent_file_path(target_dir),
+                        "local_operator_intent_path": local_intent_path,
+                        "steering_feedback": steering_feedback,
+                        "standards_text": standards,
+                        "added_paths": list(spec.turn_diff.added),
+                        "modified_paths": list(spec.turn_diff.modified),
+                        "deleted_paths": list(spec.turn_diff.removed),
+                        "touched_files": touched_files,
+                        "diff_file_path": diff_file,
+                        "dossier_path": spec.dossier_path,
+                        "evidence_paths": [p.resolve() for p in spec.evidence_paths if p.exists()],
+                        "claim_file_path": claim_file,
+                        "tool": "submit_knowledge_check",
+                    },
+                )
+                ok = await self.request_submission(
+                    prompt,
+                    self.knowledge_tools,
+                    retry_prompt=(
+                        "Your visible blind-review analysis is already in context: call "
+                        "`submit_knowledge_check` directly now without repeating your prose."
+                    ),
+                )
+                if not ok or request.verdict is None:
+                    raise AgentStepSubmissionError(
+                        f"{self.get_full_name()} did not call `submit_knowledge_check`.",
+                        agent=self,
+                        step=self.knowledge_tools.step,
+                    )
+                await self.workflow.commit_consumed_steering_feedback(steering_feedback)
+                return request.verdict
+            finally:
+                if self._active_knowledge_request is request:
+                    self._active_knowledge_request = None
+
     def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
         """Render `common/system.j2` + `checker/system.j2` across active overlay/parent prompt roots."""
         role_context = {"role_name": self.role_name}
@@ -605,6 +698,36 @@ class CheckerAgent(BaseAgent):
             raise ToolError(str(error)) from error
         active_req.decision = decision
         return {"recorded": True, "approved": decision.approved}
+
+    async def submit_knowledge_check(
+        self,
+        *,
+        approved: bool,
+        inspected_primary_paths: list[str],
+        independent_reconstruction: str,
+        reason: str,
+    ) -> dict[str, object]:
+        """Submit the blind verification decision for an in-place `knowledge-1` turn."""
+        self.require_tool_submission("submit_knowledge_check")
+        active_req = self._active_knowledge_request
+        if active_req is None:
+            raise ToolError("No active knowledge verification turn is bound on this Checker.")
+        try:
+            verdict = KnowledgeCheckVerdict(
+                approved=approved,
+                inspected_primary_paths=inspected_primary_paths,
+                independent_reconstruction=independent_reconstruction,
+                reason=reason,
+            )
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+        for raw_path in verdict.inspected_primary_paths:
+            if not Path(raw_path).expanduser().exists():
+                raise ToolError(
+                    f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
+                )
+        active_req.verdict = verdict
+        return {"recorded": True, "approved": verdict.approved}
 
     async def submit_publication_check(
         self,
@@ -717,17 +840,6 @@ def write_candidate_author_claim_file(
                 spec.working_mode_reflection.strip(),
             ]
         )
-    if spec.knowledge_note is not None:
-        sections.extend(
-            [
-                "",
-                f"## Attached Knowledge Note Proposal (`{spec.knowledge_note.kind}` -> `{spec.knowledge_note.relative_path}`)",
-                f"- Title: {spec.knowledge_note.title}",
-                f"- Index summary: {spec.knowledge_note.summary}",
-                "",
-                spec.knowledge_note.body_markdown.strip(),
-            ]
-        )
     write_private_text(claim_path, "\n".join(sections).rstrip() + "\n")
     return claim_path
 
@@ -758,3 +870,30 @@ def provision_verification_workspace(
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     provision_workspace_checkout_readonly(source_workspace, target)
     return target
+
+
+def _collect_touched_knowledge_files(
+    target_knowledge_dir: Path,
+    relative_paths: Sequence[str],
+) -> list[Path]:
+    """Resolve touched knowledge articles plus all files inside sibling `<category>/<slug>/` folders."""
+    resolved_kb_dir = target_knowledge_dir.resolve()
+    touched_map: dict[Path, None] = {}
+    for rel in relative_paths:
+        candidate = (resolved_kb_dir / rel).resolve()
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        touched_map[candidate] = None
+        if candidate.suffix == ".md" and candidate.parent != resolved_kb_dir:
+            companion_dir = candidate.with_suffix("")
+            if companion_dir.is_dir() and not companion_dir.is_symlink():
+                for asset in sorted(companion_dir.rglob("*")):
+                    rel_parts = asset.relative_to(companion_dir).parts
+                    if any(
+                        part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc")
+                        for part in rel_parts
+                    ):
+                        continue
+                    if asset.is_file() and not asset.is_symlink():
+                        touched_map[asset.resolve()] = None
+    return list(touched_map)

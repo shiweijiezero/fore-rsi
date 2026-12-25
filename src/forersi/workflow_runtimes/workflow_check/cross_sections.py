@@ -550,7 +550,9 @@ def _render_bound_template(
         elif var_name in defaults:
             context[var_name] = defaults[var_name]
         elif var_name in {
-            "knowledge_base",
+            "knowledge_store",
+            "session_knowledge",
+            "mounted_knowledge",
             "shared_docs",
             "shared_cache",
             "reference_sessions",
@@ -615,7 +617,13 @@ def _render_bound_template(
         "shared_cache": workflow_obj.shared_cache,
         "reference_sessions": workflow_obj.reference_sessions,
     }
-    for opt_attr in ("knowledge_base", "overview_report_path", "frontier_brief_path"):
+    for opt_attr in (
+        "knowledge_store",
+        "session_knowledge",
+        "mounted_knowledge",
+        "overview_report_path",
+        "frontier_brief_path",
+    ):
         if hasattr(workflow_obj, opt_attr):
             merged[opt_attr] = getattr(workflow_obj, opt_attr)
     active_ctx_fn = getattr(workflow_obj, "active_prompt_context", None)
@@ -1258,7 +1266,7 @@ def snapshot_reference_reality_in_sandbox(
                     py_syntax_errors.append(msg)
                     violations.append(f"[reference::{resolved_ref.name}] {msg}")
 
-    kb_dir = resolved_ref / "knowledge_base"
+    kb_dir = resolved_ref / "knowledge"
     kb_count = (
         sum(1 for p in kb_dir.rglob("*.md") if p.is_file() and p.name != "index.md")
         if kb_dir.is_dir()
@@ -1290,7 +1298,7 @@ def collect_check_context_documents(
     task_text: str | None,
     reference_dir: Path | None,
 ) -> tuple[ContextDocument, ...]:
-    """Collect `--task` and text files from `--reference` (`shared/`, `knowledge_base/`) for mounting."""
+    """Collect `--task` and text files from `--reference` (`shared/`, `knowledge/`) for mounting."""
     docs: list[ContextDocument] = []
     if task_text:
         resolved_task = task_path.expanduser().resolve() if task_path else Path("<inline-task>")
@@ -1309,7 +1317,7 @@ def collect_check_context_documents(
 
     if reference_dir is not None:
         resolved_ref = reference_dir.expanduser().resolve()
-        for sub_name, base_rank in (("shared", 2), ("knowledge_base", 4)):
+        for sub_name, base_rank in (("shared", 2), ("knowledge", 4)):
             sub_dir = resolved_ref / sub_name
             if not sub_dir.is_dir():
                 continue
@@ -1325,7 +1333,7 @@ def collect_check_context_documents(
                 )
                 rank = (
                     1
-                    if fp.name in ("index.md", "operator_intent.md", "decision_ledger.md")
+                    if fp.name in ("index.md", "operator_intent.md", "target_profile.md")
                     else base_rank
                 )
                 docs.append(

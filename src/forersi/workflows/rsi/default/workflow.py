@@ -61,7 +61,6 @@ from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     bump_operator_intent_revision,
-    decision_ledger_file_path,
     enqueue_coordinator_event,
     operator_intent_file_path,
     split_operator_intent_document,
@@ -76,7 +75,7 @@ from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
-from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
+from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
@@ -101,8 +100,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     workflow_name = "rsi-default"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
-    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("rsi-default",)
-    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    knowledge: ClassVar[tuple[str | Path, ...]] = ("workflows",)
+    knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
@@ -677,11 +676,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return {
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
-            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
+            "knowledge_curation_interval": policy.knowledge_curation_interval,
         }
 
     def reference_session_directories(self) -> frozenset[Path]:
@@ -979,13 +978,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "# Upstream Graduation Handoff",
             "",
             f"- Outer RSI session: `{self.session_directory.resolve()}`",
-            f"- Decision rationale ledger: `{decision_ledger_file_path(self.session_directory)}`",
             f"- Latest principle & raw-evidence diagnosis: `{latest_review_path}`",
             f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
             f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
             "",
             "## Re-Read Principles & Raw Primary-Content Verification Contract",
-            "- Before graduating or editing code, re-read `workflows/principles/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/research_corpus.md`, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
+            "- Before graduating or editing code, re-read `workflows/principles/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
             "",
             "## Verified Mature Delta Files",
             *(changed_labels or ["- None promoted beyond baseline #0 yet."]),
@@ -1414,6 +1412,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
     ) -> dict[str, int]:
         """Forward outer `Watchdog` cadence updates atomically to the active managed inner `Task`."""
         active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
@@ -1428,6 +1427,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
         if impasse_restudy_streak is not None:
             applied["impasse_restudy_streak"] = max(1, int(impasse_restudy_streak))
+        if knowledge_curation_interval is not None:
+            applied["knowledge_curation_interval"] = max(0, int(knowledge_curation_interval))
         if not applied:
             return {}
         output_root = self.session_directory.parent.resolve()
@@ -1442,6 +1443,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         "min_non_merge_nodes_between_syntheses"
                     ),
                     impasse_restudy_streak=applied.get("impasse_restudy_streak"),
+                    knowledge_curation_interval=applied.get("knowledge_curation_interval"),
                 )
                 return applied
         return {}

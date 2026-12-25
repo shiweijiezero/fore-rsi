@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
@@ -24,7 +23,6 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
-from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_catalog_summary, merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import ModelSettings, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState
@@ -48,19 +46,15 @@ from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sideba
 from forersi.workflow_runtimes.metric_comparisons import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.pool_handoff import (
     collect_recent_dead_end_autopsies,
-    extract_recent_decision_ledger_lines,
 )
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.shared_docs import (
-    extract_session_untested_leads,
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.task_pool_workflow import (
-    append_decision_ledger_entry,
-    decision_ledger_file_path,
     operator_intent_digest,
     operator_intent_file_path,
 )
@@ -104,7 +98,6 @@ from forersi.workflow_runtimes.workspace_reclamation import (
 )
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
-    KnowledgeNoteProposal,
     PublicationCandidateSpec,
 )
 
@@ -122,7 +115,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ExplorerPoolDriver",
-    "commit_approved_knowledge_note",
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
@@ -627,10 +619,6 @@ class ExplorerPoolDriver:
         has_calibrated_profile = (
             self.workflow.target_profile_path.is_file()
             and self.workflow.checkpoint.target_profile_baseline_calibrated
-            and not (
-                self.workflow.reference_profile_needs_refresh
-                or self.workflow.checkpoint.reference_profile_needs_refresh
-            )
         )
         runbook_ok = (
             not self.workflow.has_team_experimenter()
@@ -805,7 +793,6 @@ class ExplorerPoolDriver:
         record_draft: Path,
         spec_draft: Path,
         pool_items_all: list[ExplorationItem],
-        untested_leads: list[str] | None = None,
     ) -> tuple[str, list[str], Path | None, bool]:
         """Render `common/user.j2` + the active small-step `.j2` template body on the event loop."""
         rev = self.workflow.task.current_task
@@ -849,7 +836,7 @@ class ExplorerPoolDriver:
             "feedback": slot.feedback,
             "member_specialty": agent.specialty,
             "mounted_skills": agent.mounted_skills(),
-            **agent.seat_prompt_knowledge_context(self.workflow.knowledge_base),
+            **agent.seat_prompt_knowledge_context(self.workflow.knowledge_store),
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
             "replenish_full_principles": replenish_due,
@@ -866,7 +853,6 @@ class ExplorerPoolDriver:
                 {
                     "study_mode": slot.study_mode or "cold_start",
                     "study_rounds": self.workflow.checkpoint.study_rounds,
-                    "research_corpus_path": self.workflow.research_corpus_path,
                     "literature_dir": self.workflow.shared_cache.literature_dir,
                     "network_reachability": reachability,
                     "tool": "complete_primary_study",
@@ -902,14 +888,6 @@ class ExplorerPoolDriver:
                 ctx["continuation_snapshot_record_path"] = (
                     cdir / continuation_snapshot.exploration_record_path
                 )
-            resolved_leads = (
-                untested_leads
-                if untested_leads is not None
-                else extract_session_untested_leads(
-                    self.workflow.research_corpus_path,
-                    pool_items_all,
-                )[:8]
-            )
             policy_now = self.workflow.effective_exploration_policy()
             ctx.update(
                 {
@@ -932,8 +910,6 @@ class ExplorerPoolDriver:
                         pool_items_all
                     ),
                     "suggested_direction": slot.suggested_direction,
-                    "research_corpus_path": self.workflow.research_corpus_path,
-                    "untested_corpus_leads": resolved_leads,
                     "settled_since_primary_advance": stagnant_now,
                     "tool": "submit_exploration_item",
                     "study_tool": "request_primary_study",
@@ -1010,7 +986,6 @@ class ExplorerPoolDriver:
                     "eval_turnaround_summary": summarize_evaluation_turnaround_telemetry(
                         pool_items_all
                     ),
-                    "research_corpus_path": self.workflow.research_corpus_path,
                     "network_reachability": reachability,
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
@@ -1116,15 +1091,6 @@ class ExplorerPoolDriver:
             )
         pool_items_all = self.workflow.exploration_pool.list()
         items_snapshot = tuple(pool_items_all)
-        untested_leads: list[str] | None = None
-        if slot.state == ExplorerStep.SELECT_DIRECTION:
-            untested_leads = (
-                await asyncio.to_thread(
-                    extract_session_untested_leads,
-                    self.workflow.research_corpus_path,
-                    items_snapshot,
-                )
-            )[:8]
         merged, slot_rows, active_ws, compaction_reanchor_due = self._render_slot_step_body(
             slot,
             agent,
@@ -1132,7 +1098,6 @@ class ExplorerPoolDriver:
             record_draft=record_draft,
             spec_draft=spec_draft,
             pool_items_all=pool_items_all,
-            untested_leads=untested_leads,
         )
         return await asyncio.to_thread(
             append_working_register_reminder,
@@ -1228,8 +1193,8 @@ class ExplorerPoolDriver:
                 2800,
             ),
             (
-                wf.research_corpus_path,
-                "Cross-disciplinary literature & repo corpus (`research_corpus.md`)",
+                wf.knowledge_store.session_index_path,
+                "Session empirical knowledge index (`knowledge/index.md`)",
                 2000,
             ),
             (
@@ -1255,18 +1220,6 @@ class ExplorerPoolDriver:
                         fact=f"{label}:\n{excerpt}",
                     )
                 )
-        ledger_path = decision_ledger_file_path(wf.session_directory)
-        ledger_tail, _ = extract_recent_decision_ledger_lines(ledger_path, max_entries=8)
-        if ledger_tail:
-            facts.append(
-                VerifiedFact(
-                    source=str(ledger_path.resolve()),
-                    fact=(
-                        "Recent session decision & falsification ledger (`decision_ledger.md`):\n"
-                        + "\n".join(ledger_tail)
-                    ),
-                )
-            )
         if catalog := wf.comparison_catalog_summary():
             facts.append(
                 VerifiedFact(
@@ -1279,7 +1232,6 @@ class ExplorerPoolDriver:
             )
         dead_ends = collect_recent_dead_end_autopsies(
             wf.exploration_pool.list(),
-            ledger_path,
             max_entries=6,
             latest_autopsy=latest_autopsy,
             latest_candidate_key=latest_candidate_key,
@@ -1364,11 +1316,6 @@ class ExplorerPoolDriver:
                         and not self.workflow.reference_sessions
                     ):
                         restored_study_mode = "cold_start"
-                    elif (
-                        self.workflow.reference_profile_needs_refresh
-                        or self.workflow.checkpoint.reference_profile_needs_refresh
-                    ):
-                        restored_study_mode = "refresh_reference_ceiling"
                     elif (
                         self.workflow.checkpoint.baseline_settled
                         and not self.workflow.checkpoint.target_profile_baseline_calibrated
@@ -1615,7 +1562,7 @@ class ExplorerPoolDriver:
                 coalesce_key="all_slots_parked_impasse",
                 summary=(
                     f"{blocker}. All active Explorer slots remain parked even after "
-                    "`restudy_impasse`; inspect `shared/decision_ledger.md`, "
+                    "`restudy_impasse`; inspect `shared/target_profile.md`, `knowledge/index.md`, "
                     "`shared/experiment_runbook.md`, and recent raw `artifacts/` to verify "
                     "whether evaluation budgets, hardware concurrency, baseline floor, or "
                     "task constraints are blocking further progress."
@@ -1684,31 +1631,19 @@ class ExplorerPoolDriver:
         if self.primary_study_owner_slot == slot.slot_index:
             return True
         if not self.workflow.target_profile_path.is_file():
-            if self.primary_study_owner_slot is None and not self.workflow.reference_sessions:
+            if self.primary_study_owner_slot in (None, slot.slot_index):
                 self.primary_study_owner_slot = slot.slot_index
                 slot.state = ExplorerStep.STUDY_PRIMARY
-                slot.study_mode = "cold_start"
+                slot.study_mode = (
+                    "calibrate_baseline"
+                    if self.workflow.checkpoint.baseline_settled
+                    else "cold_start"
+                )
                 return True
             return False
 
-        # Stage 3: Single-writer `--reference` ceiling refresh or `#0` baseline calibration
-        # without freezing peer CPU exploration slots once `#0` and `target_profile.md` exist.
-        if (
-            self.workflow.reference_profile_needs_refresh
-            or self.workflow.checkpoint.reference_profile_needs_refresh
-        ):
-            if self.primary_study_owner_slot in (None, slot.slot_index):
-                if (
-                    not self.workflow.checkpoint.inherited_target_profile_sha256
-                    and self.workflow.target_profile_path.is_file()
-                ):
-                    self.workflow.checkpoint.inherited_target_profile_sha256 = hashlib.sha256(
-                        self.workflow.target_profile_path.read_bytes()
-                    ).hexdigest()
-                self.primary_study_owner_slot = slot.slot_index
-                slot.state = ExplorerStep.STUDY_PRIMARY
-                slot.study_mode = "refresh_reference_ceiling"
-            return True
+        # Stage 3: Single-writer `#0` baseline calibration without freezing peer CPU
+        # exploration slots once `#0` and `target_profile.md` exist.
         if (
             self.workflow.checkpoint.baseline_settled
             and not self.workflow.checkpoint.target_profile_baseline_calibrated
@@ -1754,7 +1689,6 @@ class ExplorerPoolDriver:
             is_finish=is_finish,
             requested_adopted_conditions=pending.adopted_conditions,
             author_claim_headline=pending.analysis_summary,
-            knowledge_note=pending.knowledge_note,
             working_mode_reflection=pending.working_mode_reflection,
         )
         try:
@@ -1792,30 +1726,8 @@ class ExplorerPoolDriver:
             if pending.reusable_contributions is not None:
                 mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
             self.workflow.exploration_pool.update(eid, mature_updates)
-            append_decision_ledger_entry(
-                self.workflow.session_directory,
-                candidate_id=eid,
-                title=item.name,
-                outcome="mature",
-                rationale=verdict.reason,
-            )
-            if (
-                pending.knowledge_note is not None
-                and verdict.approve_knowledge_note
-                and isinstance(pending.knowledge_note, KnowledgeNoteProposal)
-            ):
-                try:
-                    await asyncio.to_thread(
-                        commit_approved_knowledge_note,
-                        self.workflow,
-                        pending.knowledge_note,
-                    )
-                except (OSError, ValueError) as error:
-                    logger.warning(
-                        "Skipping approved knowledge note on #{}: {}",
-                        eid,
-                        error,
-                    )
+            if not is_base:
+                self.workflow.notify_knowledge_curation_progress()
 
             if is_base:
                 self.workflow.checkpoint.baseline_settled = True
@@ -1870,6 +1782,7 @@ class ExplorerPoolDriver:
                     wait=is_closeout_candidate,
                 )
                 if is_closeout_candidate:
+                    await self.workflow.knowledge_live_sidecar.flush_tail_before_closeout()
                     rev = self.workflow.task.current_task
                     if check.stop_confirmation is not None:
                         self.workflow.task.record_stop(
@@ -1975,13 +1888,7 @@ class ExplorerPoolDriver:
             if pending.reusable_contributions is not None:
                 pool_updates["reusable_contributions"] = list(pending.reusable_contributions)
             self.workflow.exploration_pool.update(eid, pool_updates)
-        append_decision_ledger_entry(
-            self.workflow.session_directory,
-            candidate_id=eid,
-            title=item.name,
-            outcome="retired (checker rejection)",
-            rationale=verdict.reason,
-        )
+        self.workflow.notify_knowledge_curation_progress()
         self.workflow.record_checker_directional_rejection(eid, verdict.reason)
 
         autopsy = DeadEndAutopsy(
@@ -2137,17 +2044,6 @@ class ExplorerPoolDriver:
         if reusable_contributions is not None:
             mature_updates["reusable_contributions"] = list(reusable_contributions)
         self.workflow.exploration_pool.update(BASELINE_ID, mature_updates)
-        append_decision_ledger_entry(
-            self.workflow.session_directory,
-            candidate_id=BASELINE_ID,
-            title=item.name,
-            outcome="mature",
-            rationale=(
-                f"Unmodified baseline `#0` measured with valid metrics by "
-                f"`{item.experimenter_name}` and fast-promoted directly without independent "
-                f"Checker blind review: {analysis_summary}"
-            ),
-        )
         self.workflow.checkpoint.baseline_settled = True
         self.workflow.refresh_baseline_profile_calibration()
         promoted_item = self.workflow.exploration_pool.get(BASELINE_ID)
@@ -2218,13 +2114,8 @@ class ExplorerPoolDriver:
         if reusable_contributions is not None:
             retired_updates["reusable_contributions"] = list(reusable_contributions)
         self.workflow.exploration_pool.update(eid, retired_updates)
-        append_decision_ledger_entry(
-            self.workflow.session_directory,
-            candidate_id=eid,
-            title=item.name,
-            outcome=outcome,
-            rationale=reason,
-        )
+        _ = outcome
+        self.workflow.notify_knowledge_curation_progress()
         slot.active_item_id = None
         slot.continuation_parent_id = eid if continue_as_parent else None
         slot.pending_conclusion = None
@@ -2474,13 +2365,7 @@ class ExplorerPoolDriver:
                         status="retired",
                         branch_stop_reason=f"Watchdog circuit-breaker respawn: {kick.directive.reason}",
                     )
-                    append_decision_ledger_entry(
-                        self.workflow.session_directory,
-                        candidate_id=eid,
-                        title=item.name,
-                        outcome="retired (watchdog respawn)",
-                        rationale=kick.directive.reason,
-                    )
+                    self.workflow.notify_knowledge_curation_progress()
             if preserve_in_place:
                 target = (
                     ExplorerStep.CONCLUDE_EXPLORATION
@@ -2739,7 +2624,7 @@ class ExplorerPoolDriver:
             if prior_slot is not None
             else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
         )
-        slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge_bases)
+        slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
         preserved_name = agent.agent_name
         await agent.workgroup.discard_member(agent, forget_saved_name=False)
         slot.agent = None
@@ -2995,7 +2880,7 @@ class ExplorerPoolDriver:
                 if prior_slot is not None
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
-            slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge_bases)
+            slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
             if slot.active_item_id is not None:
                 slot.preserve_existing_drafts_once = True
             successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
@@ -3044,12 +2929,12 @@ class ExplorerPoolDriver:
                         saved_cfg.effort,
                     )
                 if pref_profile is None and (
-                    saved_cfg.specialty or saved_cfg.skills or saved_cfg.knowledge_bases
+                    saved_cfg.specialty or saved_cfg.skills or saved_cfg.knowledge
                 ):
                     pref_profile = (
                         saved_cfg.specialty,
                         saved_cfg.skills,
-                        saved_cfg.knowledge_bases,
+                        saved_cfg.knowledge,
                     )
         return pref_settings, pref_profile
 
@@ -3280,32 +3165,6 @@ class ExplorerPoolDriver:
             raise error
 
 
-def commit_approved_knowledge_note(
-    workflow: TaskDefaultWorkflow,
-    proposal: KnowledgeNoteProposal,
-) -> Path:
-    """Atomically write a blind-Checker-approved `KnowledgeNoteProposal` into `<session>/knowledge_base/`."""
-    kb_root = workflow.knowledge_base.directory
-    kind_dir = (kb_root / proposal.kind).resolve()
-    rel_clean = proposal.relative_path.strip().lstrip("/")
-    if not rel_clean.endswith(".md"):
-        rel_clean = f"{rel_clean}.md"
-    article_path = (kind_dir / rel_clean).resolve()
-    if not article_path.is_relative_to(kind_dir) or article_path.name == "index.md":
-        raise ValueError(f"Invalid knowledge article relative_path: {proposal.relative_path!r}")
-
-    validated_body = proposal.validated_markdown()
-    article_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(article_path, validated_body.rstrip() + "\n")
-    workflow.knowledge_base.record(
-        proposal.kind,
-        rel_clean,
-        proposal.summary,
-    )
-    workflow.request_report_refresh()
-    return article_path
-
-
 def _select_starting_anchor_entries(
     pool: ExplorationPool,
     pool_items: list[ExplorationItem],
@@ -3476,10 +3335,10 @@ def _collect_peer_slot_activities(
                 mounted = [s.slug for s in peer.agent.mounted_skills()]
                 if mounted:
                     skills_tag += f", skills: {', '.join(mounted)}"
-            if peer_cfg.knowledge_bases:
-                mounted_kbs = [kb.slug for kb in peer.agent.mounted_knowledge_bases()]
+            if peer_cfg.knowledge:
+                mounted_kbs = [kb.slug for kb in peer.agent.mounted_knowledge()]
                 if mounted_kbs:
-                    skills_tag += f", knowledge_bases: {', '.join(mounted_kbs)}"
+                    skills_tag += f", knowledge: {', '.join(mounted_kbs)}"
         if peer.active_item_id and peer.active_item_id in items_by_id:
             active_it = items_by_id[peer.active_item_id]
             if active_it.status not in ACTIVE_EXPLORATION_STATUSES:

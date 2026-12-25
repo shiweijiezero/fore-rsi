@@ -168,7 +168,6 @@ WORKGROUP_NAMES_ZH: dict[str, str] = {
     "verifiers": "核验组",
     "supervisors": "监督组",
     "maintainers": "维护组",
-    "curators": "编纂组",
     "designers": "设计组",
     "knowledge": "知识组",
     "knowledges": "知识组",
@@ -184,7 +183,6 @@ WORKGROUP_NAMES_EN: dict[str, str] = {
     "verifiers": "Verifiers",
     "supervisors": "Supervisors",
     "maintainers": "Maintainers",
-    "curators": "Curators",
     "designers": "Designers",
     "knowledge": "Knowledge",
     "knowledges": "Knowledge",
@@ -451,7 +449,7 @@ def localize_workgroup_name(
 
 
 def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:
-    """Localize common English `knowledge_base/` category folder titles in Chinese UI."""
+    """Localize common English `knowledge/` category folder titles in Chinese UI."""
     cleaned = category_title.strip()
     if language != "zh" or not cleaned:
         return cleaned
@@ -660,9 +658,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{count} msgs": "{count} 条消息",
     "latest {time}": "最新 {time}",
     "No messages in message space yet": "消息空间暂无内容",
-    "Task knowledge": "任务知识库",
-    "Domain knowledge": "领域知识",
-    "Meta-knowledge": "元知识",
+    "Knowledge": "知识",
+    "Knowledge Index": "知识索引",
+    "Knowledge pool": "知识池",
+    "Session knowledge": "本场知识",
+    "Mounted knowledge": "挂载知识包",
     "Session entry": "本场新增",
     "+{count} files": "+{count} 个文件",
     "Companion files ({count})": "配套文件（{count}）",
@@ -778,6 +778,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing publication batch…": "批量终审候选发布…",
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
+    "Curating knowledge…": "整理本场知识…",
+    "Distilling reference knowledge…": "提炼历史会话知识…",
+    "Surveying primary sources…": "深调多源文献与源码…",
+    "Authoring knowledge cards…": "撰写与修订知识卡片…",
     "Supervising {item}…": "监督 {item}…",
     "Supervising inner run…": "监督内层运行…",
     "Running…": "运行中…",
@@ -807,7 +811,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Maintainer": "维护",
     "Auditor": "稽核",
     "Verifier": "核验",
-    "Curator": "编纂",
     "Designer": "设计",
     "Knowledge": "知识",
     "Watchdog": "巡检",
@@ -926,7 +929,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
     "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
-        "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作台账。"
+        "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),
     "Refresh now [R]": "立即刷新 [R]",
     "Cancel [Esc]": "取消 [Esc]",

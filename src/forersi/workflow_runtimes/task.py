@@ -39,6 +39,7 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     REFERENCE_LANDMARKS_FILENAME,
@@ -71,6 +72,7 @@ DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
 
 __all__ = [
     "DEFAULT_IMPASSE_RESTUDY_STREAK",
+    "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
@@ -233,6 +235,14 @@ class TaskConstraints(BaseModel):
             "source repositories so slots are not interrupted mechanically)."
         ),
     )
+    knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+        description=(
+            "Number of newly settled empirical exploration nodes between background "
+            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/` "
+            "(defaults to `3`; set to `0` to disable live curation until explicit flush or closeout)."
+        ),
+    )
 
     def normalized_harness_budgets(self) -> dict[str, HarnessBudgetSpec]:
         """Return `{canonical_harness: HarnessBudgetSpec}`, conservatively merging colliding aliases."""
@@ -353,12 +363,12 @@ class TaskSubmission(BaseModel):
             "plotted on progress charts for comparison context (never treated as a stop cap)."
         ),
     )
-    extra_knowledge_bases: list[str] = Field(
+    extra_knowledge: list[str] = Field(
         default_factory=list,
         description=(
-            "Optional additional knowledge package names, category folders, or paths from "
-            "`local/knowledge/` or `knowledge/` to snapshot and mount dynamically onto "
-            "the session."
+            "Optional additional knowledge package names, `<pkg>/<category>` subtopic slices, "
+            "or paths from `local/knowledge/`, `knowledge/`, or `~/.config/forersi/knowledge/` "
+            "to snapshot and mount dynamically onto the session."
         ),
     )
     task_comments: list[str]
@@ -476,6 +486,7 @@ class Task:
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
     ) -> TaskRevision | None:
         """Persist updated runtime preferences or cadence policy without clearing stops or starting clocks."""
         self.reload_external_revisions()
@@ -507,6 +518,12 @@ class Task:
                 raise ValueError("`impasse_restudy_streak` must be >= 1.")
             if current_constraints.impasse_restudy_streak != clean_streak:
                 constraint_updates["impasse_restudy_streak"] = clean_streak
+        if knowledge_curation_interval is not None:
+            clean_kb_interval = int(knowledge_curation_interval)
+            if clean_kb_interval < 0:
+                raise ValueError("`knowledge_curation_interval` must be >= 0.")
+            if current_constraints.knowledge_curation_interval != clean_kb_interval:
+                constraint_updates["knowledge_curation_interval"] = clean_kb_interval
 
         updates: dict[str, object] = {}
         if constraint_updates:

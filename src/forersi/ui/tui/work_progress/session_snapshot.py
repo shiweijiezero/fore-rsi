@@ -35,11 +35,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     SessionProgress,
 )
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_KIND,
-    META_KNOWLEDGE_KIND,
-    KnowledgeBase,
+from forersi.workflow_runtimes.knowledge_store import (
     KnowledgeEntry,
+    KnowledgeStore,
     discover_persisted_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.quota_recovery import (
@@ -116,7 +114,6 @@ class SessionViewSnapshot:
     has_task_report: bool
     usage_summary: SessionUsageSummary
     knowledge_entries: tuple[KnowledgeEntry, ...]
-    meta_knowledge_entries: tuple[KnowledgeEntry, ...]
     shared_entries: tuple[SharedDocEntry, ...]
     team_snapshot: AgentTeamSnapshot
     phase_timing_context: SessionPhaseTimingContext
@@ -159,7 +156,6 @@ class SessionViewSnapshot:
             self.usage_summary.experiment_seconds,
             self.usage_summary.experiment_unit_seconds,
             self.knowledge_entries,
-            self.meta_knowledge_entries,
             self.shared_entries,
             self.team_snapshot,
             self.phase_timing_context.lease_status_signature(),
@@ -222,7 +218,7 @@ class SessionPollCache:
         self.watchdog_reports = WatchdogReports(
             resolve_watchdog_reports_directory(self.session_directory)
         )
-        self.knowledge_base = KnowledgeBase(self.session_directory)
+        self.knowledge_store = KnowledgeStore(self.session_directory)
         self.shared_docs = SharedDocs(self.session_directory)
         self.items: list[ExplorationItem] = []
         self.session_progress = SessionProgress()
@@ -304,11 +300,10 @@ class SessionPollCache:
         task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
         has_task_report = self.task_report_path.is_file()
-        self.knowledge_base.builtin_roots = discover_persisted_session_knowledge_roots(
+        self.knowledge_store.package_roots = discover_persisted_session_knowledge_roots(
             self.session_directory
         )
-        knowledge_entries = tuple(self.knowledge_base.list_all(KNOWLEDGE_KIND))
-        meta_knowledge_entries = tuple(self.knowledge_base.list_all(META_KNOWLEDGE_KIND))
+        knowledge_entries = tuple(self.knowledge_store.list_all())
         shared_entries = tuple(self.shared_docs.list_entries())
         phase_timing_context = self.phase_timing_cache.poll(raw_checkpoint=raw_ckpt)
         team_snapshot = self.read_team_snapshot(
@@ -507,7 +502,6 @@ class SessionPollCache:
             has_task_report=has_task_report,
             usage_summary=usage,
             knowledge_entries=knowledge_entries,
-            meta_knowledge_entries=meta_knowledge_entries,
             shared_entries=shared_entries,
             team_snapshot=team_snapshot,
             phase_timing_context=phase_timing_context,

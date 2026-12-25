@@ -18,8 +18,8 @@ mutating them in place:
         --> `plan_reference_adoption()` validates root ancestry, verified checkouts, & projected DAG
         --> Checker inspects compatibility & frontier selection (`submit_reference_check`)
             +-- approved & non-empty `nodes` --> `commit_reference_adoption()` clones checkouts,
-            |                                    reuses `shared/` study docs (`target_profile.md`,
-            |                                    `experiment_runbook.md`, profiles/benchmarks),
+            |                                    archives `<reference>/shared/` read-only while
+            |                                    importing only landmarks/promotion hooks,
             |                                    remaps IDs/parents/measurements, & settles `#0`
             +-- approved & `nodes == []`     --> import any approved `knowledge_sessions` &
                                                  fall back to fresh `prepare_baseline` (`#0`)
@@ -59,7 +59,13 @@ from forersi.workflow_runtimes.git_lineage import (
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
 )
-from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
+from forersi.workflow_runtimes.knowledge_store import (
+    IGNORED_KNOWLEDGE_ASSET_NAMES,
+    INDEX_FILENAME,
+    KNOWLEDGE_DIR_NAME,
+    rebuild_knowledge_index,
+    validate_knowledge_markdown,
+)
 from forersi.workflow_runtimes.shared_docs import (
     CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
@@ -103,22 +109,15 @@ __all__ = [
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
 AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
-    "target_profile.md",
-    "research_corpus.md",
-    "experiment_runbook.md",
-    "operator_intent.md",
-    "decision_ledger.md",
     "upstream_graduation.md",
     REFERENCE_LANDMARKS_FILENAME,
     MATURE_PROMOTION_HOOK_FILENAME,
 )
-STUDY_ONLY_SHARED_DOCS: frozenset[str] = frozenset(
+PRIOR_SESSION_PROSE_SHARED_DOCS: frozenset[str] = frozenset(
     {
+        "operator_intent.md",
         "target_profile.md",
         "experiment_runbook.md",
-        "operator_intent.md",
-        REFERENCE_LANDMARKS_FILENAME,
-        MATURE_PROMOTION_HOOK_FILENAME,
     }
 )
 WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
@@ -129,12 +128,8 @@ WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
         "checkers.md",
         "supervisors.md",
         "maintainers.md",
-        "curators.md",
+        "knowledge.md",
     }
-)
-REFERENCE_RUNBOOK_NOTE_RE = re.compile(
-    r"^> Inherited from reference session `[^`]+`:[^\n]*\n+",
-    flags=re.MULTILINE,
 )
 ADOPTION_HEADER_RE = re.compile(
     r"^(?:\*\*|###\s+)Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
@@ -182,8 +177,8 @@ class ReferenceAdoptionSubmission(BaseModel):
     knowledge_sessions: list[SingleLineText] = Field(
         default_factory=list,
         description=(
-            "Attached `--reference` session names whose session `knowledge_base/` entries should "
-            "be imported into this session."
+            "Attached `--reference` session names whose session `knowledge/` articles should "
+            "be imported into this session (`[]` imports zero prior session knowledge)."
         ),
     )
     rationale: RequiredText = Field(
@@ -502,7 +497,7 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
     """Render a concise Markdown summary of `plan` for `CheckerAgent.review_reference_adoption`."""
     kb_names = ", ".join(f"`{ref.name}`" for ref in plan.knowledge_sessions) or "none"
     lines = [
-        f"- Knowledge base import sessions: {kb_names}",
+        f"- Knowledge import sessions: {kb_names}",
         f"- Explorer rationale: {plan.rationale}",
     ]
     if not plan.nodes:
@@ -569,7 +564,7 @@ def commit_reference_adoption(
     Returns the list of newly registered exploration IDs (`['0', '1', ...]` or `[]`).
 
     Commit & rollback flow:
-        import validated `knowledge_sessions` entries into `<session>/knowledge_base/`
+        import validated `knowledge_sessions` entries into `<session>/knowledge/`
             --> [if `plan.nodes` empty] return `[]`
             --> under `ExitStack`:
                 for each `PlannedReferenceNode` in topological order:
@@ -583,7 +578,7 @@ def commit_reference_adoption(
     """
 
     for ref in plan.knowledge_sessions:
-        import_reference_knowledge(ref.directory, workflow.knowledge_base)
+        _import_reference_knowledge(ref.directory, workflow.knowledge_store.directory)
 
     if not plan.nodes:
         copy_extra_knowledge_shared_docs(plan.knowledge_sessions, workflow=workflow)
@@ -834,9 +829,6 @@ def commit_reference_adoption(
         workflow=workflow,
         exclude_dir=plan.nodes[0].reference.directory,
     )
-    workflow.reference_profile_needs_refresh = (
-        workflow.target_profile_path.is_file() and workflow.target_profile_path.stat().st_size > 0
-    )
 
     logger.info(
         "Adopted {} node(s) ({}) from reference session '{}'.",
@@ -1018,13 +1010,54 @@ def require_reference_session(
     return matched
 
 
+def _import_reference_knowledge(reference_dir: Path, destination_root: Path) -> int:
+    """Merge valid 9-section `<reference>/knowledge/<category>/<slug>.md` cards into `destination_root`."""
+    src_kb = reference_dir / KNOWLEDGE_DIR_NAME
+    if not src_kb.is_dir() or src_kb.is_symlink():
+        return 0
+    resolved_src = src_kb.resolve()
+    resolved_dst = destination_root.expanduser().resolve()
+    imported = 0
+
+    def ignore_names(_directory: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith(".pyc")}
+
+    for cat_dir in sorted(resolved_src.iterdir(), key=lambda p: p.name):
+        if (
+            not cat_dir.is_dir()
+            or cat_dir.is_symlink()
+            or cat_dir.name.startswith(".")
+            or cat_dir.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+        ):
+            continue
+        for md_file in sorted(cat_dir.glob("*.md"), key=lambda p: p.name):
+            if md_file.is_symlink() or md_file.name == INDEX_FILENAME:
+                continue
+            target_md = resolved_dst / cat_dir.name / md_file.name
+            if target_md.exists():
+                continue
+            with suppress(OSError, UnicodeError, ValueError):
+                raw_text = md_file.read_text(encoding="utf-8")
+                validate_knowledge_markdown(raw_text, source_label=str(md_file))
+                target_md.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                shutil.copy2(md_file, target_md)
+                src_assets = md_file.with_suffix("")
+                dst_assets = target_md.with_suffix("")
+                if src_assets.is_dir() and not src_assets.is_symlink() and not dst_assets.exists():
+                    shutil.copytree(src_assets, dst_assets, symlinks=False, ignore=ignore_names)
+                imported += 1
+    if imported > 0:
+        rebuild_knowledge_index(resolved_dst)
+    return imported
+
+
 def copy_extra_knowledge_shared_docs(
     knowledge_sessions: tuple[ReferenceSession, ...],
     *,
     workflow: TaskDefaultWorkflow,
     exclude_dir: Path | None = None,
 ) -> None:
-    """Import non-study shared documents from additional `knowledge_sessions`."""
+    """Archive `<reference>/shared/` trees from additional `knowledge_sessions` without overwriting active study docs."""
     for ref in knowledge_sessions:
         if ref.directory != exclude_dir:
             copy_reference_shared_docs(
@@ -1070,7 +1103,7 @@ def copy_reference_shared_docs(
     *,
     dest_session_dir: Path | None = None,
     reference_name: str | None = None,
-    include_study_docs: bool = True,
+    include_study_docs: bool = False,
 ) -> int:
     """Archive `<reference>/shared/` read-only and import authoritative docs, hooks, and their transitive closure."""
     src_docs = SharedDocs(reference_dir)
@@ -1093,9 +1126,7 @@ def copy_reference_shared_docs(
     archived_files = archive_reference_shared_tree(src_root, archive_root)
 
     seed_docs: dict[str, Path] = {}
-    for doc_name in AUTHORITATIVE_SHARED_DOCS:
-        if not include_study_docs and doc_name in STUDY_ONLY_SHARED_DOCS:
-            continue
+    for doc_name in (*AUTHORITATIVE_SHARED_DOCS, "target_profile.md", "experiment_runbook.md"):
         doc_candidate = src_root / doc_name
         if doc_candidate.is_file() and not doc_candidate.is_symlink():
             seed_docs[doc_name] = doc_candidate.resolve()
@@ -1121,9 +1152,9 @@ def copy_reference_shared_docs(
             continue
 
         rel_posix = rel.as_posix()
-        is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
-        if is_authoritative_doc and not include_study_docs and rel_posix in STUDY_ONLY_SHARED_DOCS:
+        if rel_posix in PRIOR_SESSION_PROSE_SHARED_DOCS and not include_study_docs:
             continue
+        is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
         if not is_authoritative_doc and PER_ITEM_WRAPPER_RE.search(resolved.stem):
             continue
 
@@ -1155,13 +1186,6 @@ def copy_reference_shared_docs(
                             f"/{ref_label}/{mutable_sub}",
                             f"/{dest_name}/{mutable_sub}",
                         )
-                if rel_posix in ("experiment_runbook.md", "target_profile.md"):
-                    stripped_body = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                    archive_banner = (
-                        f"> Inherited from reference session `{ref_label}` "
-                        f"(full prior `shared/` archived read-only at `{archive_root}`).\n\n"
-                    )
-                    updated_text = archive_banner + stripped_body
                 write_private_text(target, updated_text)
                 with suppress(OSError):
                     shutil.copymode(resolved, target)

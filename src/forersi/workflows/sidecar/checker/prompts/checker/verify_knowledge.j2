@@ -1,0 +1,35 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Please run a fresh, zero-context blind verification on a `knowledge-1` (`{{ mode }}`) turn updating `{{ target_knowledge_dir }}` for session `{{ target_session_directory }}` (task requirements: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone checker notes: `{{ local_operator_intent_path }}`{% endif %}; standards on disk: {{ standards_text }}).
+{% if steering_feedback %}
+
+{{ steering_feedback }}
+{% endif %}
+
+### In-Place Knowledge Turn Footprint & Raw Primary Evidence (Inspect First)
+- Target knowledge directory: `{{ target_knowledge_dir }}` (auto-rebuilt index: `{{ target_knowledge_dir }}/index.md`)
+- Unified turn diff (`before_files -> after_files`): `{{ diff_file_path }}`
+- Added files ({{ added_paths | length }}): {{ added_paths | human_list(empty="none", code=true) }}
+- Modified files ({{ modified_paths | length }}): {{ modified_paths | human_list(empty="none", code=true) }}
+- Deleted files ({{ deleted_paths | length }}): {{ deleted_paths | human_list(empty="none", code=true) }}
+{% if touched_files %}- Full post-edit files on disk to read end to end:
+{% for fpath in touched_files %}  - `{{ fpath }}`
+{% endfor %}{% endif %}{% if dossier_path %}- Structured `0..N` multi-role empirical dossier on disk: `{{ dossier_path }}`
+{% endif %}{% if evidence_paths %}- Primary evidence roots (`explorations/`, `artifacts/`, or `cache/{repos,literature}/`):
+{% for epath in evidence_paths %}  - `{{ epath }}`
+{% endfor %}{% endif %}
+
+### Untrusted Author Summary on Disk (Open Only After Raw Evidence & Full-Card Inspection)
+- `knowledge-1` turn summary: `{{ claim_file_path }}`
+
+### Knowledge Verification Contract
+Read the unified diff (`{{ diff_file_path }}`), every touched 9-section `.md` article (and any companion `./<slug>/` code files) in full, and the underlying primary evidence (`artifacts/`, candidate workspace diffs, or cached full-text papers and cloned repositories) BEFORE opening `{{ claim_file_path }}`. Verify all four pillars before deciding `approved`:
+1. Falsifiable empirical honesty and zero blind trust: verify that every quantitative claim, mechanism explanation, and boundary condition in Sections 3, 5 (`Experimental Setup`), and 6 (`Results and Boundaries`) matches raw `artifacts/`, actual source code, or cross-checked open-source implementations and baseline strength (never copying `record.md` self-praise or paper abstracts uncritically, never turning single-run magic numbers or node-by-node `#1 -> #2` chronological diaries into universal laws, and locking exact hardware/software/workload premises and degradation cliffs).
+2. Proactive in-place self-correction: when the newly settled nodes' raw `artifacts/` (or multi-source repo/paper checks) disproved, narrowed, or superseded an existing card in `{{ target_knowledge_dir }}`, verify that `knowledge-1` edited or deleted that outdated card cleanly in place (and updated relative links across sibling cards) rather than leaving disproved dogma in the package.
+3. Reproducible `code_quality.md` implementation, `<category>/<slug>/` companion layout, and `<15s` verification probe: confirm Section 4 (`Method and Implementation`) never crams multi-hundred-line multi-file dumps into a single `.md` fence and never mutilates real code into unrunnable pseudocode. Compact single-snippet mechanisms (`<= 60-80` lines including the `<15s` probe) belong inline in Section 4; complete multi-module implementations, kernels/operators (Python, CUDA, Triton, Rust, C++, Bash), reusable diagnostics, and test vectors belong in the sibling `<category>/<slug>/` directory (with Section 4 explaining architectural boundaries, public interface skeletons, and hard invariants while linking to `./<slug>/<file>`). Read every companion file under `./<slug>/` end to end for `code_quality.md` compliance (clear unabbreviated domain names, explicit type annotations, top-down layout, native idioms) and execute the `<15s` verification probe yourself when feasible in this environment.
+4. Readable `ui_and_copy.md` technical prose craft: confirm `# Propositional Title` + 1-2 plain summary sentences before the first `## `, all 9 ordered sections in one uniform language (EN or ZH), a 2-to-4-sentence mental model before mathematical equations or long code blocks, ordinary active verbs without bureaucratic weak-verb translationese, at most 1-2 inline backtick landmarks per prose sentence (with multi-symbol lists moved into tables or code blocks), zero 100-word bullet walls, zero `**` bold markers, and valid intra-tree relative links in Section 8 (`Related Work`).
+
+Speak openly in plain everyday prose in this single assistant response explaining what primary evidence and principles you verified, and invoke `{{ tool }}` at the end of this same turn.

@@ -335,7 +335,7 @@ class SidecarCheckerWorkflow(
                 "shared_directory": self.shared_directory,
                 "shared_docs": self.target_shared_docs(),
                 "shared_cache": self.shared_cache,
-                "knowledge_base": self.knowledge_base,
+                "knowledge_store": self.knowledge_store,
                 "overview_report_path": self.overview_report_path,
                 "frontier_brief_path": self.frontier_brief_path,
                 "reference_sessions": self.reference_sessions,

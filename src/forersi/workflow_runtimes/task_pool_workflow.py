@@ -5,7 +5,7 @@
 
 Both Task-layer workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Workflow-layer RSI workflows
 (`RsiDefaultWorkflow`) operate over the same session stores (`Task`, `ExplorationPool`,
-`SharedDocs`, `KnowledgeBase`), standby/resume/stop control files, singleflight `report.md` /
+`SharedDocs`, `KnowledgeStore`), standby/resume/stop control files, singleflight `report.md` /
 `frontier_brief.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
 `BaseCoordinatorAgent` own that shared session lifecycle in one place so concrete workflows only
 implement their role orchestration and domain validation rules.
@@ -75,8 +75,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.knowledge_base import (
-    KnowledgeBase,
+from forersi.workflow_runtimes.knowledge_store import (
+    KnowledgeStore,
     discover_persisted_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
@@ -139,13 +139,13 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "max_inflight_syntheses": True,
         "min_non_merge_nodes_between_syntheses": True,
         "impasse_restudy_streak": True,
+        "knowledge_curation_interval": True,
     },
-    "extra_knowledge_bases": True,
+    "extra_knowledge": True,
 }
-DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
-    {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
+    {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Knowledge"}
 )
 
 __all__ = [
@@ -153,12 +153,10 @@ __all__ = [
     "SubmissionFileInput",
     "TaskPoolWorkflow",
     "TaskSubmissionInput",
-    "append_decision_ledger_entry",
     "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
     "coordinator_events_path",
     "coordinator_transcript_paths",
-    "decision_ledger_file_path",
     "enqueue_coordinator_event",
     "operator_intent_digest",
     "operator_intent_file_path",
@@ -232,9 +230,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.frontier_brief_path = (
             self.exploration_pool.directory / FRONTIER_BRIEF_FILENAME
         ).resolve()
-        self.knowledge_base = KnowledgeBase(
+        self.knowledge_store = KnowledgeStore(
             self.session_directory,
-            builtin_roots=(self.effective_knowledge_base_roots() or self.knowledge_base_dirs),
+            package_roots=(self.effective_knowledge_roots() or self.knowledge_dirs),
         )
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
@@ -264,7 +262,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.exploration_pool.on_update = self.request_report_refresh
         if self.owns_exploration_pool and not self.exploration_pool.read_only:
             self.exploration_pool.on_settled = self.request_workspace_reclamation
-        self.knowledge_base.on_update = self.request_report_refresh
+        self.knowledge_store.on_update = self.request_report_refresh
 
     def has_owned_exploration_pool(self) -> bool:
         """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
@@ -292,11 +290,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                 items=(self.exploration_pool.list() if self.has_owned_exploration_pool() else ()),
             )
 
-    def on_session_knowledge_bases_refreshed(self) -> None:
-        """Refresh `self.knowledge_base.builtin_roots`, `runtime/workflow.json`, and `report.md` after dynamic knowledge-base snapshotting."""
-        if hasattr(self, "knowledge_base"):
-            self.knowledge_base.builtin_roots = (
-                self.effective_knowledge_base_roots() or self.knowledge_base_dirs
+    def on_session_knowledge_refreshed(self) -> None:
+        """Refresh `self.knowledge_store.package_roots`, `runtime/workflow.json`, and `report.md` after dynamic knowledge snapshotting."""
+        if hasattr(self, "knowledge_store"):
+            self.knowledge_store.package_roots = (
+                self.effective_knowledge_roots() or self.knowledge_dirs
             )
         record_path = (
             WorkflowRunner.runtime_directory(self.session_directory)
@@ -306,7 +304,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 record = json.loads(record_path.read_text(encoding="utf-8"))
                 if isinstance(record, dict):
-                    record["knowledge_bases"] = [kb.slug for kb in self.session_knowledge_bases]
+                    record["knowledge"] = [kb.slug for kb in self.session_knowledge]
                     write_private_text(record_path, json.dumps(record, indent=2) + "\n")
         if hasattr(self, "report_requested"):
             self.request_report_refresh()
@@ -492,9 +490,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             return ()
         paths: list[Path] = []
         intent_path = operator_intent_file_path(self.session_directory)
-        ledger_path = decision_ledger_file_path(self.session_directory)
-        if ledger_path.is_file() and ledger_path not in paths:
-            paths.append(ledger_path)
         shared_dir = intent_path.parent
         if shared_dir.is_dir():
             with suppress(OSError):
@@ -513,12 +508,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         return tuple(paths)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
-        """Return task directives, decision ledger entries, and pool history for non-blind roles."""
+        """Return task directives and pool history for non-blind roles."""
         return build_task_pool_handoff_sections(
             self,
             agent,
             intent_path=operator_intent_file_path(self.session_directory),
-            ledger_path=decision_ledger_file_path(self.session_directory),
         )
 
     def effective_team_roles(
@@ -656,7 +650,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             donor = next((a for group in roles.values() for a in group if a.quota != 0), None)
             roles[role] = [
                 donor.model_copy(
-                    update={"quota": quota, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": quota, "specialty": "", "skills": (), "knowledge": ()}
                 )
                 if donor is not None
                 else AgentAllocation(
@@ -986,10 +980,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             "shared_directory": self.shared_directory,
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
-            "knowledge_base": self.knowledge_base,
+            "knowledge_store": self.knowledge_store,
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
-            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "reference_sessions": self.reference_sessions,
@@ -997,11 +990,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             "session_skills_directory": (
                 (self.session_skills_root / "skills").resolve() if self.session_skills else None
             ),
-            "session_knowledge_bases": self.session_knowledge_bases,
-            "session_knowledge_bases_directory": (
-                self.session_knowledge_bases_root.resolve()
-                if self.session_knowledge_bases
-                else None
+            "session_knowledge": self.session_knowledge,
+            "session_knowledge_directory": (
+                self.session_knowledge_root.resolve() if self.session_knowledge else None
             ),
             **self.extra_prompt_context(),
         }
@@ -1009,8 +1000,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
             merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
             merged.setdefault(
-                "discoverable_knowledge_bases",
-                self.discoverable_optional_knowledge_bases(),
+                "discoverable_knowledge",
+                self.discoverable_optional_knowledge(),
             )
         if context:
             merged.update(context)
@@ -1505,7 +1496,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         background publisher is active or during shutdown/finalization, flushes `publish_task_report`
         synchronously.
         """
-        kb_dirty = self.knowledge_base.combined_signature() != self.last_published_kb_sig
+        kb_dirty = self.knowledge_store.combined_signature() != self.last_published_kb_sig
         report_missing = not self.overview_report_path.is_file()
         is_dirty = self.task.current_task is not None and (
             self.report_requested.is_set()
@@ -1549,7 +1540,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     revision.task_submission.goal,
                     outcome=effective_outcome,
                     usage=self.cached_usage_summary,
-                    knowledge_base=self.knowledge_base,
+                    knowledge_store=self.knowledge_store,
                 )
             )
             # Invariant: Wait for any in-flight brief/archive write before releasing `frontier_brief_lock`.
@@ -1649,7 +1640,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     revision.task_submission.goal,
                     outcome=effective_outcome,
                     usage=usage,
-                    knowledge_base=self.knowledge_base,
+                    knowledge_store=self.knowledge_store,
                     write_brief=False,
                 )
                 snapshot_external_baseline_workspace(self.session_directory)
@@ -1717,7 +1708,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         save_session_usage(self.session_directory, merged_summary)
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
-                self.last_published_kb_sig = self.knowledge_base.combined_signature()
+                self.last_published_kb_sig = self.knowledge_store.combined_signature()
                 self.notify_usage_listeners(merged_summary)
                 return True
 
@@ -1750,9 +1741,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             pool,
             goal,
             outcome=stop_reason,
-            knowledge_base=KnowledgeBase(
+            knowledge_store=KnowledgeStore(
                 session_directory,
-                builtin_roots=persisted_roots or cls.knowledge_base_dirs,
+                package_roots=persisted_roots or cls.knowledge_dirs,
             ),
         )
 
@@ -1860,14 +1851,6 @@ class BaseCoordinatorAgent(BaseAgent):
                 source="Task requirement clarification",
                 note=clarified,
             )
-            append_decision_ledger_entry(
-                self.workflow.session_directory,
-                candidate_id="coord",
-                title="Task requirement clarification",
-                outcome="arbitrated",
-                rationale=cleaned_summary,
-                invariant_note=clarified,
-            )
             await self.workflow.relay_operator_intent_update(
                 clarified,
                 sender=self.get_full_name(),
@@ -1912,14 +1895,6 @@ class BaseCoordinatorAgent(BaseAgent):
             f"[{stamp}] REVIEW_CHECKPOINT ({status_tag}): {cleaned_summary}"
         )
         if not aligned_with_user_intent or cleaned_directions:
-            append_decision_ledger_entry(
-                self.workflow.session_directory,
-                candidate_id="coord",
-                title="Coordinator stage checkpoint review",
-                outcome=status_tag,
-                rationale=cleaned_summary,
-                invariant_note="; ".join(cleaned_directions) if cleaned_directions else None,
-            )
             if cleaned_directions:
                 self.workflow.enqueue_coordinator_followup_directions(
                     cleaned_directions,
@@ -2063,14 +2038,6 @@ class BaseCoordinatorAgent(BaseAgent):
                 VerifiedFact(
                     source=str(intent_file),
                     fact="Live task requirements and active user notes.",
-                )
-            )
-        ledger_file = shared_dir / "decision_ledger.md"
-        if ledger_file.is_file():
-            verified.append(
-                VerifiedFact(
-                    source=str(ledger_file),
-                    fact="Durable task decisions, direction requests, and budget updates.",
                 )
             )
         coord_reg = write_coordinator_register(
@@ -2549,37 +2516,38 @@ async def commit_coordinator_task_submission(
         except ValueError as error:
             raise ToolError(f"Task declaration was not accepted: {error}") from error
 
+    from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
+
     explicit_extra_kbs = [
         cleaned
-        for raw_kb in task_submission.extra_knowledge_bases
+        for raw_kb in task_submission.extra_knowledge
         if raw_kb and (cleaned := raw_kb.strip())
     ]
     alloc_kb_specs = [
         cleaned
         for allocs in effective_roles.values()
         for alloc in allocs
-        for raw_kb in alloc.knowledge_bases
+        for raw_kb in alloc.knowledge
         if raw_kb and (cleaned := raw_kb.strip())
     ]
     available_kbs_lower = {
-        item.lower() for item in workflow.agent_scheduler.available_session_knowledge_base_names
+        item.lower() for item in workflow.agent_scheduler.available_session_knowledge_names
     }
-    kbs_to_snapshot = list(
-        dict.fromkeys(
-            [
-                *explicit_extra_kbs,
-                *(
-                    spec
-                    for spec in alloc_kb_specs
-                    if spec not in workflow.agent_scheduler.available_session_knowledge_base_names
-                    and spec.lower() not in available_kbs_lower
-                ),
-            ]
-        )
-    )
+    missing_alloc_kbs: list[str] = []
+    for spec in alloc_kb_specs:
+        try:
+            pkg_tok, _ = parse_knowledge_slice_spec(spec)
+        except ValueError as error:
+            raise ToolError(f"Task declaration was not accepted: {error}") from error
+        if (
+            pkg_tok not in workflow.agent_scheduler.available_session_knowledge_names
+            and pkg_tok.lower() not in available_kbs_lower
+        ):
+            missing_alloc_kbs.append(spec)
+    kbs_to_snapshot = list(dict.fromkeys([*explicit_extra_kbs, *missing_alloc_kbs]))
     if kbs_to_snapshot:
         try:
-            workflow.refresh_session_knowledge_bases(
+            workflow.refresh_session_knowledge(
                 kbs_to_snapshot,
                 working_directory=workflow.working_directory,
             )
@@ -2647,46 +2615,6 @@ async def commit_coordinator_task_submission(
 def operator_intent_file_path(session_directory: Path) -> Path:
     """Return `<session>/shared/operator_intent.md` holding durable user-to-Coordinator directives."""
     return (session_directory / "shared" / OPERATOR_INTENT_FILENAME).resolve()
-
-
-def decision_ledger_file_path(session_directory: Path) -> Path:
-    """Return `<session>/shared/decision_ledger.md` recording WHY candidates were promoted or retired."""
-    return (session_directory / "shared" / DECISION_LEDGER_FILENAME).resolve()
-
-
-def append_decision_ledger_entry(
-    session_directory: Path,
-    *,
-    candidate_id: str,
-    title: str,
-    outcome: str,
-    rationale: str,
-    invariant_note: str | None = None,
-) -> Path:
-    """Append a concise WHY-focused decision entry to `<session>/shared/decision_ledger.md`."""
-    target = decision_ledger_file_path(session_directory)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    header = (
-        "# Decision and Historical Rationale Ledger\n\n"
-        "Concise record of WHY prior candidates or changes were promoted or retired so future "
-        "iterations preserve real invariants and never repeat solved mistakes.\n"
-    )
-    existing = ""
-    if target.is_file():
-        with suppress(OSError):
-            existing = target.read_text(encoding="utf-8")
-    body = existing.rstrip() if existing.strip() else header.rstrip()
-    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-    clean_title = " ".join(title.split())
-    clean_rationale = " ".join(rationale.split())
-    lines = [
-        f"\n\n## #{candidate_id} {clean_title} ({outcome}, {stamp})",
-        f"- Why: {clean_rationale}",
-    ]
-    if invariant_note and invariant_note.strip():
-        lines.append(f"- Preserve / unresolved gaps: {' '.join(invariant_note.split())}")
-    write_private_text(target, body + "\n".join(lines) + "\n")
-    return target
 
 
 def read_operator_intent_revision(session_directory: Path) -> int:

@@ -24,7 +24,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
+from forersi.workflow_runtimes.knowledge_store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
@@ -56,7 +56,7 @@ from .node_tabs import (
 from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
+    from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry
     from forersi.workflow_runtimes.shared_docs import SharedDocEntry
 
     from .app import WorkProgressApp
@@ -172,7 +172,7 @@ class ProgressDetails(Vertical):
                 Tab(self.app.tr("Overview"), id="overview-tab"),
                 Tab(self.app.tr("Cost & usage"), id="cost-tab"),
                 Tab(self.app.tr("Message space"), id="shared-tab"),
-                Tab(self.app.tr("Task knowledge"), id="knowledge-tab"),
+                Tab(self.app.tr("Knowledge"), id="knowledge-tab"),
                 Tab(self.app.tr("Proposal"), id="proposal-tab"),
                 Tab(self.app.tr("Experiments"), id="experiment"),
                 Tab(self.app.tr("Watchdog report"), id="watchdog-tab"),
@@ -275,7 +275,7 @@ class ProgressDetails(Vertical):
         is_watchdog = isinstance(selected, Path)
         has_item = isinstance(selected, ExplorationItem)
         has_shared = bool(self.app.shared_entries)
-        has_knowledge = bool(self.app.knowledge_entries or self.app.meta_knowledge_entries)
+        has_knowledge = bool(self.app.knowledge_entries)
 
         self.query_one("#overview-tab", Tab).display = True
         self.query_one("#cost-tab", Tab).display = True
@@ -447,7 +447,7 @@ class ProgressDetails(Vertical):
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_shared_view())
             return
 
-        # Mode 1d: Session-wide `Knowledge` & `Meta-knowledge` (`<session>/knowledge_base/`).
+        # Mode 1d: Session-wide `Knowledge` (`<session>/knowledge/` & mounted packages).
         if self.tab == "knowledge-tab":
             expanded_sigs = tuple(
                 (
@@ -458,13 +458,12 @@ class ProgressDetails(Vertical):
                         for asset in entry.list_asset_files()
                     ),
                 )
-                for entry in (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
+                for entry in self.app.knowledge_entries
                 if (key := entry.unique_key) in self.expanded_knowledge_keys
             )
             sig = (
                 lang,
                 tuple(self.app.knowledge_entries),
-                tuple(self.app.meta_knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
                 expanded_sigs,
                 section_sig,
@@ -588,24 +587,27 @@ class ProgressDetails(Vertical):
         await self.refresh_file()
 
     # ------------------------------------------------------------------
-    # `Message space` (`shared/`) and `Task knowledge` (`knowledge_base/`)
+    # `Message space` (`shared/`) and `Knowledge` (`knowledge/`)
     # ------------------------------------------------------------------
 
     def render_knowledge_view(self) -> RenderableType:
-        """Render expandable session `knowledge` and `meta-knowledge` entries."""
+        """Render expandable session `knowledge/` and mounted knowledge package articles."""
         knowledge_entries: list[KnowledgeEntry] = self.app.knowledge_entries
-        meta_entries: list[KnowledgeEntry] = self.app.meta_knowledge_entries
-        if not knowledge_entries and not meta_entries:
+        if not knowledge_entries:
             return Text(self.app.tr("No knowledge entries yet"), style="dim")
 
+        session_entries = [e for e in knowledge_entries if e.source == "session"]
+        mounted_entries = [e for e in knowledge_entries if e.source != "session"]
         parts: list[RenderableType] = []
         sections = (
-            ("kb:knowledge", "Domain knowledge", knowledge_entries),
-            ("kb:meta", "Meta-knowledge", meta_entries),
+            ("kb:session", "Session knowledge", session_entries),
+            ("kb:mounted", "Mounted knowledge", mounted_entries),
         )
-        for sec_key, label_key, entries in sections:
-            if not entries:
-                continue
+        active_sections = [(k, lbl, items) for k, lbl, items in sections if items]
+        if len(active_sections) == 1:
+            active_sections = [("kb:all", "Knowledge", active_sections[0][2])]
+
+        for sec_key, label_key, entries in active_sections:
             if parts:
                 parts.append(Text(""))
             sec_heading, sec_expanded = self.collapsible_section_heading(
@@ -1194,9 +1196,8 @@ class ProgressDetails(Vertical):
 
     async def refresh_expanded_knowledge_files(self) -> None:
         """Load and cache any expanded session knowledge Markdown and companion files when changed."""
-        all_entries = (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
         updated = False
-        for entry in all_entries:
+        for entry in self.app.knowledge_entries:
             entry_key = entry.unique_key
             if entry_key not in self.expanded_knowledge_keys:
                 continue

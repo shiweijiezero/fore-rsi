@@ -73,7 +73,7 @@ class SubworkflowResult:
     node_id: str | None
     summary: str
     report_path: Path | None
-    knowledge_base_dir: Path | None
+    knowledge_dir: Path | None
     mature_items: tuple[ExplorationItem, ...]
     usage: SessionUsageSummary
 
@@ -402,7 +402,7 @@ def build_subworkflow_result(
                 if it.status == "mature"
             )
     report_file = subworkflow_directory / "report.md"
-    kb_dir = subworkflow_directory / "knowledge_base"
+    kb_dir = subworkflow_directory / "knowledge"
     return SubworkflowResult(
         name=name,
         workflow_name=workflow_name,
@@ -411,20 +411,16 @@ def build_subworkflow_result(
         node_id=node_id,
         summary=summary,
         report_path=report_file if report_file.is_file() else None,
-        knowledge_base_dir=kb_dir if kb_dir.is_dir() else None,
+        knowledge_dir=kb_dir if kb_dir.is_dir() else None,
         mature_items=mature_items,
         usage=usage,
     )
 
 
 def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str = "") -> str:
-    """Extract a concise 1-line outcome summary from a subworkflow's pool and knowledge base."""
+    """Extract a concise 1-line outcome summary from a subworkflow's pool and knowledge directory."""
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-    from forersi.workflow_runtimes.knowledge_base import (
-        KNOWLEDGE_KIND,
-        META_KNOWLEDGE_KIND,
-        KnowledgeBase,
-    )
+    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 
     latest_mature_summary = ""
     mature_count = 0
@@ -441,13 +437,10 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
                 latest_mature_summary = first_line[:160]
 
     kb_total = 0
-    kb_root = session_directory / "knowledge_base"
+    kb_root = session_directory / "knowledge"
     if kb_root.is_dir():
         with suppress(OSError, UnicodeError, ValueError):
-            kb = KnowledgeBase(session_directory)
-            kb_total = len(kb.list_session(KNOWLEDGE_KIND)) + len(
-                kb.list_session(META_KNOWLEDGE_KIND)
-            )
+            kb_total = len(KnowledgeStore(session_directory, package_roots=()).list_session())
 
     if latest_mature_summary:
         return latest_mature_summary
@@ -474,7 +467,7 @@ def resolve_enclosing_parent_session_dir(session_directory: Path) -> Path | None
             WorkflowConfig.RUNTIME_DIR_NAME,
             "explorations",
             "workspaces",
-            "knowledge_base",
+            "knowledge",
         )
     ):
         return enclosing

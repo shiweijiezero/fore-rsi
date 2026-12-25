@@ -97,7 +97,7 @@ _LOCAL_TOP_SEGMENTS = frozenset(
         "explorations",
         "shared",
         "runtime",
-        "knowledge_base",
+        "knowledge",
         "artifacts",
         "report_assets",
         "subworkflows",

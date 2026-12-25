@@ -112,19 +112,20 @@ Replacing inline-code symbol dumps with one concept sentence and a short code bl
 Before:
 Import `TaskDefaultWorkflow` from `forersi` to reuse parallel exploration
 while customizing `agent_roles`, `effective_team_roles`, `extra_role_tools`,
-`prompts_dirs`, `knowledge_base_dirs`, `extra_prompt_context()`, or
+`prompts_dirs`, `knowledge`, `knowledge_dirs`, `extra_prompt_context()`, or
 submission hooks (`validate_direction_submission`, ...).
 
 After:
 Subclass `TaskDefaultWorkflow` to reuse parallel exploration and blind
-verification while layering domain prompts and knowledge articles:
+verification while layering domain prompts and knowledge packages:
 
 class KernelTaskWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-kernel"
+    knowledge = ("general", "kernel-tuning")
     prompts_dirs = (PACKAGE_DIR / "prompts", *TaskDefaultWorkflow.prompts_dirs)
-    knowledge_base_dirs = (
-        PACKAGE_DIR / "knowledge_base",
-        *TaskDefaultWorkflow.knowledge_base_dirs,
+    knowledge_dirs = (
+        PACKAGE_DIR / "knowledge",
+        *TaskDefaultWorkflow.knowledge_dirs,
     )
 ```
 

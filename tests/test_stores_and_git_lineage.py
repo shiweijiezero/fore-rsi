@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""End-to-end closed-loop tests for session stores (`Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeBase`) and Git lineage."""
+"""End-to-end closed-loop tests for session stores (`Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeStore`) and Git lineage."""
 
 from __future__ import annotations
 
@@ -19,10 +19,12 @@ from forersi.workflow_runtimes.git_lineage import (
     resolve_node_snapshot_ref,
     snapshot_portable_git_lineage,
 )
-from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
-from forersi.workflow_runtimes.knowledge_trees import (
-    diff_knowledge_trees,
-    initialize_empty_knowledge_tree,
+from forersi.workflow_runtimes.knowledge_store import (
+    diff_knowledge_snapshots,
+    rebuild_knowledge_index,
+    restore_knowledge_files,
+    snapshot_knowledge_files,
+    validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import (
@@ -47,7 +49,7 @@ from .conftest import ForersiSandbox
 __all__ = [
     "build_sample_submission",
     "init_git_repo",
-    "test_knowledge_base_validation_and_tree_diff",
+    "test_knowledge_tree_validation_and_index_rebuild",
     "test_session_stores_and_git_lineage_lifecycle",
 ]
 
@@ -249,44 +251,76 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert not (ws_active / "new_probe.py").exists()
 
 
-def test_knowledge_base_validation_and_tree_diff(
+def test_knowledge_tree_validation_and_index_rebuild(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Validate two-tier `knowledge_base/` structure, required headings, and `diff_knowledge_trees`."""
-    base_kb = isolated_forersi_sandbox.root / "base_kb"
+    """Validate flat 9-section `knowledge/` format, relative links, `<1ms` index rebuild, and snapshot rollback."""
     cand_kb = isolated_forersi_sandbox.root / "cand_kb"
-    initialize_empty_knowledge_tree(base_kb)
-    initialize_empty_knowledge_tree(cand_kb)
+    cand_kb.mkdir(parents=True, exist_ok=True)
+    before_snap = snapshot_knowledge_files(cand_kb)
 
     article_rel = "kernels/sm80-gemv-bounds.md"
     write_private_text(
-        cand_kb / "knowledge" / article_rel,
-        "# SM80 Streaming GEMV Bandwidth Bounds\n\n"
+        cand_kb / article_rel,
+        "# Intra-CTA Split-K GEMV Raises SM80 Single-Batch Bandwidth Efficiency\n\n"
         "Single-batch decode on SM80 GPUs is strictly HBM-bandwidth-bound rather than tensor-core "
-        "compute-bound. Replacing atomic global reductions with deterministic intra-CTA split-K warp "
-        "reductions reaches 1.30x higher throughput on M=1 decode while regressing above M=16, as "
-        "verified across controlled A100 PCIe kernel sweeps.\n\n"
+        "compute-bound, and replacing global atomic reductions with intra-CTA warp reductions reaches "
+        "1.30x throughput on M=1 decode while crossing over above M=16.\n\n"
         "## Motivation\n"
-        "Single-request autoregressive decode spends over 85% of step latency loading FP16/INT8 "
-        "projection weights from HBM, and naive single-CTA GEMV launches leave half of A100 SMs idle "
-        "while global `atomicAdd` split-K reductions serialize L2 cache lines.\n\n"
-        "## Principles and Analysis\nHBM roof is 1,555 GB/s on A100 PCIe.\n\n"
-        "## Method\nSplit-K intra-CTA reduction without atomics.\n\n"
-        "## Results and Boundaries\nReaches 1.30x on M=1; regresses above M=16.\n\n"
-        "## References\n- Primary kernel benchmark logs.\n",
+        "Single-request autoregressive decode spends over 85% of step latency loading projection "
+        "weights from HBM while global atomic split-K reductions serialize L2 cache lines.\n\n"
+        "## Applicability\n"
+        "Applies when batch size M is between 1 and 8 on SM80/SM90 accelerators with hidden dimension "
+        "K >= 4096.\n\n"
+        "## Principles and Analysis\n"
+        "Partitioning K within one CTA keeps partial sums in registers and shared memory so HBM "
+        "traffic equals weight bytes plus one final output write.\n\n"
+        "## Method and Implementation\n"
+        "```python\n"
+        "def choose_split_k(batch_size: int, hidden_dim: int) -> int:\n"
+        "    if batch_size > 8 or hidden_dim < 4096:\n"
+        "        return 1\n"
+        "    return 4\n\n"
+        "assert choose_split_k(1, 4096) == 4\n"
+        "assert choose_split_k(16, 4096) == 1\n"
+        "```\n\n"
+        "## Experimental Setup\n"
+        "Evaluated on FP16 1x4096x11008 GEMV against cuBLASLt default heuristics on A100-PCIe-80GB.\n\n"
+        "## Results and Boundaries\n"
+        "Reaches 1,290 GB/s effective bandwidth (1.30x over cuBLASLt) at M=1 and regresses above M=16 "
+        "once tensor-core tiles saturate SMs.\n\n"
+        "## Pitfalls and Troubleshooting\n"
+        "Accumulating split-K partials in FP16 loses mantissa bits beyond K=8192; accumulate in FP32.\n\n"
+        "## Related Work\n"
+        "Contrasts with multi-CTA global atomic split-K kernels in FlashDecoding.\n\n"
+        "## References\n"
+        "- NVIDIA CUTLASS split-K GEMV reference implementation.\n",
     )
-    write_private_text(
-        cand_kb / "knowledge" / "index.md",
-        "# Domain Knowledge Index\n\n"
-        "## Kernels\n\n"
-        f"- [SM80 Streaming GEMV Bandwidth Bounds]({article_rel}): M=1 split-K GEMV bounds.\n",
-    )
+    index_path = rebuild_knowledge_index(cand_kb, title="Inference Knowledge Index")
+    assert index_path == cand_kb / "index.md" and index_path.is_file()
+    validated = validate_knowledge_tree(cand_kb, source="builtin")
+    assert len(validated) == 1 and validated[0].relative_path == article_rel
 
-    diff = diff_knowledge_trees(base_kb, cand_kb)
-    assert diff.added == (f"knowledge/{article_rel}",)
-    assert diff.domain_count == 1
+    after_snap = snapshot_knowledge_files(cand_kb)
+    diff = diff_knowledge_snapshots(before_snap, after_snap)
+    assert article_rel in diff.added
+    assert diff.cards_before == 0 and diff.cards_after == 1
     assert diff.has_changes is True
 
-    write_private_text(cand_kb / "knowledge" / "kernels" / "orphan.md", "# Unindexed\n")
-    with pytest.raises(ValueError):
+    # Broken intra-package relative link or unindexed orphan file must fail validation, and rollback restores clean state.
+    write_private_text(
+        cand_kb / "kernels" / "broken-link.md",
+        (cand_kb / article_rel)
+        .read_text(encoding="utf-8")
+        .replace(
+            "FlashDecoding.",
+            "FlashDecoding (see [Missing](../kernels/nonexistent.md)).",
+        ),
+    )
+    rebuild_knowledge_index(cand_kb)
+    with pytest.raises(ValueError, match=r"nonexistent\.md"):
         validate_knowledge_tree(cand_kb, source="builtin")
+
+    restore_knowledge_files(cand_kb, after_snap)
+    assert not (cand_kb / "kernels" / "broken-link.md").exists()
+    assert len(validate_knowledge_tree(cand_kb, source="builtin")) == 1

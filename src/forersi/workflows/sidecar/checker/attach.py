@@ -36,6 +36,8 @@ from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_
 from .checker import (
     CheckerAgent,
     ConclusionValidator,
+    KnowledgeCheckVerdict,
+    KnowledgeReviewSpec,
     PublicationCandidateSpec,
     PublicationCheck,
     provision_verification_workspace,
@@ -170,6 +172,21 @@ class AttachedCheckerSidecar:
             checker.get_full_name(),
             checker.agent_runtime.agent_config.model,
         )
+
+    async def review_knowledge_turn(
+        self,
+        spec: KnowledgeReviewSpec,
+        *,
+        author: BaseAgent | None = None,
+    ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
+        """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
+        await self.ensure_started()
+        await self.sync_with_parent(self.parent.task.current_task)
+        checker, verdict = await self.execute_with_failover(
+            author=author,
+            run_fn=lambda c: c.verify_knowledge_turn(spec),
+        )
+        return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
@@ -722,7 +739,7 @@ def build_checker_sidecar_submission(
                     continue
                 seen_families.add(fam)
                 seed = cand.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
                 if fam != primary_family:
                     cross_seeds.append(seed)
@@ -773,7 +790,7 @@ def build_checker_sidecar_submission(
         seen_models.add(donor_key)
         checker_allocs.append(
             donor.model_copy(
-                update={"quota": 0, "specialty": "", "skills": (), "knowledge_bases": ()}
+                update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()}
             )
         )
     sidecar_team = parent_sub.agent_team.model_copy(

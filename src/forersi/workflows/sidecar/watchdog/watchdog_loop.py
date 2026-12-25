@@ -223,6 +223,8 @@ class WatchdogDecision(BaseModel):
     max_inflight_syntheses: int | None = Field(default=None, ge=0)
     min_non_merge_nodes_between_syntheses: int | None = Field(default=None, ge=0)
     impasse_restudy_streak: int | None = Field(default=None, ge=1)
+    knowledge_curation_interval: int | None = Field(default=None, ge=0)
+    flush_knowledge_curation: bool = Field(default=False)
     next_check_after_seconds: int | None = Field(default=None, ge=1)
     expected_delta_evidence: str = Field(default="")
     horizon_mode: WatchdogHorizonMode = Field(default="tight")
@@ -414,6 +416,8 @@ class AuditorAgent(BaseAgent):
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
+        flush_knowledge_curation: bool = False,
         next_check_after_seconds: int | None = None,
         expected_delta_evidence: str = "",
         horizon_mode: WatchdogHorizonMode = "tight",
@@ -450,6 +454,12 @@ class AuditorAgent(BaseAgent):
                 impasse_restudy_streak=(
                     int(impasse_restudy_streak) if impasse_restudy_streak is not None else None
                 ),
+                knowledge_curation_interval=(
+                    int(knowledge_curation_interval)
+                    if knowledge_curation_interval is not None
+                    else None
+                ),
+                flush_knowledge_curation=bool(flush_knowledge_curation),
                 next_check_after_seconds=(
                     int(next_check_after_seconds) if next_check_after_seconds is not None else None
                 ),
@@ -470,13 +480,17 @@ class AuditorAgent(BaseAgent):
                 "never derived `record.md` or `report.md` summaries alone."
             )
 
-        has_policy_update = any(
-            v is not None
-            for v in (
-                decision.max_inflight_syntheses,
-                decision.min_non_merge_nodes_between_syntheses,
-                decision.impasse_restudy_streak,
+        has_policy_update = (
+            any(
+                v is not None
+                for v in (
+                    decision.max_inflight_syntheses,
+                    decision.min_non_merge_nodes_between_syntheses,
+                    decision.impasse_restudy_streak,
+                    decision.knowledge_curation_interval,
+                )
             )
+            or decision.flush_knowledge_curation
         )
         if self.workflow.attached_parent is None:
             if (
@@ -1620,6 +1634,7 @@ async def apply_watchdog_decision(
                 decision.max_inflight_syntheses,
                 decision.min_non_merge_nodes_between_syntheses,
                 decision.impasse_restudy_streak,
+                decision.knowledge_curation_interval,
             )
         )
         and callable(policy_hook := getattr(parent, "apply_watchdog_exploration_policy", None))
@@ -1628,10 +1643,22 @@ async def apply_watchdog_decision(
             max_inflight_syntheses=decision.max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=decision.min_non_merge_nodes_between_syntheses,
             impasse_restudy_streak=decision.impasse_restudy_streak,
+            knowledge_curation_interval=decision.knowledge_curation_interval,
         )
         if applied_policy:
             applied_meta["exploration_policy"] = applied_policy
             report_lines.append(f"- Exploration cadence policy updated: {applied_policy}")
+
+    flushed_knowledge = False
+    if (
+        parent is not None
+        and decision.flush_knowledge_curation
+        and callable(flush_hook := getattr(parent, "request_knowledge_curation_flush", None))
+    ):
+        flush_hook(reason=f"watchdog_review_{review_number}")
+        flushed_knowledge = True
+        applied_meta["knowledge_curation_flushed"] = True
+        report_lines.append("- Triggered immediate `sidecar-knowledge-live` curation flush.")
 
     steer_hook = getattr(parent, "execute_watchdog_steers", None) if parent is not None else None
     queued_payload = {
@@ -1707,6 +1734,7 @@ async def apply_watchdog_decision(
         or bool(cleaned_ambiguity)
         or bool(cleaned_graduation)
         or bool(applied_policy)
+        or flushed_knowledge
     )
     if not (parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)):
         return applied_meta

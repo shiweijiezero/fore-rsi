@@ -29,8 +29,8 @@ Shared reference-frame files on disk (open and verify before touching author pro
 {% endfor %}
 
 ### Untrusted Author Claims on Disk to Falsify (Open Only After Raw Inspection)
-Author prose is deliberately kept on disk rather than inlined above so it cannot prime your reading of the code or raw measurements. Only after you have inspected `shared/operator_intent.md`, the shared reference-frame files, complete post-edit source modules (and their callers/consumers), and raw `artifacts/` (and run any independent probes, unseen salts, or holdout checks required by `shared/operator_intent.md`), open the author files below and treat every claim as a hypothesis to test and falsify:
-{% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): author claim & reflection stored on disk at `{{ cand.claim_file_path }}`{% if cand.knowledge_note_rel_path %}; includes attached `{{ cand.knowledge_note_kind }}` knowledge note proposal `{{ cand.knowledge_note_rel_path }}` to verify for primary-artifact grounding before setting `approve_knowledge_note`{% endif %}; author working record at `{{ cand.exploration_record_path }}`.
+Author prose is deliberately kept on disk rather than inlined above so it cannot prime your reading of the code or raw measurements. Only after you have inspected `shared/operator_intent.md`, the shared reference-frame files, complete post-edit source modules (and their callers/consumers), and raw `artifacts/` (and run any independent probes, unseen salts, or holdout checks required by `shared/operator_intent.md`), open the author files below and treat every claim — including any cited `knowledge/` card, `SKILL.md` playbook, or external paper — as a conditioned hypothesis to test and falsify on the current parent:
+{% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): author claim & reflection stored on disk at `{{ cand.claim_file_path }}`; author working record at `{{ cand.exploration_record_path }}`.
 {% endfor %}
 
 ### Closing Verification Principles & Verdict Contract (Restated)

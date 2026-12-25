@@ -34,7 +34,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
-    decision_ledger_file_path,
     operator_intent_file_path,
     resolve_coordinator_task_submission,
     resume_pool_workflow,
@@ -434,7 +433,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
-    mounts_session_knowledge_bases = False
+    mounts_session_knowledge = False
     activity_kind = "reviewing"
     step_models = (BlindTechnicalReview, MaintenanceCheckDecision)
 
@@ -1247,15 +1246,11 @@ def build_maintain_shared_context(
 ) -> tuple[Path, list[str], list[str]]:
     """Build `(intent_path, graduation_paths, principle_paths)` once for both `Maintainer` and `Checker`."""
     intent_path = operator_intent_file_path(workflow.session_directory)
-    decision_ledger = decision_ledger_file_path(workflow.session_directory)
     grad_paths: list[str] = []
     for ref in workflow.reference_sessions:
-        for name in ("upstream_graduation.md", "decision_ledger.md"):
-            grad_candidate = ref.directory / "shared" / name
-            if grad_candidate.is_file():
-                grad_paths.append(str(grad_candidate))
-    if decision_ledger.is_file():
-        grad_paths.append(str(decision_ledger))
+        grad_candidate = ref.directory / "shared" / "upstream_graduation.md"
+        if grad_candidate.is_file():
+            grad_paths.append(str(grad_candidate))
     principle_paths = [
         str(path)
         for path in resolve_principle_paths(

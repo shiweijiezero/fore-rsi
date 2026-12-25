@@ -32,6 +32,7 @@ REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
 DEFAULT_IMPASSE_RESTUDY_STREAK = 3
+DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 3
 
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
@@ -56,6 +57,7 @@ LEGACY_RANK_OR_MEDAL_RE = re.compile(
 
 __all__ = [
     "DEFAULT_IMPASSE_RESTUDY_STREAK",
+    "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
@@ -165,37 +167,50 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, and impasse-restudy thresholds."""
+    """Resolved search-tree synthesis concurrency, merge spacing, restudy, and live knowledge cadence."""
 
     max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
     min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
     impasse_restudy_streak: int = DEFAULT_IMPASSE_RESTUDY_STREAK
+    knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
     has_overrides: bool = False
 
     def format_summary(self, *, is_zh: bool = False) -> str:
-        """Format active exploration cadence and restudy thresholds in plain human words."""
+        """Format active exploration cadence, restudy, and live knowledge thresholds in plain words."""
         if is_zh:
             merge_cap = (
                 "暂停多父合流（`max_inflight_syntheses=0`）"
                 if self.max_inflight_syntheses == 0
                 else f"在途多父合流上限 `{self.max_inflight_syntheses}`"
             )
+            kb_cap = (
+                "场内知识整理关闭（`knowledge_curation_interval=0`）"
+                if self.knowledge_curation_interval == 0
+                else f"场内知识整理步长 `{self.knowledge_curation_interval}`"
+            )
             source = "（含运行时动态调整）" if self.has_overrides else ""
             return (
                 f"{merge_cap}，合流最小非合并节点间隔 "
                 f"`{self.min_non_merge_nodes_between_syntheses}`，"
-                f"卡点重学连续无进展阈值 `{self.impasse_restudy_streak}`{source}"
+                f"卡点重学连续无进展阈值 `{self.impasse_restudy_streak}`，"
+                f"{kb_cap}{source}"
             )
         merge_cap = (
             "multi-parent merges paused (`max_inflight_syntheses=0`)"
             if self.max_inflight_syntheses == 0
             else f"max in-flight multi-parent merges `{self.max_inflight_syntheses}`"
         )
+        kb_cap = (
+            "live knowledge curation paused (`knowledge_curation_interval=0`)"
+            if self.knowledge_curation_interval == 0
+            else f"live knowledge interval `{self.knowledge_curation_interval}`"
+        )
         source = " (live runtime override active)" if self.has_overrides else ""
         return (
             f"{merge_cap}, min non-merge spacing "
             f"`{self.min_non_merge_nodes_between_syntheses}`, "
-            f"impasse restudy streak `{self.impasse_restudy_streak}`{source}"
+            f"impasse restudy streak `{self.impasse_restudy_streak}`, "
+            f"{kb_cap}{source}"
         )
 
 
@@ -758,6 +773,11 @@ def parse_task_exploration_policy(
             minimum=1,
             default=DEFAULT_IMPASSE_RESTUDY_STREAK,
         ),
+        knowledge_curation_interval=_coerce_non_negative_int(
+            constraints.get("knowledge_curation_interval"),
+            minimum=0,
+            default=DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+        ),
     )
 
 
@@ -860,6 +880,7 @@ def resolve_exploration_cadence_policy(
     raw_ovr_max = ckpt.get("max_inflight_syntheses_override")
     raw_ovr_gap = ckpt.get("min_non_merge_nodes_between_syntheses_override")
     raw_ovr_streak = ckpt.get("impasse_restudy_streak_override")
+    raw_ovr_kb = ckpt.get("knowledge_curation_interval_override")
     ovr_max = (
         int(raw_ovr_max)
         if isinstance(raw_ovr_max, int) and not isinstance(raw_ovr_max, bool) and raw_ovr_max >= 0
@@ -877,7 +898,12 @@ def resolve_exploration_cadence_policy(
         and raw_ovr_streak >= 1
         else None
     )
-    if ovr_max is None and ovr_gap is None and ovr_streak is None:
+    ovr_kb = (
+        int(raw_ovr_kb)
+        if isinstance(raw_ovr_kb, int) and not isinstance(raw_ovr_kb, bool) and raw_ovr_kb >= 0
+        else None
+    )
+    if ovr_max is None and ovr_gap is None and ovr_streak is None and ovr_kb is None:
         return declared_now
 
     raw_policy_rev = ckpt.get("exploration_policy_revision")
@@ -899,19 +925,27 @@ def resolve_exploration_cadence_policy(
                 ovr_gap = None
             if declared_now.impasse_restudy_streak != declared_at_override.impasse_restudy_streak:
                 ovr_streak = None
+            if (
+                declared_now.knowledge_curation_interval
+                != declared_at_override.knowledge_curation_interval
+            ):
+                ovr_kb = None
 
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
     eff_streak = ovr_streak if ovr_streak is not None else declared_now.impasse_restudy_streak
+    eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
     has_overrides = (
         (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
         or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
         or (ovr_streak is not None and ovr_streak != declared_now.impasse_restudy_streak)
+        or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
     )
     return ExplorationCadencePolicy(
         max_inflight_syntheses=eff_max,
         min_non_merge_nodes_between_syntheses=eff_gap,
         impasse_restudy_streak=eff_streak,
+        knowledge_curation_interval=eff_kb,
         has_overrides=has_overrides,
     )
 

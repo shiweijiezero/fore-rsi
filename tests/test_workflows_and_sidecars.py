@@ -33,7 +33,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     ExplorationSubmission,
 )
-from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+from forersi.workflow_runtimes.knowledge_store import validate_knowledge_tree
 from forersi.workflow_runtimes.lead_checker_workflow import load_pool_checkpoint
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
@@ -68,22 +68,34 @@ __all__ = [
 ]
 
 VALID_KNOWLEDGE_NOTE_BODY = (
-    "# Tiled SM80 Kernel Bandwidth Ceiling\n\n"
+    "# Shared-Memory Tiled Epilogue Fusion Raises SM80 c16 Throughput\n\n"
     "Fusing producer-consumer tiles into shared memory eliminates redundant global HBM round-trips "
-    "on c16 workloads. Across controlled c16 evaluations, tiled fusion reaches 168.0 tok/s (+68% "
-    "over the 100.0 tok/s baseline) while preserving exact fp16 numerical parity.\n\n"
+    "on c16 workloads, reaching 168.0 tok/s (+68% over the 100.0 tok/s baseline) while preserving "
+    "fp16 numerical parity.\n\n"
     "## Motivation\n"
-    "On batch-16 fp16 decode and prefill workloads (`c16`), unfused elementwise bias and activation "
-    "epilogues write full intermediate tensors back to global HBM before re-reading them in a second "
-    "kernel launch. That extra HBM round-trip saturates memory controllers at 100.0 tok/s while leaving "
-    "SM tensor cores under-utilized below 38% occupancy.\n\n"
+    "On batch-16 fp16 workloads, unfused elementwise bias and activation epilogues write full "
+    "intermediate tensors back to global HBM before re-reading them in a second kernel launch.\n\n"
+    "## Applicability\n"
+    "Applies to bandwidth-bound producer-consumer epilogues at concurrency c16 where tile working "
+    "sets fit within 48 KB of CTA shared memory.\n\n"
     "## Principles and Analysis\n"
-    "Keeping epilogue reductions inside CTA shared memory cuts global memory traffic by 42% and bounds "
-    "dram bytes per token strictly to primary weight and final output writes.\n\n"
-    "## Method\n"
-    "Stage 64x64 tiles in shared memory and fuse bias-activation writeback in one kernel launch.\n\n"
+    "Keeping epilogue reductions inside CTA shared memory cuts global memory traffic by 42% and "
+    "bounds DRAM bytes per token strictly to primary weight reads and final output writes.\n\n"
+    "## Method and Implementation\n"
+    "```python\n"
+    "def select_epilogue_tile(shared_kb: int) -> int:\n"
+    "    return 64 if shared_kb >= 48 else 32\n\n"
+    "assert select_epilogue_tile(48) == 64\n"
+    "```\n\n"
+    "## Experimental Setup\n"
+    "Evaluated on c16 fp16 kernel benchmark (`eval_kernel.py`) against the unmodified 100.0 tok/s "
+    "unfused baseline on local test unit gpu0.\n\n"
     "## Results and Boundaries\n"
-    "Reaches 168.0 tok/s on c16; register pressure increases above tile size 128.\n\n"
+    "Reaches 168.0 tok/s on c16; register pressure rises above tile size 128 and reduces occupancy.\n\n"
+    "## Pitfalls and Troubleshooting\n"
+    "Missing `__syncthreads()` before shared-memory epilogue reads races warp 0 against tail warps.\n\n"
+    "## Related Work\n"
+    "Complements CUTLASS EpilogueVisitorTree fusion patterns for dense GEMM epilogues.\n\n"
     "## References\n"
     "- Session node #1 raw benchmark artifacts (`artifacts/eval.json`).\n"
 )
@@ -169,9 +181,10 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'stop_conditions': ['Confirmed c16 throughput >= 160 tok/s'],\n"
         "                    'time_budget': 3600.0,\n"
         "                    'cost_budget': 25.0,\n"
+        "                    'knowledge_curation_interval': 1,\n"
         "                },\n"
         "                'agent_team': {\n"
-        "                    'roles': {'Explorer': alloc, 'Experimenter': alloc, 'Checker': alloc, 'Watchdog': alloc},\n"
+        "                    'roles': {'Explorer': alloc, 'Experimenter': alloc, 'Checker': alloc, 'Watchdog': alloc, 'Knowledge': alloc},\n"
         "                    'team_comments': [],\n"
         "                },\n"
         "                'environment_variables': {},\n"
@@ -241,7 +254,39 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            res = await client.call_tool('submit_experiment_report', {'exploration_id': eid})\n"
         "            assert not tool_err(res), res\n"
         "            return\n\n"
+        "        if 'submit_knowledge_turn' in tools:\n"
+        "            card_file = SESS_DIR / 'knowledge' / 'kernels' / 'tiled-sm80-ceiling.md'\n"
+        "            card_file.parent.mkdir(parents=True, exist_ok=True)\n"
+        "            card_file.write_text(KB_BODY, encoding='utf-8')\n"
+        "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
+        "            eval_json = pool.item_directory('1', pool.get('1').name) / 'artifacts' / 'eval.json'\n"
+        "            res = await client.call_tool('submit_knowledge_turn', {\n"
+        "                'summary': 'Distilled verified c16 shared-memory tiled epilogue card from node #1.',\n"
+        "                'inspected_primary_paths': [str(eval_json)],\n"
+        "            })\n"
+        "            assert not tool_err(res), res\n"
+        "            return\n\n"
+        "        if 'submit_knowledge_check' in tools and 'submit_publication_check' not in tools:\n"
+        "            card_file = SESS_DIR / 'knowledge' / 'kernels' / 'tiled-sm80-ceiling.md'\n"
+        "            res = await client.call_tool('submit_knowledge_check', {\n"
+        "                'approved': True,\n"
+        "                'independent_reconstruction': 'Verified 9-section card against node #1 raw artifacts/eval.json.',\n"
+        "                'inspected_primary_paths': [str(card_file)],\n"
+        "                'reason': 'Card prose, runnable code probe, and failure boundary match primary evidence.',\n"
+        "            })\n"
+        "            assert not tool_err(res), res\n"
+        "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
+        "            if 'submit_knowledge_check' in prompt and 'submit_knowledge_check' in tools:\n"
+        "                card_file = SESS_DIR / 'knowledge' / 'kernels' / 'tiled-sm80-ceiling.md'\n"
+        "                res = await client.call_tool('submit_knowledge_check', {\n"
+        "                    'approved': True,\n"
+        "                    'independent_reconstruction': 'Verified 9-section card against node #1 raw artifacts/eval.json.',\n"
+        "                    'inspected_primary_paths': [str(card_file)],\n"
+        "                    'reason': 'Card prose, runnable code probe, and failure boundary match primary evidence.',\n"
+        "                })\n"
+        "                assert not tool_err(res), res\n"
+        "                return\n"
         "            assert 'Here is the live on-disk picture for session' in prompt\n"
         "            assert 'Task Requirements (`shared/operator_intent.md`)' in prompt\n"
         "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
@@ -261,7 +306,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'exploration_item_id': eid,\n"
         "                    'approved': True,\n"
         "                    'adopted_conditions': ['c16'] if is_cand1 else [],\n"
-        "                    'approve_knowledge_note': True,\n"
         "                    'independent_reconstruction': f'Verified raw code and artifacts for #{eid}.',\n"
         "                    'adversarial_probe_attempted': 'Checked fp16 workload parity against #0.',\n"
         "                    'inspected_primary_paths': [str(SESS_DIR / 'shared' / 'operator_intent.md'), str(eval_json)],\n"
@@ -387,13 +431,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'analysis_summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
         "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
-        "                        'knowledge_note': {\n"
-        "                            'kind': 'knowledge',\n"
-        "                            'relative_path': 'kernels/tiled-sm80-ceiling.md',\n"
-        "                            'title': 'Tiled SM80 Kernel Bandwidth Ceiling',\n"
-        "                            'summary': 'Shared-memory tiled epilogue fusion reaches 1.68x on c16.',\n"
-        "                            'body_markdown': KB_BODY,\n"
-        "                        },\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                return\n\n"
@@ -503,14 +540,17 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert win_item.adopted_conditions == ["c16"]
         assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
-        assert (sess_dir / "shared" / "research_corpus.md").is_file()
-        assert (sess_dir / "shared" / "target_profile.md").is_file()
-        assert (sess_dir / "shared" / "experiment_runbook.md").is_file()
+        assert {p.name for p in (sess_dir / "shared").glob("*.md")} == {
+            "operator_intent.md",
+            "target_profile.md",
+            "experiment_runbook.md",
+        }
         assert (sess_dir / "report.md").is_file()
         assert (sess_dir / "explorations" / "frontier_brief.md").is_file()
 
-        kb_dir = sess_dir / "knowledge_base"
-        assert (kb_dir / "knowledge" / "kernels" / "tiled-sm80-ceiling.md").is_file()
+        kb_dir = sess_dir / "knowledge"
+        assert (kb_dir / "index.md").is_file()
+        assert (kb_dir / "kernels" / "tiled-sm80-ceiling.md").is_file()
         validate_knowledge_tree(kb_dir, source="session")
 
         # 1b. Verify structured `runtime/activity.jsonl`, attached `sidecar-watchdog` clock delegation,
@@ -622,7 +662,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
 def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Adopt verified `--reference` frontier/reclaimed nodes and auto-bind `SidecarKnowledgeWorkflow`."""
+    """Adopt verified `--reference` frontier/reclaimed nodes cleanly and auto-bind `SidecarKnowledgeLiveWorkflow`."""
     output_dir = isolated_forersi_sandbox.output_dir
     cache_dir = isolated_forersi_sandbox.cache_dir
     cached_repo = cache_dir / "repos" / "ref-engine"
@@ -829,8 +869,10 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     assert (archive_dir / "messages" / "global.md").is_file()
     assert (archive_dir / "explorers.md").is_file()
     assert (archive_dir / "one_off_scratch_dump.py").is_file()
-    assert (next_wf.shared_directory / "target_profile.md").is_file()
-    assert (next_wf.shared_directory / "experiment_runbook.md").is_file()
+    assert (archive_dir / "target_profile.md").is_file()
+    assert (archive_dir / "experiment_runbook.md").is_file()
+    assert not (next_wf.shared_directory / "target_profile.md").exists()
+    assert not (next_wf.shared_directory / "experiment_runbook.md").exists()
     assert (next_wf.shared_directory / "eval_probe.py").is_file()
     assert not (next_wf.shared_directory / "messages").exists()
     assert not (next_wf.shared_directory / "explorers.md").exists()
@@ -865,8 +907,8 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     root0 = direct_wf.exploration_pool.get("0")
     assert (Path(root0.code_workspace_path or "") / "reclaimed_mature.py").is_file()
 
-    # Enclosing parent session auto-binds into nested `SidecarKnowledgeWorkflow`.
-    nested_kb_dir = next_wf.session_directory / "subworkflows" / "sidecar-knowledge"
+    # Enclosing parent session auto-binds into nested `SidecarKnowledgeLiveWorkflow`.
+    nested_kb_dir = next_wf.session_directory / "subworkflows" / "sidecar-knowledge-live"
     write_private_text(
         next_wf.session_directory / "runtime" / "workflow.json",
         json.dumps(
@@ -874,8 +916,8 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         )
         + "\n",
     )
-    kb_wf = forersi.SidecarKnowledgeWorkflow(
-        WorkflowConfig(workflow_name="sidecar-knowledge"),
+    kb_wf = forersi.SidecarKnowledgeLiveWorkflow(
+        WorkflowConfig(workflow_name="sidecar-knowledge-live"),
         nested_kb_dir,
     )
     assert len(kb_wf.reference_sessions) == 1

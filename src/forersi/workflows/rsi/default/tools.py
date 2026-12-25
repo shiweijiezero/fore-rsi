@@ -461,21 +461,21 @@ class SupervisorAgent(BaseAgent):
                     snapshot_session_skills(inner_dir, resolved_outer_skills, additive=True)
         extra_outer_kbs = [
             kb
-            for kb in self.workflow.session_knowledge_bases
-            if kb.slug != "rsi-default" and kb.name != "rsi-default"
+            for kb in self.workflow.session_knowledge
+            if kb.slug != "workflows" and kb.name != "workflows"
         ]
         if extra_outer_kbs:
             from forersi.workflow_runtimes.knowledge import (
-                resolve_knowledge_base_specs,
-                snapshot_session_knowledge_bases,
+                resolve_knowledge_specs,
+                snapshot_session_knowledge,
             )
 
             with suppress(OSError, ValueError):
-                resolved_outer_kbs = resolve_knowledge_base_specs(
+                resolved_outer_kbs = resolve_knowledge_specs(
                     [kb.directory for kb in extra_outer_kbs]
                 )
                 if resolved_outer_kbs:
-                    snapshot_session_knowledge_bases(inner_dir, resolved_outer_kbs, additive=True)
+                    snapshot_session_knowledge(inner_dir, resolved_outer_kbs, additive=True)
 
         inner_rev_path: str | None = None
         if has_explicit_submission:
@@ -688,8 +688,9 @@ class SupervisorAgent(BaseAgent):
             raise ToolError(
                 "`inspected_files` cannot contain only derived summary Markdown (`record.md`, "
                 "`watchdog/*.md`) or runtime metadata (`checkpoint.json`, `workflow.json`); "
-                "inspect primary inner `shared/{research_corpus.md,target_profile.md,reference_landmarks.json}`, "
-                "candidate business source files under `workspaces/`, raw `artifacts/`, `lineage.sqlite3`, or transcripts."
+                "inspect primary inner `shared/{target_profile.md,reference_landmarks.json}`, "
+                "`knowledge/`, candidate business source files under `workspaces/`, raw `artifacts/`, "
+                "`lineage.sqlite3`, or transcripts."
             )
         if review.requires_workflow_change and not (
             review.target_bottleneck_summary and review.target_bottleneck_summary.strip()
@@ -1073,7 +1074,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
-    mounts_session_knowledge_bases = False
+    mounts_session_knowledge = False
     allows_team_messaging = False
     activity_kind = "reviewing"
     pass1_tools = ExpectedToolCalls(

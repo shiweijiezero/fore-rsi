@@ -36,11 +36,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     collect_workspace_code_footprint,
 )
-from forersi.workflow_runtimes.pool_handoff import extract_recent_retired_ledger_entries
 from forersi.workflow_runtimes.shared_docs import (
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
-    extract_session_untested_leads,
 )
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -858,22 +856,13 @@ def collect_pool_register_state(
             and item.exploration_id != BASELINE_ID
             and item.status == "retired"
             and why
+            and (item.exploration_id, " ".join(item.name.split()).lower()) not in seen_dead
         ):
             dead_ends.append(f"- `#{item.exploration_id}` ({item.name}): {why}")
             seen_dead.add((item.exploration_id, " ".join(item.name.split()).lower()))
             if len(dead_ends) >= 5:
                 break
     dead_ends.reverse()
-    if len(dead_ends) < 5:
-        prior = [
-            fmt
-            for cid, title, _, fmt in extract_recent_retired_ledger_entries(
-                session_dir / SHARED_DIR_NAME / "decision_ledger.md", max_entries=10
-            )
-            if (cid, " ".join(title.split()).lower()) not in seen_dead
-        ]
-        if prior:
-            dead_ends = prior[-(5 - len(dead_ends)) :] + dead_ends
 
     base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
     base_lines: int | None = None
@@ -998,7 +987,6 @@ def build_and_persist_working_register(
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
         target_session, resolved_items, active_workspace_override=active_workspace
     )
-    untested = extract_session_untested_leads(shared_dir / "research_corpus.md", resolved_items)
     lit_dir, repos_dir = resolve_cache_subdirs(target_session)
     papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
 
@@ -1062,11 +1050,6 @@ def build_and_persist_working_register(
             f"- Primary cache inventory: literature=`{lit_dir}` ({papers_n} unpacked) | repos=`{repos_dir}` ({repos_n} cloned)",
         ]
     )
-    if untested:
-        lines.append(
-            "- Untested primary leads in `shared/research_corpus.md`: "
-            + ", ".join(f"`{u}`" for u in untested[:10])
-        )
     if dead_ends:
         lines.extend(["\n## Recently Falsified Dead Ends (Do Not Repeat)", *dead_ends])
     if reanchor_paths:

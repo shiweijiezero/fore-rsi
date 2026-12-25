@@ -107,19 +107,20 @@ SIGKILL / OOM 执行自动拉起）在额度重置后自动恢复。
 反例：
 从 `forersi` 导入 `TaskDefaultWorkflow`，按需定制 `agent_roles`、
 `effective_team_roles`、`extra_role_tools`、`prompts_dirs`、
-`knowledge_base_dirs`、`extra_prompt_context()` 或各阶段提交校验钩子
+`knowledge`、`knowledge_dirs`、`extra_prompt_context()` 或各阶段提交校验钩子
 （`validate_direction_submission`、`validate_experiment_report` 等）。
 
 正例：
 如果任务适合“多路探索 + 实验评测 + 独立盲审”模式，直接继承 `TaskDefaultWorkflow`
-就能复用整套调度池，在子类中叠加领域提示词与内置知识库：
+就能复用整套调度池，在子类中叠加领域提示词与内置知识包：
 
 class KernelTaskWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-kernel"
+    knowledge = ("general", "kernel-tuning")
     prompts_dirs = (PACKAGE_DIR / "prompts", *TaskDefaultWorkflow.prompts_dirs)
-    knowledge_base_dirs = (
-        PACKAGE_DIR / "knowledge_base",
-        *TaskDefaultWorkflow.knowledge_base_dirs,
+    knowledge_dirs = (
+        PACKAGE_DIR / "knowledge",
+        *TaskDefaultWorkflow.knowledge_dirs,
     )
 ```
 

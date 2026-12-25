@@ -34,7 +34,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
 )
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
-from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
+from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
@@ -61,8 +61,8 @@ class ForersiMaintainWorkflow(
 
     workflow_name = "forersi-maintain"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
-    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("forersi-maintain",)
-    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    knowledge: ClassVar[tuple[str | Path, ...]] = ("workflows",)
+    knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
         MaintainerAgent.role_name: MaintainerAgent,
@@ -667,7 +667,7 @@ class ForersiMaintainWorkflow(
 
         for raw_wd in effective_roles.get("Watchdog", ()):
             candidate = raw_wd.model_copy(
-                update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
             )
             pair = (
                 canonical_harness_name(candidate.harness)
@@ -690,7 +690,7 @@ class ForersiMaintainWorkflow(
             for alloc in effective_roles.get(donor_role, ()):
                 if alloc.quota != 0:
                     return alloc.model_copy(
-                        update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                     )
         return None
 

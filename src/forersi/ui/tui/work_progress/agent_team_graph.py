@@ -377,6 +377,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             "experimenters": "Experiment pool",
             "checkers": "Review pool",
             "watchdogs": "Oversight pool",
+            "knowledge": "Knowledge pool",
         }
         if key := builtin_titles.get(workgroup):
             return self.app.tr(key)
@@ -942,7 +943,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     else self.app.tr("Analyzing results…")
                 ),
                 "check_publication": blind_check_label,
+                "check_knowledge": blind_check_label,
                 "blind_check": blind_check_label,
+                "curate_batch": self.app.tr("Curating knowledge…"),
+                "distill_reference": self.app.tr("Distilling reference knowledge…"),
+                "survey_and_screen": self.app.tr("Surveying primary sources…"),
+                "author_knowledge": self.app.tr("Authoring knowledge cards…"),
                 "check_workflow": (
                     self.app.tr("Auditing {item} publication…").format(item=item_tag)
                     if item_tag
