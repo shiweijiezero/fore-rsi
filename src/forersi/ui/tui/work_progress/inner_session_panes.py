@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import subprocess
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -17,10 +16,14 @@ from typing import Any
 
 from loguru import logger
 
-from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
+from forersi.agent_runtimes.base_runtime import (
+    AGENT_STATE_METADATA_KEY,
+    member_pane_key,
+    parse_member_pane_key,
+)
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
-    list_saved_member_transcript_files,
+    member_transcript_signature,
     resolve_external_session_member_roster,
     sync_dormant_member_pane,
     workgroup_order,
@@ -246,10 +249,6 @@ class InnerSessionPaneRegistry:
 
             states_signature = file_stat_signature(states_file)
             harnesses_signature = _fast_harnesses_roster_signature(harnesses_directory)
-            transcript_signatures = read_member_transcript_signatures(
-                states_file,
-                has_states=(states_signature is not None and not is_ssh_mirror),
-            )
             inner_prefix = f"forersi.inner.{inner_session.name}."
             viewed_inner_keys = tuple(
                 sorted(
@@ -268,6 +267,39 @@ class InnerSessionPaneRegistry:
                 and existing_coord[0]
                 and existing_coord[0] in viewed_pane_ids
             )
+            is_zh = language == "zh"
+            viewed_members: list[tuple[str, str]] = []
+            for viewed_key in viewed_inner_keys:
+                parsed_pair = parse_member_pane_key(viewed_key.removeprefix(inner_prefix))
+                if parsed_pair is not None and not (
+                    coord_attach_live and parsed_pair == ("global", "coordinator")
+                ):
+                    viewed_members.append(parsed_pair)
+            viewed_transcript_sigs: dict[tuple[str, str], tuple[object, ...]] = (
+                await asyncio.to_thread(
+                    _collect_member_transcript_signatures,
+                    session_directory,
+                    viewed_members,
+                    is_zh=is_zh,
+                )
+                if viewed_members
+                else {}
+            )
+            mounted_state = self.sessions.setdefault(
+                inner_session.name,
+                MountedInnerSessionPanes(),
+            )
+            inactive_transcript_sigs: (
+                tuple[tuple[tuple[str, str], tuple[object, ...]], ...] | None
+            ) = (
+                await asyncio.to_thread(
+                    _collect_inactive_session_transcript_signatures,
+                    session_directory,
+                    is_zh=is_zh,
+                )
+                if not inner_session.live
+                else None
+            )
             combined_signature = (
                 inner_session.live,
                 inner_session.state,
@@ -275,11 +307,10 @@ class InnerSessionPaneRegistry:
                 viewed_inner_keys,
                 states_signature,
                 harnesses_signature,
-                transcript_signatures if (viewed_inner_keys or not inner_session.live) else None,
-            )
-            mounted_state = self.sessions.setdefault(
-                inner_session.name,
-                MountedInnerSessionPanes(),
+                language,
+                tuple(sorted(viewed_transcript_sigs.items()))
+                if inner_session.live
+                else inactive_transcript_sigs,
             )
             mounted_panes_intact = all(
                 panes_by_key.get(pane_key, ("", "", True))[1] == terminal_id
@@ -295,6 +326,7 @@ class InnerSessionPaneRegistry:
                 session_live=inner_session.live,
                 saved_pairs=saved_pairs,
             )
+            inactive_sig_lookup = dict(inactive_transcript_sigs) if inactive_transcript_sigs else {}
             all_mounted = True
             active_pane_keys: set[str] = set()
             for (
@@ -331,21 +363,17 @@ class InnerSessionPaneRegistry:
                 hydrate_full_dormant = (not inner_session.live) or is_pane_viewed
                 transcript_signature: object = None
                 if hydrate_full_dormant and not attach_live_now:
-                    transcript_signature = (
-                        file_stat_signature(Path(transcript_path))
-                        if (transcript_path and not is_ssh_mirror)
-                        else None
-                    )
+                    pair = (workgroup_name, agent_name)
+                    transcript_signature = viewed_transcript_sigs.get(
+                        pair
+                    ) or inactive_sig_lookup.get(pair)
                     if transcript_signature is None:
-                        saved_files = await asyncio.to_thread(
-                            list_saved_member_transcript_files,
+                        transcript_signature = await asyncio.to_thread(
+                            member_transcript_signature,
                             session_directory,
                             workgroup_name,
                             agent_name,
-                        )
-                        transcript_signature = (
-                            len(saved_files),
-                            *(file_stat_signature(path) for path in saved_files[-4:]),
+                            is_zh=is_zh,
                         )
                 member_signature = (
                     inner_session.live,
@@ -491,24 +519,27 @@ def _fast_harnesses_roster_signature(harnesses_directory: Path) -> tuple[object,
     return tuple(sigs)
 
 
-def read_member_transcript_signatures(
-    states_file: Path,
+def _collect_member_transcript_signatures(
+    session_directory: Path,
+    members: Sequence[tuple[str, str]],
     *,
-    has_states: bool,
-) -> tuple[tuple[str, tuple[int, int] | None], ...]:
-    """Extract `(transcript_path, file_stat_signature)` tuples from `agent_states.json`."""
-    if not has_states:
-        return ()
-    try:
-        loaded = json.loads(states_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return ()
-    if not isinstance(loaded, Mapping):
-        return ()
-    signatures: list[tuple[str, tuple[int, int] | None]] = []
-    for entry in loaded.get("members", ()) or ():
-        if isinstance(entry, Mapping):
-            transcript_path = str(entry.get("transcript_path") or "").strip()
-            if transcript_path:
-                signatures.append((transcript_path, file_stat_signature(Path(transcript_path))))
-    return tuple(signatures)
+    is_zh: bool,
+) -> dict[tuple[str, str], tuple[object, ...]]:
+    """Compute real on-disk transcript signatures for `members` across local and `--ssh` mirrors."""
+    return {
+        pair: member_transcript_signature(session_directory, pair[0], pair[1], is_zh=is_zh)
+        for pair in dict.fromkeys(members)
+    }
+
+
+def _collect_inactive_session_transcript_signatures(
+    session_directory: Path,
+    *,
+    is_zh: bool,
+) -> tuple[tuple[tuple[str, str], tuple[object, ...]], ...]:
+    """Compute sorted on-disk transcript signatures across all saved members of a stopped session."""
+    saved = sorted(discover_saved_members(session_directory))
+    return tuple(
+        (pair, member_transcript_signature(session_directory, pair[0], pair[1], is_zh=is_zh))
+        for pair in saved
+    )

@@ -170,18 +170,48 @@ impl HeadlessServer {
         };
         let focus_before = self.shell_focus_targets();
         let focused_tabs_before = self.focused_shell_tabs();
+        let topology = self.client_shell_topology();
         for client in self
             .clients
             .values_mut()
             .filter(|client| client.is_shell_client())
         {
-            if let Some(location) = client.shell_location.as_mut() {
-                location.focus_tab(workspace_id.clone(), tab_id.clone());
-            }
+            let location = client.shell_location.get_or_insert_with(|| {
+                crate::server::clients::ClientShellLocation {
+                    focused_workspace_id: topology.focused_workspace_id.clone(),
+                    active_tab_ids: topology.active_tab_ids.clone(),
+                }
+            });
+            location.reconcile(&topology);
+            location.focus_tab(workspace_id.clone(), tab_id.clone());
         }
+        let client_focus_changed = focus_before
+            .iter()
+            .any(|(client_id, before)| self.shell_focus_target(*client_id) != *before);
         let (lost, gained) =
             self.shell_location_focus_transitions(focus_before, &focused_tabs_before);
-        self.app.accept_current_focus_with_api_events();
+        let attached_before = self.app.attached_clients;
+        self.sync_viewed_pane_state();
+        let emitted_on_attach = attached_before == 0 && self.app.attached_clients > 0;
+        let current_focus = self.app.state.active.and_then(|idx| {
+            self.app
+                .state
+                .workspaces
+                .get(idx)
+                .and_then(|workspace| workspace.focused_pane_id().map(|pane_id| (idx, pane_id)))
+        });
+        if current_focus != self.app.last_focus {
+            self.app.last_focus = current_focus;
+            if !emitted_on_attach {
+                if let Some((ws_idx, pane_id)) = current_focus {
+                    self.app.emit_focus_api_events(ws_idx, pane_id);
+                }
+            }
+        } else if client_focus_changed && !emitted_on_attach {
+            if let Some((ws_idx, pane_id)) = current_focus {
+                self.app.emit_focus_api_events(ws_idx, pane_id);
+            }
+        }
         self.send_shell_focus_transitions(&lost, &gained);
     }
 
@@ -954,6 +984,7 @@ impl HeadlessServer {
         {
             self.reconcile_client_shell_locations();
         }
+        self.sync_viewed_pane_state();
         let geometry_changed =
             method_claims_geometry && self.reapply_controlled_shell_tab_geometry(false);
         changed | geometry_changed
@@ -995,13 +1026,15 @@ impl HeadlessServer {
                 &focused_tabs_after,
             );
         }
-        if focus_before != focus_after {
+        let attached_before = self.app.attached_clients;
+        self.sync_viewed_pane_state();
+        let emitted_on_attach = attached_before == 0 && self.app.attached_clients > 0;
+        if !emitted_on_attach && focus_before != focus_after {
             if let Some(target) = focus_after {
                 self.app
                     .emit_focus_api_events(target.workspace_index, target.pane_id);
             }
         }
-        self.sync_viewed_pane_state();
         let geometry_changed = method_claims_geometry
             && if reconcile {
                 self.reapply_controlled_shell_tab_geometry(false)

@@ -706,22 +706,6 @@ impl App {
         });
     }
 
-    pub(crate) fn accept_current_focus_with_api_events(&mut self) {
-        let current_focus = self.state.active.and_then(|idx| {
-            self.state
-                .workspaces
-                .get(idx)
-                .and_then(|workspace| workspace.focused_pane_id().map(|pane_id| (idx, pane_id)))
-        });
-        if current_focus == self.last_focus {
-            return;
-        }
-        self.last_focus = current_focus;
-        if let Some((ws_idx, pane_id)) = current_focus {
-            self.emit_focus_api_events(ws_idx, pane_id);
-        }
-    }
-
     pub(crate) fn emit_focus_api_events(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
         self.emit_event(crate::api::types::EventEnvelope {
             event: crate::api::types::EventKind::WorkspaceFocused,

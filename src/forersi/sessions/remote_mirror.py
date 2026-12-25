@@ -34,7 +34,7 @@ from loguru import logger
 from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
-    list_saved_member_transcript_files,
+    member_transcript_signature,
     resolve_external_session_member_roster,
     sync_dormant_member_pane,
     workgroup_order,
@@ -609,15 +609,12 @@ class RemoteSessionMirror:
             hydrate_full_dormant = (not session_live) or is_pane_viewed
             transcript_signature: object = None
             if hydrate_full_dormant and not attach_live_now:
-                saved_files = await asyncio.to_thread(
-                    list_saved_member_transcript_files,
+                transcript_signature = await asyncio.to_thread(
+                    member_transcript_signature,
                     self.mirror_directory,
                     workgroup_name,
                     agent_name,
-                )
-                transcript_signature = (
-                    len(saved_files),
-                    *(mirror_file_stat_signature(path) for path in saved_files[-4:]),
+                    is_zh=(language == "zh"),
                 )
             member_signature = (
                 session_live,
@@ -1009,15 +1006,6 @@ def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]
                     if child.is_dir():
                         roots.append((f"{inner_scope}/subworkflows/{child.name}", child))
     return roots
-
-
-def mirror_file_stat_signature(file_path: Path) -> tuple[int, int] | None:
-    """Return `(st_mtime_ns, st_size)` for `file_path`, or `None` when missing."""
-    try:
-        stat_result = file_path.stat()
-    except OSError:
-        return None
-    return (stat_result.st_mtime_ns, stat_result.st_size)
 
 
 def is_mirrored_task_revision_path(relative_posix: str) -> bool:

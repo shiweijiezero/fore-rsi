@@ -190,13 +190,25 @@ def _read_viewer_owner(record_path: Path) -> tuple[int, float] | None:
     return None
 
 
+def _is_viewer_process(proc: psutil.Process) -> bool:
+    """Return `True` when `proc` is an embedded `Work progress` viewer process."""
+    with suppress(psutil.Error, OSError):
+        return any(
+            "work-progress-runtime" in arg or "work_progress_runner" in arg
+            for arg in proc.cmdline()
+        )
+    return False
+
+
 def _claim_viewer_instance(herdr_session: str) -> Path:
     record_path = user_state_dir() / "sessions" / herdr_session / _VIEWER_INSTANCE_FILENAME
     my_pid = os.getpid()
     if (prior := _read_viewer_owner(record_path)) is not None and prior[0] != my_pid:
         with suppress(psutil.Error, OSError):
             proc = psutil.Process(prior[0])
-            if prior[1] <= 0.0 or abs(process_create_time(proc) - prior[1]) <= 2.0:
+            if _is_viewer_process(proc) and (
+                prior[1] <= 0.0 or abs(process_create_time(proc) - prior[1]) <= 2.0
+            ):
                 proc.terminate()
                 _, alive = psutil.wait_procs([proc], timeout=0.3)
                 for p in alive:

@@ -61,7 +61,13 @@ from forersi.config import (
     ui_language_path,
 )
 from forersi.utils.math_text import render_markdown_math
-from forersi.utils.terminal import PaneLocation, ensure_terminal_pane, report_terminal_metadata
+from forersi.utils.terminal import (
+    DORMANT_JSON_WIRE_BYTE_CAP,
+    PaneLocation,
+    clamp_dormant_text_to_json_budget,
+    ensure_terminal_pane,
+    report_terminal_metadata,
+)
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 
 __all__ = [
@@ -95,9 +101,8 @@ __all__ = [
     "workgroup_order",
 ]
 
-DORMANT_RENDER_BYTE_CAP = 48_000_000
+DORMANT_RENDER_BYTE_CAP = DORMANT_JSON_WIRE_BYTE_CAP
 DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
-DORMANT_FOLD_OSC_RE = re.compile(r"\x1b\]777;fold;\d+;[A-Za-z0-9+/=]*\x07")
 MAX_FOLD_DETAIL_LINES = 80
 MAX_FOLD_DETAIL_CHARS = 4_800
 _FOLD_ID_FILE_STRIDE = 1_000_000
@@ -499,7 +504,12 @@ def format_dormant_member_transcript(
     )
     raw_body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     body = (
-        trim_dormant_body_lines_to_byte_cap(raw_body, DORMANT_RENDER_BYTE_CAP, is_zh=is_zh)
+        clamp_dormant_text_to_json_budget(
+            raw_body,
+            DORMANT_RENDER_BYTE_CAP,
+            is_zh=is_zh,
+            preserve_header=False,
+        )
         if raw_body
         else ""
     )
@@ -1292,32 +1302,6 @@ def _strip_leading_speaker_prefix(
             remainder.pop(0)
         return remainder
     return [ln.rstrip() for ln in lines]
-
-
-def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
-    """Strip oldest hidden OSC-777 Base64 fold attachments when above `max_bytes`, keeping 100% of visible turns."""
-    _ = is_zh
-    if len(raw_body) * 4 <= max_bytes:
-        return raw_body
-    encoded = raw_body.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return raw_body
-
-    lines = raw_body.split("\n")
-    excess_bytes = len(encoded) - max_bytes
-    reclaimed = 0
-    for idx, line in enumerate(lines):
-        if reclaimed >= excess_bytes:
-            break
-        if line.startswith(DORMANT_FOLD_OSC_PREFIX):
-            stripped_line = DORMANT_FOLD_OSC_RE.sub("", line, count=1)
-            saved = len(line.encode("utf-8", errors="replace")) - len(
-                stripped_line.encode("utf-8", errors="replace")
-            )
-            if saved > 0:
-                lines[idx] = stripped_line
-                reclaimed += saved
-    return "\n".join(lines)
 
 
 def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
