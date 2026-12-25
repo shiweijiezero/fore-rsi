@@ -206,9 +206,16 @@ class ExplorerPoolDriver:
                     f"Explorer slot #{slot.slot_index} bound to #{slot.active_item_id} has no "
                     f"healthy quota in locked model family {locked_family!r}: {reason}"
                 )
+            is_yielding_to_bound_overflow = (
+                slot.active_item_id is None
+                and self.primary_study_owner_slot != slot.slot_index
+                and self.baseline_claim_owner_slot != slot.slot_index
+                and self._has_waiting_bound_overflow_slot(slot)
+            )
             should_sleep = (
                 not can_proceed
                 or family_quota_blocked
+                or is_yielding_to_bound_overflow
                 or (self.workflow.has_pending_closeout_request() and slot.active_item_id is None)
                 or (
                     slot.active_item_id is None
@@ -231,6 +238,7 @@ class ExplorerPoolDriver:
                 )
                 if slot.agent is not None and (
                     is_unbound_overflow_slot
+                    or is_yielding_to_bound_overflow
                     or self.workflow.agent_scheduler.is_agent_over_quota(slot.agent)
                 ):
                     async with self._slot_lock(slot.slot_index):
@@ -246,6 +254,25 @@ class ExplorerPoolDriver:
                                 )
                                 slot.agent = None
                                 slot.saved_agent_name = None
+                                self.workflow.save_checkpoint()
+                                await self.broadcast_wake()
+                        elif is_yielding_to_bound_overflow and slot.agent is not None:
+                            if (
+                                not slot.agent.foreground_turn_lock.locked()
+                                and not slot.agent.agent_runtime.turn_active
+                                and slot.agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+                                and self._has_waiting_bound_overflow_slot(slot)
+                            ):
+                                successor_name = await retire_agent_onto_successor_seat(
+                                    slot.agent,
+                                    reason=(
+                                        "Yielded idle Explorer slot so an in-flight overflow "
+                                        "node can finish"
+                                    ),
+                                )
+                                slot.agent = None
+                                slot.saved_agent_name = successor_name
+                                slot.pending_failover_briefing_member = None
                                 self.workflow.save_checkpoint()
                         else:
                             await self._retire_slot_agent_if_over_quota(
@@ -2310,26 +2337,54 @@ class ExplorerPoolDriver:
             slot.feedback = None
 
     def _locked_slot_model_family(self, slot: ExplorerSlot) -> str | None:
-        """Return the locked model family for `slot` while `slot.active_item_id` is unsettled."""
+        """Return the locked model family for `slot` while `slot.active_item_id` is unsettled.
+
+        Releases the lock (`None`) if the operator has explicitly removed that model family from
+        `Explorer`'s declared quotas so in-flight nodes hand off cleanly to currently configured
+        models instead of sleeping permanently, while preserving the lock whenever the family
+        remains configured and is only temporarily quota-exhausted.
+        """
         if slot.active_item_id is None:
             return None
+        family: str | None = None
         if slot.agent is not None:
             cfg = slot.agent.agent_runtime.agent_config
-            return infer_model_family(cfg.harness, cfg.model)
-        if slot.preferred_settings is not None:
-            return infer_model_family(slot.preferred_settings[0], slot.preferred_settings[1])
-        with suppress(FileNotFoundError):
-            bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
-            if bound_item.explorer_model:
-                return infer_model_family("", bound_item.explorer_model)
-        if slot.saved_agent_name:
-            saved_cfg = self.workflow.resolve_saved_member_agent_config(
-                ExplorerAgent.role_name,
-                slot.saved_agent_name,
-            )
-            if saved_cfg is not None and (saved_cfg.model or saved_cfg.harness):
-                return infer_model_family(saved_cfg.harness, saved_cfg.model)
-        return None
+            family = infer_model_family(cfg.harness, cfg.model)
+        elif slot.preferred_settings is not None:
+            family = infer_model_family(slot.preferred_settings[0], slot.preferred_settings[1])
+        else:
+            with suppress(FileNotFoundError):
+                bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
+                if bound_item.explorer_model:
+                    family = infer_model_family("", bound_item.explorer_model)
+            if family is None and slot.saved_agent_name:
+                saved_cfg = self.workflow.resolve_saved_member_agent_config(
+                    ExplorerAgent.role_name,
+                    slot.saved_agent_name,
+                )
+                if saved_cfg is not None and (saved_cfg.model or saved_cfg.harness):
+                    family = infer_model_family(saved_cfg.harness, saved_cfg.model)
+        if family is None:
+            return None
+        if not self.workflow.agent_scheduler.has_configured_role_family(ExplorerAgent, family):
+            return None
+        return family
+
+    def _has_waiting_bound_overflow_slot(self, yielding_slot: ExplorerSlot) -> bool:
+        """Return whether a bound overflow `ExplorerSlot` is blocked waiting for an active seat."""
+        if not any(
+            req.role is ExplorerAgent for req in self.workflow.agent_scheduler.waiting_requests
+        ):
+            return False
+        authorized = self.workflow.authorized_explorer_slots()
+        return any(
+            peer is not yielding_slot
+            and peer.active_item_id is not None
+            and peer.agent is None
+            and peer.state != ExplorerStep.AWAIT_EXPERIMENT
+            and peer.slot_index >= authorized
+            for peer in self.slots
+        )
 
     def _session_has_other_live_progress(self, waiting_slot: ExplorerSlot) -> bool:
         """Return whether sibling Explorer families or Experimenter runs can still advance."""
@@ -2399,6 +2454,8 @@ class ExplorerPoolDriver:
             )
             slot.pending_failover_briefing_member = prior_full_name
         slot.agent = None
+        slot.preferred_settings = None
+        slot.preferred_profile = None
         slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
         self.workflow.save_checkpoint()
         return True
@@ -2558,6 +2615,8 @@ class ExplorerPoolDriver:
                         self.workflow.request_report_refresh()
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
+            if slot.slot_index >= self.workflow.authorized_explorer_slots():
+                await self.broadcast_wake()
             return created
 
     async def rotate_over_quota_idle_agents(self) -> None:
@@ -2611,9 +2670,13 @@ class ExplorerPoolDriver:
         if retired_any:
             self.workflow.publish_agent_states()
 
-        # Pass 2: spawn replacements only for eligible slots once all over-quota agents are freed.
+        # Pass 2: spawn replacements only for regular eligible slots once over-quota agents are freed;
+        # bound overflow slots (`slot_index >= authorized`) acquire a seat asynchronously in `run_slot_loop`.
         if workspace_id is not None:
+            authorized = self.workflow.authorized_explorer_slots()
             for slot in sorted(slots_to_replace, key=lambda s: s.slot_index):
+                if slot.slot_index >= authorized:
+                    continue
                 locked_family = self._locked_slot_model_family(slot)
                 if not self.workflow.agent_scheduler.has_healthy_quota(
                     (ExplorerAgent,),
