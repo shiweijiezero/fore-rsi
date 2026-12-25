@@ -153,6 +153,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         prenode_rows,
         app.show_live_progress,
         round(app.usage_summary.active_seconds or 0.0) // 60,
+        app.active_nodes_timing_signature(include_minutes=True),
         static_section_sig,
     )
     cached_static = details.overview_static_cache
@@ -744,7 +745,13 @@ def render_overview_measurements(
     baseline_sig = tuple(
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
-    skel_key = (app.language, avail_width, tuple(items), baseline_sig)
+    skel_key = (
+        app.language,
+        avail_width,
+        tuple(items),
+        baseline_sig,
+        app.active_nodes_timing_signature(include_minutes=False),
+    )
     cached_skel = details.overview_benchmark_cache
     if (
         cached_skel is not None

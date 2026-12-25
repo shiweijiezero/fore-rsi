@@ -363,15 +363,7 @@ class ProgressDetails(Vertical):
             )
             avail_width = self.available_content_width()
             prenode_sig = tuple(active_prenode_activities(self))
-            exploring_subphase_sig = (
-                tuple(
-                    (it.exploration_id, self.app.live_exploring_subphase(it))
-                    for it in self.app.items
-                    if it.status == "exploring" and it.exploration_id is not None
-                )
-                if self.app.show_live_progress
-                else ()
-            )
+            active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
             sig = (
                 lang,
                 avail_width,
@@ -383,7 +375,7 @@ class ProgressDetails(Vertical):
                 self.app.has_task_report,
                 self.app.session_progress,
                 prenode_sig,
-                exploring_subphase_sig,
+                active_timing_sig,
                 tuple(self.app.items),
                 self.app.root_inner_sessions,
                 getattr(self.app, "inner_experiment_pulse", None),
@@ -425,6 +417,7 @@ class ProgressDetails(Vertical):
                 usage.unpriced_models,
                 self.app.task_budgets,
                 getattr(self.app, "resource_telemetry", None),
+                self.app.active_nodes_timing_signature(include_minutes=True),
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:

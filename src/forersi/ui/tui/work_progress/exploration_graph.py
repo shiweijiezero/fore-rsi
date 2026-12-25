@@ -738,7 +738,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
     def tick_live_durations(self, *, now_epoch: float | None = None) -> None:
         """Incrementally update minute-granularity total and phase labels ONLY on minute crossings."""
-        if not self.cards or not self.display or not self.app.show_live_progress:
+        if not self.cards or not self.app.show_live_progress:
             return
         resolved_now = time.time() if now_epoch is None else now_epoch
         is_compact = self.zoom_percent < 100
@@ -795,7 +795,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 if dirty_min is None or r0 < dirty_min:
                     dirty_min = r0
                 dirty_max = max(dirty_max, r1)
-        if dirty_min is not None and dirty_max > dirty_min and self.is_mounted:
+        if dirty_min is not None and dirty_max > dirty_min and self.display and self.is_mounted:
             v_pad = self.vertical_pad_offset()
             screen_y = dirty_min + v_pad - int(self.scroll_offset.y)
             self.refresh(Region(0, max(0, screen_y), self.size.width, dirty_max - dirty_min))

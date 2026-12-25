@@ -166,6 +166,13 @@ class SessionPhaseTimingContext:
     recorded_queued_by_node: Mapping[str, float] = field(default_factory=dict)
     active_leases_by_node: Mapping[str, ActiveLeaseTiming] = field(default_factory=dict)
 
+    def lease_status_signature(self) -> tuple[tuple[str, bool | None, bool], ...]:
+        """Return clock-free active lease standby and hardware-execution flags for UI invalidation."""
+        return tuple(
+            (node_id, lease.co_lease_standby, lease.is_executing_on_hardware)
+            for node_id, lease in sorted(self.active_leases_by_node.items())
+        )
+
 
 class PhaseTimingPollCache:
     """Incremental mtime-guarded builder for `SessionPhaseTimingContext` inside `SessionPollCache`."""

@@ -141,6 +141,7 @@ class SessionViewSnapshot:
             self.meta_knowledge_entries,
             self.shared_entries,
             self.team_snapshot,
+            self.phase_timing_context.lease_status_signature(),
             self.node_inner_sessions,
             self.resource_telemetry,
             self.inner_experiment_pulse,

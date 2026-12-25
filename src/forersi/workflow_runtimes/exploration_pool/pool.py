@@ -251,9 +251,7 @@ class ExplorationPool:
                 return [], SessionProgress()
             self.cached_all_items = items_tuple
             self.cached_items_by_id = {
-                item.exploration_id: item
-                for item in items_tuple
-                if item.exploration_id is not None
+                item.exploration_id: item for item in items_tuple if item.exploration_id is not None
             }
             self.cached_catalog = None
             self.cached_catalog_landmarks = None
