@@ -200,7 +200,9 @@ def render_proposal_expected_targets(
         return []
     app = details.app
     is_zh = app.language == "zh"
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
     for target in targets:
         assert target.expected_value is not None

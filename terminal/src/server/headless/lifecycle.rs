@@ -359,6 +359,11 @@ impl HeadlessServer {
             .collect::<Vec<_>>();
         crate::server::clipboard_image::remove_files(staged_files);
 
+        // Terminate all owned pane PTY runtimes (including embedded `work-progress-runtime`
+        // viewers) before unlinking public socket files so child processes never outlive
+        // `herdr.sock` during session pause/stop/replacement.
+        self.app.shutdown_all_terminal_runtimes_and_wait();
+
         // Remove socket files.
         self.cleanup_sockets()?;
 

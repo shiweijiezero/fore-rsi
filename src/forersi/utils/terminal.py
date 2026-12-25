@@ -23,6 +23,8 @@ from forersi.config import Config, user_state_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
+    "PANE_FOCUS_EVENTS",
+    "PANE_FOCUS_SUBSCRIPTIONS",
     "PaneLocation",
     "call_terminal_rpc",
     "can_subscribe_terminal_events",
@@ -37,6 +39,16 @@ __all__ = [
     "terminal_session_snapshot",
     "terminal_socket_path",
 ]
+
+PANE_FOCUS_SUBSCRIPTIONS: tuple[dict[str, str], ...] = (
+    {"type": "pane.focused"},
+    {"type": "tab.focused"},
+    {"type": "workspace.focused"},
+    {"type": "pane.closed"},
+)
+PANE_FOCUS_EVENTS: frozenset[str] = frozenset(
+    {"pane_focused", "tab_focused", "workspace_focused", "pane_closed"}
+)
 
 MAX_IDLE_RPC_CONNECTIONS = 8
 RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
