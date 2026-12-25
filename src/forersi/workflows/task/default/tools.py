@@ -73,6 +73,7 @@ from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 from .experiment_timing import (
     calibrate_experiment_duration_estimate,
+    has_overlapping_active_runner,
     settle_lease_standby_wait,
 )
 from .lease_teardown import (
@@ -2048,7 +2049,10 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
-        elif lease.co_lease_standby and (pid is not None or bool(experiment_commands)):
+        elif lease.co_lease_standby and not has_overlapping_active_runner(
+            self.workflow.experiments,
+            lease,
+        ):
             settle_lease_standby_wait(self.workflow.experiments, lease)
         lease.owner = self.agent_name
         lease.pid = pid
@@ -2077,6 +2081,7 @@ class ExperimenterAgent(BaseAgent):
         lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
         self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
         return {
             "exploration_id": eid,
             "state": "running",

@@ -92,6 +92,7 @@ class InterruptedRunCheckpoint(BaseModel):
     estimated_seconds: int | None = None
     shared_pipeline: bool = False
     co_lease_standby: bool | None = None
+    promoted_standby_seconds: float = 0.0
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):

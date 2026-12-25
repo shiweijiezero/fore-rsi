@@ -553,10 +553,12 @@ def is_active_lease_standby(
 ) -> bool:
     """Return `True` when `eid`'s hardware lease is waiting behind an overlapping active lease."""
     lease = active_leases.get(eid)
-    if lease is None or lease.is_executing_on_hardware:
+    if lease is None:
         return False
     if lease.co_lease_standby is not None:
         return bool(lease.co_lease_standby)
+    if lease.is_executing_on_hardware:
+        return False
     self_key = (
         lease.started_at_elapsed if lease.started_at_elapsed is not None else float("inf"),
         lease.order_index,
