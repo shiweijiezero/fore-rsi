@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
 from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
-from forersi.agent_runtimes.usage_store import infer_role_name
+from forersi.agent_runtimes.usage_store import infer_role_name, split_member_reference
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -147,6 +147,7 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Maintainer": "维护者",
     "Curator": "编纂者",
     "Designer": "设计者",
+    "Knowledge": "知识编纂者",
 }
 
 WORKGROUP_NAMES_ZH: dict[str, str] = {
@@ -161,6 +162,8 @@ WORKGROUP_NAMES_ZH: dict[str, str] = {
     "maintainers": "维护组",
     "curators": "编纂组",
     "designers": "设计组",
+    "knowledge": "知识组",
+    "knowledges": "知识组",
 }
 
 WORKGROUP_NAMES_EN: dict[str, str] = {
@@ -175,6 +178,8 @@ WORKGROUP_NAMES_EN: dict[str, str] = {
     "maintainers": "Maintainers",
     "curators": "Curators",
     "designers": "Designers",
+    "knowledge": "Knowledge",
+    "knowledges": "Knowledge",
 }
 
 KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
@@ -516,24 +521,29 @@ def resolve_node_role_model(
     if role == "explorer" and item.reused_from:
         return resolve_cached_reference_model(app, item.reused_from)
 
-    agent_name = {
+    raw_agent_name = {
         "explorer": item.explorer_name,
         "checker": item.checker_name,
         "experimenter": item.experimenter_name,
     }[role]
-    if not agent_name:
+    if not raw_agent_name:
         return ""
-    expected_workgroup = {
-        "explorer": item.workgroup_name or "explorers",
-        "checker": "checkers",
-        "experimenter": "experimenters",
-    }[role]
+    wg_hint, bare_agent = split_member_reference(raw_agent_name)
+    agent_candidates = {bare_agent, raw_agent_name.strip()} - {""}
+    expected_workgroup = (
+        wg_hint
+        or {
+            "explorer": item.workgroup_name or "explorers",
+            "checker": "checkers",
+            "experimenter": "experimenters",
+        }[role]
+    )
 
     team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is not None:
         fallback_model = ""
         for member in team_snapshot.members:
-            if member.agent == agent_name and member.model:
+            if member.agent in agent_candidates and member.model:
                 if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
@@ -545,7 +555,7 @@ def resolve_node_role_model(
     if usage_summary is not None:
         fallback_usage_model = ""
         for member in usage_summary.members:
-            if member.agent != agent_name:
+            if member.agent not in agent_candidates:
                 continue
             candidate_model = ""
             if member.by_model:
@@ -573,22 +583,26 @@ def resolve_node_agent_role(
     """Resolve `agent_name`'s declared role dynamically across any built-in or custom workflow."""
     if not agent_name:
         return fallback_role
+    wg_hint, bare_agent = split_member_reference(agent_name)
+    agent_candidates = {bare_agent, agent_name.strip()} - {""}
+    effective_wg = workgroup_name or wg_hint or None
     team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is not None:
         fallback_match = ""
         for member in team_snapshot.members:
-            if member.agent == agent_name and member.role:
-                if not workgroup_name or member.workgroup == workgroup_name:
-                    return member.role
+            if member.agent in agent_candidates and member.role:
+                role_val = infer_role_name(member.role, {}) if "/" in member.role else member.role
+                if not effective_wg or member.workgroup == effective_wg:
+                    return role_val
                 if not fallback_match:
-                    fallback_match = member.role
+                    fallback_match = role_val
         if fallback_match:
             return fallback_match
     usage_summary = getattr(app, "usage_summary", None)
     if usage_summary is not None:
         for member in usage_summary.members:
-            if member.agent == agent_name and member.role:
-                return member.role
+            if member.agent in agent_candidates and member.role:
+                return infer_role_name(member.role, {}) if "/" in member.role else member.role
     return infer_role_name(agent_name, {}) or fallback_role
 
 
@@ -792,6 +806,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Verifier": "核验",
     "Curator": "编纂",
     "Designer": "设计",
+    "Knowledge": "知识",
     "Watchdog": "巡检",
     "Checker": "审查",
     "Experimenter": "实验",
@@ -1204,8 +1219,10 @@ def resolve_node_author_name(item: ExplorationItem | None) -> str:
     """Return the workflow-neutral member (or workgroup fallback) that authored `item` in this session."""
     if item is None or item.reused_from:
         return ""
-    if item.explorer_name and (member := item.explorer_name.strip()):
-        return member
+    if item.explorer_name:
+        _, member = split_member_reference(item.explorer_name)
+        if member:
+            return member
     if (
         item.workgroup_name
         and (workgroup_name := item.workgroup_name.strip())
@@ -1275,13 +1292,16 @@ def read_saved_agent_model(
     agent_name: str,
 ) -> str:
     """Read `(workgroup_name, agent_name)`'s primary model from a saved session directory."""
+    wg_hint, bare_agent = split_member_reference(agent_name)
+    agent_candidates = {bare_agent, agent_name.strip()} - {""}
+    effective_wg = workgroup_name or wg_hint or None
     with suppress(OSError, ValueError):
         states = json.loads((session_dir / "runtime" / "agent_states.json").read_text("utf-8"))
         for entry in states.get("members", ()):
             if (
                 isinstance(entry, dict)
-                and entry.get("agent") == agent_name
-                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+                and entry.get("agent") in agent_candidates
+                and (not effective_wg or entry.get("workgroup") == effective_wg)
                 and (raw := str(entry.get("model") or "").strip())
             ):
                 return clean_model_label(raw)
@@ -1290,8 +1310,8 @@ def read_saved_agent_model(
         for entry in usage.get("members", ()):
             if (
                 isinstance(entry, dict)
-                and entry.get("agent") == agent_name
-                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+                and entry.get("agent") in agent_candidates
+                and (not effective_wg or entry.get("workgroup") == effective_wg)
             ):
                 by_model = entry.get("by_model")
                 if isinstance(by_model, dict) and by_model:
@@ -1311,13 +1331,12 @@ def read_saved_agent_model(
 
 def format_member_actor_zh(raw_member: str) -> str:
     """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
-    cleaned = raw_member.strip()
-    if not cleaned:
+    _, agent = split_member_reference(raw_member)
+    if not agent:
         return ""
-    agent = cleaned.rsplit("/", 1)[-1]
-    role_prefix = agent.split("-", 1)[0]
-    role_zh = localize_role_noun(role_prefix, "zh")
-    if role_zh and role_zh != role_prefix:
+    role_title = infer_role_name(raw_member, {})
+    role_zh = localize_role_noun(role_title, "zh")
+    if role_zh and role_zh != role_title:
         return f"{role_zh} {agent}"
     return agent
 

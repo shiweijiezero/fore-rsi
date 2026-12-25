@@ -17,6 +17,7 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     parse_member_seat_and_generation,
+    split_member_reference,
 )
 
 from .canvas_view import LINE_DOWN, LINE_LEFT, LINE_RIGHT, LINE_UP
@@ -164,8 +165,9 @@ def build_agent_team_snapshot(
         for ck_key, ck_val in raw_checkpoint.items():
             if ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip():
                 role_stem = ck_key.removesuffix("_name")
-                ag_name = ck_val.strip()
-                wg_name = "global" if role_stem == "coordinator" else f"{role_stem}s"
+                wg_hint, bare_ag = split_member_reference(ck_val)
+                ag_name = bare_ag or ck_val.strip()
+                wg_name = wg_hint or ("global" if role_stem == "coordinator" else f"{role_stem}s")
                 role_title = infer_role_name(role_stem, {})
                 saved_members[wg_name, ag_name] = (role_title, "paused")
                 if observing_cid and role_stem == "supervisor":
@@ -202,7 +204,8 @@ def build_agent_team_snapshot(
                                 and field_v.strip()
                                 and ocid
                             ):
-                                checkpoint_agent_items[field_v.strip()] = ocid
+                                _, bare_assigned = split_member_reference(field_v)
+                                checkpoint_agent_items[bare_assigned or field_v.strip()] = ocid
 
         if isinstance(expl_slots := raw_checkpoint.get("explorer_pool_slots"), list):
             for entry in expl_slots:
@@ -273,32 +276,35 @@ def build_agent_team_snapshot(
             continue
         if item.workgroup_name and item.workgroup_name not in authored_workgroups:
             authored_workgroups.append(item.workgroup_name)
-        if item.explorer_name:
-            experiment_authors[eid] = item.explorer_name
+        _, bare_explorer = split_member_reference(item.explorer_name)
+        _, bare_experimenter = split_member_reference(item.experimenter_name)
+        _, bare_checker = split_member_reference(item.checker_name)
+        if bare_explorer:
+            experiment_authors[eid] = bare_explorer
         if item.status == "queued_for_experiment" or eid in standby_ids:
             queued_ids.append(eid)
             if (
                 eid == "0"
-                and item.explorer_name
-                and slot_meta.get(item.explorer_name, (None, None))[1] is None
+                and bare_explorer
+                and slot_meta.get(bare_explorer, (None, None))[1] is None
             ):
-                slot_meta[item.explorer_name] = ("await_experiment", eid)
+                slot_meta[bare_explorer] = ("await_experiment", eid)
         elif item.status == "experimenting":
-            if item.experimenter_name:
-                id_bucket = experimenter_items.setdefault(item.experimenter_name, [])
+            if bare_experimenter:
+                id_bucket = experimenter_items.setdefault(bare_experimenter, [])
                 if eid not in id_bucket:
                     id_bucket.append(eid)
             if (
                 eid == "0"
-                and item.explorer_name
-                and slot_meta.get(item.explorer_name, (None, None))[1] is None
+                and bare_explorer
+                and slot_meta.get(bare_explorer, (None, None))[1] is None
             ):
-                slot_meta[item.explorer_name] = ("await_experiment", eid)
-        elif item.checker_name and item.status in ("exploring", "mature"):
+                slot_meta[bare_explorer] = ("await_experiment", eid)
+        elif bare_checker and item.status in ("exploring", "mature"):
             cand = (int(eid) if eid.isdecimal() else -1, eid)
-            prior = checker_active_items.get(item.checker_name)
+            prior = checker_active_items.get(bare_checker)
             if prior is None or cand > prior:
-                checker_active_items[item.checker_name] = cand
+                checker_active_items[bare_checker] = cand
 
     reports_by_agent: dict[str, int] = {}
     for fname in report_names:

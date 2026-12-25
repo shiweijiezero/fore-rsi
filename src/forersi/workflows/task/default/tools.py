@@ -1661,12 +1661,16 @@ class ExperimenterAgent(BaseAgent):
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose leased node IDs owned by this Experimenter for `agent_states.json` and usage attribution."""
-        return tuple(
-            eid
+        """Expose leased node IDs actively executing on this Experimenter for `agent_states.json` and usage attribution."""
+        owned = [
+            (eid, lease)
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
+        ]
+        executing = tuple(
+            eid for eid, lease in owned if lease.pid is not None or bool(lease.experiment_commands)
         )
+        return executing if executing else tuple(eid for eid, _ in owned)
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while holding active hardware leases or waiting on busy capacity for queued runs."""

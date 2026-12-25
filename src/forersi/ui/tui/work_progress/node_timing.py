@@ -22,6 +22,7 @@ live sessions and historical `lineage.sqlite3` databases with zero SQLite schema
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,6 +37,8 @@ from forersi.workflow_runtimes.activity_log import (
     read_activity_records,
 )
 from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     format_minute_duration,
     merge_closed_active_work_interval,
@@ -55,6 +58,7 @@ type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewin
 
 _EXPLORING_ACTIVITY_KINDS: frozenset[str] = frozenset({"working", "supervising", "execution"})
 _REVIEW_ACTIVITY_KINDS: frozenset[str] = frozenset({"reviewing", "verification"})
+_ARCHIVED_ATTEMPT_RE = re.compile(r"^experiment_report\.attempt-\d+(?:-(\d+)s)?\.json$")
 
 _ACTIVE_PHASE_STYLES: dict[ActiveNodePhase, str] = {
     "exploring": f"bold {COLOR_BLUE}",
@@ -162,6 +166,7 @@ class SessionPhaseTimingContext:
         default_factory=dict
     )
     recorded_queued_by_node: Mapping[str, float] = field(default_factory=dict)
+    archived_retry_by_node: Mapping[str, float] = field(default_factory=dict)
     active_leases_by_node: Mapping[str, ActiveLeaseTiming] = field(default_factory=dict)
 
 
@@ -179,6 +184,8 @@ class PhaseTimingPollCache:
         self.agent_states_path = runtime_dir / "agent_states.json"
         self.checkpoint_path = runtime_dir / "workflow" / "checkpoint.json"
         self.elapsed_path = runtime_dir / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
+        self.explorations_dir = self.session_directory / EXPLORATIONS_DIR_NAME
+        self.database_path = self.explorations_dir / EXPLORATION_DB_FILENAME
         self._activity_sig: object = None
         self._has_activity = False
         self._closed_exploring: dict[str, tuple[tuple[float, float], ...]] = {}
@@ -186,6 +193,8 @@ class PhaseTimingPollCache:
         self._closed_measuring: dict[str, tuple[tuple[float, float], ...]] = {}
         self._closed_review: dict[str, tuple[tuple[float, float], ...]] = {}
         self._multi_review: dict[str, float] = {}
+        self._attempts_sig: object = None
+        self._archived_retry: dict[str, float] = {}
         self._combined_sig: object = None
         self._cached_context = SessionPhaseTimingContext()
 
@@ -211,14 +220,22 @@ class PhaseTimingPollCache:
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
         elapsed_sig = file_stat_signature(self.elapsed_path)
+        attempts_sig = (
+            file_stat_signature(self.explorations_dir),
+            file_stat_signature(self.database_path),
+        )
 
-        combined = (act_sig, states_sig, ckpt_sig, elapsed_sig)
+        combined = (act_sig, states_sig, ckpt_sig, elapsed_sig, attempts_sig)
         if combined == self._combined_sig:
             return self._cached_context
 
         if act_sig != self._activity_sig:
             self._rebuild_activity_index(sub_bindings)
             self._activity_sig = act_sig
+
+        if attempts_sig != self._attempts_sig:
+            self._rebuild_archived_retry_index()
+            self._attempts_sig = attempts_sig
 
         states = (
             raw_agent_states
@@ -465,9 +482,54 @@ class PhaseTimingPollCache:
             lead_measuring_turn_nodes=frozenset(lead_measuring),
             queued_starts_by_node=queued_starts,
             recorded_queued_by_node=recorded_queued,
+            archived_retry_by_node=self._archived_retry,
             active_leases_by_node=active_leases,
         )
         return self._cached_context
+
+    def _rebuild_archived_retry_index(self) -> None:
+        """Index archived `experiment_report.attempt-*.json` durations per exploration node."""
+        totals: dict[str, float] = {}
+        if not self.explorations_dir.is_dir():
+            self._archived_retry = totals
+            return
+        try:
+            children = list(self.explorations_dir.iterdir())
+        except OSError:
+            self._archived_retry = totals
+            return
+        for child in children:
+            if not child.is_dir():
+                continue
+            eid = child.name.split("-", 1)[0].strip()
+            if not eid:
+                continue
+            try:
+                attempt_files = sorted(child.glob("experiment_report.attempt-*.json"))
+            except OSError:
+                continue
+            node_sec = 0.0
+            for report_path in attempt_files:
+                match = _ARCHIVED_ATTEMPT_RE.match(report_path.name)
+                if match is not None and match.group(1) is not None:
+                    node_sec += float(int(match.group(1)))
+                    continue
+                payload = read_json_file_dict(report_path)
+                if not isinstance(payload, Mapping):
+                    continue
+                direct_dur = _optional_pos_float(
+                    payload.get("experiment_duration_seconds")
+                ) or _optional_pos_float(payload.get("duration_seconds"))
+                if direct_dur is not None:
+                    node_sec += direct_dur
+                    continue
+                load_s = _optional_nonneg_float(payload.get("startup_load_seconds")) or 0.0
+                act_s = _optional_nonneg_float(payload.get("active_eval_seconds")) or 0.0
+                if load_s + act_s > 0.0:
+                    node_sec += load_s + act_s
+            if node_sec > 0.0:
+                totals[eid] = node_sec
+        self._archived_retry = totals
 
     def _rebuild_activity_index(self, sub_bindings: Sequence[object]) -> None:
         """Index `runtime/activity.jsonl` (and sidecar ledgers) into merged per-node 1D intervals."""
@@ -506,7 +568,8 @@ class PhaseTimingPollCache:
                     for nid in rec.node_ids:
                         rev_multi_credit[nid] += share
             elif kind == "measuring" or role_low == "experimenter":
-                for nid in rec.node_ids:
+                if len(rec.node_ids) == 1:
+                    nid = rec.node_ids[0]
                     meas_intervals[nid] = merge_closed_active_work_interval(
                         meas_intervals[nid], rec.start_seconds, rec.end_seconds
                     )
@@ -585,12 +648,12 @@ def is_co_lease_standby_node(
 
 
 def format_phase_duration(seconds: int | float) -> str:
-    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 04m`)."""
+    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 4m`)."""
     return format_minute_duration(seconds)
 
 
 def format_estimated_duration(seconds: int | float) -> str:
-    """Format pre-run estimated `seconds` rounded to the nearest minute (`<1m`, `13m`, `1h 05m`)."""
+    """Format pre-run estimated `seconds` rounded to the nearest minute (`<1m`, `13m`, `1h 5m`)."""
     return format_minute_duration(seconds)
 
 
@@ -892,13 +955,6 @@ def resolve_node_phase_timings(
         if (lease_info is not None and lease_info.estimated_seconds is not None)
         else item.estimated_seconds
     )
-    prior_stage_secs = float(
-        sum(
-            stage.duration_seconds
-            for stage in item.prior_stage_evaluations
-            if stage.duration_seconds > 0
-        )
-    )
     co_lease_handoff_wait = 0.0
     if (
         lease_info is not None
@@ -917,6 +973,14 @@ def resolve_node_phase_timings(
             co_lease_handoff_wait = capped_handoff - lease_info.started_at_elapsed
 
     if item.status == "experimenting" and not co_lease_standby:
+        prior_completed_exp = _completed_experiment_round_seconds(
+            item,
+            eid=eid,
+            closed_exp=closed_exp,
+            closed_meas=closed_meas,
+            context=context,
+            exclude_open_live_round=True,
+        )
         live_run = 0.0
         if (
             lease_info is not None
@@ -965,30 +1029,33 @@ def resolve_node_phase_timings(
                 )
             )
             live_run = max(0.0, live_active_seconds - fallback_start)
-        experiment_float = prior_stage_secs + live_run
-    elif item.status == "experimenting" and co_lease_standby:
-        experiment_float = prior_stage_secs
+        experiment_float = prior_completed_exp + live_run
     else:
-        completed_exp = float(item.total_experiment_seconds())
-        if completed_exp <= 0.0 and item.measurements and closed_meas:
-            completed_exp = sum(max(0.0, e - s) for s, e in closed_meas)
-        experiment_float = completed_exp
-
-    # 3. Queued phase seconds (including co-leased standby waiting behind an active sibling)
-    if eid in context.recorded_queued_by_node:
-        base_queued = float(context.recorded_queued_by_node[eid])
-    else:
-        base_queued = _derive_historical_queued_seconds(
+        experiment_float = _completed_experiment_round_seconds(
             item,
+            eid=eid,
             closed_exp=closed_exp,
             closed_meas=closed_meas,
-            lease_info=None if co_lease_standby else lease_info,
-            active_windows=context.active_windows,
-            clock_running=show_live_progress,
-            live_active_seconds=live_active_seconds,
-            now_epoch=now_epoch,
+            context=context,
+            exclude_open_live_round=False,
         )
-    base_queued += co_lease_handoff_wait
+
+    # 3. Queued phase seconds (including co-leased standby waiting behind an active sibling)
+    derived_queued = _derive_historical_queued_seconds(
+        item,
+        closed_exp=closed_exp,
+        closed_meas=closed_meas,
+        lease_info=None if co_lease_standby else lease_info,
+        co_lease_standby=co_lease_standby,
+        active_windows=context.active_windows,
+        clock_running=show_live_progress,
+        live_active_seconds=live_active_seconds,
+        now_epoch=now_epoch,
+    )
+    base_queued = (
+        max(float(context.recorded_queued_by_node.get(eid, 0.0)), derived_queued)
+        + co_lease_handoff_wait
+    )
 
     live_queued = 0.0
     if co_lease_standby:
@@ -1159,12 +1226,115 @@ def _live_open_queue_wait(
     return 0.0
 
 
+def _completed_experiment_round_seconds(
+    item: ExplorationItem,
+    *,
+    eid: str,
+    closed_exp: Sequence[tuple[float, float]],
+    closed_meas: Sequence[tuple[float, float]],
+    context: SessionPhaseTimingContext,
+    exclude_open_live_round: bool,
+) -> float:
+    """Reconcile completed multi-round experiment seconds across stages, archived retries, and solo bounces."""
+    archived_retry_secs = float(context.archived_retry_by_node.get(eid, 0.0))
+    prior_stages = item.prior_stage_evaluations
+    db_exp_secs = float(max(0, item.experiment_duration_seconds or 0))
+    if db_exp_secs <= 0.0:
+        load_s = float(item.startup_load_seconds or 0.0)
+        act_s = float(item.active_eval_seconds or 0.0)
+        if load_s + act_s > 0.0:
+            db_exp_secs = load_s + act_s
+
+    if not closed_exp:
+        prior_sum = float(sum(max(0, st.duration_seconds) for st in prior_stages))
+        current_db = 0.0 if exclude_open_live_round else db_exp_secs
+        base_total = prior_sum + current_db + archived_retry_secs
+        if base_total > 0.0:
+            return base_total
+        if not exclude_open_live_round and item.measurements and closed_meas:
+            return sum(max(0.0, e - s) for s, e in closed_meas)
+        return 0.0
+
+    windows: list[tuple[float, float]] = []
+    if closed_meas and closed_meas[0][0] < closed_exp[0][0] - 1.0:
+        windows.append((0.0, closed_exp[0][0]))
+    for idx, (_, exp_end) in enumerate(closed_exp):
+        next_start = closed_exp[idx + 1][0] if idx + 1 < len(closed_exp) else float("inf")
+        windows.append((exp_end, next_start))
+
+    recorded_evals: list[tuple[float | None, float]] = [
+        (
+            float(st.measured_at_seconds) if st.measured_at_seconds is not None else None,
+            float(max(0, st.duration_seconds)),
+        )
+        for st in prior_stages
+    ]
+    if item.measured_at_seconds is not None and (
+        not exclude_open_live_round or float(item.measured_at_seconds) < closed_exp[-1][1] + 2.0
+    ):
+        recorded_evals.append((float(item.measured_at_seconds), db_exp_secs))
+    elif not exclude_open_live_round and db_exp_secs > 0.0:
+        recorded_evals.append((None, db_exp_secs))
+
+    win_recorded_secs = [0.0] * len(windows)
+    win_has_recorded = [False] * len(windows)
+    unanchored_recorded_secs = 0.0
+    for meas_at, dur_s in recorded_evals:
+        if meas_at is None:
+            unanchored_recorded_secs += dur_s
+            continue
+        target_idx: int | None = None
+        for idx, (w_start, _) in enumerate(windows):
+            if w_start <= meas_at + 2.0:
+                target_idx = idx
+        if target_idx is None:
+            unanchored_recorded_secs += dur_s
+            continue
+        win_has_recorded[target_idx] = True
+        if dur_s > 0.0:
+            win_recorded_secs[target_idx] += dur_s
+        else:
+            w_start, w_end = windows[target_idx]
+            win_recorded_secs[target_idx] += sum(
+                max(0.0, min(me, w_end) - max(ms, w_start))
+                for ms, me in closed_meas
+                if me > w_start - 1.0 and ms < w_end + 1.0
+            )
+
+    unrecorded_solo_secs = 0.0
+    max_closed_idx = len(windows) - 1 if exclude_open_live_round else len(windows)
+    for idx in range(max_closed_idx):
+        if win_has_recorded[idx]:
+            continue
+        w_start, w_end = windows[idx]
+        # Skip counting an open post-handoff window when no subsequent Explorer bout occurred and
+        # the node has neither settled nor measured (live/paused current-round handling owns that).
+        if (
+            w_end == float("inf")
+            and item.status in ("exploring", "approved", "queued_for_experiment", "experimenting")
+            and not item.measurements
+        ):
+            continue
+        unrecorded_solo_secs += sum(
+            max(0.0, min(me, w_end) - max(ms, w_start))
+            for ms, me in closed_meas
+            if me > w_start - 1.0 and ms < w_end + 1.0
+        )
+
+    return (
+        sum(win_recorded_secs)
+        + unanchored_recorded_secs
+        + max(archived_retry_secs, unrecorded_solo_secs)
+    )
+
+
 def _derive_historical_queued_seconds(
     item: ExplorationItem,
     *,
     closed_exp: Sequence[tuple[float, float]],
     closed_meas: Sequence[tuple[float, float]],
     lease_info: ActiveLeaseTiming | None,
+    co_lease_standby: bool = False,
     active_windows: Sequence[ActiveClockWindow],
     clock_running: bool,
     live_active_seconds: float | None,
@@ -1179,7 +1349,9 @@ def _derive_historical_queued_seconds(
         for st in item.prior_stage_evaluations
         if st.measured_at_seconds is not None
     ]
-    if item.status != "experimenting" and item.measured_at_seconds is not None:
+    if (
+        item.status != "experimenting" or co_lease_standby
+    ) and item.measured_at_seconds is not None:
         eval_windows.append(
             (float(item.measured_at_seconds), int(item.experiment_duration_seconds or 0))
         )

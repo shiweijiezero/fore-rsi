@@ -647,11 +647,18 @@ class ExplorationPool:
                         collision_idx += 1
         elif has_report_files:
             attempt = 1
-            while (directory / f"experiment_report.attempt-{attempt}.json").exists() or (
-                directory / f"experiment_report.attempt-{attempt}.md"
-            ).exists():
+            while any(directory.glob(f"experiment_report.attempt-{attempt}*.json")) or any(
+                directory.glob(f"experiment_report.attempt-{attempt}*.md")
+            ):
                 attempt += 1
-            archive_stem = f"experiment_report.attempt-{attempt}"
+            duration_secs = max(0, item.experiment_duration_seconds or 0)
+            if duration_secs <= 0:
+                load_s = float(item.startup_load_seconds or 0.0)
+                act_s = float(item.active_eval_seconds or 0.0)
+                if load_s + act_s > 0.0:
+                    duration_secs = round(load_s + act_s)
+            tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
+            archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
 
         if archive_stem is not None:
             for report in (report_json, report_md):

@@ -64,6 +64,7 @@ __all__ = [
     "read_binding_text_strict",
     "read_checkpoint_retired_records",
     "sort_usage_map",
+    "split_member_reference",
     "stat_sig",
     "store_cached_member",
     "update_incremental_jsonl_ledger",
@@ -83,10 +84,12 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
     "auditor": "Auditor",
     "verifier": "Verifier",
     "curator": "Curator",
+    "designer": "Designer",
     "explorer": "Explorer",
     "checker": "Checker",
     "experimenter": "Experimenter",
     "watchdog": "Watchdog",
+    "knowledge": "Knowledge",
 }
 
 MAX_CACHED_TRANSCRIPTS = 16_384
@@ -938,9 +941,25 @@ def decode_member_entry(filename: str) -> tuple[str, str, str | None] | None:
     return (workgroup, agent, match[3])
 
 
+def split_member_reference(raw_name: str | None) -> tuple[str, str]:
+    """Split `<member>`, `<workgroup>/<member>`, or `<subworkflow>/<workgroup>/<member>` into `(workgroup, member)`."""
+    cleaned = (raw_name or "").strip()
+    if not cleaned:
+        return ("", "")
+    if "/" not in cleaned:
+        return ("", cleaned)
+    parts = [part.strip() for part in cleaned.split("/") if part.strip()]
+    if not parts:
+        return ("", "")
+    if len(parts) == 1:
+        return ("", parts[0])
+    return (parts[-2], parts[-1])
+
+
 def parse_member_seat_and_generation(agent_name: str) -> tuple[str, int, int]:
     """Parse `agent_name` into `(role_prefix, seat_number, generation)` (`explorer-9-2` -> `('explorer', 9, 2)`)."""
-    cleaned = agent_name.strip()
+    _, bare_agent = split_member_reference(agent_name)
+    cleaned = bare_agent or agent_name.strip()
     parts = cleaned.split("-")
     if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
         prefix = "-".join(parts[:-2])
@@ -959,8 +978,11 @@ def next_seat_member_name(
 ) -> str:
     """Allocate the next generation name inheriting `prior_name`'s seat (`explorer-9` -> `explorer-9-2`)."""
     prefix, seat, gen = parse_member_seat_and_generation(prior_name)
-    occupied = set(occupied_names)
-    occupied.add(prior_name.strip())
+    occupied = {
+        split_member_reference(name)[1] or name.strip() for name in occupied_names if name.strip()
+    }
+    _, bare_prior = split_member_reference(prior_name)
+    occupied.add(bare_prior or prior_name.strip())
     next_gen = max(2, gen + 1)
     if seat > 0:
         while (candidate := f"{prefix}-{seat}-{next_gen}") in occupied:
@@ -972,14 +994,23 @@ def next_seat_member_name(
 
 
 def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
-    """Resolve `agent_name` (`explorer-1`, `coordinator`) to its canonical role title (`Explorer`)."""
-    stem = AGENT_NUMBER_SUFFIX_RE.sub("", agent_name.strip())
+    """Resolve `agent_name` (`explorer-1`, `checkers/checker-1-2`) to its canonical role title (`Explorer`)."""
+    wg_hint, bare_agent = split_member_reference(agent_name)
+    target = bare_agent or agent_name.strip()
+    stem = AGENT_NUMBER_SUFFIX_RE.sub("", target)
     lowered = stem.lower()
     if lowered in role_lookup:
         return role_lookup[lowered]
     if lowered in BUILTIN_ROLE_NAMES:
         return BUILTIN_ROLE_NAMES[lowered]
-    return stem.replace("_", " ").replace("-", " ").title() or agent_name
+    if wg_hint:
+        wg_stem = AGENT_NUMBER_SUFFIX_RE.sub("", wg_hint).lower()
+        for candidate in (wg_stem, wg_stem.removesuffix("s")):
+            if candidate in role_lookup:
+                return role_lookup[candidate]
+            if candidate in BUILTIN_ROLE_NAMES:
+                return BUILTIN_ROLE_NAMES[candidate]
+    return stem.replace("_", " ").replace("-", " ").title() or target or agent_name
 
 
 def workgroup_rank(workgroup_name: str) -> int:
@@ -988,7 +1019,14 @@ def workgroup_rank(workgroup_name: str) -> int:
         return 0
     if workgroup_name in ("supervisors", "maintainers", "watchdogs", "auditors"):
         return 1
-    if workgroup_name in ("explorers", "curators", "verifiers"):
+    if workgroup_name in (
+        "explorers",
+        "curators",
+        "verifiers",
+        "designers",
+        "knowledge",
+        "knowledges",
+    ):
         return 2
     if workgroup_name == "checkers":
         return 3

@@ -753,14 +753,14 @@ def format_seconds(seconds: int) -> str:
 
 
 def format_minute_duration(seconds: int | float) -> str:
-    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 04m`)."""
+    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 4m`)."""
     total = max(0, round(float(seconds)))
     if total < 60:
         return "<1m"
     total_minutes = (total + 30) // 60
     hours, minutes = divmod(total_minutes, 60)
     if hours > 0:
-        return f"{hours}h {minutes:02d}m" if minutes > 0 else f"{hours}h"
+        return f"{hours}h {minutes}m" if minutes > 0 else f"{hours}h"
     return f"{minutes}m"
 
 
@@ -837,10 +837,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         ("Checker", item.checker_name, item.checker_model),
         ("Experimenter", item.experimenter_name, item.experimenter_model),
     ):
-        if agent_name and model_name:
-            role_bits.append(f"{role_label}: `{agent_name}` (`{model_name}`)")
-        elif agent_name:
-            role_bits.append(f"{role_label}: `{agent_name}`")
+        clean_agent = agent_name.rsplit("/", 1)[-1].strip() if agent_name else ""
+        if clean_agent and model_name:
+            role_bits.append(f"{role_label}: `{clean_agent}` (`{model_name}`)")
+        elif clean_agent:
+            role_bits.append(f"{role_label}: `{clean_agent}`")
         elif model_name:
             role_bits.append(f"{role_label}: `{model_name}`")
     owners_line = f"- Attribution: {', '.join(role_bits)}\n" if role_bits else ""
