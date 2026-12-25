@@ -9,7 +9,7 @@ How you operate across check-ins:
 {% endif -%}
 {% if target_session_knowledge_bases is defined and target_session_knowledge_bases -%}
 - Session knowledge bases snapshotted under `{{ target_session_knowledge_bases_directory | default(session_knowledge_bases_directory) }}` (each active member and node line in the telemetry header shows the `mounted knowledge_bases` slice assigned to that seat):
-{% for kb in target_session_knowledge_bases %}  - `{{ kb.slug }}` (`{{ kb.directory }}`): {{ kb.description }}
+{% for kb in target_session_knowledge_bases %}  - `{{ kb.slug }}` ({% if kb.active_index_paths %}{% for idx in kb.active_index_paths %}`{{ idx }}`{% if not loop.last %}, {% endif %}{% endfor %}{% else %}`{{ kb.directory }}`{% endif %}): {{ kb.description }}
 {% endfor %}{% endif -%}
 - Separate disk report hygiene from visible causal reasoning aloud on every check-in:
   - When directions, evaluation fidelity, queue drain velocity, tree formation, and code craft are healthy, leave `summary=""` and `corruption_self_and_peer_check=""` on `submit_watchdog_audit(action="observe", ...)` so zero redundant `watchdog/*.md` report file is written on disk, and never emit ceremonial status-announcement slogans ("audit logged, entering quiet window"). However, never parrot rules verbatim and never run silent tool turns without speaking: across every check-in, talk through your causal reasoning naturally in your own plain words on the full source modules, firsthand member transcripts, queue watermarks, strongest-parent net deltas, and raw `artifacts/` you inspected, explaining why execution is genuinely tackling major sinks or where the real bottleneck sits before calling `submit_watchdog_audit`.

@@ -235,6 +235,30 @@ class KnowledgeBase:
             return self.session_index_path(kind)
         return None
 
+    def active_session_index_paths(self) -> list[Path]:
+        """Return non-empty `<session>/knowledge_base/<kind>/index.md` paths."""
+        return [
+            path
+            for kind in KNOWLEDGE_KINDS
+            if (path := self.active_session_index_path(kind)) is not None
+        ]
+
+    def extra_builtin_index_paths(self, mounted_packages: Sequence[object] = ()) -> list[Path]:
+        """Return active built-in index paths not already covered by `mounted_packages`."""
+        mounted_roots: set[Path] = set()
+        for pkg in mounted_packages:
+            raw = getattr(pkg, "directory", pkg)
+            if isinstance(raw, (str, Path)):
+                mounted_roots.add(Path(raw).expanduser().resolve())
+        paths: list[Path] = []
+        for kind in (META_KNOWLEDGE_KIND, KNOWLEDGE_KIND):
+            for root in self.builtin_roots:
+                if root.expanduser().resolve() in mounted_roots:
+                    continue
+                if read_indexed_entries(root / kind, kind, source="builtin"):
+                    paths.append(root / kind / INDEX_FILENAME)
+        return paths
+
     def session_signature(self) -> tuple[tuple[str, int, int], ...]:
         """Return a deterministic `(rel_path, mtime_ns, size)` signature of session knowledge files."""
         return (

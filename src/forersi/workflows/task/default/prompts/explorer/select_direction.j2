@@ -15,6 +15,8 @@ Let's pick our next exploration direction for `{{ task_file }}`. Target a bottle
 {% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores against `#0` and external baselines/targets: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% if settled_since_primary_advance | default(0) > 0 %}- Recent frontier pace: {{ settled_since_primary_advance }} hardware-evaluated node(s) settled since the last frontier or milestone advance.
 {% endif %}{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary leads in `shared/research_corpus.md`: {{ untested_corpus_leads | human_list(code=true) }}.
+{% endif %}{% if knowledge_base.active_session_index_path("knowledge") %}- Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
+{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}- Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
 How to choose a worthwhile next move:

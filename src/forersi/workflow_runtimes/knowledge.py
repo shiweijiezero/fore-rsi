@@ -142,6 +142,16 @@ class SnapshottedKnowledgeBase:
         """Return `<directory>/meta-knowledge/index.md` inside the session snapshot."""
         return self.directory / META_KNOWLEDGE_KIND / INDEX_FILENAME
 
+    @property
+    def active_index_paths(self) -> tuple[Path, ...]:
+        """Return non-empty `<directory>/<kind>/index.md` paths for this snapshotted package."""
+        paths: list[Path] = []
+        if self.domain_count > 0:
+            paths.append(self.domain_index_path)
+        if self.meta_count > 0:
+            paths.append(self.meta_index_path)
+        return tuple(paths)
+
 
 def session_knowledge_bases_root(session_directory: Path) -> Path:
     """Return `<session>/runtime/knowledge` (or pre-existing `<session>/runtime/knowledge_bases` when present)."""

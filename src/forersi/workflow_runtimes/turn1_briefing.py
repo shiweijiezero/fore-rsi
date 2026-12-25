@@ -878,8 +878,21 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
     if mounted_kbs := agent.mounted_knowledge_bases():
-        kb_items = ", ".join(f"`{kb.slug}` (`{kb.directory}`)" for kb in mounted_kbs)
+        kb_items = ", ".join(
+            f"`{kb.slug}` ({', '.join(f'`{idx}`' for idx in kb.active_index_paths) or f'`{kb.directory}`'})"
+            for kb in mounted_kbs
+        )
         anchors.append(f"- Mounted seat knowledge bases: {kb_items}")
+    base_kb = getattr(base, "knowledge_base", None)
+    if (
+        base_kb is not None
+        and callable(getattr(base_kb, "active_session_index_paths", None))
+        and (session_kb_indexes := base_kb.active_session_index_paths())
+    ):
+        anchors.append(
+            "- Active session knowledge indexes: "
+            + ", ".join(f"`{idx}`" for idx in session_kb_indexes)
+        )
     if probe_cmds := extract_live_probe_commands(shared_dir):
         anchors.append("- Verified probe commands: " + ", ".join(probe_cmds[:6]))
     return tuple(anchors)
