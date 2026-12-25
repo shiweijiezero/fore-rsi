@@ -44,6 +44,8 @@ __all__ = [
     "COMPACTION_PEAK_FLOOR_TOKENS",
     "JSONL_CACHE_LOCK",
     "MEMBER_USAGE_CACHE",
+    "ROLE_LABELS_ZH",
+    "ROLE_NOUNS_ZH",
     "FileUsageSnapshot",
     "IncrementalFileLedger",
     "MemberAccumulator",
@@ -54,6 +56,8 @@ __all__ = [
     "decode_member_entry",
     "encode_member_stem",
     "infer_role_name",
+    "localize_role_label",
+    "localize_role_noun",
     "lookup_cached_member",
     "merge_codex_rollout_files",
     "mirror_transcript_file",
@@ -90,6 +94,36 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
     "experimenter": "Experimenter",
     "watchdog": "Watchdog",
     "knowledge": "Knowledge",
+}
+
+ROLE_LABELS_ZH: dict[str, str] = {
+    "Coordinator": "协调",
+    "Explorer": "探索",
+    "Experimenter": "实验",
+    "Checker": "审查",
+    "Watchdog": "巡检",
+    "Auditor": "稽核",
+    "Verifier": "核验",
+    "Supervisor": "监督",
+    "Maintainer": "维护",
+    "Curator": "编纂",
+    "Designer": "设计",
+    "Knowledge": "知识",
+}
+
+ROLE_NOUNS_ZH: dict[str, str] = {
+    "Coordinator": "协调者",
+    "Explorer": "探索者",
+    "Experimenter": "实验者",
+    "Checker": "审查者",
+    "Watchdog": "巡检者",
+    "Auditor": "稽核者",
+    "Verifier": "核验者",
+    "Supervisor": "监督者",
+    "Maintainer": "维护者",
+    "Curator": "编纂者",
+    "Designer": "设计者",
+    "Knowledge": "知识编纂者",
 }
 
 MAX_CACHED_TRANSCRIPTS = 16_384
@@ -999,10 +1033,11 @@ def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
     target = bare_agent or agent_name.strip()
     stem = AGENT_NUMBER_SUFFIX_RE.sub("", target)
     lowered = stem.lower()
-    if lowered in role_lookup:
-        return role_lookup[lowered]
-    if lowered in BUILTIN_ROLE_NAMES:
-        return BUILTIN_ROLE_NAMES[lowered]
+    for candidate in (lowered, lowered.removesuffix("s")):
+        if candidate in role_lookup:
+            return role_lookup[candidate]
+        if candidate in BUILTIN_ROLE_NAMES:
+            return BUILTIN_ROLE_NAMES[candidate]
     if wg_hint:
         wg_stem = AGENT_NUMBER_SUFFIX_RE.sub("", wg_hint).lower()
         for candidate in (wg_stem, wg_stem.removesuffix("s")):
@@ -1011,6 +1046,32 @@ def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
             if candidate in BUILTIN_ROLE_NAMES:
                 return BUILTIN_ROLE_NAMES[candidate]
     return stem.replace("_", " ").replace("-", " ").title() or target or agent_name
+
+
+def localize_role_label(role: str, language: str) -> str:
+    """Return concise role action/badge label (`探索`, `实验`, `审查` in Chinese; canonical title in English)."""
+    raw = (role or "").strip()
+    if not raw:
+        return ""
+    canonical = raw if raw in ROLE_LABELS_ZH else infer_role_name(raw, {})
+    if language == "zh":
+        return ROLE_LABELS_ZH.get(canonical, raw)
+    return canonical if canonical in ROLE_LABELS_ZH or "/" in raw else raw
+
+
+def localize_role_noun(role: str, language: str) -> str:
+    """Return natural role noun (`探索者`, `实验者`, `审查者` in Chinese; canonical role title in English)."""
+    raw = (role or "").strip()
+    if not raw:
+        return ""
+    canonical = raw if raw in ROLE_NOUNS_ZH else infer_role_name(raw, {})
+    if language != "zh":
+        return canonical if canonical in ROLE_NOUNS_ZH or "/" in raw else raw
+    if noun := ROLE_NOUNS_ZH.get(canonical):
+        return noun
+    if short_zh := ROLE_LABELS_ZH.get(canonical):
+        return short_zh if short_zh.endswith("者") else f"{short_zh}者"
+    return raw
 
 
 def workgroup_rank(workgroup_name: str) -> int:

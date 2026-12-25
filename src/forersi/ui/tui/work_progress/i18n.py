@@ -17,7 +17,11 @@ from typing import Any, Literal
 
 from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
 from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
-from forersi.agent_runtimes.usage_store import infer_role_name, split_member_reference
+from forersi.agent_runtimes.usage_store import (
+    infer_role_name,
+    localize_role_noun,
+    split_member_reference,
+)
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -133,21 +137,6 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "blocked": ("Blocked", COLOR_LAVENDER),
     "retired": ("Not adopted", "default"),
     "mature": ("Mature", COLOR_GREEN),
-}
-
-ROLE_NOUNS_ZH: dict[str, str] = {
-    "Coordinator": "协调者",
-    "Explorer": "探索者",
-    "Experimenter": "实验者",
-    "Checker": "审查者",
-    "Watchdog": "巡检者",
-    "Auditor": "稽核者",
-    "Verifier": "核验者",
-    "Supervisor": "监督者",
-    "Maintainer": "维护者",
-    "Curator": "编纂者",
-    "Designer": "设计者",
-    "Knowledge": "知识编纂者",
 }
 
 WORKGROUP_NAMES_ZH: dict[str, str] = {
@@ -436,18 +425,6 @@ def localize_workgroup_name(
             return f"{tr_role}组"
         return cleaned
     return WORKGROUP_NAMES_EN.get(lower, cleaned)
-
-
-def localize_role_noun(role: str, language: UiLanguage) -> str:
-    """Return natural role nouns (`探索者`, `实验者`, `监督者`) in Chinese, or `role` in English."""
-    if language != "zh":
-        return role
-    if noun := ROLE_NOUNS_ZH.get(role):
-        return noun
-    translated = translate(role, language)
-    if translated != role and not translated.endswith("者"):
-        return f"{translated}者"
-    return translated
 
 
 def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:

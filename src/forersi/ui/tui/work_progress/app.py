@@ -499,25 +499,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else subphase
         )
         current_epoch = time.time() if now_epoch is None else now_epoch
-        latest_sibling_eval_end: float | None = None
-        if item.exploration_id and item.status == "experimenting":
-            lease = self.phase_timing_context.active_leases_by_node.get(item.exploration_id)
-            if lease is not None and lease.shared_pipeline and lease.started_at_elapsed is not None:
-                owner_tail = (item.experimenter_name or "").rsplit("/", 1)[-1]
-                sibling_ends = [
-                    float(other.measured_at_seconds)
-                    for other in self.items
-                    if other.exploration_id != item.exploration_id
-                    and other.measured_at_seconds is not None
-                    and float(other.measured_at_seconds) > lease.started_at_elapsed
-                    and (
-                        not owner_tail
-                        or not other.experimenter_name
-                        or other.experimenter_name.rsplit("/", 1)[-1] == owner_tail
-                    )
-                ]
-                if sibling_ends:
-                    latest_sibling_eval_end = max(sibling_ends)
         return resolve_node_phase_timings(
             item,
             status=resolved_status,
@@ -527,7 +508,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             live_active_seconds=self.live_active_seconds(now_epoch=current_epoch),
             now_epoch=current_epoch,
             context=self.phase_timing_context,
-            latest_sibling_eval_end=latest_sibling_eval_end,
         )
 
     def item_blocker(self, item: ExplorationItem) -> str | None:

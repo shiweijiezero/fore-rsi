@@ -38,8 +38,10 @@ __all__ = [
     "calibrate_experiment_duration_estimate",
     "close_queue_wait",
     "open_queue_wait",
+    "pop_active_lease_and_advance_standby",
     "resolve_settled_experiment_timing",
     "restore_checkpoint_leases_and_queue",
+    "settle_lease_standby_wait",
 ]
 
 
@@ -59,7 +61,8 @@ def calibrate_experiment_duration_estimate(
         if item.reused_from or item.status == "rejected":
             continue
         for stage in item.prior_stage_evaluations:
-            if stage.duration_seconds <= 0:
+            stage_dur = stage.effective_duration_seconds()
+            if stage_dur <= 0:
                 continue
             usable = [
                 m
@@ -76,9 +79,9 @@ def calibrate_experiment_duration_estimate(
             target_bucket = (
                 full_samples if any(m.status == "valid" for m in usable) else screen_samples
             )
-            target_bucket.append((order_key, int(stage.duration_seconds)))
+            target_bucket.append((order_key, stage_dur))
 
-        cur_dur = int(item.experiment_duration_seconds or 0)
+        cur_dur = item.current_experiment_seconds()
         if item.status == "experimenting" or cur_dur <= 0:
             continue
         usable_cur = [
@@ -146,6 +149,90 @@ def close_queue_wait(table: ExperimentLeaseTable, exploration_id: str) -> float:
     return delta
 
 
+def settle_lease_standby_wait(
+    table: ExperimentLeaseTable,
+    lease: ActiveExperimentLease,
+    *,
+    now_elapsed: float | None = None,
+    now_epoch: float | None = None,
+    now_monotonic: float | None = None,
+) -> float:
+    """Fold a co-leased standby lease's waiting span into `node_queued_seconds` and advance its start clock."""
+    if not lease.co_lease_standby:
+        return 0.0
+    cur_elapsed = (
+        round(table.workflow.sample_active_work_clock(), 3)
+        if now_elapsed is None
+        else round(now_elapsed, 3)
+    )
+    cur_epoch = time.time() if now_epoch is None else now_epoch
+    cur_mono = time.monotonic() if now_monotonic is None else now_monotonic
+    delta = (
+        max(0.0, cur_elapsed - lease.started_at_elapsed)
+        if lease.started_at_elapsed is not None
+        else 0.0
+    )
+    if delta > 0.0:
+        table.node_queued_seconds[lease.item_id] = round(
+            table.node_queued_seconds.get(lease.item_id, 0.0) + delta,
+            3,
+        )
+    lease.started_at_elapsed = cur_elapsed
+    lease.started_at_epoch = cur_epoch
+    lease.started_at_monotonic = cur_mono
+    lease.co_lease_standby = False
+    return delta
+
+
+def pop_active_lease_and_advance_standby(
+    table: ExperimentLeaseTable,
+    exploration_id: str,
+    *,
+    now_elapsed: float | None = None,
+    now_epoch: float | None = None,
+    now_monotonic: float | None = None,
+) -> ActiveExperimentLease | None:
+    """Remove `exploration_id`'s active lease, settle any standby wait on it, and promote unblocked standby siblings."""
+    eid = exploration_id.strip()
+    released = table.active_leases.pop(eid, None)
+    if released is None:
+        return None
+    cur_elapsed = (
+        round(table.workflow.sample_active_work_clock(), 3)
+        if now_elapsed is None
+        else round(now_elapsed, 3)
+    )
+    cur_epoch = time.time() if now_epoch is None else now_epoch
+    cur_mono = time.monotonic() if now_monotonic is None else now_monotonic
+    if released.co_lease_standby:
+        settle_lease_standby_wait(
+            table,
+            released,
+            now_elapsed=cur_elapsed,
+            now_epoch=cur_epoch,
+            now_monotonic=cur_mono,
+        )
+    for candidate in table.active_leases.values():
+        if not candidate.co_lease_standby:
+            continue
+        cand_units = set(candidate.units)
+        still_blocked = any(
+            not other.co_lease_standby
+            and (bool(set(other.units) & cand_units) if (other.units and cand_units) else True)
+            for other in table.active_leases.values()
+            if other.item_id != candidate.item_id
+        )
+        if not still_blocked:
+            settle_lease_standby_wait(
+                table,
+                candidate,
+                now_elapsed=cur_elapsed,
+                now_epoch=cur_epoch,
+                now_monotonic=cur_mono,
+            )
+    return released
+
+
 def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
     """Rehydrate `node_queued_seconds`, pause-safe `active_leases`, and `fifo_queue` on resume."""
     workflow = table.workflow
@@ -193,7 +280,9 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
             # Anchor monotonic elapsed strictly to pause-excluded active-clock delta so offline
             # pause windows never inflate measured or displayed experiment durations.
             if restored_elapsed is not None:
-                restored_mono: float | None = now_mono - max(0.0, now_active_clock - restored_elapsed)
+                restored_mono: float | None = now_mono - max(
+                    0.0, now_active_clock - restored_elapsed
+                )
             elif restored_epoch is not None:
                 restored_mono = now_mono - max(0.0, now_epoch - restored_epoch)
             else:
@@ -209,6 +298,27 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                     else calibrate_experiment_duration_estimate(pool_snapshot, mode)[0]
                 )
             )
+            restored_cmds = tuple(saved.experiment_commands)
+            if saved.co_lease_standby is not None:
+                is_standby = (
+                    bool(saved.co_lease_standby) and saved.pid is None and not restored_cmds
+                )
+            else:
+                saved_unit_set = set(saved.units)
+                is_standby = (
+                    bool(saved.shared_pipeline)
+                    and saved.pid is None
+                    and not restored_cmds
+                    and any(
+                        not prior.co_lease_standby
+                        and (
+                            bool(set(prior.units) & saved_unit_set)
+                            if (prior.units and saved_unit_set)
+                            else True
+                        )
+                        for prior in table.active_leases.values()
+                    )
+                )
             table.active_leases[eid] = ActiveExperimentLease(
                 item_id=eid,
                 owner=saved.owner or "",
@@ -232,9 +342,10 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                 started_at_monotonic=restored_mono,
                 started_at_epoch=restored_epoch,
                 started_at_elapsed=restored_elapsed,
-                experiment_commands=tuple(saved.experiment_commands),
+                experiment_commands=restored_cmds,
                 estimated_seconds=restored_estimate,
                 shared_pipeline=bool(saved.shared_pipeline),
+                co_lease_standby=is_standby,
             )
 
     if table.active_leases:
@@ -330,7 +441,7 @@ def resolve_settled_experiment_timing(
             min(int(item.required_units or 1), max(1, max_inventory_units)),
         )
 
-    if is_shared_pipeline and reported_eval_span > 0.0:
+    if (is_shared_pipeline or duration_seconds is None) and reported_eval_span > 0.0:
         duration_seconds = max(1, round(reported_eval_span))
     elif (
         reported_eval_span > 0.0
@@ -344,7 +455,5 @@ def resolve_settled_experiment_timing(
         )
         duration_seconds = max(duration_seconds, min(wall_cap, round(reported_eval_span)))
 
-    unit_seconds = (
-        duration_seconds * leased_unit_count if duration_seconds is not None else None
-    )
+    unit_seconds = duration_seconds * leased_unit_count if duration_seconds is not None else None
     return duration_seconds, unit_seconds, resolved_estimate

@@ -91,6 +91,7 @@ class InterruptedRunCheckpoint(BaseModel):
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
     shared_pipeline: bool = False
+    co_lease_standby: bool | None = None
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):

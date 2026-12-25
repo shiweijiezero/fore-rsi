@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Single-owner per-phase exploration node lifecycle timing and human minute/hour formatters.
+"""Single-owner per-phase exploration node lifecycle timing and card phase-row formatters.
 
 Resolves the four lifecycle phases (`exploring`, `queued`, `experimenting`, `reviewing`) plus
 `total_seconds`, `co_lease_standby`, and `active_phase` for every `ExplorationItem` across both
-live sessions and historical `lineage.sqlite3` databases with zero SQLite schema changes:
-  1. `runtime/activity.jsonl` (`ActivityRecord` intervals on the pause-excluded active clock):
-     exact `Explorer`/`Supervisor`/`Maintainer`/`Curator` exploring spans, `Experimenter`
-     measurement spans, and blind `Checker` review spans, plus historical queue-gap derivation for
-     sessions recorded before explicit queue-wait checkpointing.
+live sessions and historical `lineage.sqlite3` databases:
+  1. `ExplorationPool` (`prior_stage_evaluations`, `prior_retry_evaluations`, and current-round
+     measurements) paired with `runtime/activity.jsonl` (`ActivityRecord` intervals on the
+     pause-excluded active clock): exact exploring spans, multi-round experiment spans, blind
+     `Checker` review spans, and historical queue-gap derivation for legacy databases.
   2. `runtime/agent_states.json` and `runtime/workflow/checkpoint.json`: in-flight `running`
      turn start timestamps (including `Experimenter` foreground turns), active hardware lease
-     execution metadata (`units`, `pid`, `pid_running`, `experiment_commands`, `shared_pipeline`)
-     distinguishing true hardware execution from co-leased standby waiting, calibrated pre-run
-     `estimated_seconds`, live `queued_at_elapsed` / `queued_at_epoch`, and `node_queued_seconds`.
+     execution metadata (`units`, `pid`, `pid_running`, `experiment_commands`, `shared_pipeline`,
+     `co_lease_standby`) distinguishing true hardware execution from co-leased standby waiting,
+     calibrated pre-run `estimated_seconds`, live queue starts, and settled `node_queued_seconds`.
   3. `runtime/task/elapsed.json`: pause-excluded session active clock anchor `(end_elapsed,
      wall_end)` allowing `WorkProgressApp` to advance minute-granularity phase timings smoothly
      while `workflow_state == RUNNING` and freeze cleanly whenever paused or settled.
@@ -22,10 +22,9 @@ live sessions and historical `lineage.sqlite3` databases with zero SQLite schema
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -37,8 +36,6 @@ from forersi.workflow_runtimes.activity_log import (
     read_activity_records,
 )
 from forersi.workflow_runtimes.exploration_pool import (
-    EXPLORATION_DB_FILENAME,
-    EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     format_minute_duration,
     merge_closed_active_work_interval,
@@ -58,7 +55,6 @@ type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewin
 
 _EXPLORING_ACTIVITY_KINDS: frozenset[str] = frozenset({"working", "supervising", "execution"})
 _REVIEW_ACTIVITY_KINDS: frozenset[str] = frozenset({"reviewing", "verification"})
-_ARCHIVED_ATTEMPT_RE = re.compile(r"^experiment_report\.attempt-\d+(?:-(\d+)s)?\.json$")
 
 _ACTIVE_PHASE_STYLES: dict[ActiveNodePhase, str] = {
     "exploring": f"bold {COLOR_BLUE}",
@@ -73,10 +69,10 @@ __all__ = [
     "NodePhaseTimings",
     "PhaseTimingPollCache",
     "SessionPhaseTimingContext",
+    "extract_active_leases_from_snapshots",
     "format_card_phase_breakdown_row",
     "format_card_total_status_parts",
-    "format_estimated_duration",
-    "format_phase_duration",
+    "is_active_lease_standby",
     "is_co_lease_standby_node",
     "reserved_card_status_template",
     "resolve_node_phase_timings",
@@ -87,6 +83,7 @@ __all__ = [
 class ActiveLeaseTiming:
     """Hardware lease facts distinguishing active execution from co-leased batch standby."""
 
+    owner: str = ""
     started_at_elapsed: float | None = None
     started_at_epoch: float | None = None
     estimated_seconds: int | None = None
@@ -95,6 +92,7 @@ class ActiveLeaseTiming:
     pid_running: bool = False
     has_commands: bool = False
     shared_pipeline: bool = False
+    co_lease_standby: bool | None = None
     order_index: int = 0
 
     @property
@@ -166,7 +164,6 @@ class SessionPhaseTimingContext:
         default_factory=dict
     )
     recorded_queued_by_node: Mapping[str, float] = field(default_factory=dict)
-    archived_retry_by_node: Mapping[str, float] = field(default_factory=dict)
     active_leases_by_node: Mapping[str, ActiveLeaseTiming] = field(default_factory=dict)
 
 
@@ -184,8 +181,6 @@ class PhaseTimingPollCache:
         self.agent_states_path = runtime_dir / "agent_states.json"
         self.checkpoint_path = runtime_dir / "workflow" / "checkpoint.json"
         self.elapsed_path = runtime_dir / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
-        self.explorations_dir = self.session_directory / EXPLORATIONS_DIR_NAME
-        self.database_path = self.explorations_dir / EXPLORATION_DB_FILENAME
         self._activity_sig: object = None
         self._has_activity = False
         self._closed_exploring: dict[str, tuple[tuple[float, float], ...]] = {}
@@ -193,8 +188,6 @@ class PhaseTimingPollCache:
         self._closed_measuring: dict[str, tuple[tuple[float, float], ...]] = {}
         self._closed_review: dict[str, tuple[tuple[float, float], ...]] = {}
         self._multi_review: dict[str, float] = {}
-        self._attempts_sig: object = None
-        self._archived_retry: dict[str, float] = {}
         self._combined_sig: object = None
         self._cached_context = SessionPhaseTimingContext()
 
@@ -220,22 +213,14 @@ class PhaseTimingPollCache:
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
         elapsed_sig = file_stat_signature(self.elapsed_path)
-        attempts_sig = (
-            file_stat_signature(self.explorations_dir),
-            file_stat_signature(self.database_path),
-        )
 
-        combined = (act_sig, states_sig, ckpt_sig, elapsed_sig, attempts_sig)
+        combined = (act_sig, states_sig, ckpt_sig, elapsed_sig)
         if combined == self._combined_sig:
             return self._cached_context
 
         if act_sig != self._activity_sig:
             self._rebuild_activity_index(sub_bindings)
             self._activity_sig = act_sig
-
-        if attempts_sig != self._attempts_sig:
-            self._rebuild_archived_retry_index()
-            self._attempts_sig = attempts_sig
 
         states = (
             raw_agent_states
@@ -263,8 +248,6 @@ class PhaseTimingPollCache:
         lead_measuring: set[str] = set()
         queued_starts: dict[str, tuple[float | None, float | None]] = {}
         recorded_queued: dict[str, float] = {}
-        active_leases: dict[str, ActiveLeaseTiming] = {}
-        lease_seq = 0
 
         if isinstance(ckpt, Mapping):
             raw_nq = ckpt.get("node_queued_seconds")
@@ -284,32 +267,8 @@ class PhaseTimingPollCache:
                     eid = str(raw_eid).strip().lstrip("#")
                     if eid and isinstance(raw_sec, int | float) and not isinstance(raw_sec, bool):
                         queued_starts[eid] = (max(0.0, float(raw_sec)), None)
-            raw_ir = ckpt.get("interrupted_runs")
-            if isinstance(raw_ir, Mapping):
-                for raw_eid, entry in raw_ir.items():
-                    eid = str(raw_eid).strip().lstrip("#")
-                    if not eid or not isinstance(entry, Mapping):
-                        continue
-                    raw_cmds = entry.get("experiment_commands")
-                    has_cmds = isinstance(raw_cmds, list) and any(
-                        isinstance(c, str) and bool(c.strip()) for c in raw_cmds
-                    )
-                    active_leases[eid] = ActiveLeaseTiming(
-                        started_at_elapsed=_optional_nonneg_float(entry.get("started_at_elapsed")),
-                        started_at_epoch=_optional_pos_float(entry.get("started_at_epoch")),
-                        estimated_seconds=_optional_pos_int(entry.get("estimated_seconds")),
-                        units=_clean_unit_tuple(entry.get("units")),
-                        pid=_optional_pos_int(entry.get("pid")),
-                        pid_running=False,
-                        has_commands=has_cmds,
-                        shared_pipeline=bool(entry.get("shared_pipeline")),
-                        order_index=lease_seq,
-                    )
-                    lease_seq += 1
 
-        scan_state_maps: list[Mapping[str, object]] = []
-        if isinstance(states, Mapping):
-            scan_state_maps.append(states)
+        extra_state_maps: list[Mapping[str, object]] = []
         for b in sub_bindings:
             if (
                 b.directory.is_dir()
@@ -320,15 +279,17 @@ class PhaseTimingPollCache:
                     b.directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
                 )
                 if isinstance(sub_st, Mapping):
-                    scan_state_maps.append(sub_st)
+                    extra_state_maps.append(sub_st)
 
-        # Authoritative live `hardware_leases` in `agent_states.json` supersedes stale checkpoint
-        # entries when present on the primary session state map.
-        if isinstance(states, Mapping) and isinstance(states.get("hardware_leases"), list):
-            ckpt_leases = dict(active_leases)
-            active_leases.clear()
-        else:
-            ckpt_leases = dict(active_leases)
+        scan_state_maps = [
+            *([states] if isinstance(states, Mapping) else ()),
+            *extra_state_maps,
+        ]
+        active_leases = extract_active_leases_from_snapshots(
+            states if isinstance(states, Mapping) else None,
+            ckpt if isinstance(ckpt, Mapping) else None,
+            extra_state_maps,
+        )
 
         for st_map in scan_state_maps:
             raw_nq = st_map.get("node_queued_seconds")
@@ -352,56 +313,6 @@ class PhaseTimingPollCache:
                     queued_starts[eid] = (
                         q_el if q_el is not None else prev_el,
                         q_ep if q_ep is not None else prev_ep,
-                    )
-
-            raw_hl = st_map.get("hardware_leases")
-            if isinstance(raw_hl, list):
-                for entry in raw_hl:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    eid = str(entry.get("item_id") or "").strip().lstrip("#")
-                    if not eid:
-                        continue
-                    prev = active_leases.get(eid) or ckpt_leases.get(eid)
-                    s_el = _optional_nonneg_float(entry.get("started_at_elapsed"))
-                    s_ep = _optional_pos_float(entry.get("started_at_epoch"))
-                    est = _optional_pos_int(entry.get("estimated_seconds"))
-                    units = _clean_unit_tuple(entry.get("units"))
-                    pid = _optional_pos_int(entry.get("pid"))
-                    pid_running = bool(entry.get("pid_running"))
-                    raw_cmds = entry.get("experiment_commands")
-                    has_cmds = (
-                        isinstance(raw_cmds, list)
-                        and any(isinstance(c, str) and bool(c.strip()) for c in raw_cmds)
-                    ) or (prev.has_commands if prev is not None else False)
-                    shared = bool(entry.get("shared_pipeline")) or (
-                        prev.shared_pipeline if prev is not None else False
-                    )
-                    order_idx = prev.order_index if prev is not None else lease_seq
-                    if prev is None:
-                        lease_seq += 1
-                    active_leases[eid] = ActiveLeaseTiming(
-                        started_at_elapsed=(
-                            s_el
-                            if s_el is not None
-                            else (prev.started_at_elapsed if prev is not None else None)
-                        ),
-                        started_at_epoch=(
-                            s_ep
-                            if s_ep is not None
-                            else (prev.started_at_epoch if prev is not None else None)
-                        ),
-                        estimated_seconds=(
-                            est
-                            if est is not None
-                            else (prev.estimated_seconds if prev is not None else None)
-                        ),
-                        units=units or (prev.units if prev is not None else ()),
-                        pid=pid if pid is not None else (prev.pid if prev is not None else None),
-                        pid_running=pid_running,
-                        has_commands=has_cmds,
-                        shared_pipeline=shared,
-                        order_index=order_idx,
                     )
 
             raw_members = st_map.get("members")
@@ -440,32 +351,6 @@ class PhaseTimingPollCache:
                         for eid in clean_ids:
                             live_turns[eid].append((phase, t_start))
 
-        # Mark co-leased sibling leases on overlapping units as `shared_pipeline=True` even when
-        # observed solely through `agent_states.json` before `checkpoint.json` flushes.
-        if len(active_leases) > 1:
-            lease_items = list(active_leases.items())
-            for idx, (eid_a, lease_a) in enumerate(lease_items):
-                if lease_a.shared_pipeline:
-                    continue
-                for _, lease_b in lease_items[idx + 1 :]:
-                    if (
-                        bool(set(lease_a.units) & set(lease_b.units))
-                        if (lease_a.units and lease_b.units)
-                        else True
-                    ):
-                        active_leases[eid_a] = ActiveLeaseTiming(
-                            started_at_elapsed=lease_a.started_at_elapsed,
-                            started_at_epoch=lease_a.started_at_epoch,
-                            estimated_seconds=lease_a.estimated_seconds,
-                            units=lease_a.units,
-                            pid=lease_a.pid,
-                            pid_running=lease_a.pid_running,
-                            has_commands=lease_a.has_commands,
-                            shared_pipeline=True,
-                            order_index=lease_a.order_index,
-                        )
-                        break
-
         self._combined_sig = combined
         self._cached_context = SessionPhaseTimingContext(
             has_activity_ledger=self._has_activity,
@@ -482,54 +367,9 @@ class PhaseTimingPollCache:
             lead_measuring_turn_nodes=frozenset(lead_measuring),
             queued_starts_by_node=queued_starts,
             recorded_queued_by_node=recorded_queued,
-            archived_retry_by_node=self._archived_retry,
             active_leases_by_node=active_leases,
         )
         return self._cached_context
-
-    def _rebuild_archived_retry_index(self) -> None:
-        """Index archived `experiment_report.attempt-*.json` durations per exploration node."""
-        totals: dict[str, float] = {}
-        if not self.explorations_dir.is_dir():
-            self._archived_retry = totals
-            return
-        try:
-            children = list(self.explorations_dir.iterdir())
-        except OSError:
-            self._archived_retry = totals
-            return
-        for child in children:
-            if not child.is_dir():
-                continue
-            eid = child.name.split("-", 1)[0].strip()
-            if not eid:
-                continue
-            try:
-                attempt_files = sorted(child.glob("experiment_report.attempt-*.json"))
-            except OSError:
-                continue
-            node_sec = 0.0
-            for report_path in attempt_files:
-                match = _ARCHIVED_ATTEMPT_RE.match(report_path.name)
-                if match is not None and match.group(1) is not None:
-                    node_sec += float(int(match.group(1)))
-                    continue
-                payload = read_json_file_dict(report_path)
-                if not isinstance(payload, Mapping):
-                    continue
-                direct_dur = _optional_pos_float(
-                    payload.get("experiment_duration_seconds")
-                ) or _optional_pos_float(payload.get("duration_seconds"))
-                if direct_dur is not None:
-                    node_sec += direct_dur
-                    continue
-                load_s = _optional_nonneg_float(payload.get("startup_load_seconds")) or 0.0
-                act_s = _optional_nonneg_float(payload.get("active_eval_seconds")) or 0.0
-                if load_s + act_s > 0.0:
-                    node_sec += load_s + act_s
-            if node_sec > 0.0:
-                totals[eid] = node_sec
-        self._archived_retry = totals
 
     def _rebuild_activity_index(self, sub_bindings: Sequence[object]) -> None:
         """Index `runtime/activity.jsonl` (and sidecar ledgers) into merged per-node 1D intervals."""
@@ -592,43 +432,136 @@ class PhaseTimingPollCache:
         self._multi_review = dict(rev_multi_credit)
 
 
-def is_co_lease_standby_node(
-    item: ExplorationItem | None,
-    context: SessionPhaseTimingContext,
-) -> bool:
-    """Return `True` when an `"experimenting"` DB item is actually waiting in co-lease standby.
-
-    Covers both batch co-lease states produced by `claim_experiment([...])`:
-      1. `item` has no `hardware_leases` entry while another node holds `hardware_leases` (and no
-         foreground `Experimenter` turn is dedicated solely to `item`).
-      2. `item` was pre-claimed onto the same hardware `units` as an executing or earlier-claimed
-         sibling lease, while `item` itself has not launched a process or benchmark command set.
-    """
-    if (
-        item is None
-        or item.exploration_id is None
-        or item.status != "experimenting"
-        or item.branch_stop_reason
+def extract_active_leases_from_snapshots(
+    primary_states: Mapping[str, object] | None,
+    raw_checkpoint: Mapping[str, object] | None,
+    extra_state_maps: Sequence[Mapping[str, object]] = (),
+) -> dict[str, ActiveLeaseTiming]:
+    """Merge active hardware leases from `agent_states.json` (authoritative) and `checkpoint.json`."""
+    ckpt_leases: dict[str, ActiveLeaseTiming] = {}
+    lease_seq = 0
+    if isinstance(raw_checkpoint, Mapping) and isinstance(
+        raw_ir := raw_checkpoint.get("interrupted_runs"), Mapping
     ):
-        return False
-    eid = item.exploration_id
-    lease = context.active_leases_by_node.get(eid)
-    if lease is None:
-        if context.active_leases_by_node:
-            return eid not in context.sole_measuring_turn_nodes
-        has_live_meas = any(
-            ph == "experimenting" for ph, _ in context.live_turn_starts_by_node.get(eid, ())
-        )
-        return bool(has_live_meas and eid not in context.lead_measuring_turn_nodes)
+        for raw_eid, entry in raw_ir.items():
+            eid = str(raw_eid).strip().lstrip("#")
+            if not eid or not isinstance(entry, Mapping):
+                continue
+            raw_cmds = entry.get("experiment_commands")
+            has_cmds = isinstance(raw_cmds, list) and any(
+                isinstance(c, str) and bool(c.strip()) for c in raw_cmds
+            )
+            raw_standby = entry.get("co_lease_standby")
+            ckpt_leases[eid] = ActiveLeaseTiming(
+                owner=str(entry.get("owner") or "").strip(),
+                started_at_elapsed=_optional_nonneg_float(entry.get("started_at_elapsed")),
+                started_at_epoch=_optional_pos_float(entry.get("started_at_epoch")),
+                estimated_seconds=_optional_pos_int(entry.get("estimated_seconds")),
+                units=_clean_unit_tuple(entry.get("units")),
+                pid=_optional_pos_int(entry.get("pid")),
+                pid_running=False,
+                has_commands=has_cmds,
+                shared_pipeline=bool(entry.get("shared_pipeline")),
+                co_lease_standby=raw_standby if isinstance(raw_standby, bool) else None,
+                order_index=lease_seq,
+            )
+            lease_seq += 1
 
-    if lease.is_executing_on_hardware:
-        return False
+    has_primary_live_list = isinstance(primary_states, Mapping) and isinstance(
+        primary_states.get("hardware_leases"), list
+    )
+    active_leases: dict[str, ActiveLeaseTiming] = {} if has_primary_live_list else dict(ckpt_leases)
 
+    scan_maps = [
+        *([primary_states] if isinstance(primary_states, Mapping) else ()),
+        *extra_state_maps,
+    ]
+    for st_map in scan_maps:
+        raw_hl = st_map.get("hardware_leases")
+        if not isinstance(raw_hl, list):
+            continue
+        for entry in raw_hl:
+            if not isinstance(entry, Mapping):
+                continue
+            eid = str(entry.get("item_id") or "").strip().lstrip("#")
+            if not eid:
+                continue
+            prev = active_leases.get(eid) or ckpt_leases.get(eid)
+            owner = str(entry.get("owner") or "").strip() or (prev.owner if prev else "")
+            s_el = _optional_nonneg_float(entry.get("started_at_elapsed"))
+            s_ep = _optional_pos_float(entry.get("started_at_epoch"))
+            est = _optional_pos_int(entry.get("estimated_seconds"))
+            units = _clean_unit_tuple(entry.get("units"))
+            pid = _optional_pos_int(entry.get("pid"))
+            pid_running = bool(entry.get("pid_running"))
+            raw_cmds = entry.get("experiment_commands")
+            has_cmds = (
+                isinstance(raw_cmds, list)
+                and any(isinstance(c, str) and bool(c.strip()) for c in raw_cmds)
+            ) or (prev.has_commands if prev is not None else False)
+            shared = bool(entry.get("shared_pipeline")) or (
+                prev.shared_pipeline if prev is not None else False
+            )
+            raw_standby = entry.get("co_lease_standby")
+            standby = (
+                raw_standby
+                if isinstance(raw_standby, bool)
+                else (prev.co_lease_standby if prev is not None else None)
+            )
+            order_idx = prev.order_index if prev is not None else lease_seq
+            if prev is None:
+                lease_seq += 1
+            active_leases[eid] = ActiveLeaseTiming(
+                owner=owner,
+                started_at_elapsed=(
+                    s_el if s_el is not None else (prev.started_at_elapsed if prev else None)
+                ),
+                started_at_epoch=(
+                    s_ep if s_ep is not None else (prev.started_at_epoch if prev else None)
+                ),
+                estimated_seconds=(
+                    est if est is not None else (prev.estimated_seconds if prev else None)
+                ),
+                units=units or (prev.units if prev is not None else ()),
+                pid=pid if pid is not None else (prev.pid if prev is not None else None),
+                pid_running=pid_running,
+                has_commands=has_cmds,
+                shared_pipeline=shared,
+                co_lease_standby=standby,
+                order_index=order_idx,
+            )
+
+    if len(active_leases) > 1:
+        lease_items = list(active_leases.items())
+        for idx, (eid_a, lease_a) in enumerate(lease_items):
+            if lease_a.shared_pipeline:
+                continue
+            for _, lease_b in lease_items[idx + 1 :]:
+                if (
+                    bool(set(lease_a.units) & set(lease_b.units))
+                    if (lease_a.units and lease_b.units)
+                    else True
+                ):
+                    active_leases[eid_a] = replace(lease_a, shared_pipeline=True)
+                    break
+    return active_leases
+
+
+def is_active_lease_standby(
+    eid: str,
+    active_leases: Mapping[str, ActiveLeaseTiming],
+) -> bool:
+    """Return `True` when `eid`'s hardware lease is waiting behind an overlapping active lease."""
+    lease = active_leases.get(eid)
+    if lease is None or lease.is_executing_on_hardware:
+        return False
+    if lease.co_lease_standby is not None:
+        return bool(lease.co_lease_standby)
     self_key = (
         lease.started_at_elapsed if lease.started_at_elapsed is not None else float("inf"),
         lease.order_index,
     )
-    for other_eid, other in context.active_leases_by_node.items():
+    for other_eid, other in active_leases.items():
         if other_eid == eid:
             continue
         overlaps = (
@@ -647,14 +580,27 @@ def is_co_lease_standby_node(
     return False
 
 
-def format_phase_duration(seconds: int | float) -> str:
-    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 4m`)."""
-    return format_minute_duration(seconds)
-
-
-def format_estimated_duration(seconds: int | float) -> str:
-    """Format pre-run estimated `seconds` rounded to the nearest minute (`<1m`, `13m`, `1h 5m`)."""
-    return format_minute_duration(seconds)
+def is_co_lease_standby_node(
+    item: ExplorationItem | None,
+    context: SessionPhaseTimingContext,
+) -> bool:
+    """Return `True` when an `"experimenting"` DB item is waiting in co-lease standby."""
+    if (
+        item is None
+        or item.exploration_id is None
+        or item.status != "experimenting"
+        or item.branch_stop_reason
+    ):
+        return False
+    eid = item.exploration_id
+    if eid in context.active_leases_by_node:
+        return is_active_lease_standby(eid, context.active_leases_by_node)
+    if context.active_leases_by_node:
+        return eid not in context.sole_measuring_turn_nodes
+    has_live_meas = any(
+        ph == "experimenting" for ph, _ in context.live_turn_starts_by_node.get(eid, ())
+    )
+    return bool(has_live_meas and eid not in context.lead_measuring_turn_nodes)
 
 
 def format_card_total_status_parts(
@@ -692,7 +638,7 @@ def format_card_total_status_parts(
         )
     )
     if show_total:
-        dur = format_phase_duration(timings.total_seconds)
+        dur = format_minute_duration(timings.total_seconds)
         if language == "zh":
             return (raw_label, dur if compact else f"共 {dur}")
         return (raw_label, dur if compact else f"total {dur}")
@@ -751,7 +697,7 @@ def format_card_phase_breakdown_row(
         )
     )
     est_val = (
-        format_estimated_duration(timings.estimated_experiment_seconds)
+        format_minute_duration(timings.estimated_experiment_seconds)
         if show_estimate and timings.estimated_experiment_seconds is not None
         else ""
     )
@@ -823,7 +769,7 @@ def format_card_phase_breakdown_row(
         for entry in present:
             p_key = entry[0]
             lbl = entry[label_idx]
-            dur_txt = format_phase_duration(entry[4])
+            dur_txt = format_minute_duration(entry[4])
             sfx = est_sfx if p_key == "experimenting" else ""
             plain_parts.append(f"{lbl} {dur_txt}{sfx}")
         if Text(sep.join(plain_parts), no_wrap=True).cell_len <= inner_width:
@@ -837,7 +783,7 @@ def format_card_phase_breakdown_row(
             line.append(sep, style="dim")
         p_key = entry[0]
         lbl = entry[label_idx]
-        dur_txt = format_phase_duration(entry[4])
+        dur_txt = format_minute_duration(entry[4])
         sfx = est_sfx if p_key == "experimenting" else ""
         if timings.active_phase == p_key and not muted:
             p_style = _ACTIVE_PHASE_STYLES[p_key]
@@ -866,7 +812,6 @@ def resolve_node_phase_timings(
     live_active_seconds: float | None,
     now_epoch: float,
     context: SessionPhaseTimingContext,
-    latest_sibling_eval_end: float | None = None,
 ) -> NodePhaseTimings:
     """Resolve `NodePhaseTimings` (`Explore`, `Queue`, `Experiment`, `Review`, `Total`) in O(1)."""
     if item is None or item.exploration_id is None:
@@ -955,30 +900,12 @@ def resolve_node_phase_timings(
         if (lease_info is not None and lease_info.estimated_seconds is not None)
         else item.estimated_seconds
     )
-    co_lease_handoff_wait = 0.0
-    if (
-        lease_info is not None
-        and not co_lease_standby
-        and lease_info.shared_pipeline
-        and lease_info.started_at_elapsed is not None
-        and latest_sibling_eval_end is not None
-        and latest_sibling_eval_end > lease_info.started_at_elapsed
-    ):
-        capped_handoff = (
-            min(latest_sibling_eval_end, live_active_seconds)
-            if live_active_seconds is not None
-            else latest_sibling_eval_end
-        )
-        if capped_handoff > lease_info.started_at_elapsed:
-            co_lease_handoff_wait = capped_handoff - lease_info.started_at_elapsed
 
     if item.status == "experimenting" and not co_lease_standby:
         prior_completed_exp = _completed_experiment_round_seconds(
             item,
-            eid=eid,
             closed_exp=closed_exp,
             closed_meas=closed_meas,
-            context=context,
             exclude_open_live_round=True,
         )
         live_run = 0.0
@@ -987,8 +914,7 @@ def resolve_node_phase_timings(
             and lease_info.started_at_elapsed is not None
             and live_active_seconds is not None
         ):
-            eff_start = lease_info.started_at_elapsed + co_lease_handoff_wait
-            live_run = max(0.0, live_active_seconds - eff_start)
+            live_run = max(0.0, live_active_seconds - lease_info.started_at_elapsed)
         elif lease_info is not None and lease_info.started_at_epoch is not None:
             projected_start = project_wall_epoch_to_active_clock(
                 lease_info.started_at_epoch,
@@ -998,7 +924,7 @@ def resolve_node_phase_timings(
                 now_epoch=now_epoch,
             )
             if projected_start is not None and live_active_seconds is not None:
-                live_run = max(0.0, live_active_seconds - (projected_start + co_lease_handoff_wait))
+                live_run = max(0.0, live_active_seconds - projected_start)
             elif show_live_progress:
                 live_run = max(0.0, now_epoch - lease_info.started_at_epoch)
         elif (
@@ -1033,10 +959,8 @@ def resolve_node_phase_timings(
     else:
         experiment_float = _completed_experiment_round_seconds(
             item,
-            eid=eid,
             closed_exp=closed_exp,
             closed_meas=closed_meas,
-            context=context,
             exclude_open_live_round=False,
         )
 
@@ -1052,10 +976,7 @@ def resolve_node_phase_timings(
         live_active_seconds=live_active_seconds,
         now_epoch=now_epoch,
     )
-    base_queued = (
-        max(float(context.recorded_queued_by_node.get(eid, 0.0)), derived_queued)
-        + co_lease_handoff_wait
-    )
+    base_queued = max(float(context.recorded_queued_by_node.get(eid, 0.0)), derived_queued)
 
     live_queued = 0.0
     if co_lease_standby:
@@ -1229,26 +1150,16 @@ def _live_open_queue_wait(
 def _completed_experiment_round_seconds(
     item: ExplorationItem,
     *,
-    eid: str,
     closed_exp: Sequence[tuple[float, float]],
     closed_meas: Sequence[tuple[float, float]],
-    context: SessionPhaseTimingContext,
     exclude_open_live_round: bool,
 ) -> float:
-    """Reconcile completed multi-round experiment seconds across stages, archived retries, and solo bounces."""
-    archived_retry_secs = float(context.archived_retry_by_node.get(eid, 0.0))
-    prior_stages = item.prior_stage_evaluations
-    db_exp_secs = float(max(0, item.experiment_duration_seconds or 0))
-    if db_exp_secs <= 0.0:
-        load_s = float(item.startup_load_seconds or 0.0)
-        act_s = float(item.active_eval_seconds or 0.0)
-        if load_s + act_s > 0.0:
-            db_exp_secs = load_s + act_s
-
+    """Reconcile completed multi-round experiment seconds across stages, persisted retries, and solo bounces."""
+    db_exp_secs = float(item.current_experiment_seconds())
     if not closed_exp:
-        prior_sum = float(sum(max(0, st.duration_seconds) for st in prior_stages))
-        current_db = 0.0 if exclude_open_live_round else db_exp_secs
-        base_total = prior_sum + current_db + archived_retry_secs
+        base_total = float(item.total_experiment_seconds())
+        if exclude_open_live_round:
+            base_total = max(0.0, base_total - db_exp_secs)
         if base_total > 0.0:
             return base_total
         if not exclude_open_live_round and item.measurements and closed_meas:
@@ -1265,10 +1176,17 @@ def _completed_experiment_round_seconds(
     recorded_evals: list[tuple[float | None, float]] = [
         (
             float(st.measured_at_seconds) if st.measured_at_seconds is not None else None,
-            float(max(0, st.duration_seconds)),
+            float(st.effective_duration_seconds()),
         )
-        for st in prior_stages
+        for st in item.prior_stage_evaluations
     ]
+    for rt in item.prior_retry_evaluations:
+        recorded_evals.append(
+            (
+                float(rt.measured_at_seconds) if rt.measured_at_seconds is not None else None,
+                float(max(0, rt.duration_seconds)),
+            )
+        )
     if item.measured_at_seconds is not None and (
         not exclude_open_live_round or float(item.measured_at_seconds) < closed_exp[-1][1] + 2.0
     ):
@@ -1278,17 +1196,19 @@ def _completed_experiment_round_seconds(
 
     win_recorded_secs = [0.0] * len(windows)
     win_has_recorded = [False] * len(windows)
-    unanchored_recorded_secs = 0.0
+    unanchored_durs: list[float] = []
     for meas_at, dur_s in recorded_evals:
         if meas_at is None:
-            unanchored_recorded_secs += dur_s
+            if dur_s > 0.0:
+                unanchored_durs.append(dur_s)
             continue
         target_idx: int | None = None
         for idx, (w_start, _) in enumerate(windows):
             if w_start <= meas_at + 2.0:
                 target_idx = idx
         if target_idx is None:
-            unanchored_recorded_secs += dur_s
+            if dur_s > 0.0:
+                unanchored_durs.append(dur_s)
             continue
         win_has_recorded[target_idx] = True
         if dur_s > 0.0:
@@ -1301,31 +1221,36 @@ def _completed_experiment_round_seconds(
                 if me > w_start - 1.0 and ms < w_end + 1.0
             )
 
-    unrecorded_solo_secs = 0.0
+    unrecorded_win_solos: list[float] = []
     max_closed_idx = len(windows) - 1 if exclude_open_live_round else len(windows)
     for idx in range(max_closed_idx):
         if win_has_recorded[idx]:
             continue
         w_start, w_end = windows[idx]
-        # Skip counting an open post-handoff window when no subsequent Explorer bout occurred and
-        # the node has neither settled nor measured (live/paused current-round handling owns that).
         if (
             w_end == float("inf")
             and item.status in ("exploring", "approved", "queued_for_experiment", "experimenting")
             and not item.measurements
         ):
             continue
-        unrecorded_solo_secs += sum(
+        win_solo = sum(
             max(0.0, min(me, w_end) - max(ms, w_start))
             for ms, me in closed_meas
             if me > w_start - 1.0 and ms < w_end + 1.0
         )
+        unrecorded_win_solos.append(win_solo)
 
-    return (
-        sum(win_recorded_secs)
-        + unanchored_recorded_secs
-        + max(archived_retry_secs, unrecorded_solo_secs)
-    )
+    # Pair any legacy timestamp-less retry records in chronological attempt order against
+    # active unrecorded evaluation windows so subsequent pre-report bounce windows stay intact.
+    active_unrec_solos = [s for s in unrecorded_win_solos if s > 0.0]
+    paired_extra = 0.0
+    pair_count = max(len(unanchored_durs), len(active_unrec_solos))
+    for p_idx in range(pair_count):
+        u_dur = unanchored_durs[p_idx] if p_idx < len(unanchored_durs) else 0.0
+        s_dur = active_unrec_solos[p_idx] if p_idx < len(active_unrec_solos) else 0.0
+        paired_extra += max(u_dur, s_dur)
+
+    return sum(win_recorded_secs) + paired_extra
 
 
 def _derive_historical_queued_seconds(
@@ -1345,16 +1270,17 @@ def _derive_historical_queued_seconds(
         return 0.0
     total_q = 0.0
     eval_windows: list[tuple[float, int]] = [
-        (float(st.measured_at_seconds), int(st.duration_seconds or 0))
+        (float(st.measured_at_seconds), st.effective_duration_seconds())
         for st in item.prior_stage_evaluations
         if st.measured_at_seconds is not None
     ]
+    for rt in item.prior_retry_evaluations:
+        if rt.measured_at_seconds is not None:
+            eval_windows.append((float(rt.measured_at_seconds), int(rt.duration_seconds)))
     if (
         item.status != "experimenting" or co_lease_standby
     ) and item.measured_at_seconds is not None:
-        eval_windows.append(
-            (float(item.measured_at_seconds), int(item.experiment_duration_seconds or 0))
-        )
+        eval_windows.append((float(item.measured_at_seconds), item.current_experiment_seconds()))
 
     used_enq_ends: set[float] = set()
     for meas_at, dur_s in eval_windows:

@@ -82,6 +82,7 @@ from .experiment_timing import (
     calibrate_experiment_duration_estimate,
     close_queue_wait,
     open_queue_wait,
+    pop_active_lease_and_advance_standby,
     resolve_settled_experiment_timing,
     restore_checkpoint_leases_and_queue,
 )
@@ -1224,6 +1225,7 @@ class ExperimentLeaseTable:
                 experiment_commands=list(lease.experiment_commands),
                 estimated_seconds=lease.estimated_seconds,
                 shared_pipeline=lease.shared_pipeline,
+                co_lease_standby=lease.co_lease_standby,
             )
             for eid, lease in self.active_leases.items()
         }
@@ -2228,6 +2230,7 @@ class ExperimentLeaseTable:
             started_at_elapsed=started_elapsed,
             estimated_seconds=calibrated_estimate,
             shared_pipeline=is_co_leased,
+            co_lease_standby=is_co_leased,
         )
         self.active_leases[eid] = lease
         self.workflow.exploration_pool.update(
@@ -2272,7 +2275,18 @@ class ExperimentLeaseTable:
             for u in other.units
         }
         freed_units = [u for u in lease.units if u not in still_leased]
-        duration_seconds = lease.measured_duration_seconds()
+        now_mono = time.monotonic()
+        now_epoch = time.time()
+        pop_active_lease_and_advance_standby(
+            self,
+            eid,
+            now_epoch=now_epoch,
+            now_monotonic=now_mono,
+        )
+        duration_seconds = lease.measured_duration_seconds(
+            now_monotonic=now_mono,
+            now_epoch=now_epoch,
+        )
         unit_count = max(1, len(lease.units))
         self._completed_unreported_runs[eid] = (
             owner,
@@ -2280,8 +2294,7 @@ class ExperimentLeaseTable:
             unit_count,
             lease.shared_pipeline,
         )
-        self.active_leases.pop(eid, None)
-        self.last_hardware_busy_epoch = time.time()
+        self.last_hardware_busy_epoch = now_epoch
         self.deferred_until_queue_change.clear()
         self.workflow.publish_agent_states()
         self.notify_queue()
@@ -2328,7 +2341,7 @@ class ExperimentLeaseTable:
     ) -> None:
         """Release any hardware units held by `exploration_id`."""
         eid = exploration_id.strip()
-        had_lease = self.active_leases.pop(eid, None) is not None
+        had_lease = pop_active_lease_and_advance_standby(self, eid) is not None
         if had_lease:
             self.last_hardware_busy_epoch = time.time()
             self.deferred_until_queue_change.clear()
@@ -2358,7 +2371,7 @@ class ExperimentLeaseTable:
     ) -> None:
         """Return a queued/active item back to `exploring` (or `retired`) and wake its Explorer."""
         eid = exploration_id.strip()
-        if self.active_leases.pop(eid, None) is not None:
+        if pop_active_lease_and_advance_standby(self, eid) is not None:
             self.last_hardware_busy_epoch = time.time()
         self._completed_unreported_runs.pop(eid, None)
         if eid in self.fifo_queue:
@@ -2432,7 +2445,12 @@ class ExperimentLeaseTable:
 
         end_mono = time.monotonic() if settled_at_monotonic is None else settled_at_monotonic
         end_epoch = time.time() if settled_at_epoch is None else settled_at_epoch
-        lease = self.active_leases.pop(eid, None)
+        lease = pop_active_lease_and_advance_standby(
+            self,
+            eid,
+            now_epoch=end_epoch,
+            now_monotonic=end_mono,
+        )
         if lease is not None:
             self.last_hardware_busy_epoch = end_epoch
         if eid in self.fifo_queue:

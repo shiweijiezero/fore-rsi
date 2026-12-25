@@ -20,7 +20,7 @@ from forersi.agent_runtimes.usage import (
     resolve_model_pricing,
     session_overhead_usage,
 )
-from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .detail_widgets import (
@@ -40,7 +40,6 @@ from .i18n import (
     localize_role_noun,
     localize_workgroup_name,
 )
-from .node_timing import format_phase_duration
 from .resource_status import ResourceTelemetrySnapshot, read_resource_telemetry
 
 if TYPE_CHECKING:
@@ -325,7 +324,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
                 label = f"#{node_id} {title}".strip()
                 timings = app.resolve_item_phase_timings(matched_item)
                 if timings.total_seconds > 0 or timings.active_phase is not None:
-                    node_durations[label] = format_phase_duration(timings.total_seconds)
+                    node_durations[label] = format_minute_duration(timings.total_seconds)
                 elif matched_item.reused_from:
                     node_durations[label] = app.tr("Reused")
             else:

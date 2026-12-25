@@ -30,6 +30,7 @@ from forersi.reporting import (
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
@@ -62,12 +63,7 @@ from .i18n import (
     resolve_node_display_color,
     resolve_node_role_model,
 )
-from .node_timing import (
-    ActiveNodePhase,
-    NodePhaseTimings,
-    format_estimated_duration,
-    format_phase_duration,
-)
+from .node_timing import ActiveNodePhase, NodePhaseTimings
 from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
 from .subworkflow_sessions import NodeInnerSession
 
@@ -1259,16 +1255,16 @@ def format_node_phase_timing_line(
             and timings.estimated_experiment_seconds
             and (is_active or (status == "experimenting" and not timings.co_lease_standby))
         ):
-            est_txt = format_estimated_duration(timings.estimated_experiment_seconds)
+            est_txt = format_minute_duration(timings.estimated_experiment_seconds)
             est_clause = f" (预计 {est_txt})" if is_zh else f" (est. {est_txt})"
         if is_active:
             p_style = active_colors[phase_key]
-            val = format_phase_duration(secs)
+            val = format_minute_duration(secs)
             line.append(f"{label} {val}", style=p_style)
             if est_clause:
                 line.append(est_clause, style=COLOR_SKY)
         elif has_history:
-            val = format_phase_duration(secs)
+            val = format_minute_duration(secs)
             line.append(f"{label} ", style="dim")
             line.append(val, style="")
             if est_clause:
@@ -1277,7 +1273,7 @@ def format_node_phase_timing_line(
             line.append(f"{label} —", style="dim")
 
     line.append("   ")
-    total_val = format_phase_duration(timings.total_seconds)
+    total_val = format_minute_duration(timings.total_seconds)
     if timings.active_phase is not None:
         line.append(f"{app.tr('Total')} ", style="bold")
         line.append(total_val, style="bold")

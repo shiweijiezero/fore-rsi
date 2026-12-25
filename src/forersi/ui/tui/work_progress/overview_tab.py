@@ -33,6 +33,7 @@ from forersi.reporting.chart_layout import (
     resolve_effective_y_mode,
     supported_chart_y_modes,
 )
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS
 from .detail_widgets import (
@@ -69,7 +70,6 @@ from .i18n import (
     localize_workgroup_name,
     resolve_node_display_color,
 )
-from .node_timing import format_estimated_duration, format_phase_duration
 from .resource_status import (
     InnerExperimentPulse,
     read_inner_experiment_pulse,
@@ -1660,7 +1660,7 @@ def append_overview_branch_rows(
         if status == "experimenting":
             if timings.estimated_experiment_seconds and not has_body:
                 phase_qualifier = app.tr("Running · est. {duration}").format(
-                    duration=format_estimated_duration(timings.estimated_experiment_seconds)
+                    duration=format_minute_duration(timings.estimated_experiment_seconds)
                 )
             else:
                 phase_qualifier = app.status_phase_label(status)
@@ -1669,7 +1669,7 @@ def append_overview_branch_rows(
         if phase_qualifier:
             meta_parts.append(phase_qualifier)
         if timings.total_seconds > 0 or timings.active_phase is not None:
-            meta_parts.append(format_phase_duration(timings.total_seconds))
+            meta_parts.append(format_minute_duration(timings.total_seconds))
 
         row.append("   ", style="dim")
         for idx, part in enumerate(meta_parts):

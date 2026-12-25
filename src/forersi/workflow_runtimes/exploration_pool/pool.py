@@ -30,6 +30,7 @@ from forersi.utils.paths import remove_directory_tree, replace_path, write_priva
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    RetryEvaluationRecord,
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -609,19 +610,18 @@ class ExplorationPool:
             "adopted_conditions": [],
         }
 
+        duration_secs = item.current_experiment_seconds()
+        unit_secs = (
+            max(0, item.experiment_unit_seconds)
+            if item.experiment_unit_seconds is not None and item.experiment_unit_seconds > 0
+            else (duration_secs * max(1, item.required_units) if duration_secs > 0 else None)
+        )
+
         archive_stem: str | None = None
         if mode == "advance":
             if had_evaluation:
                 history = item.prior_stage_evaluations
                 stage_number = history[-1].stage + 1 if history else 1
-                duration_secs = max(0, item.experiment_duration_seconds or 0)
-                unit_secs = (
-                    max(0, item.experiment_unit_seconds)
-                    if item.experiment_unit_seconds is not None
-                    else (
-                        duration_secs * max(1, item.required_units) if duration_secs > 0 else None
-                    )
-                )
                 stage = StageEvaluationRecord(
                     stage=stage_number,
                     duration_seconds=duration_secs,
@@ -645,20 +645,24 @@ class ExplorationPool:
                     ).exists():
                         archive_stem = f"{base_stem}-{collision_idx}"
                         collision_idx += 1
-        elif has_report_files:
-            attempt = 1
-            while any(directory.glob(f"experiment_report.attempt-{attempt}*.json")) or any(
-                directory.glob(f"experiment_report.attempt-{attempt}*.md")
-            ):
-                attempt += 1
-            duration_secs = max(0, item.experiment_duration_seconds or 0)
-            if duration_secs <= 0:
-                load_s = float(item.startup_load_seconds or 0.0)
-                act_s = float(item.active_eval_seconds or 0.0)
-                if load_s + act_s > 0.0:
-                    duration_secs = round(load_s + act_s)
-            tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
-            archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
+        elif had_evaluation:
+            retry_history = item.prior_retry_evaluations
+            attempt = (retry_history[-1].attempt + 1) if retry_history else 1
+            if has_report_files:
+                while any(directory.glob(f"experiment_report.attempt-{attempt}*.json")) or any(
+                    directory.glob(f"experiment_report.attempt-{attempt}*.md")
+                ):
+                    attempt += 1
+                tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
+                archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
+            if duration_secs > 0 or item.measured_at_seconds is not None:
+                retry_record = RetryEvaluationRecord(
+                    attempt=attempt,
+                    duration_seconds=duration_secs,
+                    unit_seconds=unit_secs,
+                    measured_at_seconds=item.measured_at_seconds,
+                )
+                changes["prior_retry_evaluations"] = [*retry_history, retry_record]
 
         if archive_stem is not None:
             for report in (report_json, report_md):

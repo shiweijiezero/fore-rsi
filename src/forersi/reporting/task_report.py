@@ -27,6 +27,7 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
+from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
@@ -861,7 +862,10 @@ def build_efficiency_cost_context(
                     f"估算 API 成本：{cost_str}" if is_zh else f"Estimated API cost: {cost_str}"
                 )
 
-    role_rows = [format_usage_row(role, u) for role, u in usage.by_role.items()]
+    role_rows = [
+        format_usage_row(localize_role_noun(role, "zh" if is_zh else "en"), u)
+        for role, u in usage.by_role.items()
+    ]
     model_rows = (
         [format_usage_row(model, u) for model, u in usage.by_model.items()]
         if len(usage.by_model) > 1

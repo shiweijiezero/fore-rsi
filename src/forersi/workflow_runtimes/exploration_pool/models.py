@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.experiment_report import (
     ExecutionMode,
     ExperimentMetricResult,
     MetricTarget,
+    RetryEvaluationRecord,
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID, RequiredText, SingleLineText
@@ -273,6 +274,10 @@ class ExplorationItem(ExplorationSubmission):
         default_factory=list,
         description="Archived stage evaluations preserved across `advance_experiment` iterations.",
     )
+    prior_retry_evaluations: list[RetryEvaluationRecord] = Field(
+        default_factory=list,
+        description="Archived attempt timings preserved across `retry_experiment` resets.",
+    )
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
@@ -359,33 +364,53 @@ class ExplorationItem(ExplorationSubmission):
             and any(m.status in ("valid", "reference") for m in self.measurements)
         )
 
+    def current_experiment_seconds(self) -> int:
+        """Return measured wall-clock seconds of the active/latest round (with load+eval fallback)."""
+        if (self.experiment_duration_seconds or 0) > 0:
+            return int(self.experiment_duration_seconds or 0)
+        span = float(self.startup_load_seconds or 0.0) + float(self.active_eval_seconds or 0.0)
+        return max(1, round(span)) if span > 0.0 else 0
+
     def total_experiment_seconds(self) -> int:
-        """Return cumulative measured benchmark wall-clock seconds across all evaluations on this node."""
-        prior_seconds = sum(
-            stage.duration_seconds
-            for stage in self.prior_stage_evaluations
-            if stage.duration_seconds > 0
+        """Return cumulative measured benchmark wall-clock seconds across all stages and retries."""
+        prior_stage_secs = sum(
+            stage.effective_duration_seconds() for stage in self.prior_stage_evaluations
         )
-        return prior_seconds + max(0, self.experiment_duration_seconds or 0)
+        prior_retry_secs = sum(
+            retry.duration_seconds
+            for retry in self.prior_retry_evaluations
+            if retry.duration_seconds > 0
+        )
+        return prior_stage_secs + prior_retry_secs + self.current_experiment_seconds()
 
     def total_experiment_unit_seconds(self) -> int:
-        """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
+        """Return cumulative measured resource-unit-seconds across all stages and retries."""
         unit_scale = max(1, self.required_units)
-        prior_units = sum(
+        prior_stage_units = sum(
             (
                 stage.unit_seconds
-                if stage.unit_seconds is not None
-                else stage.duration_seconds * unit_scale
+                if stage.unit_seconds is not None and stage.unit_seconds > 0
+                else stage.effective_duration_seconds() * unit_scale
             )
             for stage in self.prior_stage_evaluations
-            if (stage.unit_seconds or stage.duration_seconds) > 0
+            if (stage.unit_seconds or stage.effective_duration_seconds()) > 0
         )
+        prior_retry_units = sum(
+            (
+                retry.unit_seconds
+                if retry.unit_seconds is not None and retry.unit_seconds > 0
+                else retry.duration_seconds * unit_scale
+            )
+            for retry in self.prior_retry_evaluations
+            if (retry.unit_seconds or retry.duration_seconds) > 0
+        )
+        current_secs = self.current_experiment_seconds()
         latest_units = (
             self.experiment_unit_seconds
-            if self.experiment_unit_seconds is not None
-            else (self.experiment_duration_seconds or 0) * unit_scale
+            if self.experiment_unit_seconds is not None and self.experiment_unit_seconds > 0
+            else current_secs * unit_scale
         )
-        return prior_units + max(0, latest_units)
+        return prior_stage_units + prior_retry_units + max(0, latest_units)
 
     def node_lifespan_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return session-clock lifespan from node creation to settlement (or live clock)."""

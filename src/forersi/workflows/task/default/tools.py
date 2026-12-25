@@ -71,7 +71,10 @@ from forersi.workflow_runtimes.workspace_reclamation import (
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
-from .experiment_timing import calibrate_experiment_duration_estimate
+from .experiment_timing import (
+    calibrate_experiment_duration_estimate,
+    settle_lease_standby_wait,
+)
 from .lease_teardown import (
     InterruptedLeaseDisposition,
     find_units_requiring_cleanup_command,
@@ -1667,10 +1670,14 @@ class ExperimenterAgent(BaseAgent):
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
         ]
+        non_standby = [(eid, lease) for eid, lease in owned if not lease.co_lease_standby]
+        candidates = non_standby if non_standby else owned
         executing = tuple(
-            eid for eid, lease in owned if lease.pid is not None or bool(lease.experiment_commands)
+            eid
+            for eid, lease in candidates
+            if lease.pid is not None or bool(lease.experiment_commands)
         )
-        return executing if executing else tuple(eid for eid, _ in owned)
+        return executing if executing else tuple(eid for eid, _ in candidates)
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while holding active hardware leases or waiting on busy capacity for queued runs."""
@@ -2041,22 +2048,8 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
-        elif (
-            lease.shared_pipeline
-            and lease.pid is None
-            and not lease.experiment_commands
-            and (pid is not None or bool(experiment_commands))
-        ):
-            now_elapsed = round(self.workflow.sample_active_work_clock(), 3)
-            if lease.started_at_elapsed is not None and now_elapsed > lease.started_at_elapsed:
-                standby_delta = now_elapsed - lease.started_at_elapsed
-                self.workflow.experiments.node_queued_seconds[eid] = round(
-                    self.workflow.experiments.node_queued_seconds.get(eid, 0.0) + standby_delta,
-                    3,
-                )
-            lease.started_at_elapsed = now_elapsed
-            lease.started_at_epoch = time.time()
-            lease.started_at_monotonic = time.monotonic()
+        elif lease.co_lease_standby and (pid is not None or bool(experiment_commands)):
+            settle_lease_standby_wait(self.workflow.experiments, lease)
         lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()

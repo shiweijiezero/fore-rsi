@@ -336,6 +336,7 @@ class ActiveExperimentLease:
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
     shared_pipeline: bool = False
+    co_lease_standby: bool = False
     # The host description can change or disappear while this run is active.
     unit_descriptions: dict[str, str] = field(default_factory=dict)
 
