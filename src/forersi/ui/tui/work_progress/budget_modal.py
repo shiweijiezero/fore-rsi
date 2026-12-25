@@ -121,7 +121,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False),
-        Binding("b", "cancel", "Cancel", show=False),
+        Binding("b,a", "cancel", "Cancel", show=False),
     ]
 
     CSS = """
@@ -201,8 +201,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             text-style: bold;
             content-align: left middle;
         }
+        #budget-dialog.-narrow {
+            padding: 1 1;
+        }
         #budget-dialog.-narrow .account-provider {
-            width: 16;
+            width: 14;
         }
         .harness-auth-row {
             layout: horizontal;
@@ -364,8 +367,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             color: $text-muted !important;
         }
         #budget-dialog.-narrow .apikey-toggle-btn {
-            width: 9;
-            min-width: 9;
+            width: 7;
+            min-width: 7;
         }
         .apikey-toggle-btn.-key-active {
             color: #16a34a !important;
@@ -396,6 +399,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             background: $background !important;
             color: #2f6fed !important;
         }
+        #budget-dialog.-narrow .login-btn {
+            width: 10;
+            min-width: 10;
+        }
         .login-btn:hover,
         .login-btn:focus,
         .login-btn.-active {
@@ -420,6 +427,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             min-width: 12;
             height: 1;
             margin-left: 1;
+        }
+        #budget-dialog.-narrow .logout-slot,
+        #budget-dialog.-narrow .logout-spacer {
+            width: 10;
+            min-width: 10;
         }
         #budget-warning {
             color: #d97706;
@@ -610,13 +622,29 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 return child_directory
         return None
 
-    def primary_login_button_label(self, harness_key: str, *, signed_in: bool) -> Text:
-        """Return `[+ Account]` / `[Switch]` when signed in, or `[Sign in]` when signed out."""
+    def primary_login_button_label(
+        self,
+        harness_key: str,
+        *,
+        signed_in: bool,
+        viewport_width: int | None = None,
+    ) -> Text:
+        """Return `[+ Account]` (`[+ Acct]` when narrow) when signed in, or `[Sign in]` when signed out."""
+        narrow = (viewport_width if viewport_width is not None else (self.size.width or 120)) < 88
         if not signed_in:
-            return bracket_button_label("登录" if self.is_zh else "Sign in")
+            return bracket_button_label(
+                "登录" if self.is_zh else ("Login" if narrow else "Sign in")
+            )
         if harness_key in ISOLATED_PROFILE_HARNESSES:
-            return bracket_button_label("+ 账号" if self.is_zh else "+ Account")
+            return bracket_button_label(
+                "+ 账号" if self.is_zh else ("+ Acct" if narrow else "+ Account")
+            )
         return bracket_button_label("换号" if self.is_zh else "Switch")
+
+    def logout_button_label(self, *, viewport_width: int | None = None) -> Text:
+        """Return `[Sign out]` (`[Logout]` on narrow viewports) or `[退出]`."""
+        narrow = (viewport_width if viewport_width is not None else (self.size.width or 120)) < 88
+        return bracket_button_label("退出" if self.is_zh else ("Logout" if narrow else "Sign out"))
 
     def render_account_status(self, harness_key: str) -> Text:
         """Render signed-in badge, email/provider identity, and cumulative spend for `harness_key`."""
@@ -666,10 +694,21 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         for auth_row in self.query(".harness-auth-row"):
             auth_row.set_class(width < 94, "-stacked")
         for harness_key in ALL_HARNESS_KEYS:
+            signed_in = self.account_statuses[harness_key].signed_in
             with suppress(NoMatches, WrongType):
                 self.query_one(
                     f"#btn-keytoggle-{harness_key}", Button
                 ).label = self.apikey_toggle_button_label(harness_key, viewport_width=width)
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#btn-login-{harness_key}", Button
+                ).label = self.primary_login_button_label(
+                    harness_key, signed_in=signed_in, viewport_width=width
+                )
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#btn-logout-{harness_key}", Button
+                ).label = self.logout_button_label(viewport_width=width)
 
     def query_subscription_quota(self, *, force: bool = False) -> None:
         """Refresh quota readings for all installed, signed-in harnesses."""
@@ -744,13 +783,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         return bracket_button_label(f"− {noun}" if expanded else noun)
 
     def oauth_mode_button_label(self, harness_key: str) -> Text:
-        """Return the bracketed label for switching `harness_key` back to OAuth / local profile."""
+        """Return the bracketed label for switching `harness_key` back to local OAuth / account profile."""
         snap = describe_session_auth(harness_key, self.session_directory)
         active = snap.mode != "api_key"
-        if harness_key == "antigravity":
-            if self.is_zh:
-                return bracket_button_label("✓ OAuth 订阅" if active else "用 OAuth 订阅")
-            return bracket_button_label("✓ OAuth" if active else "Use OAuth")
         if self.is_zh:
             return bracket_button_label("✓ 本机账号" if active else "用本机账号")
         return bracket_button_label("✓ Account" if active else "Use Account")
@@ -943,7 +978,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             )
                             if supports_sign_out:
                                 logout_button = Button(
-                                    bracket_button_label("退出" if is_zh else "Sign out"),
+                                    self.logout_button_label(),
                                     id=f"btn-logout-{harness_key}",
                                     classes="logout-slot",
                                 )
@@ -1406,9 +1441,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 harness_key, signed_in=account_status.signed_in
             )
             if harness_key in ISOLATED_PROFILE_HARNESSES:
-                self.query_one(
-                    f"#btn-logout-{harness_key}", Button
-                ).display = account_status.signed_in
+                logout_btn = self.query_one(f"#btn-logout-{harness_key}", Button)
+                logout_btn.label = self.logout_button_label()
+                logout_btn.display = account_status.signed_in
                 self.query_one(
                     f"#spacer-logout-{harness_key}", Static
                 ).display = not account_status.signed_in
@@ -1479,7 +1514,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         warning_widget = self.query_one("#budget-warning", Static)
         switch_fn = (
             configure_session_oauth_mode
-            if (harness_key == "antigravity" or has_explicit_env_credentials(harness_key))
+            if has_explicit_env_credentials(harness_key)
             else clear_session_auth_override
         )
         try:
