@@ -100,7 +100,7 @@ class InnerSessionSummary:
 class CachedChildStats:
     """Cached SQLite pool counts, session knowledge count, and 1-line outcome for a child directory."""
 
-    db_sig: tuple[int, int] | None
+    db_sig: tuple[tuple[int, int], tuple[int, int] | None] | None
     kb_sig: tuple[tuple[str, int, int], ...] | None
     total_nodes: int
     mature_nodes: int
@@ -767,7 +767,13 @@ def inspect_child_stats(
     stats_cache: ChildSessionStatsCache | None = None,
 ) -> CachedChildStats:
     """Read `(total_nodes, mature_nodes, knowledge_count, outcome_summary)` cached by `mtime_ns`."""
-    db_sig = file_stat_signature(session_directory / "explorations" / "lineage.sqlite3")
+    db_path = session_directory / "explorations" / "lineage.sqlite3"
+    main_db_sig = file_stat_signature(db_path)
+    db_sig = (
+        (main_db_sig, file_stat_signature(Path(f"{db_path}-wal")))
+        if main_db_sig is not None
+        else None
+    )
     kb_root = session_directory / "knowledge_base"
     kb_store: KnowledgeBase | None = None
     kb_sig: tuple[tuple[str, int, int], ...] | None = None

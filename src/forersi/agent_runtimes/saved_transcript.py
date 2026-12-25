@@ -101,7 +101,6 @@ __all__ = [
     "workgroup_order",
 ]
 
-DORMANT_RENDER_BYTE_CAP = DORMANT_JSON_WIRE_BYTE_CAP
 DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
 MAX_FOLD_DETAIL_LINES = 80
 MAX_FOLD_DETAIL_CHARS = 4_800
@@ -502,29 +501,27 @@ def format_dormant_member_transcript(
         agent_name,
         model_label=model_label,
     )
-    raw_body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
-    body = (
-        clamp_dormant_text_to_json_budget(
-            raw_body,
-            DORMANT_RENDER_BYTE_CAP,
-            is_zh=is_zh,
-            preserve_header=False,
-        )
-        if raw_body
-        else ""
-    )
+    body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     if live_headless:
         live_notice = (
             "\x1b[36m● 后台执行中\x1b[0m" if is_zh else "\x1b[36m● Running in background\x1b[0m"
         )
         if body:
-            return f"{header}\n\n{body}\n\n{live_notice}\n"
-        starting = "正在启动本轮推理…" if is_zh else "Starting turn…"
-        return f"{header}\n\n\x1b[2m({starting})\x1b[0m\n\n{live_notice}\n"
-    if body:
-        return f"{header}\n\n{body}\n"
-    empty_label = "暂无历史记录" if is_zh else "No saved transcript"
-    return f"{header}\n\n\x1b[2m({empty_label})\x1b[0m\n"
+            assembled = f"{header}\n\n{body}\n\n{live_notice}\n"
+        else:
+            starting = "正在启动本轮推理…" if is_zh else "Starting turn…"
+            assembled = f"{header}\n\n\x1b[2m({starting})\x1b[0m\n\n{live_notice}\n"
+    elif body:
+        assembled = f"{header}\n\n{body}\n"
+    else:
+        empty_label = "暂无历史记录" if is_zh else "No saved transcript"
+        assembled = f"{header}\n\n\x1b[2m({empty_label})\x1b[0m\n"
+    return clamp_dormant_text_to_json_budget(
+        assembled,
+        DORMANT_JSON_WIRE_BYTE_CAP,
+        is_zh=is_zh,
+        preserve_header=True,
+    )
 
 
 def render_saved_member_transcript(

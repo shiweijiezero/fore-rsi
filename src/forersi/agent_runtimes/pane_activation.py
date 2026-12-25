@@ -175,10 +175,6 @@ class PaneActivationManager:
             if runtime is not None and not runtime.closed:
                 self.schedule_task(runtime.activate_for_viewer())
 
-    async def handle_pane_focused(self, pane_id: str) -> None:
-        """Refresh client view state on `pane.focused` and refresh or wake the focused member."""
-        await self.handle_focus_change(pane_id)
-
     async def refresh_snapshot_views(self, *, min_interval: float = 0.0) -> None:
         """Sync `attached_clients` and `viewed_pane_ids` from `session.snapshot` across platforms."""
         if (

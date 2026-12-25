@@ -493,7 +493,10 @@ class RemoteSessionMirror:
         if (
             "runtime/workflow.json" not in changed_paths
             and "runtime/agent_states.json" not in changed_paths
-            and not any(path.startswith("runtime/harnesses/") for path in changed_paths)
+            and not any(
+                path.startswith(("runtime/harnesses/", "runtime/turn_senders/"))
+                for path in changed_paths
+            )
         ):
             return
         self.schedule_member_pane_sync()

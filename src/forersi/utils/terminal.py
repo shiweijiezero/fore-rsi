@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
-from forersi.config import Config, user_state_dir
+from forersi.config import Config, read_ui_language, ui_language_path, user_state_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
@@ -550,7 +550,7 @@ def clamp_dormant_text_to_json_budget(
     dormant_text: str,
     max_json_bytes: int = DORMANT_JSON_WIRE_BYTE_CAP,
     *,
-    is_zh: bool = False,
+    is_zh: bool | None = None,
     preserve_header: bool = False,
 ) -> str:
     """Bound `dormant_text` to `<= max_json_bytes` of JSON-escaped UTF-8 wire bytes.
@@ -611,7 +611,7 @@ def clamp_dormant_text_to_json_budget(
     else:
         trailing_newline = False
 
-    notice_reserve = 256
+    notice_reserve = 512
     if body_budget <= notice_reserve * 2:
         clipped_tail = _clip_single_line_to_json_bytes(
             body_lines[-1],
@@ -658,9 +658,10 @@ def clamp_dormant_text_to_json_budget(
         [clipped_single_tail] if clipped_single_tail is not None else body_lines[tail_start:]
     )
     omitted_lines = max(1, tail_start - head_end)
+    resolved_zh = read_ui_language(ui_language_path()) == "zh" if is_zh is None else is_zh
     notice = (
         f"\x1b[0;2m… (已省略中间 {omitted_lines:,} 行超长输出以适配终端帧上限)\x1b[0m"
-        if is_zh
+        if resolved_zh
         else f"\x1b[0;2m… ({omitted_lines:,} middle lines omitted to fit terminal frame cap)\x1b[0m"
     )
     assembled = [*header_lines, *body_lines[:head_end], notice, *selected_tail]
