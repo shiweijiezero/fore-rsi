@@ -406,42 +406,39 @@ def render_turn1_briefing_markdown(
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = None) -> str:
-    """Build an uncapped natural re-anchor reminder after genuine context compaction."""
-    live_fn = getattr(agent, "live_heritage_file_path", None)
-    live_file = live_fn() if callable(live_fn) else None
-    has_live = isinstance(live_file, Path) and live_file.is_file()
+    """Build a 100% uncapped 4D re-anchor briefing after intra-seat context compaction."""
+    from forersi.workflow_runtimes.seat_heritage import build_compaction_heritage_lines
+
     if agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator":
-        heritage_hint = (
-            f" Your complete 100% uncapped noise-stripped user-assistant dialogue heritage from turn 1 is saved in `{live_file}`; read it in full if any earlier user detail or constraint was compressed."
-            if has_live
-            else ""
-        )
-        msg = (
-            "Your earlier conversation context was just compacted."
-            f"{heritage_hint} Re-read `shared/operator_intent.md` "
-            "before updating task requirements or steering teammates."
-        )
-    else:
-        heritage_hint = (
-            f" Your complete uncapped pre-compaction settled step conclusions, probe findings, structured submissions, and peer notices are saved in `{live_file}` (read it in full if any earlier reasoning or quantitative detail was compressed)."
-            if has_live
-            else ""
-        )
         msg = (
             "Your earlier conversation context was just compacted. Active task requirements from "
-            "`shared/operator_intent.md` are included inline below;"
-            f"{heritage_hint} re-open as needed the primary source, artifact, or log files you are "
+            "`shared/operator_intent.md` and your persistent `coordinator_register.md` are "
+            "included inline in this prompt; review your four-dimensional pre-compaction dialogue "
+            "heritage below before updating task requirements or steering teammates."
+        )
+    else:
+        msg = (
+            "Your earlier conversation context was just compacted. Active task requirements from "
+            "`shared/operator_intent.md` and your full live working register are included inline "
+            "in this prompt; re-open as needed the primary source, artifact, or log files you are "
             "working on and the relevant principle guides on disk before acting so verified facts "
             "stay exact."
         )
     head = format_agent_focus_headline(agent, msg)
+    heritage_rows = build_compaction_heritage_lines(agent)
+    blocks = [head]
+    if heritage_rows:
+        blocks.append(
+            "### Four-Dimensional Lossless Pre-Compaction Handoff Index (100% Preserved on Disk)\n"
+            + "\n".join(heritage_rows)
+        )
     refs = list(agent.compaction_reanchor_paths())
-    if not refs:
-        return utf8_clip(head, max_bytes) if (max_bytes and max_bytes > 0) else head
-    footer = "Session reference files on disk (open as needed): " + ", ".join(
-        f"`{p}`" for p in refs
-    )
-    combined = f"{head}\n\n{footer}"
+    if refs:
+        blocks.append(
+            "Session reference files on disk (open as needed): "
+            + ", ".join(f"`{p}`" for p in refs)
+        )
+    combined = "\n\n".join(blocks)
     return utf8_clip(combined, max_bytes) if (max_bytes and max_bytes > 0) else combined
 
 
@@ -711,7 +708,7 @@ def _find_rebindable_pending_marker(
 
 def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
     """Return `True` when a `.pending.json` Turn-1 respawn or boundary briefing is armed for `agent`."""
-    if agent.role_name == "Checker" or agent.agent_runtime.operator_chat_owned:
+    if agent.role_name == "Checker":
         return False
     briefings_dir = agent.base_workflow.workflow_runtime_directory / BRIEFINGS_DIR_NAME
     if not briefings_dir.is_dir():
@@ -720,7 +717,8 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
     if (briefings_dir / f"{stem}.pending.json").is_file():
         return True
     if (
-        agent.model_verified
+        agent.agent_runtime.operator_chat_owned
+        or agent.model_verified
         or agent.last_observed_prompt_tokens > 0
         or agent.observed_compaction_events > 0
     ):

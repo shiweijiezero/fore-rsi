@@ -60,6 +60,7 @@ __all__ = [
     "BRIEFINGS_DIR_NAME",
     "LIVE_HERITAGE_DIR_NAME",
     "SeatHeritageBundle",
+    "build_compaction_heritage_lines",
     "build_seat_heritage_handoff_lines",
     "lineage_heritage_path",
     "live_heritage_path",
@@ -585,30 +586,129 @@ def build_seat_heritage_handoff_lines(bundle: SeatHeritageBundle) -> tuple[str, 
     return tuple(rows)
 
 
+def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
+    """Render uncapped 4D re-anchor lines after intra-seat context compaction.
+
+    Surfaces Dimension 1 (pre-compaction live archive path + uncapped final settled step conclusion
+    or visible Q&A), Dimension 2 (cross-generation `Lstart-Lend` spans), Dimension 3 (persistent
+    seat working register path), and Dimension 4 (session ecosystem & reference files on disk)
+    with zero byte or line truncation.
+    """
+    if agent.role_name == "Checker":
+        return ()
+
+    session_dir = agent.base_workflow.session_directory.expanduser().resolve()
+    target_session_dir = agent.resolve_operator_intent_session_dir()
+    wg_name = agent.workgroup.workgroup_name
+    live_file = live_heritage_path(session_dir, wg_name, agent.agent_name)
+    if not live_file.is_file():
+        with suppress(OSError, sqlite3.Error, ValueError):
+            refreshed = refresh_seat_live_heritage(agent)
+            if refreshed is not None:
+                live_file = refreshed
+    shift_file = shift_heritage_path(session_dir, wg_name, agent.agent_name)
+    lineage_file = lineage_heritage_path(session_dir, wg_name, agent.agent_name)
+
+    rows: list[str] = []
+    primary_archive = (
+        live_file if live_file.is_file() else (shift_file if shift_file.is_file() else None)
+    )
+    if primary_archive is not None:
+        arch_lines, arch_bytes, final_entry = _extract_final_shift_entry(primary_archive)
+        rows.append(
+            f"- Dimension 1 (Pre-Compaction 100% Lossless Live Heritage Archive on disk, "
+            f"{arch_lines} lines, {arch_bytes:,} bytes; inspect earlier turns via `rg` or "
+            f"`read_file` line ranges as needed): `{primary_archive}`"
+        )
+        if final_entry:
+            indented_entry = "\n".join(
+                f"    {line}" if line.strip() else "" for line in final_entry.splitlines()
+            )
+            rows.append(
+                "  * Pre-compaction final settled conclusion / visible exchange (100% uncapped):\n"
+                f"{indented_entry}"
+            )
+
+    span_source = (
+        live_file if live_file.is_file() else (lineage_file if lineage_file.is_file() else None)
+    )
+    if span_source is not None:
+        lin_lines, lin_bytes, gen_spans = _inspect_lineage_generation_spans(span_source)
+        if gen_spans or lineage_file.is_file():
+            span_clause = f"; generation spans: {', '.join(gen_spans)}" if gen_spans else ""
+            extra_lineage = (
+                f" (cumulative shift archive: `{lineage_file}`)"
+                if lineage_file.is_file() and lineage_file != span_source
+                else ""
+            )
+            rows.append(
+                f"- Dimension 2 (Cross-Generation & Intra-Seat Lineage Archive on disk, "
+                f"{lin_lines} lines, {lin_bytes:,} bytes{span_clause}): "
+                f"`{span_source}`{extra_lineage}"
+            )
+
+    reg_file = agent.persistent_register_path()
+    if reg_file is not None and reg_file.is_file():
+        rows.append(
+            f"- Dimension 3 (Seat-Persistent Live Working Register on disk, also included in full below): `{reg_file}`"
+        )
+
+    ecosystem_paths: list[Path] = []
+    for rel_doc in (
+        "shared/operator_intent.md",
+        "shared/codebase_hotspots.md",
+        "explorations/frontier_brief.md",
+        "knowledge/index.md",
+        "shared/target_profile.md",
+        "shared/experiment_runbook.md",
+    ):
+        cand = (target_session_dir / rel_doc).resolve()
+        if cand.is_file() and cand not in ecosystem_paths:
+            ecosystem_paths.append(cand)
+    for ref_path in agent.compaction_reanchor_paths():
+        resolved_ref = ref_path.resolve()
+        if (
+            resolved_ref.is_file()
+            and resolved_ref not in ecosystem_paths
+            and resolved_ref not in (primary_archive, lineage_file, reg_file)
+        ):
+            ecosystem_paths.append(resolved_ref)
+    if ecosystem_paths:
+        rows.append(
+            "- Dimension 4 (Lossless Session Ecosystem & Reference Files on disk, open targeted sections on demand): "
+            + ", ".join(f"`{p}`" for p in ecosystem_paths)
+        )
+    return tuple(rows)
+
+
 def _extract_final_shift_entry(shift_file: Path) -> tuple[int, int, str]:
-    """Return `(line_count, byte_size, uncapped_final_entry)` from `shift_file`."""
+    """Return `(line_count, byte_size, uncapped_final_entry)` from `shift_file` or `live_file`."""
     try:
         raw_bytes = shift_file.read_bytes()
     except OSError:
         return 0, 0, ""
     text = raw_bytes.decode("utf-8", errors="replace")
     lines = text.splitlines()
+
+    def clean_tail(raw_entry: str) -> str:
+        return re.sub(r"\n*<!--\s*FORERSI_GEN_END:[^\n>]*-->\s*$", "", raw_entry).strip()
+
     turn_matches = list(re.finditer(r"(?m)^(?:Settled step \d+:|Turn \d+ \(User\):)", text))
     if turn_matches:
-        return len(lines), len(raw_bytes), text[turn_matches[-1].start() :].strip()
+        return len(lines), len(raw_bytes), clean_tail(text[turn_matches[-1].start() :])
     fallback_matches = list(_FINAL_SHIFT_ENTRY_RE.finditer(text))
     if fallback_matches:
-        return len(lines), len(raw_bytes), text[fallback_matches[-1].start() :].strip()
+        return len(lines), len(raw_bytes), clean_tail(text[fallback_matches[-1].start() :])
     section_parts = re.split(r"(?m)^##\s+[^\n]+\n?", text)
     if len(section_parts) >= 2 and section_parts[-1].strip():
-        return len(lines), len(raw_bytes), section_parts[-1].strip()
+        return len(lines), len(raw_bytes), clean_tail(section_parts[-1])
     body_lines = [
         ln.rstrip()
         for ln in lines
         if ln.strip()
         and not ln.lstrip().startswith(("#", "<!--", "- Seat:", "- Source transcripts"))
     ]
-    return len(lines), len(raw_bytes), "\n".join(body_lines).strip()
+    return len(lines), len(raw_bytes), clean_tail("\n".join(body_lines))
 
 
 def _inspect_lineage_generation_spans(lineage_file: Path) -> tuple[int, int, list[str]]:

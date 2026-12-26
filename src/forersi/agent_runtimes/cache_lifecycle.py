@@ -61,6 +61,7 @@ __all__ = [
 _DEFAULT_LEAN_WAKE_PROMPT_TOKENS = 16_000
 _MIN_CALIBRATED_PROMPT_TOKENS = 2_048
 _MIN_COLD_CONTRACTION_GAP_SECONDS = 5.0
+_TIMESCALE_EVIDENCE_RATIO = 0.85
 _MIN_UNLOAD_WINDOW_TOKENS = 48_000
 _WARM_HIT_RATIO_FLOOR = 0.45
 _COLD_MISS_RATIO_CEILING = 0.20
@@ -337,12 +338,15 @@ def calibrate_effective_cache_horizon(
 
     Calibration dynamics:
         - Filters to nontrivial prompt calls (`prompt_tokens >= 2048`, `idle_gap_seconds >= 1.0`).
+        - Matches recovery vs. eviction observations by idle-wait timescale (`_TIMESCALE_EVIDENCE_RATIO`):
+          short 2-8s intra-turn tool-call warm hits inform `recent_warm_hit_ratio` without refuting
+          longer (for example 60s) inter-turn VRAM eviction cold misses; a prior cold miss is cleared
+          only when a subsequent warm hit survives at least 85% of that cold-miss idle duration, and
+          a new cold miss on pressure-sensitive pools invalidates older low-load long-wait warm hits.
         - Warm prefix hits (`cache_read_ratio >= 0.45`) observed beyond `nominal_horizon_seconds`
-          expand the effective horizon (such as Anthropic 1h tier, OpenAI 24h retention, DeepSeek
-          multi-hour disk cache, or idle local SGLang `RadixCache` surviving 40+ minutes).
-        - On capacity-evicted pools (`vram_eviction_pool` / `pressure_sensitive`), genuine idle-wait
-          cold misses (`cache_read_ratio < 0.20` at `idle_gap_seconds >= 5.0`) contract the effective
-          horizon and flag `eviction_pressure_detected=True` when `<= 90s` waits already miss cache.
+          expand the effective horizon, while unrefuted idle-wait cold misses (`cache_read_ratio < 0.20`
+          at `idle_gap_seconds >= 5.0`) contract the effective horizon and flag
+          `eviction_pressure_detected=True` when `<= 90s` waits repeatedly miss cache.
     """
     usable = [
         sample
@@ -355,72 +359,90 @@ def calibrate_effective_cache_horizon(
             effective_horizon_seconds=profile.nominal_horizon_seconds,
         )
 
-    recent_window = usable[-16:]
-    tail_window = usable[-6:]
-    warm_samples = [s for s in recent_window if s.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR]
+    recent_usable = usable[-64:]
+    warm_samples = [s for s in recent_usable[-32:] if s.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR]
     recent_warm_ratio = (
-        sum(s.cache_read_ratio for s in warm_samples[-6:]) / len(warm_samples[-6:])
+        sum(s.cache_read_ratio for s in warm_samples[-8:]) / len(warm_samples[-8:])
         if warm_samples
         else 0.80
     )
-    max_warm_gap = max((s.idle_gap_seconds for s in warm_samples), default=0.0)
+    max_warm_gap = max(
+        (s.idle_gap_seconds for s in recent_usable if s.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR),
+        default=0.0,
+    )
 
-    tail_cold = [
-        s
-        for s in tail_window
-        if s.cache_read_ratio < _COLD_MISS_RATIO_CEILING
-        and s.idle_gap_seconds >= _MIN_COLD_CONTRACTION_GAP_SECONDS
-    ]
-    min_recent_cold_gap = min((s.idle_gap_seconds for s in tail_cold), default=None)
+    unrefuted_cold: list[CacheGapSample] = []
+    unrefuted_warm: list[CacheGapSample] = []
+    is_capacity_pool = profile.pressure_sensitive or profile.mechanism == "vram_eviction_pool"
+    for sample in recent_usable:
+        is_cold_miss = (
+            sample.cache_read_ratio < _COLD_MISS_RATIO_CEILING
+            and sample.idle_gap_seconds >= _MIN_COLD_CONTRACTION_GAP_SECONDS
+        )
+        is_warm_hit = sample.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR
+        if is_cold_miss:
+            if is_capacity_pool:
+                unrefuted_warm = [
+                    warm
+                    for warm in unrefuted_warm
+                    if warm.idle_gap_seconds < sample.idle_gap_seconds * _TIMESCALE_EVIDENCE_RATIO
+                ]
+            unrefuted_cold.append(sample)
+        elif is_warm_hit:
+            unrefuted_cold = [
+                cold
+                for cold in unrefuted_cold
+                if sample.idle_gap_seconds < cold.idle_gap_seconds * _TIMESCALE_EVIDENCE_RATIO
+            ]
+            unrefuted_warm.append(sample)
+
+    active_cold = unrefuted_cold[-8:]
+    min_recent_cold_gap = min((s.idle_gap_seconds for s in active_cold), default=None)
+    max_active_warm_gap = max((s.idle_gap_seconds for s in unrefuted_warm), default=0.0)
 
     horizon = profile.nominal_horizon_seconds
     eviction_pressure = False
 
     if profile.mechanism == "vram_eviction_pool":
-        trailing_cold: list[CacheGapSample] = []
-        for sample in reversed(recent_window):
-            if (
-                sample.cache_read_ratio < _COLD_MISS_RATIO_CEILING
-                and sample.idle_gap_seconds >= _MIN_COLD_CONTRACTION_GAP_SECONDS
-            ):
-                trailing_cold.append(sample)
-            elif sample.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR:
-                break
-        if trailing_cold:
-            min_trailing_cold = min(s.idle_gap_seconds for s in trailing_cold)
-            if len(trailing_cold) >= 2 or min_trailing_cold < horizon:
-                horizon = max(profile.min_horizon_seconds, min(min_trailing_cold * 0.8, horizon))
-            if min_trailing_cold <= 90.0 and (len(trailing_cold) >= 2 or len(tail_cold) >= 2):
-                eviction_pressure = True
-        else:
-            trailing_warm_max = max(
+        if active_cold and min_recent_cold_gap is not None:
+            lower_warm = max(
                 (
-                    s.idle_gap_seconds
-                    for s in tail_window
-                    if s.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR
+                    w.idle_gap_seconds
+                    for w in unrefuted_warm
+                    if w.idle_gap_seconds >= _MIN_COLD_CONTRACTION_GAP_SECONDS
+                    and w.idle_gap_seconds < min_recent_cold_gap
                 ),
-                default=max_warm_gap,
+                default=0.0,
             )
-            if trailing_warm_max > horizon:
-                horizon = min(profile.max_horizon_seconds, trailing_warm_max * 1.2)
+            contracted = (
+                0.5 * (lower_warm + min_recent_cold_gap)
+                if lower_warm > 0.0
+                else min_recent_cold_gap * 0.8
+            )
+            if len(active_cold) >= 2 or min_recent_cold_gap < horizon:
+                horizon = max(profile.min_horizon_seconds, min(contracted, horizon))
+            if min_recent_cold_gap <= 90.0 and len(active_cold) >= 2:
+                eviction_pressure = True
+        elif max_active_warm_gap > horizon:
+            horizon = min(profile.max_horizon_seconds, max_active_warm_gap * 1.2)
     else:
-        if max_warm_gap > horizon * 0.9:
-            horizon = min(profile.max_horizon_seconds, max(horizon, max_warm_gap * 1.15))
+        if max_active_warm_gap > horizon * 0.9:
+            horizon = min(profile.max_horizon_seconds, max(horizon, max_active_warm_gap * 1.15))
         if (
             min_recent_cold_gap is not None
-            and len(tail_cold) >= 2
+            and len(active_cold) >= 2
             and min_recent_cold_gap < horizon
         ):
             lower_warm = max(
                 (
-                    s.idle_gap_seconds
-                    for s in recent_window
-                    if s.cache_read_ratio >= _WARM_HIT_RATIO_FLOOR
-                    and s.idle_gap_seconds < min_recent_cold_gap
+                    w.idle_gap_seconds
+                    for w in unrefuted_warm
+                    if w.idle_gap_seconds >= _MIN_COLD_CONTRACTION_GAP_SECONDS
+                    and w.idle_gap_seconds < min_recent_cold_gap
                 ),
                 default=profile.min_horizon_seconds,
             )
-            calibrated_mid = 0.5 * (lower_warm + min_recent_cold_gap)
+            calibrated_mid = 0.5 * (min(lower_warm, min_recent_cold_gap) + min_recent_cold_gap)
             if profile.pressure_sensitive or min_recent_cold_gap >= profile.min_horizon_seconds:
                 horizon = max(profile.min_horizon_seconds, min(horizon, calibrated_mid))
             if profile.pressure_sensitive and min_recent_cold_gap <= 90.0:
