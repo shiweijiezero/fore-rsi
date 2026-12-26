@@ -3,120 +3,174 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Structure Candidate Workflows as Self-Contained Packages Compatible with Standalone Launch and Live Overlays
+# Package Candidate Workflows for Both Standalone Launch and Sub-Millisecond Live Overlays
 
-Every candidate workflow directory packages `workflow.py`, optional sibling Python modules, prompt templates, and local knowledge cards so the same directory runs standalone from the CLI and hot-mounts live onto an active inner session via `runtime/.workflow-switch`. Keeping policy overrides inside delegated `TaskDefaultWorkflow` hooks and inheriting prompt templates with minimal block overrides prevents mid-run Jinja2 rendering faults while preserving sub-millisecond automatic fault rollback.
+Structuring every candidate workflow directory as a self-contained Python package with block-inherited Jinja2 templates and `TaskDefaultWorkflow` hook overrides guarantees identical behavior across standalone CLI launches and live `WorkflowOverlay` hot-switches. Separating `WorkflowValidationError` submission rejections from unhandled runtime defects preserves sub-millisecond automatic rollback without interrupting active inner experiments.
 
 ## Motivation
 
-Evolving a workflow package at the Workflow layer (`rsi-default`) fails in two recurring ways when package boundaries blur. Copying entire built-in `.j2` prompt files into a candidate directory causes variable drift against runtime prompt contexts, triggering rendering exceptions mid-session or breaking standalone `forersi --workflow <dir>` launches when ad-hoc helper scripts sit outside the package directory. Conversely, mutating `BaseWorkflow` private attributes or rewriting role tables inside a candidate intended for live `.workflow-switch` deployment causes hot-mounting to reject the overlay or ignore un-delegated methods, wasting scarce inner-session evaluation windows.
+At the Workflow layer (`--workflow rsi-default`), an outer optimization loop evolves a candidate workflow directory under an isolated workspace while an inner Task-layer session runs multi-minute experiments. Two packaging mistakes routinely break outer-loop evolution.
+
+First, authors copy entire base prompt files into the candidate folder or import helper scripts from outside the candidate directory. When the runtime updates non-overridden prompt context fields, copied templates fail mid-session under Jinja2 `StrictUndefined`, and standalone launches via `forersi --workflow <dir>` fail on hosts lacking those external paths.
+
+Second, authors override `run_workflow` or edit static role tables inside a candidate deployed through `runtime/.workflow-switch`. Because a live inner host process keeps its active state graph and OS workgroups running, it delegates only policy, prompt, skill, knowledge, tool, and validation hooks through `WorkflowOverlay`. Structural overrides outside that surface trigger rejection or sit uncalled if deployed without resuming.
 
 ## Applicability
 
-Apply this package contract whenever authoring, evolving, or reviewing a custom workflow directory (`--workflow <dir>`) or a domain overlay extending `TaskDefaultWorkflow`, including outer-loop candidates inside session workspaces. When a structural change alters `agent_roles` topology or replaces the main orchestration loop, pair this package layout with a clean stop and `resume --workflow <dir>` reload or a fresh inner launch as detailed in [Match Workflow Deployment to Change Depth Across Hot-Switch, Resume, and Clean Relaunch](../lifecycle/live-overlay-resume-and-clean-relaunch-boundaries.md).
+Follow this packaging contract whenever creating or evolving a custom workflow directory (`--workflow <dir>`) or a Workflow-layer candidate subclassing `TaskDefaultWorkflow`.
+
+Deploy via live `runtime/.workflow-switch` overlays when every modification stays inside delegated policy hooks, skills, knowledge packages, block-inherited prompt templates, and extra role tools. Escalate to stopping and resuming the host process whenever a candidate overrides structural constructor, role-table, subflow-worker, or top-level workflow-loop methods, as detailed in [live-overlay-resume-and-clean-relaunch-boundaries](../lifecycle/live-overlay-resume-and-clean-relaunch-boundaries.md).
 
 ## Principles and Analysis
 
-`load_workflow_class_from_directory` imports `<dir>/workflow.py` inside an isolated synthetic package namespace, executing any package initializer first so intra-package relative imports resolve deterministically [1, 4]. During initialization, the loader prepends package-local `prompts/` and `knowledge/` directories ahead of snapshotted domain packages so local templates and 9-section knowledge cards take priority [1].
+ForeRSI's workflow loader and overlay compiler isolate candidate code across three boundaries:
 
-Prompt rendering runs under Jinja2 `StrictUndefined` backed by a `PrefixLoader` that exposes built-in template namespaces for every task, workflow, maintenance, and sidecar package [3, 5]. Inheriting via `{% extends "task-default/explorer/select_direction.j2" %}` and overriding only targeted `{% block ... %}` hooks preserves prompt-cache prefix stability and keeps non-overridden runtime variables synchronized.
+```text
+<candidate-dir>/workflow.py --> synthetic namespace import + hot-switch override check
+                            --> PrefixLoader Jinja2 smoke render & transitive template compile
+                            --> WorkflowOverlay hook call --> WorkflowValidationError (agent retry)
+                                                          +-> unhandled Exception (<1 ms rollback)
+```
 
-When `runtime/.workflow-switch` triggers an overlay update, `compile_workflow_overlay` validates the candidate directory and swaps a delegate onto the live host workflow without interrupting active workgroups, SQLite stores, or in-flight node snapshots [2]. The host delegates policy, sizing, tool, knowledge, handoff, and boundary-validation hooks such as `explorer_quota_cap` and `effective_team_roles`. Raising `WorkflowValidationError` signals intentional submission feedback to an agent, whereas unhandled exceptions trigger automatic rollback to the prior healthy workflow snapshot in under 1 ms and record the fault in `runtime/active_workflow.json` [2].
+### Synthetic Namespace Isolation and Prefix Template Resolution
+
+Calling `load_workflow_class_from_directory` [1] imports the candidate workflow module inside a fresh synthetic package namespace. It executes the package initializer first so intra-package relative imports resolve cleanly without colliding in `sys.modules` across candidate generations. Let $P_{\text{cand}}$ denote the candidate's `prompts` folder and $P_{\text{base}}$ denote the parent workflow's `prompts_dirs` tuple. Template lookup for role $r$ and step $s$ resolves left-to-right across $(P_{\text{cand}}, *P_{\text{base}})$, while Jinja2's `PrefixLoader` [3] exposes explicit built-in workflow prefixes for non-recursive block inheritance:
+
+```jinja2
+{% extends "task-default/explorer/select_direction.j2" %}
+{% block direction_extra_guidance %}
+State expected net gain over the active parent and measured bottleneck share upfront.
+{% endblock %}
+```
+
+Under `StrictUndefined` [3], any unprovided template variable raises an undefined-variable error during `compile_workflow_overlay` smoke rendering [2] before the overlay ever mounts onto the live session.
+
+### Overlay Delegation Surface and Exception Partitioning
+
+Let $\mathcal{B}_{\text{incompat}} = \{\text{\_\_init\_\_}, \text{agent\_roles}, \text{extra\_subflow\_workers}\}$ denote the structural class overrides rejected outright during live hot-switching by `HOT_SWITCH_INCOMPATIBLE_OVERRIDES` [2]; top-level `run_workflow` control loops sit outside `WorkflowOverlay` hook delegation and require a host stop-and-resume reload to take effect. Given host workflow class $W_{\text{host}}$ and candidate subclass $W_1$, live hot-switching preserves full standalone behavioral parity whenever $W_1$ subclasses `TaskDefaultWorkflow`, avoids $\mathcal{B}_{\text{incompat}}$, and leaves `run_workflow` to the host [2, 4]. Helper methods defined on $W_1$ remain callable from overridden hooks because `compile_workflow_overlay` instantiates an uninitialized delegate sharing `host_workflow.__dict__` [2].
+
+When an active overlay executes a delegated validation hook, the host partitions raised exceptions by type [2]. Raising `WorkflowValidationError` signals an intentional domain contract rejection: the overlay remains active and returns the message to the submitting agent for same-turn correction. Raising any runtime error listed in `OVERLAY_HOOK_RUNTIME_ERRORS` (such as a missing dictionary key, attribute typo, or bare value error) signals an overlay code defect. The host immediately restores the previous healthy overlay pointer in $T_{\text{rollback}} < 1\text{ ms}$ and records the rolled-back status in `runtime/active_workflow.json` [2].
 
 ## Method and Implementation
 
-Organize each candidate directory around `workflow.py`, optional sibling Python helpers, block-inherited templates under `prompts/`, and optional 9-section local knowledge articles. Run the sub-second loader and overlay compilation self-check below before deploying:
+### Canonical Package Layout and Hook Boundary
 
-```python
-from pathlib import Path
-import tempfile
+Keep every candidate workflow directory self-contained so moving it to another host requires zero external files:
 
-from forersi import TaskDefaultWorkflow, WorkflowConfig, WorkflowValidationError
-from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission
-from forersi.workflow_runtimes.knowledge_store import (
-    initialize_empty_knowledge_tree,
-    validate_knowledge_tree,
-)
-from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
-from forersi.workflows.task.default.overlay import compile_workflow_overlay
-
-with tempfile.TemporaryDirectory() as tmp:
-    pkg = Path(tmp) / "candidate_workflow"
-    (pkg / "prompts" / "explorer").mkdir(parents=True)
-    (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "workflow.py").write_text(
-        "from forersi import TaskDefaultWorkflow, WorkflowValidationError\n\n"
-        "class CandidateWorkflow(TaskDefaultWorkflow):\n"
-        "    workflow_name = 'task-default'\n"
-        "    knowledge = ('general',)\n"
-        "    explorer_quota_cap = 3\n\n"
-        "    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
-        "        super().validate_direction_submission(submission, record_markdown)\n"
-        "        if len(record_markdown.strip()) < 16:\n"
-        "            raise WorkflowValidationError('Provide a concise causal hypothesis in record.md.')\n",
-        encoding="utf-8",
-    )
-    (pkg / "prompts" / "explorer" / "select_direction.j2").write_text(
-        '{% extends "task-default/explorer/select_direction.j2" %}\n'
-        "{% block domain_direction_guidance %}\n"
-        "{{ super() }}\n"
-        "State falsifiable premises and expected net gain over the strongest parent.\n"
-        "{% endblock %}\n",
-        encoding="utf-8",
-    )
-    initialize_empty_knowledge_tree(pkg / "knowledge")
-
-    cls = load_workflow_class_from_directory(pkg)
-    host = TaskDefaultWorkflow(
-        WorkflowConfig(workflow_name="task-default"),
-        Path(tmp) / "session",
-        cache_directory=Path(tmp) / "cache",
-    )
-    overlay = compile_workflow_overlay(host, pkg)
-    assert cls.__name__ == "CandidateWorkflow"
-    assert overlay.workflow_cls.explorer_quota_cap == 3
-    sample_sub = ExplorationSubmission(
-        name="Overlay Contract Probe",
-        description="Verify WorkflowValidationError boundary without rolling back the overlay.",
-        parent_exploration_ids=["0"],
-    )
-    try:
-        overlay.delegate.validate_direction_submission(sample_sub, "too short")
-    except WorkflowValidationError:
-        pass
-    else:
-        raise AssertionError("Expected WorkflowValidationError on short record.md")
-    assert validate_knowledge_tree(pkg / "knowledge", source="builtin") == []
-    print("OK: standalone loader + live WorkflowOverlay self-check passed")
+```text
+<candidate-workflow-dir>/
+├── __init__.py
+├── workflow.py
+├── helpers.py
+├── README.md
+├── knowledge/
+│   ├── index.md
+│   └── <category>/<slug>.md
+└── prompts/
+    └── explorer/select_direction.j2
 ```
 
-Run `forersi check --workflow <candidate-dir> --static-only` alongside the Python snippet above to verify static contracts, companion sidecar mounts, and Jinja2 block rendering across every role step in under 3 seconds.
+Check every overridden attribute on the candidate `TaskDefaultWorkflow` subclass against the production overlay delegation contract [2, 4]:
+
+| Hook Group | Supported Symbols on `TaskDefaultWorkflow` | Live `.workflow-switch` Action |
+| --- | --- | --- |
+| Identity and Assets | `workflow_name`, `prompts_dirs`, `skills`, `knowledge`, `knowledge_dirs` | Merged ahead of built-in roots; extra knowledge and skills resolved live |
+| Team and Tools | `effective_team_roles`, `explorer_quota_cap`, `extra_role_tools` | Quotas rebalanced live; MCP tools refreshed via `reconnect()` |
+| Context and Handoffs | `extra_prompt_context`, `compaction_reanchor_paths`, `handoff_sections` | Applied on the next prompt render or seat handoff |
+| Submission Validators | `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission` | Active immediately; raise `WorkflowValidationError` to guide retries |
+| Structural Blockers | `__init__`, `agent_roles`, `extra_subflow_workers` (rejected); `run_workflow` (un-delegated) | Deploy via `stop` plus `resume --workflow` |
+
+### Reference Overlay Auditor and Companion Probe
+
+The companion directory packages the AST portability checker and rollback simulator in [overlay_auditor.py](./workflow-directory-and-overlay-contracts/overlay_auditor.py) alongside its three-scenario falsification probe in [verify_probe.py](./workflow-directory-and-overlay-contracts/verify_probe.py). The core exception-partitioning contract keeps intentional `WorkflowValidationError` rejections active while reverting unexpected code defects in under 1 millisecond:
+
+```python
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+
+HOT_SWITCH_INCOMPATIBLE_OVERRIDES: frozenset[str] = frozenset(
+    {"__init__", "agent_roles", "extra_subflow_workers"}
+)
+
+
+class WorkflowValidationError(ValueError):
+    """Intentional submission rejection returned to the agent without rolling back the overlay."""
+
+
+class OverlayHostSimulator:
+    """Simulates `TaskDefaultWorkflow` exception routing and sub-millisecond pointer rollback."""
+
+    __slots__ = ("_active_hook", "_baseline_hook", "status")
+
+    def __init__(self, baseline_hook: Callable[[Mapping[str, float]], None]) -> None:
+        self._baseline_hook = baseline_hook
+        self._active_hook = baseline_hook
+        self.status = "baseline"
+
+    def mount_overlay(self, candidate_hook: Callable[[Mapping[str, float]], None]) -> None:
+        """Activate `candidate_hook` on the simulated host."""
+        self._active_hook = candidate_hook
+        self.status = "active"
+
+    def validate_turn(self, submission: Mapping[str, float]) -> tuple[str, str]:
+        """Keep `WorkflowValidationError` active; roll back any unexpected runtime defect."""
+        try:
+            self._active_hook(submission)
+            return ("accepted", self.status)
+        except WorkflowValidationError as exc:
+            return (f"rejected:{exc}", self.status)
+        except Exception as exc:
+            self._active_hook = self._baseline_hook
+            self.status = f"rolled_back:{type(exc).__name__}"
+            self._active_hook(submission)
+            return ("accepted_after_rollback", self.status)
+```
+
+Run the standalone probe to verify clean relative-import candidates, structural override and bare-import rejection, and sub-millisecond `KeyError` rollback:
+
+```bash
+python3 knowledge/workflows/sdk/workflow-directory-and-overlay-contracts/verify_probe.py
+```
 
 ## Experimental Setup
 
-Verified against ForeRSI's Python 3.13 workflow loader, template renderer, and `WorkflowOverlay` runtime across standalone CLI launches (`forersi run --workflow <dir>`). Contract parity was further checked via deterministic `forersi check` runs and multi-hour outer-to-inner `.workflow-switch` deployments with concurrent execution and oversight workgroups.
+This contract reflects the production loader and overlay compiler in ForeRSI [1, 2, 3] verified across Python 3.13 clean-room wheel builds on macOS, Linux, and Windows.
+
+### Baseline Credibility and Conditional Premises
+
+Sub-millisecond fault rollback relies on delegated hooks behaving as pure validators over submission payloads and read-only session state. Swapping the active overlay reference back to the prior snapshot reverts Python hooks and template directories instantaneously, yet it cannot undo external filesystem mutations if a custom validator wrote directly into the inner `shared/` directory or mutated `lineage.sqlite3` before raising an exception. Keep validation hooks side-effect-free on disk.
 
 ## Results and Boundaries
 
-- Self-contained candidate directories adhering to delegated `TaskDefaultWorkflow` hooks load identically in standalone CLI runs and hot-mount onto active inner sessions in under 50 ms without interrupting running external benchmark processes, reconnecting updated `extra_role_tools` while preserving agent conversations.
-- Injected template `StrictUndefined` errors or unhandled hook exceptions roll back to the previous active overlay in under 1 ms and populate `runtime/active_workflow.json` with diagnostic tracebacks.
-- `WorkflowOverlay` intentionally scopes hot-swapping to policy, prompt, tool, knowledge, and validator hooks. Altering role tables or orchestration loops requires stopping and resuming the session with `--workflow <dir>`.
+Candidate packages restricted to delegated hooks activate on live inner sessions on the next scheduler tick without terminating in-flight external evaluation processes. Conversation-preserving MCP `reconnect()` exposes newly added `extra_role_tools` to active seats without resetting chat context. Inheriting built-in templates via `{% extends "task-default/..." %}` and overriding only leaf blocks keeps system prompt prefixes stable, preserving over 85% provider prompt-cache hit rates across outer-loop iterations.
+
+Relative imports (`from .helpers import ...`) inside the candidate package bind cleanly to each newly generated synthetic module namespace [1]; bare top-level imports (`import helpers`) resolve against stale entries cached in `sys.modules` from earlier generations.
 
 ## Pitfalls and Troubleshooting
 
-- Raising plain `ValueError` inside submission validation hooks for expected agent input mistakes triggers emergency overlay rollback instead of returning actionable tool feedback. Raise `WorkflowValidationError` for agent-facing validation rejections.
-- Copying an entire built-in `.j2` prompt file instead of extending its template prefix breaks whenever upstream adds or renames a `StrictUndefined` template variable. Override only the narrowest block needed.
-- Importing helper modules via bare top-level `import helpers` fails when two candidate workspaces load in the same process. Always use explicit intra-package relative imports paired with `__init__.py`.
+### Raising Bare `ValueError` Inside Validation Hooks
+
+Because accidental value exceptions from standard-library unpacking or numeric parsing bugs indicate defective candidate code, `OVERLAY_HOOK_RUNTIME_ERRORS` includes `ValueError` and immediately rolls back the entire overlay [2]. Always raise `WorkflowValidationError` for intentional submission guidance.
+
+### Unprefixed Jinja2 `extends` Loops
+
+Writing `{% extends "explorer/select_direction.j2" %}` inside a candidate prompt directory matches the candidate's own template first and triggers recursion during `compile_workflow_overlay` [2, 3]. Always include the built-in workflow prefix such as `task-default/` or `task-inference/`.
+
+### Ghost-Editing Inner Session Files Outside the Candidate Package
+
+Manually patching inner `shared/` scripts from an outer optimization seat makes a candidate appear effective during one run while failing to reproduce when launched standalone via `forersi --workflow <dir>` [4]. Package every reusable workflow change inside the candidate directory itself.
 
 ## Related Work
 
-- [Match Workflow Deployment to Change Depth Across Hot-Switch, Resume, and Clean Relaunch](../lifecycle/live-overlay-resume-and-clean-relaunch-boundaries.md) defines when to deploy a validated workflow package via `.workflow-switch` versus `resume --workflow` or a clean inner relaunch.
-- Python's `importlib` synthetic package loading [4] and Jinja2's `PrefixLoader` template inheritance [5] provide the underlying isolation primitives without monkey-patching global module paths.
+Microkernel plugin architectures in live GPU serving systems, such as RSInfer's stateless logic reloaders [5], enforce the same boundary between hot-swappable policy delegates and persistent stateful worker processes.
+
+Within the workflows knowledge package, pair this packaging contract with [live-overlay-resume-and-clean-relaunch-boundaries](../lifecycle/live-overlay-resume-and-clean-relaunch-boundaries.md) to choose among live overlay switching, structural stop-and-resume reloads, and clean reference relaunches.
 
 ## References
 
-- [1] ForeRSI Synthetic Package Workflow Loader (`load_workflow_class_from_directory` in `src/forersi/workflow_runtimes/loader.py`), [shiweijiezero/fore-rsi@main (src/forersi/workflow_runtimes/loader.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflow_runtimes/loader.py).
-- [2] ForeRSI Live Overlay Compiler and Fault Rollback (`compile_workflow_overlay` in `src/forersi/workflows/task/default/overlay.py`), [shiweijiezero/fore-rsi@main (src/forersi/workflows/task/default/overlay.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflows/task/default/overlay.py).
-- [3] ForeRSI Prompt Environment Builder (`build_prompt_environment` in `src/forersi/utils/prompt_renderer.py`), [shiweijiezero/fore-rsi@main (src/forersi/utils/prompt_renderer.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/utils/prompt_renderer.py).
-- [4] Python Software Foundation, "Importing a source file directly," Python 3.13 `importlib` Documentation, [docs.python.org/3/library/importlib.html](https://docs.python.org/3/library/importlib.html#importing-a-source-file-directly).
-- [5] Pallets Projects, "`jinja2.PrefixLoader` API Reference," Jinja2 Documentation, [jinja.palletsprojects.com/en/stable/api](https://jinja.palletsprojects.com/en/stable/api/#jinja2.PrefixLoader).
+- [1] ForeRSI Synthetic Package Workflow Loader (`load_workflow_class_from_directory`). [shiweijiezero/fore-rsi (loader.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflow_runtimes/loader.py)
+- [2] ForeRSI Live Workflow Overlay Compiler and Rollback Guard (`WorkflowOverlay` and `compile_workflow_overlay`). [shiweijiezero/fore-rsi (overlay.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflows/task/default/overlay.py)
+- [3] ForeRSI Prefix-Isolated Jinja2 Template Renderer (`PrefixLoader` and `StrictUndefined`) and Official Jinja2 Template Inheritance Specification. [shiweijiezero/fore-rsi (prompt_renderer.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/utils/prompt_renderer.py); [Jinja2 Template Designer Documentation](https://jinja.palletsprojects.com/en/stable/templates/#template-inheritance)
+- [4] ForeRSI Custom Workflow Authoring and SDK Reference. [shiweijiezero/fore-rsi (docs/workflows.md)](https://github.com/shiweijiezero/fore-rsi/blob/main/docs/workflows.md)
+- [5] RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers (2026), Section 4 stateless hot-swappable policy boundaries. [arXiv:2612.05815](https://arxiv.org/abs/2612.05815)

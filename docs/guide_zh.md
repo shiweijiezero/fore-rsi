@@ -209,7 +209,7 @@ ForeRSI 按以下五级顺序查找 `--knowledge` 目标（扁平零 Frontmatter
 forersi --session serving-opt \
   --workflow task-inference \
   --task my-task.md \
-  --knowledge inference/kernels \
+  --knowledge inference/kernel-design \
   --knowledge ./project-kb \
   --detach
 ```
@@ -231,7 +231,7 @@ forersi resume --session serving-opt --knowledge ./new-comm-kb --detach
 ## 团队分工
 - Explorer（共 3 槽位）：
     - 1 名第一性原理槽位：仅挂载 `general` 知识包
-    - 1 名算子专项槽位：挂载 `inference/kernels` 与 `sm90-serving` 知识
+    - 1 名算子专项槽位：挂载 `inference/kernel-design` 与 `sm90-serving` 知识
     - 1 名全局综合槽位：挂载会话全部知识包
 ```
 
