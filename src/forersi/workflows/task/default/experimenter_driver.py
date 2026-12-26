@@ -1303,6 +1303,51 @@ class ExperimentLeaseTable:
         names = [m.agent_name for m in group.members_of_role(ExperimenterAgent)]
         return names or list(self.saved_agent_names)
 
+    def active_slot_agent_names(self) -> list[str]:
+        """Return logical `Experimenter` seat names across live workers and 0-token waiting slots."""
+        has_experimenter = self.workflow.has_team_experimenter()
+        if not has_experimenter and not self.active_leases:
+            return []
+        max_exp = self.workflow.authorized_experimenter_slots() if has_experimenter else 0
+        desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
+        ckpt_names = list(self.workflow.checkpoint.experimenter_pool_agents)
+        slot_bound = max(
+            desired_workers,
+            len(self.saved_agent_names),
+            len(ckpt_names),
+            (max(self._live_worker_agents) + 1) if self._live_worker_agents else 0,
+            1 if self.active_leases else 0,
+        )
+        names: list[str] = []
+        for idx in range(slot_bound):
+            live = self._live_worker_agents.get(idx)
+            if (
+                live is not None
+                and not live.agent_runtime.closed
+                and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                chosen = live.agent_name
+            elif idx < len(self.saved_agent_names) and self.saved_agent_names[idx]:
+                chosen = self.saved_agent_names[idx]
+            elif idx < len(ckpt_names) and ckpt_names[idx]:
+                chosen = ckpt_names[idx]
+            elif idx < desired_workers or (idx == 0 and self.active_leases):
+                chosen = f"experimenter-{idx + 1}"
+            else:
+                continue
+            if chosen and chosen not in names:
+                names.append(chosen)
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if group is not None:
+            for member in group.members_of_role(ExperimenterAgent):
+                if (
+                    not member.agent_runtime.closed
+                    and member.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    and member.agent_name not in names
+                ):
+                    names.append(member.agent_name)
+        return names
+
     def _prepare_idle_infra_snapshot(
         self,
         frontier_item: ExplorationItem,
@@ -1853,10 +1898,11 @@ class ExperimentLeaseTable:
             "eval_turnaround_summary",
             summarize_evaluation_turnaround_telemetry(pool_items_now),
         )
+        agent.dispatched_step_turns += 1
         enriched.setdefault(
             "replenish_full_principles",
             should_replenish_full_principles(
-                turn_index=len(pool_items_now) + 1,
+                turn_index=agent.dispatched_step_turns,
                 compacted=compacted_now,
             ),
         )

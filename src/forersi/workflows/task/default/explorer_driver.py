@@ -823,13 +823,14 @@ class ExplorerPoolDriver:
             pool_items_all,
             landmarks=read_reference_landmarks(self.workflow.session_directory),
         )
+        agent.dispatched_step_turns += 1
         is_cycle_origin = slot.state == ExplorerStep.SELECT_DIRECTION
         inflection_due = bool(slot.feedback) or (
             slot.state == ExplorerStep.STUDY_PRIMARY
             and slot.study_mode in ("refresh_reference_ceiling", "restudy_impasse")
         )
         replenish_due = should_replenish_full_principles(
-            turn_index=(len(pool_items_all) + 1) if is_cycle_origin else 1,
+            turn_index=agent.dispatched_step_turns,
             compacted=compaction_reanchor_due,
             stage_inflection=inflection_due,
             stagnant_streak=stagnant_now if is_cycle_origin else 0,

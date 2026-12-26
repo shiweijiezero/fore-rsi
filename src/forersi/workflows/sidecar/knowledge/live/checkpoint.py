@@ -16,3 +16,4 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     """Durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
 
     processed_node_ids: list[str] = Field(default_factory=list)
+    failed_node_attempts: dict[str, int] = Field(default_factory=dict)

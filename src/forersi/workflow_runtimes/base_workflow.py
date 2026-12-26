@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.agent_runtimes.usage_store import stat_sig
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target, stat_sig
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import (
     prune_covered_directories,
@@ -2054,6 +2054,28 @@ class BaseWorkflow(ABC):
                 ]
                 if len(saved_matches) == 1:
                     saved_target = saved_matches[0]
+
+        if target_pair is None and saved_target is None:
+            live_roster: dict[str, tuple[BaseWorkflow, BaseAgent]] = {}
+            saved_roster: dict[str, tuple[BaseWorkflow, Workgroup, str]] = {}
+            for owner_wf, candidate_group in searchable_groups:
+                for member in tuple(candidate_group.agents.values()):
+                    live_roster[member.get_full_name()] = (owner_wf, member)
+                for saved_name in owner_wf.saved_workgroup_member_names(
+                    candidate_group.workgroup_name
+                ):
+                    full_saved = f"{candidate_group.workgroup_name}/{saved_name}"
+                    if full_saved not in live_roster:
+                        saved_roster[full_saved] = (owner_wf, candidate_group, saved_name)
+            resolved_seat = resolve_canonical_member_target(
+                raw_member,
+                (*live_roster, *saved_roster),
+            )
+            if resolved_seat is not None:
+                if resolved_seat in live_roster:
+                    target_pair = live_roster[resolved_seat]
+                elif resolved_seat in saved_roster:
+                    saved_target = saved_roster[resolved_seat]
 
         if target_pair is not None:
             target_wf, target_agent = target_pair

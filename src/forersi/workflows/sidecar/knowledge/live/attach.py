@@ -46,7 +46,7 @@ __all__ = [
 ]
 
 ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME = "sidecar-knowledge-live"
-CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 180.0
+CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 600.0
 
 
 class AttachedKnowledgeLiveSidecar:
@@ -207,7 +207,11 @@ class AttachedKnowledgeLiveSidecar:
             interval = resolve_exploration_cadence_policy(
                 self.parent.session_directory
             ).knowledge_curation_interval
-            if interval <= 0 and not explicit_flush:
+            pending_sub_steering = bool(
+                self.subworkflow is not None
+                and (self.subworkflow.checkpoint.pending_feedback or "").strip()
+            )
+            if interval <= 0 and not explicit_flush and not pending_sub_steering:
                 if self.subworkflow is not None or self.runner_task is not None:
                     if revision is not None:
                         await self.sync_with_parent(revision)
@@ -230,7 +234,7 @@ class AttachedKnowledgeLiveSidecar:
             try:
                 await self.sync_with_parent(
                     revision,
-                    allow_curation_when_zero_interval=explicit_flush,
+                    allow_curation_when_zero_interval=(explicit_flush or pending_sub_steering),
                 )
                 if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
                     return False
@@ -239,10 +243,16 @@ class AttachedKnowledgeLiveSidecar:
                 )
                 done_set = set(sub_wf.checkpoint.processed_node_ids)
                 unprocessed = [nid for nid in settled_ids if nid not in done_set]
-                if not unprocessed or (not explicit_flush and len(unprocessed) < interval):
+                has_steering = bool((sub_wf.checkpoint.pending_feedback or "").strip())
+                if (
+                    not unprocessed or (not explicit_flush and len(unprocessed) < interval)
+                ) and not has_steering:
                     return False
-                await sub_wf.curate_settled_batch(sub_wf.active_workspace_id, unprocessed)
-                return True
+                outcome = await sub_wf.curate_settled_batch(
+                    sub_wf.active_workspace_id,
+                    unprocessed,
+                )
+                return outcome.approved
             finally:
                 latest_interval = resolve_exploration_cadence_policy(
                     self.parent.session_directory
@@ -432,6 +442,7 @@ class AttachedKnowledgeLiveSidecar:
                 sub_base.parent_checker_sidecar = self.checker_sidecar
                 sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
+                sub_base.on_operator_interrupt = self.notify_progress
                 self.subworkflow = sub_base
 
             existing_record = (

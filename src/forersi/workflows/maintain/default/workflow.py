@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import ClassVar, Literal
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
@@ -427,21 +428,26 @@ class ForersiMaintainWorkflow(
         """Deliver `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
         woke_sleeping_maintainer = False
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return delivered
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(MaintainerAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
+        )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+        saved_by_full = {
+            f"{self.lead_workgroup_name}/{short_name}": short_name
+            for short_name in saved_names
+            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
+        }
         root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
-            member = next(
-                (
-                    m
-                    for m in group.members_of_role(MaintainerAgent)
-                    if m.role_name in self.watchdog_preemptable_role_names
-                    and target in (m.get_full_name(), m.agent_name)
-                ),
-                None,
-            )
+            matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+            member = members_by_full.get(matched_full) if matched_full is not None else None
             if member is not None:
                 full_name = member.get_full_name()
                 if preempt:
@@ -466,6 +472,25 @@ class ForersiMaintainWorkflow(
                         delivered.append(full_name)
                         if member.state != AgentState.RUNNING:
                             woke_sleeping_maintainer = True
+                continue
+
+            if not preempt and saved_by_full:
+                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+                if resolved_saved is not None:
+                    saved_short = saved_by_full[resolved_saved]
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=resolved_saved,
+                        message=text,
+                    )
+                    group.stash_saved_inbox(
+                        saved_short,
+                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
+                    )
+                    self.save_checkpoint()
+                    delivered.append(resolved_saved)
+                    woke_sleeping_maintainer = True
         if woke_sleeping_maintainer:
             self.operator_interrupt.set()
         return delivered
@@ -486,15 +511,14 @@ class ForersiMaintainWorkflow(
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return False
-        member = next(
-            (
-                m
-                for m in group.members_of_role(MaintainerAgent)
-                if m.role_name in self.watchdog_preemptable_role_names
-                and target in (m.get_full_name(), m.agent_name)
-            ),
-            None,
+        live_members = tuple(
+            m
+            for m in group.members_of_role(MaintainerAgent)
+            if m.role_name in self.watchdog_preemptable_role_names
         )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+        member = members_by_full.get(matched_full) if matched_full is not None else None
         if member is None:
             return False
 
