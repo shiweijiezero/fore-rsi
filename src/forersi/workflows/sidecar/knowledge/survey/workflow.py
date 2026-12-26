@@ -141,12 +141,14 @@ class SidecarKnowledgeSurveyWorkflow(
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
         if feedback:
             agent.add_to_inbox(feedback, sender="coordinator", coalesce_key="operator_steering")
+        paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
         standards = [str(p) for p in resolve_principle_paths(("eval", "ui_copy", "code_style"))]
         rendered_body = self.render_role_prompt(
             "knowledge/survey_and_screen.j2",
             {
                 "target_knowledge_dir": target_kb_dir,
                 "target_index_path": (target_kb_dir / "index.md").resolve(),
+                "paired_overlay_dir": paired_overlay_dir,
                 "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
                 "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
                 "steering_feedback": feedback,
@@ -164,6 +166,17 @@ class SidecarKnowledgeSurveyWorkflow(
                 "viewer_member": agent.get_full_name(),
             },
         )
+        screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
+        if paired_overlay_dir is not None:
+            screening_lines.append(
+                f"- Paired local companion overlay directory: `{paired_overlay_dir}`"
+            )
+        screening_lines.extend(
+            (
+                f"- Literature cache: `{self.shared_cache.literature_dir.resolve()}`",
+                f"- Repository cache: `{self.shared_cache.repos_dir.resolve()}`",
+            )
+        )
         outbound = await asyncio.to_thread(
             append_working_register_reminder,
             merge_prompts([user_hdr, rendered_body]),
@@ -173,16 +186,7 @@ class SidecarKnowledgeSurveyWorkflow(
             compaction_events=agent.observed_compaction_events,
             compaction_reanchor_due=compacted_now,
             latest_steers=[feedback] if feedback else (),
-            dynamic_sections=(
-                (
-                    "Multi-Source Survey & Credibility Screening",
-                    [
-                        f"- Target knowledge directory: `{target_kb_dir}`",
-                        f"- Literature cache: `{self.shared_cache.literature_dir.resolve()}`",
-                        f"- Repository cache: `{self.shared_cache.repos_dir.resolve()}`",
-                    ],
-                ),
-            ),
+            dynamic_sections=(("Multi-Source Survey & Credibility Screening", screening_lines),),
             default_topics=("eval", "ui_copy", "code_style"),
         )
         agent.pending_screening = None

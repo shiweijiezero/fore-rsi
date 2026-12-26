@@ -45,6 +45,7 @@ from forersi.workflow_runtimes.knowledge_store import (
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
     copy_knowledge_tree,
+    is_companion_overlay_only_dir,
     locate_public_knowledge_anchor,
     read_snapshot_package_provenance,
     resolve_sibling_local_overlay_dir,
@@ -102,6 +103,14 @@ _SKIP_DIR_NAMES: frozenset[str] = frozenset(
 
 type KnowledgeOrigin = Literal["explicit", "local", "project", "user", "builtin"]
 type KnowledgeOutputScope = KnowledgeOrigin | Literal["session"]
+
+_ORIGIN_PRIORITY_RANK: dict[KnowledgeOrigin, int] = {
+    "explicit": 0,
+    "local": 1,
+    "project": 2,
+    "user": 3,
+    "builtin": 4,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,6 +402,7 @@ def resolve_knowledge_specs(
                 else _discover_package_companion_overlays(
                     canonical_dir,
                     origin=origin,
+                    base_cwd=base_cwd,
                     roots=roots,
                 )
             )
@@ -452,6 +462,7 @@ def discover_available_knowledge(
                 overlay_dirs = _discover_package_companion_overlays(
                     canonical_dir,
                     origin=origin,
+                    base_cwd=base_cwd,
                     roots=all_roots,
                 )
             except (OSError, UnicodeError, ValueError):
@@ -627,6 +638,16 @@ def snapshot_session_knowledge(
 
         dest_dir = (root / target_slug).resolve()
         prior_snap = by_slug.get(target_slug)
+        if additive and prior_snap is not None and kb.source_directory.resolve() != dest_dir:
+            prior_rank = _ORIGIN_PRIORITY_RANK.get(prior_snap.origin, 4)
+            new_rank = _ORIGIN_PRIORITY_RANK.get(kb.origin, 4)
+            if new_rank > prior_rank or (
+                new_rank == prior_rank
+                and bool(prior_snap.local_overlay_files)
+                and not kb.overlay_directories
+                and not kb.local_overlay_files
+            ):
+                continue
         overlay_relpaths: set[str] = set(kb.local_overlay_files)
         if prior_snap is not None and kb.source_directory.resolve() == dest_dir:
             overlay_relpaths.update(prior_snap.local_overlay_files)
@@ -929,7 +950,7 @@ def _resolve_single_spec(
                 and len(parts) >= 2
                 and any(
                     (cand := (root / Path(*parts[:depth])).resolve()).is_relative_to(root)
-                    and _is_companion_overlay_only_dir(cand)
+                    and is_companion_overlay_only_dir(cand)
                     for depth in range(len(parts), 0, -1)
                 )
             ):
@@ -969,7 +990,7 @@ def _resolve_single_spec(
         for root in tier_roots:
             direct = (root / normalized_rel).resolve()
             if direct.is_dir() and direct.is_relative_to(root):
-                if origin == "local" and _is_companion_overlay_only_dir(direct):
+                if origin == "local" and is_companion_overlay_only_dir(direct):
                     continue
                 items = _split_package_or_subtopic(direct, raw_spec)
                 preferred = normalized_rel if len(items) == 1 and items[0][1] is None else None
@@ -1122,49 +1143,64 @@ def _inspect_validated_knowledge_leaf(leaf_dir: Path) -> tuple[int, str]:
     return summary
 
 
-def _is_companion_overlay_only_dir(directory: Path) -> bool:
-    """Return `True` when `local/knowledge/<pkg>` holds companion overlays without `index.md`."""
-    if not directory.is_dir() or directory.is_symlink() or is_knowledge_package_dir(directory):
-        return False
-    with suppress(ValueError, OSError):
-        return len(_collect_leaf_knowledge_dirs(directory, allow_empty=True)) == 0
-    return False
-
-
 def _discover_package_companion_overlays(
     canonical_dir: Path,
     *,
     origin: KnowledgeOrigin,
+    base_cwd: Path,
     roots: Sequence[tuple[KnowledgeOrigin, Path]],
 ) -> tuple[Path, ...]:
-    """Discover and validate `local/knowledge/[<group>/]<pkg>/<cat>/<slug>/` overlays."""
-    if origin not in ("project", "builtin"):
+    """Discover and validate `local/knowledge/[<group>/]<pkg>/<cat>/<slug>/` overlays (low -> high priority)."""
+    if origin not in ("explicit", "project", "builtin"):
         return ()
+    sibling_ov = resolve_sibling_local_overlay_dir(canonical_dir)
+    if origin == "explicit":
+        if sibling_ov is None or sibling_ov == canonical_dir:
+            return ()
+        validate_companion_overlay_tree(sibling_ov, base_package_root=canonical_dir)
+        return (sibling_ov,)
+
     anchor = locate_public_knowledge_anchor(canonical_dir)
     if anchor is None:
         return ()
     _, rel_parts = anchor
+
+    if origin == "project":
+        git_root = resolve_enclosing_git_root(base_cwd)
+        scoped_local_roots: list[Path] = []
+        for proj_base in (git_root, base_cwd):
+            if proj_base is None:
+                continue
+            cand_root = (proj_base.resolve() / LOCAL_DIR_NAME / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
+            if cand_root.is_dir() and cand_root not in scoped_local_roots:
+                scoped_local_roots.append(cand_root)
+    else:
+        scoped_local_roots = [
+            tier_root.resolve()
+            for tier_origin, tier_root in reversed(roots)
+            if tier_origin == "local"
+        ]
+
+    tier_candidates: list[Path] = []
+    for local_root in scoped_local_roots:
+        raw_cand = local_root / Path(*rel_parts)
+        if is_companion_overlay_only_dir(raw_cand):
+            resolved_cand = raw_cand.resolve()
+            if resolved_cand != canonical_dir and resolved_cand not in tier_candidates:
+                tier_candidates.append(resolved_cand)
+
     candidates: list[Path] = []
-    if sibling_ov := resolve_sibling_local_overlay_dir(canonical_dir):
+    if (
+        sibling_ov is not None
+        and sibling_ov != canonical_dir
+        and sibling_ov not in tier_candidates
+    ):
         candidates.append(sibling_ov)
-    for tier_origin, tier_root in roots:
-        if tier_origin != "local":
-            continue
-        raw_cand = tier_root / Path(*rel_parts)
-        if not raw_cand.is_symlink() and _is_companion_overlay_only_dir(raw_cand):
-            cand = raw_cand.resolve()
-            if cand != canonical_dir and cand not in candidates:
-                candidates.append(cand)
-    ordered_valid: list[Path] = []
-    seen: set[Path] = set()
+    candidates.extend(tier_candidates)
+
     for ov_dir in candidates:
-        resolved_ov = ov_dir.resolve()
-        if resolved_ov in seen:
-            continue
-        validate_companion_overlay_tree(resolved_ov, base_package_root=canonical_dir)
-        seen.add(resolved_ov)
-        ordered_valid.append(resolved_ov)
-    return tuple(ordered_valid)
+        validate_companion_overlay_tree(ov_dir, base_package_root=canonical_dir)
+    return tuple(candidates)
 
 
 def _copy_companion_overlay_into_snapshot(overlay_dir: Path, snapshot_pkg_dir: Path) -> set[str]:

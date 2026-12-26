@@ -898,7 +898,7 @@ class ProgressDetails(Vertical):
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta=click_meta)
         icon = "▾" if expanded else "▸"
         header = ProseText(justify="left")
-        header.append(f"{icon} {relative_path}", style=link_style)
+        header.append(f"{icon}\u00a0{relative_path}", style=link_style)
         origin_style = (
             Style(color=COLOR_AMBER, bold=True, meta=click_meta)
             if is_local
@@ -1177,11 +1177,11 @@ class ProgressDetails(Vertical):
         heading = ProseText(indent, justify="left")
         if not indent:
             heading.append(
-                "▍ ",
+                "▍\u00a0",
                 style=Style(color=COLOR_BLUE, bold=True, meta={"@click": resolved_action}),
             )
             heading.append(
-                f"{icon} ",
+                f"{icon}\u00a0",
                 style=Style(color=COLOR_BLUE, meta={"@click": resolved_action}),
             )
             heading.append(
@@ -1190,7 +1190,7 @@ class ProgressDetails(Vertical):
             )
         else:
             heading.append(
-                f"{icon} {clean_title}",
+                f"{icon}\u00a0{clean_title}",
                 style=Style(
                     color=COLOR_BLUE,
                     bold=expanded,
@@ -1215,7 +1215,7 @@ class ProgressDetails(Vertical):
         code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
         header = ProseText(indent, justify="left")
-        header.append(f"{icon} ", style=link_style)
+        header.append(f"{icon}\u00a0", style=link_style)
         header.append_text(
             format_inline_code_title(title, base_style=link_style, code_style=code_style)
         )

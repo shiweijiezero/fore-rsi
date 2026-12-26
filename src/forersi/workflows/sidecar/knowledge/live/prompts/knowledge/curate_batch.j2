@@ -13,6 +13,8 @@ Live curation turn #{{ curation_turn_number }} is ready for `{{ target_session_d
 
 - Newly settled empirical nodes in this batch: {{ batch_node_ids | human_list(code=true) }} (previously curated nodes: `{{ processed_node_ids | length }}`)
 - Full-lifecycle `0..N` multi-role empirical dossier on disk: `{{ dossier_path }}`
+{% if paired_overlay_dir %}- Paired local companion overlay directory (write private `<category>/<slug>/` companion files here by absolute path; keep `<category>/<slug>.md` and `index.md` solely in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
+{% endif %}
 
 Work through this batch in three crisp steps:
 1. Open `{{ target_index_path }}` (and relevant existing cards in `{{ target_knowledge_dir }}`) alongside `{{ dossier_path }}`, then inspect the `0..N` primary evidence directly in parallel: `Explorer`, `Experimenter`, `Checker`, and `Watchdog` transcripts/verdicts, candidate workspace diffs, `experiment_report.json`, and raw `artifacts/`.

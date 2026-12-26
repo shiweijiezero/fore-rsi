@@ -110,7 +110,7 @@ CJK_WORD_UNIT_RE = re.compile(
     rf"[ \t\r\n\f\v]*(?:"
     rf"[（《【「『“‘]*[{_CJK_RANGES}][，。、；：！？）》】」』”’…—·]*"
     rf"|"
-    rf"{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[{_CJK_RANGES}]+))*[，。、；：！？）》】」』”’…]*"
+    rf"{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[（《【「『“‘]*[{_CJK_RANGES}]))*[，。、；：！？）》】」』”’…]*"
     rf")[ \t\r\n\f\v]*"
 )
 _TOKEN_BREAK_DELIMS = frozenset("/-_?&=:#+~")
