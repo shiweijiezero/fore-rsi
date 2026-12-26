@@ -21,6 +21,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.deterministic_evaluator import DeterministicEvalContract
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -346,6 +347,8 @@ class ExplorerAgent(BaseAgent):
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
         self.step_next_state: ExplorerStep | None = None
+        self.step_completed_ready: bool = False
+        self._inline_screen_rounds_in_turn: int = 0
 
         tools = [
             register_agent_tool(self.complete_primary_study),
@@ -993,8 +996,10 @@ class ExplorerAgent(BaseAgent):
         reusable_contributions: list[str] | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
-        """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, retiring on local probe disproof, or concluding."""
-        self.require_tool_submission("submit_exploration_update")
+        """Complete `IMPLEMENT_AND_PROBE` by running inline fast-screen, queueing for measurement, or retiring."""
+        self.require_tool_submission("submit_exploration_update", allow_multiple=True)
+        if self.step_completed_ready:
+            raise ToolError("The submission for `implement_and_probe` has already been accepted.")
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         cleaned_reflection = " ".join(working_mode_reflection.split())
@@ -1118,6 +1123,7 @@ class ExplorerAgent(BaseAgent):
                 )
                 self.workflow.explorers.wake_all()
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
+            self.step_completed_ready = True
             return {"exploration_id": eid, "status": "retired"}
 
         item_for_validation = (
@@ -1157,23 +1163,76 @@ class ExplorerAgent(BaseAgent):
                     or item.experiment_summary is not None
                 )
             )
+            archive_mode: Literal["retry", "advance"] | None = (
+                ("advance" if evaluation_mode == "full" else "retry")
+                if has_unarchived_attempt
+                else None
+            )
+            if (
+                eid != BASELINE_ID
+                and evaluation_mode == "screen"
+                and self._inline_screen_rounds_in_turn < 4
+                and self.workflow.experiments.waves.can_run_inline_fast_screen(
+                    eid,
+                    required_units=normalized_units,
+                )
+            ):
+                inline_updates = {
+                    **updates,
+                    "status": "queued_for_experiment",
+                    "estimated_seconds": None,
+                }
+                try:
+                    self.workflow.exploration_pool.update(
+                        eid,
+                        inline_updates,
+                        reset_experiment=archive_mode,
+                        record_entry=record_md or None,
+                    )
+                    inline_outcome = await self.workflow.experiments.waves.execute_inline_fast_screen(
+                        eid,
+                        explorer_name=self.agent_name,
+                        required_units=normalized_units,
+                    )
+                except DOMAIN_TOOL_ERRORS as error:
+                    raise ToolError(str(error)) from error
+                if inline_outcome is not None:
+                    self._inline_screen_rounds_in_turn += 1
+                    is_bounced = bool(inline_outcome.get("bounced"))
+                    if self.record_draft_path is not None:
+                        self.record_draft_path.unlink(missing_ok=True)
+                    if is_bounced:
+                        self.step_next_state = None
+                        self.step_completed_ready = False
+                    else:
+                        self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
+                        self.step_completed_ready = self._inline_screen_rounds_in_turn >= 4
+                    return inline_outcome
+                if self.workflow.exploration_pool.get(eid).status == "queued_for_experiment":
+                    self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
+                    self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+                    self.step_completed_ready = True
+                    return {"exploration_id": eid, "status": "queued_for_experiment"}
+
             updates["status"] = "queued_for_experiment"
             updates["estimated_seconds"] = None
             try:
                 self.workflow.exploration_pool.update(
                     eid,
                     updates,
-                    reset_experiment="retry" if has_unarchived_attempt else None,
+                    reset_experiment=archive_mode,
                     record_entry=record_md or None,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
             self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+            self.step_completed_ready = True
             return {"exploration_id": eid, "status": "queued_for_experiment"}
 
         self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
         self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
+        self.step_completed_ready = True
         return {"exploration_id": eid, "status": item.status}
 
     async def submit_next_action(
@@ -1621,6 +1680,7 @@ class ExperimenterAgent(BaseAgent):
 
         tools = [
             register_agent_tool(self.complete_environment_study),
+            register_agent_tool(self.register_evaluation_contract),
             register_agent_tool(self.claim_experiment),
             register_agent_tool(self.release_experiment_units),
             register_agent_tool(self.set_experiment_capacity),
@@ -1726,12 +1786,19 @@ class ExperimenterAgent(BaseAgent):
         resource_units: dict[str, str] | None = None,
         summary: str = "",
         *,
+        evaluation_contract: DeterministicEvalContract | None = None,
+        clear_evaluation_contract: bool = False,
         infra_ready: bool | None = None,
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
-        When updating `resource_units`, describe only objective hardware or concurrency topology
-        (never transient node IDs or frontier scores). Pass `infra_ready=False` during idle
+        Pass `evaluation_contract` whenever the task's `screen` and/or `full` evaluation runs via
+        a standard `--workspace` / `FRSI_*` parameterized command in `shared/` so the runtime's
+        0-token deterministic affinity-wave runner and read-only integrity guard execute routine
+        batches without waking LLM polling turns (or pass `clear_evaluation_contract=True` when
+        custom interactive `Experimenter` orchestration is required). When updating
+        `resource_units`, describe only objective hardware or concurrency topology (never transient
+        node IDs or frontier scores). Pass `infra_ready=False` during idle
         `proactive_frontier_infra` turns whenever any applicable `#0` fast-screen reference
         baseline, mounted diagnostic output, warm-reuse/live-reload harness, or fast replay fixture
         remains unverified or outdated for the current frontier; pass `infra_ready=True` only once
@@ -1742,20 +1809,76 @@ class ExperimenterAgent(BaseAgent):
             raise ToolError(
                 f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
             )
+        if evaluation_contract is not None and clear_evaluation_contract:
+            raise ToolError(
+                "Pass either `evaluation_contract={...}` or `clear_evaluation_contract=True`, not both."
+            )
         if resource_units is not None:
             try:
                 self.workflow.experiments.update_resource_units(resource_units)
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        sealed_files: int | None = None
+        if clear_evaluation_contract:
+            await self.workflow.experiments.waves.clear_contract()
+        elif evaluation_contract is not None:
+            try:
+                manifest = await self.workflow.experiments.waves.register_contract(
+                    evaluation_contract
+                )
+                sealed_files = len(manifest.entries)
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
         self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
+        self.workflow.experiments.waves.ensure_supervisor()
+        self.workflow.experiments.notify_queue()
         self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
-        return {
+        payload: dict[str, object] = {
             "runbook_ready": True,
             "infra_ready": bool(self.completed_infra_ready),
             "units": list(self.workflow.experiments.resource_units),
+            "deterministic_contract_active": self.workflow.experiments.waves.contract is not None,
             "summary": summary.strip(),
+        }
+        if sealed_files is not None:
+            payload["readonly_sealed_files"] = sealed_files
+        return payload
+
+    async def register_evaluation_contract(
+        self,
+        evaluation_contract: DeterministicEvalContract | None = None,
+        *,
+        clear: bool = False,
+        reason: str = "",
+    ) -> dict[str, object]:
+        """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal."""
+        if (evaluation_contract is None) == bool(clear):
+            raise ToolError(
+                "Pass either `evaluation_contract={...}` to arm/update 0-token deterministic "
+                "evaluation or `clear=True` to fall back to `Experimenter` LLM orchestration."
+            )
+        if clear:
+            await self.workflow.experiments.waves.clear_contract()
+            return {
+                "deterministic_contract_active": False,
+                "reason": reason.strip(),
+            }
+        assert evaluation_contract is not None
+        try:
+            manifest = await self.workflow.experiments.waves.register_contract(
+                evaluation_contract
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        return {
+            "deterministic_contract_active": True,
+            "readonly_sealed_files": len(manifest.entries),
+            "exclusive_service": evaluation_contract.exclusive_service,
+            "supports_hot_reload": evaluation_contract.supports_hot_reload,
+            "supports_warm_reuse": evaluation_contract.supports_warm_reuse,
+            "reason": reason.strip(),
         }
 
     async def set_experiment_capacity(

@@ -430,6 +430,8 @@ class ExplorerPoolDriver:
             agent.record_draft_path = record_draft
             agent.spec_draft_path = spec_draft
             agent.step_next_state = None
+            agent.step_completed_ready = False
+            agent._inline_screen_rounds_in_turn = 0
             if slot.preserve_existing_drafts_once:
                 slot.preserve_existing_drafts_once = False
             else:
@@ -495,6 +497,11 @@ class ExplorerPoolDriver:
                             f"Your visible analysis is already in context: call one of "
                             f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))} directly now "
                             f"to complete `{slot.state}` without repeating your prose."
+                        ),
+                        is_step_complete=(
+                            (lambda bound_ag=agent: bound_ag.step_completed_ready)
+                            if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                            else None
                         ),
                     )
                 finally:
@@ -1006,6 +1013,14 @@ class ExplorerPoolDriver:
                         slot.active_item_id == BASELINE_ID
                         and not self.workflow.checkpoint.target_profile_baseline_calibrated
                         and self.primary_study_owner_slot in (None, slot.slot_index)
+                    ),
+                    "inline_fast_screen_available": (
+                        slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                        and slot.active_item_id != BASELINE_ID
+                        and self.workflow.experiments.waves.can_run_inline_fast_screen(
+                            slot.active_item_id,
+                            required_units=item.required_units,
+                        )
                     ),
                     "tool": (
                         "submit_exploration_update"

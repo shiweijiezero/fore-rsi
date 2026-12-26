@@ -467,6 +467,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     requeue=task_stop is None or task_stop.is_budget_limit,
                 )
             await self.promotion_hooks.drain()
+            await self.experiments.waves.drain_settlements()
             concluding_completed = self.is_concluding_as_completed(active_exc)
             await self.knowledge_live_sidecar.close(completed=concluding_completed)
             await self.checker_sidecar.close(completed=concluding_completed)
@@ -1513,6 +1514,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
                 "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
                 "proactive_infra_ready": self.experiments.proactive_infra_ready,
+                "proactive_infra_settled_eval_count": (
+                    self.experiments.proactive_infra_settled_eval_count
+                ),
+                "deterministic_eval_contract": self.experiments.waves.contract,
+                "readonly_integrity_manifest": self.experiments.waves.readonly_manifest,
+                "deterministic_fault_reason": self.experiments.waves.fault_reason,
+                "unit_group_resident_topology": dict(
+                    self.experiments.waves.resident_topology_by_group
+                ),
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "queued_experiments": self.experiments.snapshot_queue(),
                 "queued_since_elapsed": {
