@@ -31,8 +31,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -49,6 +52,8 @@ __all__ = [
     "KNOWLEDGE_DIR_NAME",
     "KNOWLEDGE_SECTIONS_EN",
     "KNOWLEDGE_SECTIONS_ZH",
+    "LOCAL_OVERLAY_SNAPSHOT_PREFIX",
+    "CompanionAsset",
     "KnowledgeEntry",
     "KnowledgeStore",
     "KnowledgeTurnDiff",
@@ -57,21 +62,27 @@ __all__ = [
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
     "extract_lead_summary",
-    "infer_knowledge_package_name",
     "initialize_empty_knowledge_tree",
+    "is_companion_overlay_only_dir",
     "knowledge_template_path",
+    "locate_public_knowledge_anchor",
     "mirror_knowledge_tree",
     "parse_knowledge_markdown",
+    "read_snapshot_package_provenance",
     "rebuild_knowledge_index",
     "resolve_session_knowledge_directory",
+    "resolve_sibling_local_overlay_dir",
+    "resolve_sibling_local_overlay_path",
     "restore_knowledge_files",
     "snapshot_knowledge_files",
+    "validate_companion_overlay_tree",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]
 
 KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
+LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates" / KNOWLEDGE_DIR_NAME).resolve()
 
 KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
@@ -128,6 +139,14 @@ _PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*<[^>\n]+>\s*$"),
     re.compile(r"\b(?:TODO|TBD|FIXME)\b"),
 )
+_PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/)"
+    r"|[A-Za-z]:[\\/][Uu]sers[\\/][A-Za-z0-9._-]+[\\/]"
+    r"|(?<![A-Za-z0-9_.-])local/knowledge/[a-z0-9_-]+/"
+    r"|(?<![A-Za-z0-9_.-])cache/(?:repos|literature)/[A-Za-z0-9._-]+"
+    r")"
+)
 
 _MIN_LEAD_CHARS_ZH = 15
 _MIN_LEAD_CHARS_EN = 30
@@ -137,10 +156,34 @@ _MAX_CAPSULES_PER_SENTENCE = 2
 _MAX_ASSET_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
 
+type _CompanionAssetOrigin = Literal["public", "local", "session"]
+type _KnowledgePackageOrigin = Literal[
+    "session",
+    "local",
+    "project",
+    "user",
+    "builtin",
+    "explicit",
+]
+type _KnowledgeTreeVisibility = Literal["auto", "public", "private", "session"]
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionAsset:
+    """Metadata, off-thread file stats, and containment root for one `<category>/<slug>/` file."""
+
+    relative_path: str
+    path: Path
+    containment_root: Path
+    origin: _CompanionAssetOrigin
+    mtime_ns: int = 0
+    size_bytes: int = 0
+    line_count: int | None = 0
+
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeEntry:
-    """Metadata and resolved file path for one indexed 9-section `<category>/<slug>.md` article."""
+    """Metadata, resolved path, and pre-scanned companion assets for one 9-section article."""
 
     category: str
     category_title: str
@@ -150,6 +193,8 @@ class KnowledgeEntry:
     path: Path
     source: Literal["session", "builtin"]
     package_name: str = ""
+    package_origin: _KnowledgePackageOrigin = "builtin"
+    companion_assets: tuple[CompanionAsset, ...] = ()
 
     @property
     def relative_path(self) -> str:
@@ -166,25 +211,6 @@ class KnowledgeEntry:
     def assets_directory(self) -> Path:
         """Return the optional companion `<category>/<slug>/` asset directory beside `self.path`."""
         return self.path.with_suffix("")
-
-    def list_asset_files(self) -> tuple[Path, ...]:
-        """Return sorted regular, symlink-free companion files under `self.assets_directory`."""
-        assets_dir = self.assets_directory
-        try:
-            if assets_dir.is_symlink() or not assets_dir.is_dir():
-                return ()
-            resolved_assets = assets_dir.resolve(strict=True)
-        except OSError:
-            return ()
-        files: list[Path] = []
-        for candidate in _iter_tree_paths(resolved_assets):
-            rel_parts = candidate.relative_to(resolved_assets).parts
-            if _is_ignored_asset_parts(rel_parts):
-                continue
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            files.append(candidate)
-        return tuple(files)
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,15 +295,21 @@ class KnowledgeStore:
         return _tree_signature(self.directory, prefix="session")
 
     def combined_signature(self) -> tuple[tuple[str, int, int], ...]:
-        """Return a deterministic signature covering `<session>/knowledge/` and mounted `package_roots`."""
+        """Return a deterministic signature covering `<session>/knowledge/`, mounted packages, and local overlays."""
         rows: list[tuple[str, int, int]] = list(self.session_signature())
+        seen_manifests: set[Path] = set()
         for root in self.package_roots:
-            pkg = infer_knowledge_package_name(root)
-            index_file = root / INDEX_FILENAME
-            with suppress(OSError):
-                if not index_file.is_symlink() and index_file.is_file():
-                    st = index_file.stat()
-                    rows.append((f"pkg:{pkg}:{INDEX_FILENAME}", st.st_mtime_ns, st.st_size))
+            pkg = root.expanduser().resolve().name
+            rows.extend(_tree_signature(root, prefix=f"pkg:{pkg}"))
+            manifest_file = root.parent / "manifest.json"
+            if manifest_file not in seen_manifests:
+                seen_manifests.add(manifest_file)
+                with suppress(OSError):
+                    if not manifest_file.is_symlink() and manifest_file.is_file():
+                        st = manifest_file.stat()
+                        rows.append((f"manifest:{root.parent.name}", st.st_mtime_ns, st.st_size))
+            if overlay_dir := resolve_sibling_local_overlay_dir(root):
+                rows.extend(_tree_signature(overlay_dir, prefix=f"overlay:{pkg}"))
         return tuple(rows)
 
     def list_session(self) -> list[KnowledgeEntry]:
@@ -562,10 +594,209 @@ def rebuild_knowledge_index(
     return index_path
 
 
+def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] | None:
+    """Return `(enclosing_base, rel_package_parts)` when `root` sits under a public `knowledge/` tree.
+
+    Supports both flat `knowledge/<pkg>` and grouped `knowledge/<group...>/<pkg>` layouts while
+    excluding `local/knowledge/`, `runtime/knowledge/`, `outputs/`, `remote_sessions/`, and
+    user-global `~/.config/forersi/knowledge/` trees.
+    """
+    resolved = Path(root).expanduser().resolve()
+    with suppress(ImportError, OSError):
+        from forersi.config import user_config_dir
+
+        user_kb_root = (user_config_dir() / KNOWLEDGE_DIR_NAME).resolve()
+        if resolved == user_kb_root or resolved.is_relative_to(user_kb_root):
+            return None
+
+    parts = resolved.parts
+    for idx in range(len(parts) - 1):
+        if (parts[idx], parts[idx + 1]) in (
+            ("local", KNOWLEDGE_DIR_NAME),
+            ("runtime", KNOWLEDGE_DIR_NAME),
+            ("outputs", KNOWLEDGE_DIR_NAME),
+        ):
+            return None
+
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx] != KNOWLEDGE_DIR_NAME:
+            continue
+        if idx > 0 and parts[idx - 1] in ("local", "runtime", "outputs"):
+            return None
+        prefix_parts = parts[:idx]
+        if "outputs" in prefix_parts or "remote_sessions" in prefix_parts:
+            return None
+        rel_parts = parts[idx + 1 :]
+        if not rel_parts:
+            return None
+        if any(seg in ("local", "runtime", "outputs", "templates") for seg in rel_parts):
+            return None
+        base_dir = Path(*prefix_parts) if prefix_parts else Path("/")
+        return (base_dir.resolve(), tuple(rel_parts))
+    return None
+
+
+def _infer_knowledge_tree_visibility(
+    root: Path,
+    *,
+    source: Literal["session", "builtin"] = "builtin",
+) -> Literal["public", "private", "session"]:
+    """Classify `root` as `'public'` (`knowledge/[<group>/]<pkg>`), `'private'`, or `'session'`."""
+    if source == "session":
+        return "session"
+    resolved = Path(root).expanduser().resolve()
+    parts = resolved.parts
+    for idx in range(len(parts) - 1):
+        pair = (parts[idx], parts[idx + 1])
+        if pair == ("local", KNOWLEDGE_DIR_NAME):
+            return "private"
+        if pair == ("runtime", KNOWLEDGE_DIR_NAME):
+            _, snap_origin, _ = read_snapshot_package_provenance(resolved)
+            if snap_origin in ("local", "user"):
+                return "private"
+            if snap_origin in ("project", "builtin"):
+                return "public"
+            return "session"
+        if pair == ("outputs", KNOWLEDGE_DIR_NAME):
+            return "session"
+    with suppress(ImportError, OSError):
+        from forersi.config import user_config_dir
+
+        user_kb_root = (user_config_dir() / KNOWLEDGE_DIR_NAME).resolve()
+        if resolved == user_kb_root or resolved.is_relative_to(user_kb_root):
+            return "private"
+    if locate_public_knowledge_anchor(resolved) is not None:
+        return "public"
+    if resolved.name == KNOWLEDGE_DIR_NAME:
+        if (
+            (resolved.parent / "workflow.py").is_file()
+            and "outputs" not in parts
+            and "local" not in parts
+        ):
+            return "public"
+        return "session"
+    return "private"
+
+
+def is_companion_overlay_only_dir(directory: Path) -> bool:
+    """Return `True` when `directory` is a non-symlink companion overlay tree with zero `index.md` packages."""
+    with suppress(OSError):
+        if (
+            directory.is_symlink()
+            or not directory.is_dir()
+            or directory.parent.name == "templates"
+            or (directory / INDEX_FILENAME).exists()
+            or (directory / INDEX_FILENAME).is_symlink()
+        ):
+            return False
+        stack: list[Path] = [directory.resolve()]
+        while stack:
+            current = stack.pop()
+            for child in current.iterdir():
+                if (
+                    child.name.startswith(".")
+                    or child.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+                    or child.name in ("templates", "node_modules")
+                    or child.is_symlink()
+                    or not child.is_dir()
+                ):
+                    continue
+                if (child / INDEX_FILENAME).exists() or (child / INDEX_FILENAME).is_symlink():
+                    return False
+                stack.append(child)
+        return True
+    return False
+
+
+def resolve_sibling_local_overlay_path(package_root: Path) -> Path | None:
+    """Return `<base>/local/knowledge/[<group>/]<pkg>` candidate path for a writable public package."""
+    anchor = locate_public_knowledge_anchor(package_root)
+    if anchor is None:
+        return None
+    base_dir, rel_parts = anchor
+    if base_dir.name == "forersi" and base_dir.parent.name == "share":
+        return None
+    return base_dir / "local" / KNOWLEDGE_DIR_NAME / Path(*rel_parts)
+
+
+def resolve_sibling_local_overlay_dir(package_root: Path) -> Path | None:
+    """Return `<base>/local/knowledge/[<group>/]<pkg>` when present on disk as a pure companion overlay."""
+    candidate = resolve_sibling_local_overlay_path(package_root)
+    if candidate is not None and is_companion_overlay_only_dir(candidate):
+        return candidate.resolve()
+    return None
+
+
+def validate_companion_overlay_tree(
+    overlay_root: Path,
+    *,
+    base_package_root: Path,
+) -> dict[str, tuple[Path, ...]]:
+    """Validate a zero-fork `local/knowledge/<pkg>/<cat>/<slug>/` companion overlay against `base_package_root`.
+
+    Ensures zero symlinks, zero orphan `<cat>/<slug>/` folders missing a matching `<cat>/<slug>.md`
+    article in `base_package_root`, and regular companion files within the 2 MiB / 16 MiB limits.
+    """
+    candidate_overlay = Path(overlay_root)
+    if candidate_overlay.is_symlink():
+        raise ValueError(f"Local companion overlay {candidate_overlay} must not be a symlink.")
+    resolved_overlay = candidate_overlay.resolve(strict=True)
+    if not resolved_overlay.is_dir():
+        raise ValueError(f"Local companion overlay {resolved_overlay} is not a directory.")
+    if (resolved_overlay / INDEX_FILENAME).exists():
+        raise ValueError(
+            f"Overlay directory {resolved_overlay} contains `{INDEX_FILENAME}`; either remove "
+            f"`{INDEX_FILENAME}` for a companion-only overlay on `{base_package_root}`, or validate "
+            "it as a standalone private knowledge package."
+        )
+
+    base_entries = validate_knowledge_tree(base_package_root, source="builtin")
+    valid_pairs = {(entry.category, entry.slug) for entry in base_entries}
+    overlay_files_by_card: dict[str, tuple[Path, ...]] = {}
+
+    for cat_entry in sorted(resolved_overlay.iterdir(), key=lambda p: p.name):
+        if cat_entry.name in IGNORED_KNOWLEDGE_ASSET_NAMES or cat_entry.name.startswith("."):
+            continue
+        if cat_entry.is_symlink():
+            raise ValueError(
+                f"Symlink {cat_entry} is not permitted inside local overlay {resolved_overlay}."
+            )
+        if not cat_entry.is_dir():
+            raise ValueError(
+                f"Unexpected file {cat_entry} at root of companion overlay {resolved_overlay}; "
+                "place private companion files inside `<category>/<slug>/`."
+            )
+        for slug_entry in sorted(cat_entry.iterdir(), key=lambda p: p.name):
+            if slug_entry.name in IGNORED_KNOWLEDGE_ASSET_NAMES or slug_entry.name.startswith("."):
+                continue
+            if slug_entry.is_symlink():
+                raise ValueError(
+                    f"Symlink {slug_entry} is not permitted inside local overlay {resolved_overlay}."
+                )
+            if not slug_entry.is_dir():
+                raise ValueError(
+                    f"Unexpected file {slug_entry} in companion-only overlay {resolved_overlay}; "
+                    f"keep `<category>/<slug>.md` in `{base_package_root}` and place private "
+                    "companion files inside `local/knowledge/<pkg>/<category>/<slug>/`."
+                )
+            pair = (cat_entry.name, slug_entry.name)
+            if pair not in valid_pairs:
+                raise ValueError(
+                    f"Local overlay directory `{cat_entry.name}/{slug_entry.name}/` under "
+                    f"{resolved_overlay} does not match any indexed `<category>/<slug>.md` card "
+                    f"in `{base_package_root}`."
+                )
+            validated_files = _validate_entry_assets_directory(slug_entry)
+            overlay_files_by_card[f"{cat_entry.name}/{slug_entry.name}"] = tuple(validated_files)
+
+    return overlay_files_by_card
+
+
 def validate_knowledge_tree(
     root: Path,
     *,
     source: Literal["session", "builtin"] = "builtin",
+    visibility: _KnowledgeTreeVisibility = "auto",
 ) -> list[KnowledgeEntry]:
     """Deterministically validate a flat 9-section knowledge tree in `<3ms`.
 
@@ -577,6 +808,9 @@ def validate_knowledge_tree(
           and matches its `# <Title>` in `index.md`.
         - 100% of `../<category>/<slug>.md` and `./<slug>/...` relative links across ALL articles
           in the tree resolve to real files on disk inside `root`.
+        - Public packages (`knowledge/<pkg>/`) contain zero machine-local paths (`/Users/...`,
+          `/home/...`, `C:\\Users\\...`, `/export/...`, `local/knowledge/...`, `cache/repos/...`)
+          across articles and public companion files.
         - Zero unindexed files and zero orphan companion `<category>/<slug>/` directories exist.
     """
     candidate_root = Path(root)
@@ -601,7 +835,26 @@ def validate_knowledge_tree(
     if index_path.is_symlink() or not index_path.is_file():
         raise ValueError(f"Missing required knowledge index {index_path}.")
 
-    pkg_name = infer_knowledge_package_name(resolved_root) if source == "builtin" else ""
+    manifest_name, manifest_origin, manifest_overlays = (
+        read_snapshot_package_provenance(resolved_root)
+        if source == "builtin"
+        else (None, None, frozenset())
+    )
+    effective_visibility = (
+        _infer_knowledge_tree_visibility(resolved_root, source=source)
+        if visibility == "auto"
+        else visibility
+    )
+    pkg_origin: _KnowledgePackageOrigin = (
+        manifest_origin
+        if manifest_origin is not None
+        else (
+            "session"
+            if effective_visibility == "session"
+            else ("local" if effective_visibility == "private" else "builtin")
+        )
+    )
+    pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
     raw_index = _HTML_COMMENT_RE.sub("", index_path.read_text(encoding="utf-8").lstrip("\ufeff"))
     top_heading: str | None = None
     current_category_title: str | None = None
@@ -667,6 +920,11 @@ def validate_knowledge_tree(
             )
         seen_relpaths.add(rel_posix)
         article_texts.append((target_path, raw_article))
+        resolved_article_path = target_path.resolve(strict=True)
+        card_prefix = f"{category}/{slug}/"
+        card_overlay_rels = frozenset(
+            ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
+        )
         entries.append(
             KnowledgeEntry(
                 category=category,
@@ -674,9 +932,17 @@ def validate_knowledge_tree(
                 slug=slug,
                 title=actual_title,
                 summary=clean_summary,
-                path=target_path.resolve(strict=True),
+                path=resolved_article_path,
                 source=source,
                 package_name=pkg_name,
+                package_origin=pkg_origin,
+                companion_assets=_collect_companion_assets(
+                    article_path=resolved_article_path,
+                    source=source,
+                    package_origin=pkg_origin,
+                    overlay_assets_directory=None,
+                    local_overlay_relpaths=card_overlay_rels,
+                ),
             )
         )
 
@@ -684,11 +950,18 @@ def validate_knowledge_tree(
         raise ValueError(f"{index_path} is empty; include a top-level `# <Title>` heading.")
 
     valid_asset_dirs: set[Path] = set()
+    public_companion_files: list[Path] = []
     for entry in entries:
         assets_dir = entry.assets_directory
-        _validate_entry_assets_directory(assets_dir)
+        validated_assets = _validate_entry_assets_directory(assets_dir)
         if assets_dir.is_dir():
             valid_asset_dirs.add(assets_dir.resolve(strict=True))
+            if effective_visibility == "public":
+                public_companion_files.extend(
+                    asset_file
+                    for asset_file in validated_assets
+                    if asset_file.relative_to(resolved_root).as_posix() not in manifest_overlays
+                )
 
     valid_category_dirs = {
         (resolved_root / entry.category).resolve(strict=True) for entry in entries
@@ -723,33 +996,78 @@ def validate_knowledge_tree(
 
     for article_path, raw_article in article_texts:
         _validate_article_relative_links(article_path, raw_article, resolved_root=resolved_root)
+        if effective_visibility == "public":
+            _validate_public_no_local_path_leaks(article_path, raw_article)
+
+    if effective_visibility == "public":
+        for asset_path in public_companion_files:
+            _validate_public_companion_file_no_leaks(asset_path)
 
     return entries
 
 
-def snapshot_knowledge_files(root: Path) -> dict[str, bytes]:
-    """Read `{rel_posix: raw_bytes}` across `root` in `<0.5ms` for zero-staging rollback & diffing."""
+def snapshot_knowledge_files(
+    root: Path,
+    *,
+    overlay_root: Path | None = None,
+) -> dict[str, bytes]:
+    """Read `{rel_posix: raw_bytes}` across `root` (and optional `@local/` `overlay_root`) in `<0.5ms`."""
     resolved = root.expanduser().resolve()
-    if not resolved.is_dir():
-        return {}
     snapshot: dict[str, bytes] = {}
-    for candidate in _iter_tree_paths(resolved):
-        rel_parts = candidate.relative_to(resolved).parts
-        if _is_ignored_asset_parts(rel_parts) or candidate.is_symlink() or not candidate.is_file():
-            continue
-        snapshot[candidate.relative_to(resolved).as_posix()] = candidate.read_bytes()
+    if resolved.is_dir() and not resolved.is_symlink():
+        for candidate in _iter_tree_paths(resolved):
+            rel_parts = candidate.relative_to(resolved).parts
+            if (
+                _is_ignored_asset_parts(rel_parts)
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            snapshot[candidate.relative_to(resolved).as_posix()] = candidate.read_bytes()
+    if overlay_root is not None:
+        ov_candidate = Path(os.path.abspath(overlay_root.expanduser()))
+        if ov_candidate.is_dir() and not ov_candidate.is_symlink():
+            resolved_ov = ov_candidate.resolve()
+            for candidate in _iter_tree_paths(resolved_ov):
+                rel_parts = candidate.relative_to(resolved_ov).parts
+                if (
+                    _is_ignored_asset_parts(rel_parts)
+                    or candidate.is_symlink()
+                    or not candidate.is_file()
+                ):
+                    continue
+                rel_key = candidate.relative_to(resolved_ov).as_posix()
+                snapshot[f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel_key}"] = candidate.read_bytes()
     return snapshot
 
 
-def restore_knowledge_files(root: Path, snapshot: Mapping[str, bytes]) -> None:
-    """Losslessly roll `root` back to `snapshot` in `<1ms` without leaving orphan files or dirs."""
-    resolved = root.expanduser().resolve()
+def _restore_single_tree_files(
+    target_root: Path,
+    snapshot: Mapping[str, bytes],
+    *,
+    prune_empty_ancestors_to: Path | None = None,
+) -> None:
+    if target_root.is_symlink():
+        target_root.unlink(missing_ok=True)
     if not snapshot:
-        if resolved.is_dir() and not resolved.is_symlink():
-            remove_directory_tree(resolved)
+        if target_root.is_file():
+            target_root.unlink(missing_ok=True)
+        elif target_root.is_dir():
+            remove_directory_tree(target_root)
+        if prune_empty_ancestors_to is not None:
+            cur = target_root.parent
+            stop = Path(os.path.abspath(prune_empty_ancestors_to.expanduser()))
+            while cur != stop and cur.is_relative_to(stop):
+                with suppress(OSError):
+                    if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
+                        cur.rmdir()
+                        cur = cur.parent
+                        continue
+                break
         return
 
-    resolved.mkdir(mode=0o755, parents=True, exist_ok=True)
+    target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    resolved = target_root.resolve()
     for existing in reversed(_iter_tree_paths(resolved)):
         if existing == resolved:
             continue
@@ -773,6 +1091,36 @@ def restore_knowledge_files(root: Path, snapshot: Mapping[str, bytes]) -> None:
         with suppress(OSError):
             if not any(directory.iterdir()):
                 directory.rmdir()
+
+
+def restore_knowledge_files(
+    root: Path,
+    snapshot: Mapping[str, bytes],
+    *,
+    overlay_root: Path | None = None,
+) -> None:
+    """Losslessly roll `root` (and optional `overlay_root`) back to `snapshot` in `<1ms`."""
+    base_snap = {
+        k: v for k, v in snapshot.items() if not k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+    }
+    _restore_single_tree_files(Path(os.path.abspath(root.expanduser())), base_snap)
+    if overlay_root is not None:
+        overlay_snap = {
+            k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
+            for k, v in snapshot.items()
+            if k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+        }
+        ov_path = Path(os.path.abspath(overlay_root.expanduser()))
+        stop_root: Path | None = None
+        for parent in ov_path.parents:
+            if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local":
+                stop_root = parent.parent
+                break
+        _restore_single_tree_files(
+            ov_path,
+            overlay_snap,
+            prune_empty_ancestors_to=stop_root,
+        )
 
 
 def diff_knowledge_snapshots(
@@ -1002,12 +1350,6 @@ def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple
     if resolved.parent.name == "subworkflows":
         return discover_persisted_session_knowledge_roots(resolved.parent.parent)
     return ()
-
-
-def infer_knowledge_package_name(root: Path) -> str:
-    """Infer display package name (`general`, `inference`, `workflows`, etc.) for `root`."""
-    resolved = root.expanduser().resolve()
-    return resolved.name
 
 
 # ------------------------------------------------------------------
@@ -1243,6 +1585,199 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
     return files
 
 
+def _validate_public_no_local_path_leaks(file_path: Path, text: str) -> None:
+    """Reject machine-local absolute paths and private tier paths inside public `knowledge/<pkg>/`."""
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        if match := _PUBLIC_LOCAL_PATH_LEAK_RE.search(raw_line):
+            leaked = match.group(0)
+            raise ValueError(
+                f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
+                f"path `{leaked}`; use pinned public `https://...` commit links / repository-relative "
+                "paths, or place local private files under Git-ignored "
+                "`local/knowledge/<pkg>/<category>/<slug>/`."
+            )
+
+
+def _validate_public_companion_file_no_leaks(asset_path: Path) -> None:
+    """Scan UTF-8 text companion files in public `knowledge/<pkg>/` for machine-local path leaks."""
+    try:
+        raw_bytes = asset_path.read_bytes()
+    except OSError:
+        return
+    if b"\x00" in raw_bytes[:8192]:
+        return
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    _validate_public_no_local_path_leaks(asset_path, decoded)
+
+
+def read_snapshot_package_provenance(
+    package_root: Path,
+) -> tuple[str | None, _KnowledgePackageOrigin | None, frozenset[str]]:
+    """Read `(name, origin, local_overlay_files)` from `<session>/runtime/knowledge/manifest.json`."""
+    resolved_root = Path(package_root).expanduser().resolve()
+    manifest_file = resolved_root.parent / "manifest.json"
+    if not manifest_file.is_file() or manifest_file.is_symlink():
+        return (None, None, frozenset())
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+        entries = payload.get("knowledge") if isinstance(payload, dict) else None
+        if isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("slug") or "").strip() != resolved_root.name:
+                    continue
+                raw_name = str(item.get("name") or "").strip() or None
+                raw_origin = str(item.get("origin") or "").strip()
+                origin: _KnowledgePackageOrigin | None = (
+                    raw_origin  # type: ignore[assignment]
+                    if raw_origin in ("local", "project", "user", "builtin", "explicit")
+                    else None
+                )
+                raw_overlays = item.get("local_overlay_files")
+                overlays = (
+                    frozenset(
+                        str(rel).strip().strip("/")
+                        for rel in raw_overlays
+                        if isinstance(rel, str) and str(rel).strip()
+                    )
+                    if isinstance(raw_overlays, list)
+                    else frozenset()
+                )
+                return (raw_name, origin, overlays)
+    return (None, None, frozenset())
+
+
+_COMPANION_LINE_COUNT_LOCK = threading.Lock()
+_COMPANION_LINE_COUNT_CACHE: OrderedDict[tuple[Path, int, int], int | None] = OrderedDict()
+
+
+def _stat_companion_asset(
+    candidate: Path,
+    *,
+    relative_path: str,
+    containment_root: Path,
+    origin: _CompanionAssetOrigin,
+) -> CompanionAsset:
+    """Stat `candidate` and sample UTF-8 line count off-thread with bounded `(path, mtime, size)` LRU."""
+    try:
+        st = candidate.stat()
+        mtime_ns, size_bytes = st.st_mtime_ns, st.st_size
+    except OSError:
+        return CompanionAsset(
+            relative_path=relative_path,
+            path=candidate,
+            containment_root=containment_root,
+            origin=origin,
+        )
+
+    cache_key = (candidate, mtime_ns, size_bytes)
+    with _COMPANION_LINE_COUNT_LOCK:
+        if cache_key in _COMPANION_LINE_COUNT_CACHE:
+            _COMPANION_LINE_COUNT_CACHE.move_to_end(cache_key)
+            return CompanionAsset(
+                relative_path=relative_path,
+                path=candidate,
+                containment_root=containment_root,
+                origin=origin,
+                mtime_ns=mtime_ns,
+                size_bytes=size_bytes,
+                line_count=_COMPANION_LINE_COUNT_CACHE[cache_key],
+            )
+
+    if size_bytes == 0:
+        line_count: int | None = 0
+    else:
+        try:
+            with candidate.open("rb") as stream:
+                sample = stream.read(min(size_bytes, _MAX_ASSET_FILE_BYTES))
+            line_count = None if b"\x00" in sample[:8192] else len(sample.splitlines())
+        except OSError:
+            line_count = 0
+
+    with _COMPANION_LINE_COUNT_LOCK:
+        _COMPANION_LINE_COUNT_CACHE[cache_key] = line_count
+        _COMPANION_LINE_COUNT_CACHE.move_to_end(cache_key)
+        while len(_COMPANION_LINE_COUNT_CACHE) > 2048:
+            _COMPANION_LINE_COUNT_CACHE.popitem(last=False)
+
+    return CompanionAsset(
+        relative_path=relative_path,
+        path=candidate,
+        containment_root=containment_root,
+        origin=origin,
+        mtime_ns=mtime_ns,
+        size_bytes=size_bytes,
+        line_count=line_count,
+    )
+
+
+def _collect_companion_assets(
+    *,
+    article_path: Path,
+    source: Literal["session", "builtin"],
+    package_origin: _KnowledgePackageOrigin,
+    overlay_assets_directory: Path | None,
+    local_overlay_relpaths: frozenset[str],
+) -> tuple[CompanionAsset, ...]:
+    """Scan `<category>/<slug>/` and any `local/knowledge/` overlay off-thread into immutable `CompanionAsset`s."""
+    by_rel: dict[str, CompanionAsset] = {}
+    base_root = article_path.parent.parent.resolve()
+    default_origin: _CompanionAssetOrigin = (
+        "session"
+        if (source == "session" or package_origin == "session")
+        else ("local" if package_origin in ("local", "user") else "public")
+    )
+    assets_dir = article_path.with_suffix("")
+    with suppress(OSError):
+        if not assets_dir.is_symlink() and assets_dir.is_dir():
+            resolved_assets = assets_dir.resolve(strict=True)
+            for candidate in _iter_tree_paths(resolved_assets):
+                rel_parts = candidate.relative_to(resolved_assets).parts
+                if (
+                    _is_ignored_asset_parts(rel_parts)
+                    or candidate.is_symlink()
+                    or not candidate.is_file()
+                ):
+                    continue
+                rel_posix = candidate.relative_to(resolved_assets).as_posix()
+                origin: _CompanionAssetOrigin = (
+                    "local" if rel_posix in local_overlay_relpaths else default_origin
+                )
+                by_rel[rel_posix] = _stat_companion_asset(
+                    candidate,
+                    relative_path=rel_posix,
+                    containment_root=base_root,
+                    origin=origin,
+                )
+
+    if overlay_assets_directory is not None:
+        with suppress(OSError):
+            if not overlay_assets_directory.is_symlink() and overlay_assets_directory.is_dir():
+                resolved_overlay = overlay_assets_directory.resolve(strict=True)
+                overlay_root = resolved_overlay.parent.parent.resolve()
+                for candidate in _iter_tree_paths(resolved_overlay):
+                    rel_parts = candidate.relative_to(resolved_overlay).parts
+                    if (
+                        _is_ignored_asset_parts(rel_parts)
+                        or candidate.is_symlink()
+                        or not candidate.is_file()
+                    ):
+                        continue
+                    rel_posix = candidate.relative_to(resolved_overlay).as_posix()
+                    by_rel[rel_posix] = _stat_companion_asset(
+                        candidate,
+                        relative_path=rel_posix,
+                        containment_root=overlay_root,
+                        origin="local",
+                    )
+
+    return tuple(by_rel[key] for key in sorted(by_rel))
+
+
 def _read_indexed_entries(
     root: Path,
     *,
@@ -1265,7 +1800,25 @@ def _read_indexed_entries(
     except (OSError, UnicodeError):
         return []
 
-    pkg_name = infer_knowledge_package_name(resolved_root) if source == "builtin" else ""
+    manifest_name, manifest_origin, manifest_overlays = (
+        read_snapshot_package_provenance(resolved_root)
+        if source == "builtin"
+        else (None, None, frozenset())
+    )
+    pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
+    if source == "session":
+        pkg_origin: _KnowledgePackageOrigin = "session"
+        live_sibling_overlay: Path | None = None
+    elif manifest_origin is not None:
+        pkg_origin = manifest_origin
+        live_sibling_overlay = None
+    else:
+        vis = _infer_knowledge_tree_visibility(resolved_root, source="builtin")
+        pkg_origin = "local" if vis == "private" else "builtin"
+        live_sibling_overlay = (
+            resolve_sibling_local_overlay_dir(resolved_root) if vis == "public" else None
+        )
+
     current_heading = ""
     entries: list[KnowledgeEntry] = []
     seen: set[str] = set()
@@ -1286,20 +1839,39 @@ def _read_indexed_entries(
         if rel_posix in seen:
             continue
         category, filename = rel_posix.split("/", 1)
+        slug = filename.removesuffix(".md")
         target_path = resolved_root / category / filename
         if target_path.is_symlink() or not target_path.is_file():
             continue
         seen.add(rel_posix)
+        card_prefix = f"{category}/{slug}/"
+        card_overlay_rels = frozenset(
+            ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
+        )
+        overlay_assets_dir: Path | None = None
+        if live_sibling_overlay is not None:
+            cand_ov = live_sibling_overlay / category / slug
+            with suppress(OSError):
+                if cand_ov.is_dir() and not cand_ov.is_symlink():
+                    overlay_assets_dir = cand_ov.resolve()
         entries.append(
             KnowledgeEntry(
                 category=category,
                 category_title=current_heading or _humanize_category_slug(category),
-                slug=filename.removesuffix(".md"),
+                slug=slug,
                 title=" ".join(indexed_title.split()),
                 summary=" ".join(raw_summary.split()),
                 path=target_path,
                 source=source,
                 package_name=pkg_name,
+                package_origin=pkg_origin,
+                companion_assets=_collect_companion_assets(
+                    article_path=target_path,
+                    source=source,
+                    package_origin=pkg_origin,
+                    overlay_assets_directory=overlay_assets_dir,
+                    local_overlay_relpaths=card_overlay_rels,
+                ),
             )
         )
     return entries

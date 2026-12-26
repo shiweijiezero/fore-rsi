@@ -9,36 +9,38 @@ English | [简体中文](README_zh.md)
 
 ForeRSI stores reusable domain knowledge packages under `knowledge/` and Git-ignored `local/knowledge/`. Passing `--knowledge` snapshots mounted packages or `<pkg>/<category>` subtopic slices into `<session>/runtime/knowledge/`. During a live run, `sidecar-knowledge-live` writes newly verified session findings to `<output-dir>/<session>/knowledge/`, keeping reusable inputs separate from single-session outputs until you distill transferable lessons with `sidecar-knowledge-distill`.
 
-Every knowledge article is treated by execution roles as a conditioned falsifiable hypothesis rather than unquestioned dogma. Agents check each article's setup and boundary conditions against the active hardware, workload, and parent bottleneck share, test transferred ideas with a fast `< 15 s` local probe on current source code, re-probe prior dead ends whenever their physical failure premise no longer applies, and record counter-evidence so `Knowledge` (`knowledge-1`) updates or removes disproved articles in place.
+Every knowledge article is treated by execution roles as a conditioned falsifiable hypothesis rather than unquestioned dogma. Agents check each article's setup and boundary conditions against the active hardware, workload, and parent bottleneck share, test transferred ideas with a fast local probe under 15 seconds on current source code, re-probe prior dead ends whenever their physical failure premise no longer applies, and record counter-evidence so `Knowledge` (`knowledge-1`) updates or removes disproved articles in place.
 
 ## Public and private knowledge locations
 
 ForeRSI checks five locations in priority order when resolving `--knowledge`, workflow defaults, or dynamic `Coordinator` requests:
 
 1. Explicit filesystem directory path (`./my-kb` or `/abs/path/to/my-kb`)
-2. Workspace or repository private packages under `local/knowledge/<pkg>/` (ignored by Git, overriding same-named public or built-in packages)
+2. Workspace or repository private packages under `local/knowledge/<pkg>/` (ignored by Git; overrides same-named public packages when `index.md` is present, or overlays private companion files onto public cards when `index.md` is omitted)
 3. Workspace or repository public packages under `knowledge/<pkg>/`
 4. User-level private packages under `~/.config/forersi/knowledge/<pkg>/` (or `%APPDATA%\forersi\knowledge` on Windows)
 5. Packaged built-in knowledge packages bundled with ForeRSI under `knowledge/<pkg>/` (installed into `share/forersi/knowledge/`)
 
-When authoring persistent packages through `sidecar-knowledge-distill` or `sidecar-knowledge-survey`, `Coordinator` passes the target scope explicitly via `submit_task(output_dir=...)` across explicit paths, `local/knowledge/<pkg>/`, `knowledge/<pkg>/`, `~/.config/forersi/knowledge/<pkg>/`, or `<session>/knowledge/`.
+When authoring persistent packages through the distillation or survey sidecars, `Coordinator` passes the target scope explicitly via `submit_task(output_dir=...)` to write into any of the writable locations above or into session `knowledge/`.
 
-## Flat nine-section Markdown layout
+## Flat nine-section Markdown layout and companion files
 
-Each knowledge package or session `knowledge/` directory uses a flat layout without YAML frontmatter: `<root>/index.md` at the root, `<category>/<slug>.md` articles one level below, and optional `<category>/<slug>/` companion directories (supporting nested subdirectories) for complete runnable modules, kernels, test vectors, and `< 15 s` verification scripts:
+Each knowledge package and session knowledge tree uses one flat layout without YAML frontmatter or OS symlinks. Symbolic links pointing into `cache/repos/` or candidate workspaces break across `--ssh` mirrors, cache eviction, and workspace cleanup. Each tree places `index.md` at the root, pure-cognitive `<category>/<slug>.md` articles one level below, and optional companion folders beside each article for code coordinates and runnable probes:
 
 ```text
-local/knowledge/
-└── inference/
-    ├── index.md
-    ├── kernels/
-    │   ├── wgmma-register-bounds.md
-    │   └── wgmma-register-bounds/
-    │       ├── verify_probe.py
-    │       └── kernels/
-    │           └── epilogue_wgmma.cu
-    └── scheduling/
-        └── chunked-prefill-tail-bounds.md
+knowledge/inference/
+├── index.md
+└── kernels/
+    ├── wgmma-register-bounds.md
+    └── wgmma-register-bounds/
+        ├── code_refs.md
+        └── verify_probe.py
+
+local/knowledge/inference/
+└── kernels/
+    └── wgmma-register-bounds/
+        ├── local_code_refs.md
+        └── cluster_probe.py
 ```
 
 Every article begins with `# Propositional Title` on line 1, followed by a one-to-two-sentence plain summary before the first `##` heading. `rebuild_knowledge_index` extracts that opening summary in under 1 ms to regenerate `<root>/index.md` automatically. Below the summary, each article contains nine ordered level-2 sections in one uniform language (English or Simplified Chinese):
@@ -48,19 +50,28 @@ Every article begins with `# Propositional Title` on line 1, followed by a one-t
 | 1 | `## Motivation` | `## 动机` | Concrete bottleneck or failure mode and why standard defaults fall short |
 | 2 | `## Applicability` | `## 适用场景` | Physical preconditions and workload shapes where this mechanism applies |
 | 3 | `## Principles and Analysis` | `## 原理与分析` | Mental model first, followed by exact invariants, equations, or complexity bounds |
-| 4 | `## Method and Implementation` | `## 方法与实现` | Compact (`<= 60-80` lines) runnable mechanism + `< 15 s` probe inline, or architectural boundaries + public API skeleton linking `./<slug>/<file>` companion modules/kernels and `< 15 s` probe |
+| 4 | `## Method and Implementation` | `## 方法与实现` | Architectural boundaries, hard invariants, and a concise 60-to-80-line core skeleton or compact mechanism, linking companion files in `./<slug>/` |
 | 5 | `## Experimental Setup` | `## 实验环境与任务设定` | Task, dataset or load distribution, scale, hardware/software versions, and strong baseline |
 | 6 | `## Results and Boundaries` | `## 效果与边界` | Measured net gains alongside explicit degradation or breakdown boundaries |
 | 7 | `## Pitfalls and Troubleshooting` | `## 常见坑与排查` | Silent failure modes, diagnostic signals, and concrete fixes |
 | 8 | `## Related Work` | `## 相关工作与知识关联` | External alternatives plus live relative links (`../<category>/<slug>.md`) across the package |
-| 9 | `## References` | `## 参考资料` | Hyphenated `- [1] ...` numbered list with full provenance and clickable `https://...` links (`[arXiv:XXXX.XXXXX](https://arxiv.org/abs/...)`, `[org/repo@commit (path)](https://github.com/...)`, or official docs), paired with natural `[1]` inline citations in body prose |
+| 9 | `## References` | `## 参考资料` | Hyphenated `- [1] ...` numbered list with full provenance and clickable `https://...` links on public sources, paired with natural `[1]` inline citations in body prose |
 
-Organize Section 4 by implementation scale so articles stay readable while keeping code 100% reproducible:
+Keep `<category>/<slug>.md` purely cognitive without stuffing multi-hundred-line source dumps or long file-path tables into the main article. Companion folders store standalone source coordinates in `code_refs.md` alongside optional probes under 15 seconds such as `verify_probe.py`, kernels, or test vectors up to 2 MiB per file when executable code adds real value rather than filler padding. In the `Work progress` Knowledge tab, opening a card displays its nine-section Markdown article first while keeping companion files collapsed to clickable single-line headers with origin, line count, and byte size, plus bottom collapse buttons on expanded files and cards.
 
-- Compact single-snippet mechanisms (core logic and `< 15 s` probe runnable within roughly 60 to 80 lines) sit directly inside Section 4 of `<category>/<slug>.md`.
-- Complete multi-module implementations, custom operators or kernels (Python, CUDA, Triton, Rust, C++, Bash), reusable diagnostic scripts, and test-vector sets (up to 2 MiB per file so `--ssh` session mirrors sync every asset intact, with Apache-2.0 SPDX headers on public package source files) live inside the sibling `<category>/<slug>/` directory. Section 4 then focuses on architectural boundaries, the core public interface skeleton, and hard invariants while linking to `./<slug>/<file>` and `./<slug>/verify_probe.py`, allowing explorers to import modules or run `python3 <knowledge_dir>/<category>/<slug>/verify_probe.py` directly without scraping code blocks out of Markdown.
+### Five public, private, overlay, and session combinations
 
-`validate_knowledge_tree` verifies the entire tree in under 3 ms: all nine sections must be non-empty, prose must avoid double-asterisk bold markup and inline backtick walls, every `../<category>/<slug>.md` and `./<slug>/...` relative link must resolve to a real file on disk, and every companion directory must pair with an existing `<slug>.md` article.
+The same `<category>/<slug>.md` plus `<category>/<slug>/` layout covers all five code-visibility scenarios without duplicating public cards or leaking private paths:
+
+| Scenario | Card and companion locations | Provenance and validation rules |
+| --- | --- | --- |
+| Public card + public companions | `knowledge/<pkg>/<cat>/<slug>{.md,/}` | `code_refs.md` cites pinned upstream commits, relative paths, and symbols; public scripts carry Apache-2.0 headers; validator rejects machine-local `/Users/...` or private paths |
+| Private card + private companions | `local/knowledge/<pkg>/<cat>/<slug>{.md,/}` | Protected by `.gitignore`; `code_refs.md` and Section 9 accept structured local or private repo paths, digests, and symbols without public URLs |
+| Private card + public references | `local/knowledge/<pkg>/<cat>/<slug>.md` | Cites pinned upstream `https://...` commits or records `knowledge/<public_pkg>/...` coordinates as inline-code repo paths in `code_refs.md` without copying public code |
+| Public card + local private overlay | `knowledge/<pkg>/<cat>/<slug>.md` + `local/knowledge/<pkg>/<cat>/<slug>/` | Drop `local_code_refs.md` or local probes into `local/knowledge/<pkg>/<cat>/<slug>/` without creating `index.md` or forking `<slug>.md`; merged into `runtime/knowledge/` and labeled `local` while keeping Git 100% clean |
+| In-session live knowledge | `<session>/knowledge/<cat>/<slug>{.md,/}` | `sidecar-knowledge-live` records workspace-relative coordinates, symbols, and commit or tree digests in `code_refs.md`; `sidecar-knowledge-distill` aligns to the target scope on graduation |
+
+`validate_knowledge_tree` and `validate_companion_overlay_tree` verify the entire tree and any local companion overlay in under 3 ms. All nine sections must be non-empty, prose must avoid double-asterisk bold markup and inline backtick walls, intra-package relative links must resolve to real non-symlink files on disk, and every companion or overlay folder must pair with an indexed `<slug>.md` article.
 
 ## Mount packages and subtopic slices
 
@@ -91,7 +102,7 @@ ForeRSI ships four domain-named knowledge packages under `knowledge/`:
 
 | Package | Mounted by default on | Focus |
 | --- | --- | --- |
-| `general` | `task-default`, `task-inference` | Falsifiable priors and `< 15 s` probes, primary-source and Git triangulation, single-owner deep modules, structured concurrency, leakage-free validation, and plain technical prose |
+| `general` | `task-default`, `task-inference` | Falsifiable priors and 15-second probes, primary-source and Git triangulation, single-owner deep modules, structured concurrency, leakage-free validation, and plain technical prose |
 | `inference` | `task-inference` | In-process binding-radius hot reload, CUDA Graph bucketing, absorbed MLA and chunked linear attention, MoE and block quantization, KV prefetch, speculative decoding, and PD disaggregation |
 | `quantum` | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation and Clifford extraction, Cartan KAK and Quantum Shannon synthesis, SABRE and commutation-DAG routing, and e-graph plus phase-polynomial `T`-count reduction |
 | `workflows` | `rsi-default`, `forersi-maintain` | Self-contained candidate workflow packaging, `WorkflowOverlay` hook delegation and `< 1 ms` fault rollback, and live overlay versus stop-resume versus clean relaunch boundaries |

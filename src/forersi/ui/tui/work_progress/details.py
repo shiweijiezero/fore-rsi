@@ -34,9 +34,11 @@ from .detail_widgets import (
     CleanMarkdown,
     DisclosureBody,
     MaxWidthBlock,
+    OverviewNoteBlock,
     ProseText,
     SelectableBody,
     clean_inline_latex,
+    format_action_button,
     format_inline_code_title,
     normalize_prose_markdown,
     read_companion_preview,
@@ -47,7 +49,7 @@ from .detail_widgets import (
     summarize_lead_text,
     syntax_theme_for_light,
 )
-from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
+from .i18n import COLOR_AMBER, COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
 from .node_tabs import (
     clean_inline_record_markdown,
     render_experiments_view,
@@ -56,7 +58,7 @@ from .node_tabs import (
 from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry
+    from forersi.workflow_runtimes.knowledge_store import CompanionAsset, KnowledgeEntry
     from forersi.workflow_runtimes.shared_docs import SharedDocEntry
 
     from .app import WorkProgressApp
@@ -145,6 +147,7 @@ class ProgressDetails(Vertical):
         self.pinned_session_tab = True
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
+        self.expanded_knowledge_asset_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
@@ -204,6 +207,12 @@ class ProgressDetails(Vertical):
     def toggle_section(self, section_key: str, *, default: bool = True) -> None:
         """Flip the expanded/collapsed state of `section_key`."""
         self.section_states[section_key] = not self.section_states.get(section_key, default)
+
+    def discard_entry_companion_keys(self, entry_key: str) -> None:
+        """Clear expanded companion-file disclosure keys belonging to `entry_key`."""
+        prefix = f"{entry_key}::asset::"
+        for key in [k for k in self.expanded_knowledge_asset_keys if k.startswith(prefix)]:
+            self.expanded_knowledge_asset_keys.discard(key)
 
     def scroll_active_home(self) -> None:
         """Reset scroll position of the currently active tab pane without animation."""
@@ -460,10 +469,18 @@ class ProgressDetails(Vertical):
             expanded_sigs = tuple(
                 (
                     key,
-                    self.file_cache.get(entry.path, (0, 0))[0],
+                    self.file_cache.get(entry.path, (0, 0))[:2],
                     tuple(
-                        (asset, self.file_cache.get(asset, (0, 0))[0])
-                        for asset in entry.list_asset_files()
+                        (
+                            asset.relative_path,
+                            asset.origin,
+                            asset_key in self.expanded_knowledge_asset_keys,
+                            self.file_cache.get(asset.path, (0, 0))[:2]
+                            if asset_key in self.expanded_knowledge_asset_keys
+                            else (asset.mtime_ns, asset.size_bytes),
+                        )
+                        for asset in entry.companion_assets
+                        for asset_key in (_companion_asset_key(key, asset.relative_path),)
                     ),
                 )
                 for entry in self.app.knowledge_entries
@@ -474,6 +491,7 @@ class ProgressDetails(Vertical):
                 lang,
                 tuple(self.app.knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
+                frozenset(self.expanded_knowledge_asset_keys),
                 expanded_sigs,
                 section_sig,
             )
@@ -672,19 +690,33 @@ class ProgressDetails(Vertical):
         indent: str,
         show_category_badge: bool,
     ) -> None:
-        """Append expandable knowledge article headers and previews/bodies onto `parts`."""
+        """Append expandable knowledge article headers, default-collapsed companion rows, and collapse pills."""
         for idx, entry in enumerate(entries):
             if idx > 0:
                 parts.append(Text(""))
             entry_key = entry.unique_key
             expanded = entry_key in self.expanded_knowledge_keys
-            assets = entry.list_asset_files()
-            files_tag = self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
-            pkg_tag = (
-                entry.package_name
-                if entry.source == "builtin" and entry.package_name
-                else (self.app.tr("Session entry") if entry.source == "session" else "")
-            )
+            companion_assets = entry.companion_assets
+            local_asset_count = sum(1 for asset in companion_assets if asset.origin == "local")
+            if not companion_assets:
+                files_tag = ""
+            elif entry.package_origin not in ("local", "user", "session") and local_asset_count > 0:
+                files_tag = self.app.tr("{count} files ({local_count} local)").format(
+                    count=len(companion_assets),
+                    local_count=local_asset_count,
+                )
+            elif len(companion_assets) == 1:
+                files_tag = self.app.tr("1 file")
+            else:
+                files_tag = self.app.tr("{count} files").format(count=len(companion_assets))
+
+            if entry.source == "session":
+                pkg_tag = self.app.tr("Session entry")
+            elif entry.package_origin in ("local", "user"):
+                local_lbl = self.app.tr("local")
+                pkg_tag = f"{entry.package_name} ({local_lbl})" if entry.package_name else local_lbl
+            else:
+                pkg_tag = entry.package_name
             badge_bits: list[str] = []
             if pkg_tag:
                 badge_bits.append(pkg_tag)
@@ -709,50 +741,118 @@ class ProgressDetails(Vertical):
                     entry.path, fallback=entry.summary, title=entry.title
                 )
                 doc_sig = self.file_cache.get(entry.path, (0, 0))[:2]
-                if not assets:
-                    parts.append(
-                        DisclosureBody(
-                            body,
-                            max_width=PROSE_MAX_WIDTH,
-                            cache_key=("kb", entry_key, doc_sig, self.app.language),
-                            cache_store=self.disclosed_lines_cache,
-                        )
-                    )
-                else:
-                    expanded_blocks: list[RenderableType] = [
-                        MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
-                    ]
-                    assets_root = entry.assets_directory.resolve()
+                expanded_blocks: list[RenderableType] = [
+                    MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
+                ]
+                asset_sigs: list[tuple[str, str, bool, int, int]] = []
+                if companion_assets:
                     expanded_blocks.append(Text(""))
                     expanded_blocks.append(
                         Text(
-                            self.app.tr("Companion files ({count})").format(count=len(assets)),
+                            self.app.tr("Companion files ({count})").format(
+                                count=len(companion_assets)
+                            ),
                             style="bold",
                         )
                     )
-                    asset_sigs: list[tuple[str, int, int]] = []
-                    for asset in assets:
-                        rel_asset = asset.relative_to(assets_root).as_posix()
-                        expanded_blocks.append(Text(f"• {rel_asset}", style="cyan"))
-                        cached_asset = self.file_cache.get(asset)
-                        if cached_asset is not None and cached_asset[3] is not None:
-                            asset_sigs.append((rel_asset, cached_asset[0], cached_asset[1]))
-                            expanded_blocks.append(
-                                MaxWidthBlock(cached_asset[3], max_width=TABLE_MAX_WIDTH)
+                    for asset in companion_assets:
+                        asset_key = _companion_asset_key(entry_key, asset.relative_path)
+                        asset_expanded = asset_key in self.expanded_knowledge_asset_keys
+                        origin_lbl, stats_lbl = self.companion_asset_meta_badge(asset)
+                        expanded_blocks.append(
+                            self.render_companion_asset_header(
+                                asset.relative_path,
+                                expanded=asset_expanded,
+                                action=f"app.toggle_knowledge_asset({asset_key!r})",
+                                origin_label=origin_lbl,
+                                is_local=(asset.origin == "local"),
+                                stats_label=stats_lbl,
                             )
-                    parts.append(
-                        DisclosureBody(
-                            Group(*expanded_blocks),
-                            cache_key=(
-                                "kb_assets",
-                                entry_key,
-                                doc_sig,
-                                tuple(asset_sigs),
-                                self.app.language,
-                            ),
-                            cache_store=self.disclosed_lines_cache,
                         )
+                        if asset_expanded:
+                            cached_asset = self.file_cache.get(asset.path)
+                            is_md_asset = asset.path.suffix.lower() in (".md", ".markdown")
+                            asset_max_w = PROSE_MAX_WIDTH if is_md_asset else TABLE_MAX_WIDTH
+                            if cached_asset is None:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        asset.mtime_ns,
+                                        asset.size_bytes,
+                                    )
+                                )
+                                asset_preview: RenderableType = Text(
+                                    self.app.tr("Loading file…"),
+                                    style="dim",
+                                )
+                            elif cached_asset[3] is None:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        cached_asset[0],
+                                        cached_asset[1],
+                                    )
+                                )
+                                asset_preview = Text(
+                                    f"({self.app.tr('Empty file')})",
+                                    style="dim",
+                                )
+                            else:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        cached_asset[0],
+                                        cached_asset[1],
+                                    )
+                                )
+                                asset_preview = cached_asset[3]
+                            collapse_file_btn = format_action_button(
+                                f"▲ {self.app.tr('Collapse file')}",
+                                action=f"app.collapse_knowledge_asset({asset_key!r})",
+                            )
+                            expanded_blocks.append(
+                                OverviewNoteBlock(
+                                    Group(asset_preview, Text(""), collapse_file_btn),
+                                    max_width=asset_max_w,
+                                    rail_text="  │ ",
+                                )
+                            )
+                        else:
+                            asset_sigs.append(
+                                (
+                                    asset.relative_path,
+                                    asset.origin,
+                                    False,
+                                    asset.mtime_ns,
+                                    asset.size_bytes,
+                                )
+                            )
+                expanded_blocks.append(Text(""))
+                expanded_blocks.append(
+                    format_action_button(
+                        f"▲ {self.app.tr('Collapse entry')}",
+                        action=f"app.collapse_knowledge_entry({entry_key!r})",
                     )
+                )
+                parts.append(
+                    DisclosureBody(
+                        Group(*expanded_blocks),
+                        cache_key=(
+                            "kb_entry",
+                            entry_key,
+                            doc_sig,
+                            tuple(asset_sigs),
+                            self.app.language,
+                        ),
+                        cache_store=self.disclosed_lines_cache,
+                    )
+                )
             elif entry.summary:
                 cleaned_summary = strip_markdown_inline(entry.summary)
                 snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
@@ -763,6 +863,66 @@ class ProgressDetails(Vertical):
                         indent=f"{indent}  ",
                     )
                 )
+
+    def companion_asset_meta_badge(self, asset: CompanionAsset) -> tuple[str, str]:
+        """Format `(origin_label, stats_label)` purely from off-thread `CompanionAsset` fields."""
+        origin_label = self.app.tr(asset.origin)
+        size_str = _format_companion_byte_size(asset.size_bytes)
+        if asset.line_count is None:
+            stats_label = self.app.tr("binary ({size})").format(size=size_str)
+        elif asset.line_count == 1:
+            stats_label = (
+                self.app.tr("1 line ({size})").format(size=size_str).replace("1 ", "1\u00a0", 1)
+            )
+        else:
+            prefix = f"{asset.line_count} "
+            stats_label = (
+                self.app.tr("{count} lines ({size})")
+                .format(count=asset.line_count, size=size_str)
+                .replace(prefix, f"{asset.line_count}\u00a0", 1)
+            )
+        return (origin_label, stats_label)
+
+    def render_companion_asset_header(
+        self,
+        relative_path: str,
+        *,
+        expanded: bool,
+        action: str,
+        origin_label: str,
+        is_local: bool,
+        stats_label: str,
+    ) -> ProseText:
+        """Build a clean single-line `▸ code_refs.md  公开  28 行 (1.1 KB)` disclosure header."""
+        click_meta = {"@click": action}
+        link_style = Style(color=COLOR_BLUE, bold=expanded, meta=click_meta)
+        icon = "▾" if expanded else "▸"
+        header = ProseText(justify="left")
+        header.append(f"{icon}\u00a0{relative_path}", style=link_style)
+        origin_style = (
+            Style(color=COLOR_AMBER, bold=True, meta=click_meta)
+            if is_local
+            else Style(dim=True, meta=click_meta)
+        )
+        header.append(f"  {origin_label}", style=origin_style)
+        header.append(f"  {stats_label}", style=Style(dim=True, meta=click_meta))
+        return header
+
+    def scroll_knowledge_anchor_if_above(
+        self,
+        header_action: str,
+        *,
+        before_scroll_y: float,
+    ) -> None:
+        """Smoothly keep a collapsed knowledge card or companion file header in view."""
+        pane = self.query_one("#knowledge-pane", VerticalScroll)
+        body = self.query_one("#knowledge-body", SelectableBody)
+        target_line = body.find_action_line(header_action)
+        if target_line is None or before_scroll_y <= target_line:
+            return
+        desired_y = max(0, target_line - 1)
+        pane.scroll_to(y=desired_y, animate=False)
+        self.app.call_after_refresh(lambda: pane.scroll_to(y=desired_y, animate=False))
 
     def is_shared_entry_expanded(self, entry: SharedDocEntry) -> bool:
         """Return whether `entry` is expanded (`shared/messages/global.md` opens by default)."""
@@ -853,12 +1013,12 @@ class ProgressDetails(Vertical):
                     if entry.is_message_channel:
                         body = self.render_disclosed_message_channel(
                             entry.path,
-                            fallback=self.app.tr("Loading report…"),
+                            fallback=self.app.tr("Loading file…"),
                         )
                     else:
                         body = self.render_disclosed_document(
                             entry.path,
-                            fallback=self.app.tr("Loading report…"),
+                            fallback=self.app.tr("Loading file…"),
                             title=entry.title if entry.is_markdown else None,
                         )
                     max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
@@ -925,8 +1085,14 @@ class ProgressDetails(Vertical):
     ) -> RenderableType:
         """Render a cached preview, omitting a leading Markdown heading that repeats the title."""
         cached = self.file_cache.get(path)
-        if cached is None or cached[3] is None:
+        if cached is None:
             return Text(fallback, style="dim")
+        if cached[3] is None:
+            return (
+                Text(fallback, style="dim")
+                if fallback and fallback != self.app.tr("Loading file…")
+                else Text(f"({self.app.tr('Empty file')})", style="dim")
+            )
         if title is None:
             return cached[3]
 
@@ -998,7 +1164,7 @@ class ProgressDetails(Vertical):
         default_expanded: bool = True,
         indent: str = "",
         action: str | None = None,
-    ) -> tuple[Text, bool]:
+    ) -> tuple[ProseText, bool]:
         """Build a clickable `▍ ▾/▸ Title   subtitle` major section header and return `(heading, expanded)`."""
         expanded = self.is_section_expanded(section_key, default=default_expanded)
         resolved_action = (
@@ -1008,14 +1174,14 @@ class ProgressDetails(Vertical):
         )
         icon = "▾" if expanded else "▸"
         clean_title = clean_inline_latex(title.replace("`", ""))
-        heading = ProseText(indent)
+        heading = ProseText(indent, justify="left")
         if not indent:
             heading.append(
-                "▍ ",
+                "▍\u00a0",
                 style=Style(color=COLOR_BLUE, bold=True, meta={"@click": resolved_action}),
             )
             heading.append(
-                f"{icon} ",
+                f"{icon}\u00a0",
                 style=Style(color=COLOR_BLUE, meta={"@click": resolved_action}),
             )
             heading.append(
@@ -1024,7 +1190,7 @@ class ProgressDetails(Vertical):
             )
         else:
             heading.append(
-                f"{icon} {clean_title}",
+                f"{icon}\u00a0{clean_title}",
                 style=Style(
                     color=COLOR_BLUE,
                     bold=expanded,
@@ -1043,13 +1209,13 @@ class ProgressDetails(Vertical):
         action: str,
         badge: str = "",
         indent: str = "",
-    ) -> Text:
+    ) -> ProseText:
         """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
         code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
-        header = ProseText(indent)
-        header.append(f"{icon} ", style=link_style)
+        header = ProseText(indent, justify="left")
+        header.append(f"{icon}\u00a0", style=link_style)
         header.append_text(
             format_inline_code_title(title, base_style=link_style, code_style=code_style)
         )
@@ -1208,7 +1374,7 @@ class ProgressDetails(Vertical):
             self.show_selection()
 
     async def refresh_expanded_knowledge_files(self) -> None:
-        """Load and cache any expanded session knowledge Markdown and companion files when changed."""
+        """Load and cache expanded knowledge Markdown articles and only explicitly expanded companion files."""
         updated = False
         for entry in self.app.knowledge_entries:
             entry_key = entry.unique_key
@@ -1217,9 +1383,14 @@ class ProgressDetails(Vertical):
             entry_root = entry.path.parent.parent.resolve()
             changed, _ = await self.cache_markdown_file(entry.path, entry_root)
             updated = updated or changed
-            for asset in entry.list_asset_files():
+            for asset in entry.companion_assets:
+                asset_key = _companion_asset_key(entry_key, asset.relative_path)
+                if asset_key not in self.expanded_knowledge_asset_keys:
+                    continue
                 asset_changed, _ = await self.cache_markdown_file(
-                    asset, entry_root, allow_binary=True
+                    asset.path,
+                    asset.containment_root,
+                    allow_binary=True,
                 )
                 updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
@@ -1269,6 +1440,20 @@ def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -
         wg, agent = entry.audience.split("/", 1)
         return f"{localize_workgroup_name(wg, app.language)} / {agent}"
     return entry.audience
+
+
+def _companion_asset_key(entry_key: str, relative_path: str) -> str:
+    """Build a collision-free disclosure key for one companion file under `entry_key`."""
+    return f"{entry_key}::asset::{relative_path}"
+
+
+def _format_companion_byte_size(size_bytes: int) -> str:
+    """Format byte size concisely with non-breaking unit spaces (`780\u00a0B`, `1.4\u00a0KB`)."""
+    if size_bytes < 1024:
+        return f"{size_bytes}\u00a0B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f}\u00a0KB"
+    return f"{size_bytes / (1024 * 1024):.1f}\u00a0MB"
 
 
 def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:

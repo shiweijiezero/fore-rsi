@@ -106,7 +106,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），保留本机 CLI 默认技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或本地目录路径挂载一个或多个只读知识包（检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`）；校验扁平九小节 `index.md` 目录树并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）的推理强度档位 |

@@ -49,7 +49,7 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     summarize_evaluation_turnaround_telemetry,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool, PoolChangeMonitor
 from forersi.workflow_runtimes.exploration_pool.sqlite_store import database_commit_token
 
 __all__ = [
@@ -69,6 +69,7 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationPool",
     "ExplorationSubmission",
+    "PoolChangeMonitor",
     "SessionProgress",
     "SynthesisCadenceSummary",
     "UnabsorbedAdoptableNodes",

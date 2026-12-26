@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -33,6 +32,7 @@ from forersi.sessions.manager import resolve_session_storage
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    PoolChangeMonitor,
     SessionProgress,
 )
 from forersi.workflow_runtimes.knowledge_store import (
@@ -98,6 +98,7 @@ class SessionViewSnapshot:
     """Immutable read-only projection of a viewed session and its enclosing root session."""
 
     pool_changed: bool
+    pool_revision: int
     items: tuple[ExplorationItem, ...]
     session_progress: SessionProgress
     baselines: dict[ComparisonKey, MeasuredBaseline]
@@ -143,6 +144,7 @@ class SessionViewSnapshot:
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
         return (
+            self.pool_revision,
             self.task_goal,
             self.task_budgets,
             self.task_stop,
@@ -192,12 +194,16 @@ class SessionPollCache:
         resolved = session_directory.resolve()
         self.root_session_directory = resolved
         self.session_directory = resolved
-        self.pool_changes_lock = threading.Lock()
-        self.pool_changes_closed = False
         self.inner_stats_cache: ChildSessionStatsCache = {}
         self.reload_poll_tick = 0
+        self.pool_revision = 0
         self.cached_ui_package_mtime_ns = installed_ui_package_mtime_ns()
         self.bind_session_stores(resolved)
+
+    @property
+    def closed(self) -> bool:
+        """Return `True` once the active `PoolChangeMonitor` has been closed."""
+        return self.pool_monitor.closed
 
     def bind_session_stores(self, target_dir: Path) -> None:
         """Initialize read-only stores and per-session incremental caches for `target_dir`."""
@@ -214,8 +220,7 @@ class SessionPollCache:
             self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
         self.pool = ExplorationPool(self.session_directory, read_only=True)
-        self.pool_changes = self.pool.changes()
-        self.pool_changes_closed = False
+        self.pool_monitor: PoolChangeMonitor = self.pool.open_change_monitor()
         self.watchdog_reports = WatchdogReports(
             resolve_watchdog_reports_directory(self.session_directory)
         )
@@ -242,16 +247,13 @@ class SessionPollCache:
         self.reference_models: dict[str, str] = {}
 
     def rebind(self, target_dir: Path) -> None:
-        """Close the previous SQLite change generator and re-point stores to `target_dir`."""
+        """Close the previous SQLite change monitor and re-point stores to `target_dir`."""
         self.close()
         self.bind_session_stores(target_dir)
 
     def close(self) -> None:
-        """Close `self.pool_changes` thread-safely once any in-flight `poll()` completes."""
-        with self.pool_changes_lock:
-            if not self.pool_changes_closed:
-                self.pool_changes_closed = True
-                self.pool_changes.close()
+        """Close `self.pool_monitor` thread-safely once any in-flight `poll()` completes."""
+        self.pool_monitor.close()
 
     def invalidate_task_metadata(self) -> None:
         """Force the next `poll()` to re-read `revision_<N>.json` task budgets and goal."""
@@ -270,29 +272,41 @@ class SessionPollCache:
         state_changed = raw_state != self.last_raw_state
         self.last_raw_state = raw_state
 
-        with self.pool_changes_lock:
-            pool_changed = (
-                False if self.pool_changes_closed else bool(next(self.pool_changes, False))
-            )
+        pool_changed = self.pool_monitor.poll()
         if pool_changed or state_changed:
-            self.items, self.session_progress = self.pool.read_progress()
-            baseline_index, groups = group_measurements(self.items)
-            self.comparable_groups = comparable_groups(self.items, groups)
-            self.baselines = {
-                key: baseline
-                for key, observations in groups.items()
-                if (baseline := comparison_baseline(observations, baseline_index)) is not None
-            }
-            for item in self.items:
+            try:
+                next_items, next_progress = self.pool.read_progress()
+            except (OSError, sqlite3.Error, ValueError):
+                # Transient WAL/checkpoint read failure: retain last good snapshot and retry next tick.
+                self.pool_monitor.mark_dirty()
+                pool_changed = False
+            else:
                 if (
-                    item.reused_from
-                    and not item.explorer_model
-                    and item.reused_from not in self.reference_models
+                    pool_changed
+                    or next_items != self.items
+                    or next_progress != self.session_progress
                 ):
-                    self.reference_models[item.reused_from] = _resolve_reference_creator_model(
-                        self.session_directory,
-                        item.reused_from,
-                    )
+                    self.pool_revision += 1
+                    pool_changed = True
+                self.items = next_items
+                self.session_progress = next_progress
+                baseline_index, groups = group_measurements(self.items)
+                self.comparable_groups = comparable_groups(self.items, groups)
+                self.baselines = {
+                    key: baseline
+                    for key, observations in groups.items()
+                    if (baseline := comparison_baseline(observations, baseline_index)) is not None
+                }
+                for item in self.items:
+                    if (
+                        item.reused_from
+                        and not item.explorer_model
+                        and item.reused_from not in self.reference_models
+                    ):
+                        self.reference_models[item.reused_from] = _resolve_reference_creator_model(
+                            self.session_directory,
+                            item.reused_from,
+                        )
 
         raw_ckpt = read_json_file_dict(self.checkpoint_path)
         resolved_watchdog_dir = resolve_watchdog_reports_directory(
@@ -496,6 +510,7 @@ class SessionPollCache:
 
         return SessionViewSnapshot(
             pool_changed=pool_changed,
+            pool_revision=self.pool_revision,
             items=tuple(self.items),
             session_progress=self.session_progress,
             baselines=dict(self.baselines),

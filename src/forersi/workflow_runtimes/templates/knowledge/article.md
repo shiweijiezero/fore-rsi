@@ -21,7 +21,7 @@ Open with a two-to-four-sentence mental model before introducing equations, defi
 
 ## Method and Implementation
 
-State module integration boundaries and hard correctness invariants. Embed compact single-snippet mechanisms of up to 80 lines (including a runnable self-check probe under 15 seconds) directly below. Place multi-module code, operator kernels, diagnostic scripts, or test vectors inside `./<slug>/` with Apache-2.0 SPDX headers on public source files, and link `./<slug>/verify_probe.py` here.
+State module integration boundaries, hard correctness invariants, and a concise core interface skeleton of roughly 60 to 80 lines without dumping multi-hundred-line production source files or long file-path tables into this article. Store structured code coordinates in `./<slug>/code_refs.md` with pinned commits, relative paths, and symbol names on public packages, or workspace-relative paths and digests on private or session packages. Add standalone probes under 15 seconds such as `./<slug>/verify_probe.py` on demand when executable checks add real value rather than filler stubs or OS symlinks, and place private local companion files for a public card under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/`.
 
 ```python
 def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:

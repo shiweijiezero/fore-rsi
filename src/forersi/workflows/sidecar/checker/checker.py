@@ -23,6 +23,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
+    LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -109,6 +110,7 @@ class KnowledgeReviewSpec:
     author_summary: str
     evidence_paths: tuple[Path, ...] = ()
     dossier_path: Path | None = None
+    overlay_knowledge_dir: Path | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -594,10 +596,10 @@ class CheckerAgent(BaseAgent):
                 target_dir,
             )
             await self._prepare_fresh_blind_conversation()
-            self.refresh_system_prompt()
-            self.sync_accessible_directories()
             request = _KnowledgeReviewRequest(spec=spec)
             self._active_knowledge_request = request
+            self.refresh_system_prompt()
+            self.sync_accessible_directories()
             try:
                 claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
                 claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -623,6 +625,15 @@ class CheckerAgent(BaseAgent):
                     _collect_touched_knowledge_files,
                     spec.target_knowledge_dir,
                     (*spec.turn_diff.added, *spec.turn_diff.modified),
+                    overlay_knowledge_dir=spec.overlay_knowledge_dir,
+                )
+                active_overlay_dir = (
+                    spec.overlay_knowledge_dir.resolve()
+                    if (
+                        spec.overlay_knowledge_dir is not None
+                        and spec.overlay_knowledge_dir.is_dir()
+                    )
+                    else None
                 )
                 prompt = self.workflow.render_role_prompt(
                     "checker/verify_knowledge.j2",
@@ -630,6 +641,7 @@ class CheckerAgent(BaseAgent):
                         "mode": spec.mode,
                         "target_session_directory": target_dir,
                         "target_knowledge_dir": spec.target_knowledge_dir.resolve(),
+                        "overlay_knowledge_dir": active_overlay_dir,
                         "operator_intent_path": operator_intent_file_path(target_dir),
                         "local_operator_intent_path": local_intent_path,
                         "steering_feedback": steering_feedback,
@@ -875,28 +887,56 @@ def provision_verification_workspace(
     return target
 
 
+def _append_companion_tree_files(
+    companion_dir: Path,
+    touched_map: dict[Path, None],
+) -> None:
+    if not companion_dir.is_dir() or companion_dir.is_symlink():
+        return
+    for asset in sorted(companion_dir.rglob("*")):
+        rel_parts = asset.relative_to(companion_dir).parts
+        if any(
+            part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc") for part in rel_parts
+        ):
+            continue
+        if asset.is_file() and not asset.is_symlink():
+            touched_map[asset.resolve()] = None
+
+
 def _collect_touched_knowledge_files(
     target_knowledge_dir: Path,
     relative_paths: Sequence[str],
+    *,
+    overlay_knowledge_dir: Path | None = None,
 ) -> list[Path]:
-    """Resolve touched knowledge articles plus all files inside sibling `<category>/<slug>/` folders."""
+    """Resolve touched knowledge articles plus companion files across `<slug>/` and `local/` overlay."""
     resolved_kb_dir = target_knowledge_dir.resolve()
+    resolved_overlay_dir = (
+        overlay_knowledge_dir.resolve(strict=False) if overlay_knowledge_dir is not None else None
+    )
     touched_map: dict[Path, None] = {}
     for rel in relative_paths:
+        if rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
+            if resolved_overlay_dir is None:
+                continue
+            ov_rel = rel.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+            ov_candidate = (resolved_overlay_dir / ov_rel).resolve()
+            if ov_candidate.is_file() and not ov_candidate.is_symlink():
+                touched_map[ov_candidate] = None
+            ov_parts = Path(ov_rel).parts
+            if len(ov_parts) >= 2:
+                paired_card = (resolved_kb_dir / ov_parts[0] / f"{ov_parts[1]}.md").resolve()
+                if paired_card.is_file() and not paired_card.is_symlink():
+                    touched_map[paired_card] = None
+            continue
+
         candidate = (resolved_kb_dir / rel).resolve()
         if not candidate.is_file() or candidate.is_symlink():
             continue
         touched_map[candidate] = None
         if candidate.suffix == ".md" and candidate.parent != resolved_kb_dir:
-            companion_dir = candidate.with_suffix("")
-            if companion_dir.is_dir() and not companion_dir.is_symlink():
-                for asset in sorted(companion_dir.rglob("*")):
-                    rel_parts = asset.relative_to(companion_dir).parts
-                    if any(
-                        part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc")
-                        for part in rel_parts
-                    ):
-                        continue
-                    if asset.is_file() and not asset.is_symlink():
-                        touched_map[asset.resolve()] = None
+            _append_companion_tree_files(candidate.with_suffix(""), touched_map)
+            if resolved_overlay_dir is not None:
+                rel_stem = candidate.relative_to(resolved_kb_dir).with_suffix("")
+                _append_companion_tree_files(resolved_overlay_dir / rel_stem, touched_map)
     return list(touched_map)

@@ -432,19 +432,36 @@ class BaseWorkflow(ABC):
             and str(item.source_directory.resolve()) not in mounted_keys
         )
 
+    def _resolve_declared_knowledge_spec(self, spec: str | Path) -> tuple[ResolvedKnowledge, ...]:
+        """Resolve a `cls.knowledge` spec against `working_directory`, falling back to the workflow package dir."""
+        raw = str(spec).strip()
+        wf_dir = self._workflow_skill_base_dir()
+        if raw.startswith("."):
+            return resolve_knowledge_specs((spec,), working_directory=wf_dir)
+        try:
+            return resolve_knowledge_specs((spec,), working_directory=self.working_directory)
+        except ValueError:
+            if wf_dir != self.working_directory:
+                return resolve_knowledge_specs((spec,), working_directory=wf_dir)
+            raise
+
     def _initialize_session_knowledge(self) -> None:
         """Resolve `cls.knowledge`, custom `cls.knowledge_dirs`, and `config.knowledge` into `<session>/runtime/knowledge/`."""
-        has_existing = self.session_knowledge_root.is_dir() and any(
-            self.session_knowledge_root.iterdir()
-        )
+        existing_snapshots = load_snapshotted_session_knowledge(self.session_directory)
+        has_existing = bool(existing_snapshots)
+        existing_names = {
+            *(snap.slug.lower() for snap in existing_snapshots),
+            *(snap.name.lower() for snap in existing_snapshots),
+        }
+        existing_sources = {
+            str(Path(snap.source_directory).expanduser().resolve())
+            for snap in existing_snapshots
+            if snap.source_directory
+        }
+
         declared_specs_resolved: list[ResolvedKnowledge] = []
-        if self.knowledge:
-            declared_specs_resolved.extend(
-                resolve_knowledge_specs(
-                    self.knowledge,
-                    working_directory=self._workflow_skill_base_dir(),
-                )
-            )
+        for spec in self.knowledge:
+            declared_specs_resolved.extend(self._resolve_declared_knowledge_spec(spec))
         default_builtin_dirs = {
             resolve_builtin_knowledge_dir(item.name).resolve() for item in declared_specs_resolved
         } | {item.source_directory.resolve() for item in declared_specs_resolved}
@@ -457,6 +474,10 @@ class BaseWorkflow(ABC):
             if resolved_dir in default_builtin_dirs or resolved_dir in custom_dirs:
                 continue
             custom_dirs.append(resolved_dir)
+            if has_existing and (
+                resolved_dir.name.lower() in existing_names or str(resolved_dir) in existing_sources
+            ):
+                continue
             if is_knowledge_package_dir(resolved_dir):
                 try:
                     custom_resolved.extend(
@@ -472,6 +493,17 @@ class BaseWorkflow(ABC):
         self.custom_knowledge_dirs = tuple(custom_dirs)
         self._unsnapshotted_custom_kb_dirs = tuple(unsnapshotted_custom)
 
+        default_to_snapshot = [
+            item
+            for item in (*custom_resolved, *declared_specs_resolved)
+            if not has_existing
+            or (
+                item.slug.lower() not in existing_names
+                and item.name.lower() not in existing_names
+                and str(item.source_directory.resolve()) not in existing_sources
+            )
+        ]
+
         cli_resolved: list[ResolvedKnowledge] = []
         if self.config.knowledge:
             cli_resolved.extend(
@@ -481,7 +513,7 @@ class BaseWorkflow(ABC):
                 )
             )
 
-        resolved_list = [*custom_resolved, *declared_specs_resolved, *cli_resolved]
+        resolved_list = [*default_to_snapshot, *cli_resolved]
         if resolved_list:
             self.session_knowledge = snapshot_session_knowledge(
                 self.session_directory,
@@ -490,7 +522,7 @@ class BaseWorkflow(ABC):
             )
             self.session_knowledge_root = session_knowledge_snapshots_root(self.session_directory)
         elif has_existing:
-            self.session_knowledge = load_snapshotted_session_knowledge(self.session_directory)
+            self.session_knowledge = existing_snapshots
         else:
             self.session_knowledge = ()
         self._sync_scheduler_available_knowledge()
@@ -781,6 +813,7 @@ class BaseWorkflow(ABC):
                             entry_count=snap_kb.entry_count,
                             source_directory=snap_kb.directory,
                             origin=snap_kb.origin,
+                            local_overlay_files=snap_kb.local_overlay_files,
                         )
                     )
         if inherited_kbs:

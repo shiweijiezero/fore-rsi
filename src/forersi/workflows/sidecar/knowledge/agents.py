@@ -28,14 +28,20 @@ from forersi.workflow_runtimes.knowledge import (
     resolve_knowledge_output_target,
 )
 from forersi.workflow_runtimes.knowledge_store import (
+    INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeTurnDiff,
     diff_knowledge_snapshots,
     initialize_empty_knowledge_tree,
+    is_companion_overlay_only_dir,
     knowledge_template_path,
+    locate_public_knowledge_anchor,
     rebuild_knowledge_index,
+    resolve_sibling_local_overlay_dir,
+    resolve_sibling_local_overlay_path,
     restore_knowledge_files,
     snapshot_knowledge_files,
+    validate_companion_overlay_tree,
     validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -329,6 +335,7 @@ class KnowledgeAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.active_target_knowledge_dir: Path | None = None
+        self.active_paired_overlay_dir: Path | None = None
         self.pending_turn_submission: KnowledgeTurnSubmission | None = None
         tools = [
             register_agent_tool(self.submit_knowledge_turn),
@@ -340,6 +347,7 @@ class KnowledgeAgent(BaseAgent):
     def refresh_system_prompt(self) -> None:
         """Render `common/system.j2` + `knowledge/system.j2` for the active knowledge workflow."""
         target_dir = self.workflow.resolve_target_knowledge_dir()
+        paired_overlay_dir = self.workflow.resolve_paired_overlay_dir(target_dir)
         prompt = merge_prompts(
             [
                 self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
@@ -348,6 +356,7 @@ class KnowledgeAgent(BaseAgent):
                     {
                         "role_name": self.role_name,
                         "target_knowledge_dir": target_dir,
+                        "paired_overlay_dir": paired_overlay_dir,
                         "article_template_path": knowledge_template_path(language="en"),
                         "article_zh_template_path": knowledge_template_path(language="zh"),
                     },
@@ -380,11 +389,24 @@ class KnowledgeAgent(BaseAgent):
         target_dir = (
             self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir()
         )
+        paired_overlay = (
+            self.active_paired_overlay_dir
+            if self.active_target_knowledge_dir is not None
+            else resolve_sibling_local_overlay_dir(target_dir)
+        )
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
         try:
             await asyncio.to_thread(rebuild_knowledge_index, target_dir)
             articles = await asyncio.to_thread(validate_knowledge_tree, target_dir)
+            if paired_overlay is not None and (
+                paired_overlay.exists() or paired_overlay.is_symlink()
+            ):
+                await asyncio.to_thread(
+                    validate_companion_overlay_tree,
+                    paired_overlay,
+                    base_package_root=target_dir,
+                )
         except ValueError as error:
             raise ToolError(
                 f"9-section knowledge validation failed in `{target_dir}`: {error}. "
@@ -616,6 +638,34 @@ class KnowledgeWorkflowBase[
 
         return (self.session_directory / KNOWLEDGE_DIR_NAME).resolve()
 
+    def resolve_paired_overlay_dir(self, target_dir: Path | None = None) -> Path | None:
+        """Return the absolute `<base>/local/knowledge/[<group>/]<pkg>` companion overlay path for a public `target_dir`, or `None`."""
+        effective_target = (
+            target_dir.expanduser().resolve()
+            if target_dir is not None
+            else self.resolve_target_knowledge_dir()
+        )
+        cand = resolve_sibling_local_overlay_path(effective_target)
+        if cand is None:
+            return None
+        resolved_cand = Path(os.path.abspath(cand.expanduser()))
+        if resolved_cand.exists() or resolved_cand.is_symlink():
+            return resolved_cand.resolve() if is_companion_overlay_only_dir(resolved_cand) else None
+        cur = resolved_cand.parent
+        while True:
+            if cur.is_symlink() or cur.is_file():
+                return None
+            if cur.is_dir() and (
+                (cur / INDEX_FILENAME).exists() or (cur / INDEX_FILENAME).is_symlink()
+            ):
+                return None
+            if cur.name == KNOWLEDGE_DIR_NAME and cur.parent.name == "local":
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return resolved_cand
+
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Grant native tool access to `<session>`, `<target_knowledge_dir>`, `--reference`, and `cache/`."""
         dirs: list[Path] = [*super().workflow_accessible_directories()]
@@ -635,6 +685,15 @@ class KnowledgeWorkflowBase[
                 )
         target_kb = self.resolve_target_knowledge_dir()
         dirs.append(target_kb if target_kb.is_dir() else target_kb.parent)
+        if anchor := locate_public_knowledge_anchor(target_kb):
+            base_dir, _ = anchor
+            paired_local_root = base_dir / "local"
+            if (
+                (base_dir / ".git").exists()
+                or (base_dir / "pyproject.toml").is_file()
+                or paired_local_root.is_dir()
+            ):
+                dirs.append(paired_local_root)
         return prune_covered_directories(dirs)
 
     def target_shared_docs(self) -> SharedDocs:
@@ -652,9 +711,10 @@ class KnowledgeWorkflowBase[
         return self._cached_target_shared_docs[1]
 
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Expose target knowledge path, reference sessions, and principle guides to `.j2` prompts."""
+        """Expose target knowledge path, paired local overlay path, reference sessions, and principle guides to `.j2` prompts."""
         target_session = self.resolve_target_session_dir()
         target_kb = self.resolve_target_knowledge_dir()
+        paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb)
         standards = [
             str(p)
             for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
@@ -665,6 +725,7 @@ class KnowledgeWorkflowBase[
             "target_session_directory": target_session,
             "target_knowledge_dir": target_kb,
             "target_index_path": (target_kb / "index.md").resolve(),
+            "paired_overlay_dir": paired_overlay_dir,
             "shared_directory": (target_session / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
             "operator_intent_path": operator_intent_file_path(target_session),
@@ -752,9 +813,30 @@ class KnowledgeWorkflowBase[
         target_dir = self.resolve_target_knowledge_dir()
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
+        paired_overlay_dir = self.resolve_paired_overlay_dir(target_dir)
+
+        paired_local_root: Path | None = None
+        created_local_root = False
+        if paired_overlay_dir is not None and (anchor := locate_public_knowledge_anchor(target_dir)):
+            base_dir, _ = anchor
+            cand_local_root = base_dir / "local"
+            if (
+                (base_dir / ".git").exists()
+                or (base_dir / "pyproject.toml").is_file()
+                or cand_local_root.is_dir()
+            ):
+                paired_local_root = cand_local_root
+                if not cand_local_root.exists() and not cand_local_root.is_symlink():
+                    await asyncio.to_thread(cand_local_root.mkdir, 0o755, True, True)
+                    created_local_root = True
+
         agent.refresh_system_prompt()
         agent.sync_accessible_directories()
-        before_files = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
+        before_files = await asyncio.to_thread(
+            snapshot_knowledge_files,
+            target_dir,
+            overlay_root=paired_overlay_dir,
+        )
 
         turn_num = self.checkpoint.curation_turn_number + 1
         compacted_now = agent.reanchor_due
@@ -773,6 +855,7 @@ class KnowledgeWorkflowBase[
             **prompt_context,
             "target_knowledge_dir": target_dir,
             "target_index_path": (target_dir / "index.md").resolve(),
+            "paired_overlay_dir": paired_overlay_dir,
             "curation_turn_number": turn_num,
             "steering_feedback": feedback,
             "compaction_reanchor_due": compacted_now,
@@ -794,6 +877,17 @@ class KnowledgeWorkflowBase[
             },
         )
         active_gate = expected_tools or agent.curation_tools
+        dynamic_kb_lines = [
+            f"- Target knowledge directory: `{target_dir}`",
+            f"- Auto-rebuilt index file: `{target_dir / 'index.md'}`",
+        ]
+        if paired_overlay_dir is not None:
+            dynamic_kb_lines.append(
+                "- Paired local companion overlay directory (write private `<category>/<slug>/` "
+                f"files here by absolute path; never create `{paired_overlay_dir / 'index.md'}`): "
+                f"`{paired_overlay_dir}`"
+            )
+        dynamic_kb_lines.extend(register_lines)
         outbound_prompt = await asyncio.to_thread(
             append_working_register_reminder,
             merge_prompts([user_hdr, rendered_body]),
@@ -803,20 +897,12 @@ class KnowledgeWorkflowBase[
             compaction_events=agent.observed_compaction_events,
             compaction_reanchor_due=compacted_now,
             latest_steers=[feedback] if feedback else (),
-            dynamic_sections=(
-                (
-                    "Active Knowledge Directory & Turn Context",
-                    [
-                        f"- Target knowledge directory: `{target_dir}`",
-                        f"- Auto-rebuilt index file: `{target_dir / 'index.md'}`",
-                        *register_lines,
-                    ],
-                ),
-            ),
+            dynamic_sections=(("Active Knowledge Directory & Turn Context", dynamic_kb_lines),),
             default_topics=("ui_copy", "code_style", "eval"),
         )
 
         agent.active_target_knowledge_dir = target_dir
+        agent.active_paired_overlay_dir = paired_overlay_dir
         agent.pending_turn_submission = None
         committed_cleanly = False
         try:
@@ -835,7 +921,11 @@ class KnowledgeWorkflowBase[
                     step=active_gate.step,
                 )
             submission = agent.pending_turn_submission
-            after_files = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
+            after_files = await asyncio.to_thread(
+                snapshot_knowledge_files,
+                target_dir,
+                overlay_root=paired_overlay_dir,
+            )
             turn_diff = diff_knowledge_snapshots(before_files, after_files)
 
             if not turn_diff.has_changes:
@@ -853,6 +943,7 @@ class KnowledgeWorkflowBase[
                 KnowledgeReviewSpec(
                     mode=self.knowledge_review_mode,
                     target_knowledge_dir=target_dir,
+                    overlay_knowledge_dir=paired_overlay_dir,
                     turn_diff=turn_diff,
                     author_summary=submission.summary,
                     evidence_paths=tuple(evidence_paths),
@@ -872,13 +963,19 @@ class KnowledgeWorkflowBase[
                 )
 
             # Stage: allow at most 1 in-place rework round before `<1ms` lossless memory rollback.
+            overlay_rework_clause = (
+                f" (and any private local companion files under `{paired_overlay_dir}/<category>/<slug>/`)"
+                if paired_overlay_dir is not None
+                else ""
+            )
             for _ in range(_MAX_BLIND_REWORK_ROUNDS):
                 rework_prompt = (
                     f"Blind `Checker` rejected your knowledge turn on `{target_dir}`.\n\n"
                     f"- Independent reconstruction: {verdict.independent_reconstruction}\n"
                     f"- Required fixes: {verdict.reason}\n\n"
                     "Repair or remove the flagged sections/cards directly in place inside "
-                    f"`{target_dir}` (verifying primary `artifacts/` or `cache/` sources, `<15s` "
+                    f"`{target_dir}`{overlay_rework_clause} (verifying primary `artifacts/` or "
+                    "`cache/` sources, `<15s` "
                     "runnable Section-4 code per `code_quality.md`, mental-model-first prose with "
                     "at most 1-2 inline backtick landmarks per sentence and natural `[1]` inline "
                     "citations mapped to `- [1] ...` clickable `https://...` references in Section 9 "
@@ -896,7 +993,11 @@ class KnowledgeWorkflowBase[
                 if not rework_ok or agent.pending_turn_submission is None:
                     break
                 submission = agent.pending_turn_submission
-                rework_after = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
+                rework_after = await asyncio.to_thread(
+                    snapshot_knowledge_files,
+                    target_dir,
+                    overlay_root=paired_overlay_dir,
+                )
                 turn_diff = diff_knowledge_snapshots(before_files, rework_after)
                 if not turn_diff.has_changes:
                     committed_cleanly = True
@@ -911,6 +1012,7 @@ class KnowledgeWorkflowBase[
                     KnowledgeReviewSpec(
                         mode=self.knowledge_review_mode,
                         target_knowledge_dir=target_dir,
+                        overlay_knowledge_dir=paired_overlay_dir,
                         turn_diff=turn_diff,
                         author_summary=submission.summary,
                         evidence_paths=tuple(evidence_paths),
@@ -929,7 +1031,12 @@ class KnowledgeWorkflowBase[
                         checker_reason=verdict.reason,
                     )
 
-            await asyncio.to_thread(restore_knowledge_files, target_dir, before_files)
+            await asyncio.to_thread(
+                restore_knowledge_files,
+                target_dir,
+                before_files,
+                overlay_root=paired_overlay_dir,
+            )
             committed_cleanly = True
             logger.warning(
                 "Rolled back unapproved knowledge turn on {} in <1ms from memory snapshot: {}",
@@ -945,9 +1052,24 @@ class KnowledgeWorkflowBase[
             )
         finally:
             agent.active_target_knowledge_dir = None
+            agent.active_paired_overlay_dir = None
             if not committed_cleanly:
                 with suppress(OSError):
-                    await asyncio.to_thread(restore_knowledge_files, target_dir, before_files)
+                    await asyncio.to_thread(
+                        restore_knowledge_files,
+                        target_dir,
+                        before_files,
+                        overlay_root=paired_overlay_dir,
+                    )
+            if created_local_root and paired_local_root is not None:
+                for empty_cand in (paired_local_root / KNOWLEDGE_DIR_NAME, paired_local_root):
+                    with suppress(OSError):
+                        if (
+                            not empty_cand.is_symlink()
+                            and empty_cand.is_dir()
+                            and not any(empty_cand.iterdir())
+                        ):
+                            await asyncio.to_thread(empty_cand.rmdir)
 
     def _refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views after an approved knowledge turn."""
