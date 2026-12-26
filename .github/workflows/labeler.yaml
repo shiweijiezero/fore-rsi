@@ -135,7 +135,7 @@ jobs:
 
       - name: Sync module labels
         if: steps.resolve.outputs.pr_numbers != ''
-        uses: actions/labeler@v5
+        uses: actions/labeler@v6
         with:
           pr-number: ${{ steps.resolve.outputs.pr_numbers }}
           sync-labels: true
