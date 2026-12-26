@@ -840,9 +840,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Render a compact 3-row dashed card for pending explorer pool slots."""
         title = self.app.tr("Pending explorers (×{count})").format(count=count)
         sub = self.app.tr("Starts once baseline #0 is registered")
-        lbl = f"┄ {title} "
-        fill = max(0, width - 2 - Text(lbl).cell_len)
-        top = Text("╭" + lbl + ("┄" * fill) + "╮", style="dim", no_wrap=True)
+        lbl_t = Text(f"┄ {title} ", no_wrap=True)
+        inner_top_w = max(0, width - 2)
+        if lbl_t.cell_len > inner_top_w:
+            lbl_t.truncate(inner_top_w, overflow="ellipsis")
+        fill = max(0, inner_top_w - lbl_t.cell_len)
+        top = Text("╭" + lbl_t.plain + ("┄" * fill) + "╮", style="dim", no_wrap=True)
         mid = Text.assemble(
             ("┆", "dim"),
             padded_card_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width),

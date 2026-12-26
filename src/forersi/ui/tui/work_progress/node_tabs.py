@@ -593,7 +593,7 @@ def render_node_header_block(
         "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
     )
 
-    header = Text()
+    header = ProseText()
     header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
     if item.name:
         header.append(f"  {item.name}", style="bold")
@@ -696,7 +696,7 @@ def render_node_header_block(
     if attribution_segments:
         out.append(
             MaxWidthBlock(
-                Text("   ".join(attribution_segments), style="dim"),
+                ProseText("   ".join(attribution_segments), style="dim"),
                 max_width=TABLE_MAX_WIDTH,
             )
         )
@@ -798,7 +798,7 @@ def render_node_subworkflows_section(
                 clean_sum = " ".join(sess.summary.split())
                 if len(clean_sum) > 120:
                     clean_sum = clean_sum[:119] + "…"
-                note = Text("    ")
+                note = ProseText("    ")
                 if len(typed_sessions) > 1:
                     note.append(f"{sess.name}: ", style="bold dim")
                 note.append(clean_sum, style="dim")

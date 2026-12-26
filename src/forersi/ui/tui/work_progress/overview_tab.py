@@ -178,7 +178,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         if pending_cleanup:
             if head_parts:
                 head_parts.append(Text(""))
-            warn = Text()
+            warn = ProseText()
             warn.append(
                 f"! {app.tr('Experiment cleanup unconfirmed')}  ",
                 style=f"bold {COLOR_ROSE}",
@@ -1578,7 +1578,7 @@ def render_overview_explorations(
     elif ordered_items:
         append_overview_branch_rows(details, blocks, ordered_items)
     for actor, activity in prenode_rows:
-        row = Text("  ")
+        row = ProseText("  ")
         row.append("◌ ", style=COLOR_BLUE)
         row.append(actor, style=f"bold {COLOR_BLUE}")
         row.append(f"  ·  {activity}", style="dim")
@@ -1620,7 +1620,7 @@ def append_overview_branch_rows(
         prev_had_body = has_body
 
         glyph_style = "dim" if muted else (color if color != "default" else COLOR_BLUE)
-        row = Text("  ")
+        row = ProseText("  ")
         row.append(f"{glyph} ", style=glyph_style)
         row.append(
             f"#{eid}",

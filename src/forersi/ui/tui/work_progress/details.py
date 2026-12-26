@@ -995,7 +995,7 @@ class ProgressDetails(Vertical):
         )
         icon = "▾" if expanded else "▸"
         clean_title = clean_inline_latex(title.replace("`", ""))
-        heading = Text(indent)
+        heading = ProseText(indent)
         if not indent:
             heading.append(
                 "▍ ",
@@ -1035,7 +1035,7 @@ class ProgressDetails(Vertical):
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
         code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
-        header = Text(indent)
+        header = ProseText(indent)
         header.append(f"{icon} ", style=link_style)
         header.append_text(
             format_inline_code_title(title, base_style=link_style, code_style=code_style)

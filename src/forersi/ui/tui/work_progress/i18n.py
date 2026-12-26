@@ -13,6 +13,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from rich.cells import cell_len
+from rich.text import Text
+
 from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
 from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import (
@@ -408,17 +411,13 @@ def format_model_effort_badge(
     if not model and not effort:
         return ""
     if not model:
-        return effort
+        return effort if max_cells is None else _truncate_badge_cells(effort, max_cells)
     full = f"{model} · {effort}" if effort else model
-    if max_cells is None or len(full) <= max_cells:
+    if max_cells is None or cell_len(full) <= max_cells:
         return full
     short_model = compact_model_badge(model, max_cells=max_cells)
     compact = f"{short_model} · {effort}" if effort else short_model
-    if len(compact) <= max_cells:
-        return compact
-    if max_cells <= 1:
-        return "…"
-    return compact[: max_cells - 1] + "…"
+    return _truncate_badge_cells(compact, max_cells)
 
 
 def localize_workgroup_name(
@@ -484,12 +483,12 @@ def compact_node_owner_badge(
     model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
     if author and model_tag:
         full = f"{author} · {model_tag}"
-        if len(full) <= max_cells:
+        if cell_len(full) <= max_cells:
             return full
         if max_cells >= 11:
-            model_budget = min(len(model_tag), max(6, (max_cells - 3) // 2))
+            model_budget = min(cell_len(model_tag), max(6, (max_cells - 3) // 2))
             short_model = compact_model_badge(raw_model, max_cells=model_budget)
-            author_budget = max(4, max_cells - 3 - len(short_model))
+            author_budget = max(4, max_cells - 3 - cell_len(short_model))
             short_author = compact_author_badge(author, max_cells=author_budget)
             return f"{short_author} · {short_model}"
         return compact_author_badge(author, max_cells=max_cells)
@@ -1360,15 +1359,24 @@ def clean_model_label(raw_model: str | None) -> str:
     return normalize_model_and_effort(raw_model)[0]
 
 
+def _truncate_badge_cells(text: str, max_cells: int) -> str:
+    """Truncate `text` cleanly to at most `max_cells` terminal display columns without splitting wide glyphs."""
+    if cell_len(text) <= max_cells:
+        return text
+    if max_cells <= 1:
+        return "…" if max_cells == 1 else ""
+    fitted = Text(text, no_wrap=True)
+    fitted.truncate(max_cells, overflow="ellipsis")
+    return fitted.plain
+
+
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     """Shorten a model ID (`gemini-4-neon` -> `neon`, `claude-opus-4-6` -> `opus-4.6`) for cards."""
     cleaned = clean_model_label(raw_model)
     if not cleaned:
         return ""
     short = MODEL_BADGE_ALIASES.get(cleaned.lower(), cleaned)
-    if len(short) > max_cells:
-        return short[: max(1, max_cells - 1)] + "…"
-    return short
+    return _truncate_badge_cells(short, max_cells)
 
 
 def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
@@ -1376,16 +1384,17 @@ def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
     if not raw_author:
         return ""
     cleaned = raw_author.strip()
-    if len(cleaned) <= max_cells:
+    if cell_len(cleaned) <= max_cells:
         return cleaned
     if max_cells <= 1:
-        return "…"
+        return "…" if max_cells == 1 else ""
     if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
         stem, suffix = match.group(1), match.group(2)
-        if len(suffix) + 2 <= max_cells:
-            keep = max_cells - len(suffix) - 1
-            return f"{stem[:keep]}…{suffix}"
-    return cleaned[: max_cells - 1] + "…"
+        suffix_cells = cell_len(suffix)
+        if suffix_cells + 2 <= max_cells:
+            trimmed_stem = _truncate_badge_cells(stem, max_cells - suffix_cells)
+            return f"{trimmed_stem}{suffix}"
+    return _truncate_badge_cells(cleaned, max_cells)
 
 
 def resolve_node_author_name(item: ExplorationItem | None) -> str:

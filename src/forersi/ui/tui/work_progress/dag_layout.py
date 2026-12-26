@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.text import Text
 
 from forersi.config import UiLanguage
@@ -60,6 +61,7 @@ __all__ = [
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
+    "cell_width",
     "compact_condition_label",
     "format_card_delta",
     "format_card_metric",
@@ -697,11 +699,17 @@ def select_card_measurements(
     return ordered
 
 
-_TRAILING_CJK_PUNCT: frozenset[str] = frozenset("，、。；：！？）》】」』")
+_LEADING_CJK_PUNCT: frozenset[str] = frozenset("（《【「『“‘")
+_TRAILING_CJK_PUNCT: frozenset[str] = frozenset("，、。；：！？）》】」』”’…")
+
+
+def _is_ascii_title_word_char(ch: str) -> bool:
+    """Return whether `ch` belongs to an indivisible ASCII word, number, or `#ID` token."""
+    return ch.isascii() and (ch.isalnum() or ch in "_#./+-=:")
 
 
 def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
-    """Split `clean_title` into `(token, space_before)` units preserving words and `#ID`s whole."""
+    """Split `clean_title` into `(token, space_before)` units with CJK kinsoku punctuation binding."""
     units: list[tuple[str, bool]] = []
     idx = 0
     n = len(clean_title)
@@ -712,19 +720,15 @@ def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
             need_space = True
             idx += 1
             continue
-        if ch.isascii() and (ch.isalnum() or ch in "_#./+-=:"):
-            start = idx
-            while (
-                idx < n
-                and clean_title[idx].isascii()
-                and (clean_title[idx].isalnum() or clean_title[idx] in "_#./+-=:")
-            ):
-                idx += 1
-            units.append((clean_title[start:idx], need_space and bool(units)))
-            need_space = False
-            continue
         start = idx
-        idx += 1
+        while idx < n and clean_title[idx] in _LEADING_CJK_PUNCT:
+            idx += 1
+        if idx < n:
+            if _is_ascii_title_word_char(clean_title[idx]):
+                while idx < n and _is_ascii_title_word_char(clean_title[idx]):
+                    idx += 1
+            else:
+                idx += 1
         while idx < n and clean_title[idx] in _TRAILING_CJK_PUNCT:
             idx += 1
         units.append((clean_title[start:idx], need_space and bool(units)))
@@ -732,12 +736,18 @@ def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
     return units
 
 
-def _pack_title_lines_unbounded(clean_title: str, inner_width: int) -> list[str]:
-    """Pack `clean_title` into lines of at most `inner_width` cells with balanced 2-line breaks."""
-    total_cells = cell_width(clean_title)
-    if total_cells <= inner_width:
-        return [clean_title]
-    raw_units = _tokenize_title_units(clean_title)
+def _join_title_units(units: Sequence[tuple[str, bool]]) -> str:
+    """Rejoin `(token, space_before)` units preserving original inter-word spaces only."""
+    return "".join(
+        (" " + tok if (idx > 0 and sp) else tok) for idx, (tok, sp) in enumerate(units)
+    )
+
+
+def _split_oversized_title_units(
+    raw_units: Sequence[tuple[str, bool]],
+    inner_width: int,
+) -> list[tuple[str, bool]]:
+    """Split any single token wider than `inner_width` at full codepoint cell boundaries."""
     units: list[tuple[str, bool]] = []
     for tok, sp in raw_units:
         if cell_width(tok) <= inner_width:
@@ -754,39 +764,43 @@ def _pack_title_lines_unbounded(clean_title: str, inner_width: int) -> list[str]
                 cur += ch
         if cur:
             units.append((cur, sp if first_chunk else False))
+    return units
 
-    if len(units) >= 2:
-        best_pair: tuple[int, int, str, str] | None = None
-        for split_idx in range(1, len(units)):
-            left_str = "".join(
-                (" " + t if (i > 0 and s) else t) for i, (t, s) in enumerate(units[:split_idx])
-            )
-            right_str = "".join(
-                (" " + t if (i > 0 and s) else t) for i, (t, s) in enumerate(units[split_idx:])
-            )
-            lw = cell_width(left_str)
-            rw = cell_width(right_str)
-            if lw <= inner_width and rw <= inner_width:
-                diff = abs(lw - rw)
-                tie_penalty = 0 if lw >= rw else 1
-                cand = (diff, tie_penalty, left_str, right_str)
-                if best_pair is None or cand[:2] < best_pair[:2]:
-                    best_pair = cand
-        if best_pair is not None:
-            return [best_pair[2], best_pair[3]]
 
-    lines: list[str] = []
-    cur_line = ""
-    for tok, sp in units:
-        addition = f" {tok}" if (cur_line and sp) else tok
-        if cur_line and cell_width(cur_line + addition) > inner_width:
-            lines.append(cur_line)
-            cur_line = tok
+def _pack_title_unit_spans(
+    units: Sequence[tuple[str, bool]],
+    inner_width: int,
+) -> list[tuple[int, int]]:
+    """Greedily fill each line up to `inner_width` cells, avoiding a 1-character 2nd-line orphan."""
+    if not units:
+        return []
+    spans: list[tuple[int, int]] = []
+    line_start = 0
+    line_cells = 0
+    for idx, (tok, sp) in enumerate(units):
+        tok_cells = cell_width(tok)
+        sep_cells = 1 if (idx > line_start and sp) else 0
+        if idx > line_start and line_cells + sep_cells + tok_cells > inner_width:
+            spans.append((line_start, idx))
+            line_start = idx
+            line_cells = tok_cells
         else:
-            cur_line += addition
-    if cur_line:
-        lines.append(cur_line)
-    return lines or [clean_title]
+            line_cells += sep_cells + tok_cells
+    spans.append((line_start, len(units)))
+
+    # Stage: when a 2-line title drops a lone 1-character tail (`< 4` cells) onto line 2, pull one
+    # trailing unit from line 1 only if line 1 still fills `inner_width - 4` cells without gap.
+    if len(spans) == 2:
+        (s0, e0), (s1, e1) = spans
+        if e0 - s0 >= 2 and cell_width(_join_title_units(units[s1:e1])) < 4:
+            cand_line1 = _join_title_units(units[s0 : e0 - 1])
+            cand_line2 = _join_title_units(units[e0 - 1 : e1])
+            if (
+                cell_width(cand_line2) <= inner_width
+                and cell_width(cand_line1) >= inner_width - 4
+            ):
+                spans = [(s0, e0 - 1), (e0 - 1, e1)]
+    return spans
 
 
 def wrap_card_title(
@@ -795,7 +809,7 @@ def wrap_card_title(
     *,
     max_lines: int = 2,
 ) -> tuple[str, ...]:
-    """Wrap `title` into `1..max_lines` balanced lines within `inner_width` cells."""
+    """Wrap `title` naturally across `1..max_lines` full-width lines within `inner_width` cells."""
     clean = " ".join(title.split())
     if not clean:
         return ("",)
@@ -805,11 +819,12 @@ def wrap_card_title(
         if fitted.cell_len > safe_inner:
             fitted.truncate(safe_inner, overflow="ellipsis")
         return (fitted.plain,)
-    packed = _pack_title_lines_unbounded(clean, safe_inner)
-    if len(packed) <= max_lines:
-        return tuple(packed)
-    kept = list(packed[: max_lines - 1])
-    tail = Text(" ".join(packed[max_lines - 1 :]), no_wrap=True)
+    units = _split_oversized_title_units(_tokenize_title_units(clean), safe_inner)
+    spans = _pack_title_unit_spans(units, safe_inner)
+    if len(spans) <= max_lines:
+        return tuple(_join_title_units(units[s:e]) for s, e in spans)
+    kept = [_join_title_units(units[s:e]) for s, e in spans[: max_lines - 1]]
+    tail = Text(_join_title_units(units[spans[max_lines - 1][0] :]), no_wrap=True)
     tail.truncate(safe_inner, overflow="ellipsis")
     kept.append(tail.plain)
     return tuple(kept)
@@ -834,16 +849,12 @@ def measure_card_natural_width(
     title_cells = cell_width(title_label)
     max_inner = max(8, max_width - 4)
     min_inner = max(8, min_width - 4)
-    if title_cells <= min(SINGLE_LINE_TITLE_MAX_CELLS, max_inner):
-        title_inner = title_cells
-    else:
-        title_inner = max(min_inner, min(max_inner, (title_cells + 1) // 2 + 2))
-        while (
-            title_inner < max_inner
-            and len(_pack_title_lines_unbounded(title_label, title_inner)) > 2
-        ):
-            title_inner += 2
-        title_inner = min(max_inner, title_inner)
+    scaled_title_cap = max(
+        SINGLE_LINE_TITLE_MAX_CELLS,
+        SINGLE_LINE_TITLE_MAX_CELLS * max_width // MAX_ELASTIC_BOX_WIDTH,
+    )
+    title_cap = max(min_inner, min(max_inner, scaled_title_cap))
+    title_inner = min(title_cells, title_cap)
 
     status_left = cell_width(f"{status_glyph} {status_label}".strip())
     lineage_cells = cell_width(lineage_tag) if lineage_tag else 0
@@ -1216,7 +1227,7 @@ def format_compact_metric_row(row: CardMetricRow) -> Text:
 
 def cell_width(text: str) -> int:
     """Return the terminal cell width of `text` (CJK glyphs count as two cells)."""
-    return Text(text, no_wrap=True).cell_len
+    return cell_len(text)
 
 
 def pad_cells(text: str, width: int, *, right: bool = False) -> str:
@@ -1310,7 +1321,11 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
             header_right_style=card.header_right_style,
         )
 
-    resolved_titles = card.title_lines or wrap_card_title(card.title, max(8, card.width - 4))
+    prefix_cells = (cell_width(card.id_prefix) + 1) if card.id_prefix else 0
+    resolved_titles = card.title_lines or wrap_card_title(
+        card.title,
+        max(8, card.width - 4 - prefix_cells),
+    )
     title_rows = [
         format_title_row(card, line_text, show_prefix=(idx == 0))
         for idx, line_text in enumerate(resolved_titles)
