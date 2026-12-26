@@ -92,7 +92,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             tok_pill.append(f" / {format_token_count(budgets.token_budget)}", style="dim")
         if tot.turns > 0:
             tok_pill.append(
-                " · " + app.tr("{turns} calls").format(turns=f"{tot.turns:,}"),
+                f" ({app.tr('{turns} calls').format(turns=f'{tot.turns:,}')})",
                 style="dim",
             )
         kpi_pills.append(tok_pill)
@@ -137,7 +137,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         slot_style = f"bold {COLOR_GREEN}" if resources.in_use_count > 0 else COLOR_SKY
         if resources.configured_count != resources.online_count:
             slot_pill.append(
-                app.tr("{online} online · {busy} in use ({total} total)").format(
+                app.tr("{online} online, {busy} in use ({total} total)").format(
                     online=resources.online_count,
                     busy=resources.in_use_count,
                     total=resources.configured_count,
@@ -146,7 +146,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             )
         else:
             slot_pill.append(
-                app.tr("{online} online · {busy} in use").format(
+                app.tr("{online} online, {busy} in use").format(
                     online=resources.online_count,
                     busy=resources.in_use_count,
                 ),
@@ -164,7 +164,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         )
         host_pill.append(f"{host_pill_label}  ", style="dim")
         ram_bit = (
-            f" · {host.ram_total_gib:.0f} GiB"
+            f", {host.ram_total_gib:.0f} GiB"
             if host.ram_total_gib is not None and host.ram_total_gib >= 1.0
             else ""
         )
@@ -175,7 +175,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
                 else (COLOR_AMBER if host.disk_free_gib < 12.0 else "")
             )
             host_pill.append(
-                app.tr("{cores} cores{ram} · {free:.1f} GiB free").format(
+                app.tr("{cores} cores{ram}, {free:.1f} GiB free").format(
                     cores=host.cpu_cores,
                     ram=ram_bit,
                     free=host.disk_free_gib,
@@ -386,10 +386,10 @@ def render_compute_and_host_section(
             host_bits.append(app.tr("{ram:.0f} GiB RAM").format(ram=host.ram_total_gib))
         if host.load_1m is not None:
             host_bits.append(app.tr("load {load:.1f}").format(load=host.load_1m))
-        host_line.append(" · ".join(host_bits))
+        host_line.append("  ".join(host_bits))
         if host.disk_total_gib > 0.0:
             if host_bits:
-                host_line.append(" · ", style="dim")
+                host_line.append("  ", style="dim")
             disk_style = (
                 f"bold {COLOR_ROSE}"
                 if host.disk_free_gib < 6.0
@@ -431,7 +431,7 @@ def render_compute_and_host_section(
                     lease_bits.append(f"#{slot.active_item_id}")
                 if slot.active_owner:
                     lease_bits.append(slot.active_owner)
-                lease_cell = Text(" · ".join(lease_bits) or "—", style=COLOR_SKY)
+                lease_cell = Text("  ".join(lease_bits) or "—", style=COLOR_SKY)
                 name_style = "bold"
             elif slot.state == "online":
                 st_cell = Text(f"● {app.tr('Ready')}", style=COLOR_GREEN)
@@ -486,7 +486,7 @@ def build_harness_budget_table(
             cap_parts.append(format_token_count(hb.token_budget))
             if u.total_tokens >= hb.token_budget:
                 cap_reached = True
-        cap_text = " · ".join(cap_parts) if cap_parts else app.tr("Unlimited")
+        cap_text = " / ".join(cap_parts) if cap_parts else app.tr("Unlimited")
         live_qn = next(
             (q for q in app.team_snapshot.quota_notices if q.harness == hk),
             None,
@@ -496,7 +496,7 @@ def build_harness_budget_table(
         elif live_qn is not None:
             eta_sfx = f" ({live_qn.reset_hint})" if live_qn.reset_hint else ""
             if live_qn.active_fallbacks:
-                lbl = f"⚡ {app.tr('Partial quota')}{eta_sfx} · {app.tr('Failover active')}"
+                lbl = f"⚡ {app.tr('Partial quota')}{eta_sfx}, {app.tr('Failover active')}"
             elif live_qn.whole_harness:
                 lbl = f"! {app.tr('Quota out')}{eta_sfx}"
             else:
@@ -720,7 +720,7 @@ def render_collapsible_members(
         )
         model_text = ", ".join(member.models) or "—"
         if member.harness:
-            model_text = f"{member.harness} · {model_text}" if model_text != "—" else member.harness
+            model_text = f"{member.harness}/{model_text}" if model_text != "—" else member.harness
         table.add_row(
             Text(member_label, style=f"bold {COLOR_BLUE}"),
             Text(localize_role_noun(member.role, app.language)),

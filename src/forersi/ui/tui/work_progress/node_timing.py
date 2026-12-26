@@ -680,13 +680,13 @@ def reserved_card_status_template(
     if not total_clause:
         return status_text
     if timings.active_phase is None:
-        return f"{status_text} · {total_clause}"
+        return f"{status_text}  {total_clause}"
     dur_template = "99h 59m" if timings.total_seconds >= 36_000 else "9h 59m"
     if language == "zh":
         reserved_clause = dur_template if compact else f"共 {dur_template}"
     else:
         reserved_clause = dur_template if compact else f"total {dur_template}"
-    return f"{status_text} · {reserved_clause}"
+    return f"{status_text}  {reserved_clause}"
 
 
 def format_card_phase_breakdown_row(

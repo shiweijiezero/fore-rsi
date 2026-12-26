@@ -433,7 +433,7 @@ def format_dormant_member_header(
     """Build a `<0.1ms` ANSI header (plus optional unviewed placeholder notice) without reading JSONLs."""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     clean_model = normalize_transcript_model_label(model_label)
-    badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
+    badge = f"  \x1b[2m{clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     if not placeholder:
         return header
@@ -1070,11 +1070,11 @@ def normalize_transcript_model_label(
     raw_model: str | None,
     raw_effort: str | None = None,
 ) -> str:
-    """Format a clean `model · effort` header tag without duplicated effort suffixes."""
+    """Format a clean `model effort` header tag without duplicated effort suffixes."""
     model, effort = normalize_model_and_effort(raw_model, raw_effort)
     if not model:
         return effort
-    return f"{model} · {effort}" if effort else model
+    return f"{model} {effort}" if effort else model
 
 
 def encode_dormant_fold_marker(fold_id: int, detail_lines: Sequence[str]) -> str:

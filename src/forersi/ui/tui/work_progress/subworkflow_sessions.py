@@ -831,7 +831,7 @@ def inspect_child_stats(
             bits.append(f"{mature_nodes} mature")
         if knowledge_count > 0:
             bits.append(f"{knowledge_count} knowledge entries")
-        outcome = " · ".join(bits)
+        outcome = ", ".join(bits)
 
     entry = CachedChildStats(
         db_sig=db_sig,

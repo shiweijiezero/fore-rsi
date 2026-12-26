@@ -419,12 +419,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             r_str = ", ".join(f"#{rid}" for rid in ready_conclusion_ids[:2])
             if len(ready_conclusion_ids) > 2:
                 r_str += "…"
-            cell.append(f" · {self.app.tr('To conclude')} {r_str}", style=COLOR_SKY)
+            cell.append(f"  {self.app.tr('To conclude')} {r_str}", style=COLOR_SKY)
         if queued_tokens:
             q_str = ", ".join(str(tok) for tok in queued_tokens[:2])
             if len(queued_tokens) > 2:
                 q_str += "…"
-            cell.append(f" · {self.app.tr('Queued')} {q_str}", style=COLOR_AMBER)
+            cell.append(f"  {self.app.tr('Queued')} {q_str}", style=COLOR_AMBER)
         if workgroup == "experimenters":
             res_snap = getattr(self.app, "resource_telemetry", None) or read_resource_telemetry(
                 self.app.session_directory,
@@ -444,7 +444,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     )
                 )
                 slot_style = COLOR_GREEN if res_snap.in_use_count > 0 else "dim"
-                cell.append(f" · {slot_txt}", style=slot_style)
+                cell.append(f"  {slot_txt}", style=slot_style)
         cell.truncate(width, overflow="ellipsis", pad=True)
         return cell
 
@@ -681,7 +681,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 and eff_state not in ("auth_required", "quota_exhausted")
             ):
                 reviews_note = self.app.tr("{count} reviews").format(count=review_count)
-                status_text = f"{status_text} · {reviews_note}"
+                status_text = f"{status_text}  {reviews_note}"
         return self.bake_team_member_card(
             member,
             x=x,
@@ -746,7 +746,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         )
         ex_label = self.describe_member_activity(member, ex_state, queued_ids=queued_ids)
         if review_count > 0 and not working and not is_waiting:
-            ex_label = f"{ex_label} · {self.app.tr('{count} reviews').format(count=review_count)}"
+            ex_label = f"{ex_label}  {self.app.tr('{count} reviews').format(count=review_count)}"
         top_line = format_left_right_card_line(
             left=Text(member.agent, style=name_style, no_wrap=True),
             right=Text(item_badge, style=badge_style, no_wrap=True),
@@ -813,7 +813,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         if units_str:
             right_chip.append(units_str, style=chip_color)
         if units_str and item_badge:
-            right_chip.append(" · ", style="dim")
+            right_chip.append("  ", style="dim")
         if item_badge:
             right_chip.append(item_badge, style=badge_color)
 
@@ -840,9 +840,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Render a compact 3-row dashed card for pending explorer pool slots."""
         title = self.app.tr("Pending explorers (×{count})").format(count=count)
         sub = self.app.tr("Starts once baseline #0 is registered")
-        lbl = f"┄ {title} "
-        fill = max(0, width - 2 - Text(lbl).cell_len)
-        top = Text("╭" + lbl + ("┄" * fill) + "╮", style="dim", no_wrap=True)
+        lbl_t = Text(f"┄ {title} ", no_wrap=True)
+        inner_top_w = max(0, width - 2)
+        if lbl_t.cell_len > inner_top_w:
+            lbl_t.truncate(inner_top_w, overflow="ellipsis")
+        fill = max(0, inner_top_w - lbl_t.cell_len)
+        top = Text("╭" + lbl_t.plain + ("┄" * fill) + "╮", style="dim", no_wrap=True)
         mid = Text.assemble(
             ("┆", "dim"),
             padded_card_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width),
@@ -973,7 +976,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if member.max_subagents is not None and member.max_subagents > 0
                     else self.app.tr("sub {active}").format(active=member.active_subagents)
                 )
-                return f"{label} · {sub_note}"
+                return f"{label} ({sub_note})"
             return label
 
         if eff_state == "auth_required":
