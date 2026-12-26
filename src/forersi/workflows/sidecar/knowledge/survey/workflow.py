@@ -96,6 +96,8 @@ class SidecarKnowledgeSurveyWorkflow(
 
         if not self.checkpoint.screening_completed:
             await self._execute_screening_step(agent, target_kb_dir)
+        if await self.rotate_lead_if_needed(agent):
+            agent = await self.ensure_lead_member(workspace_id)
 
         evidence_paths = [
             Path(raw).expanduser().resolve()

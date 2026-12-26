@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.step_tools import StepModelValidator
@@ -59,12 +60,19 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
+from forersi.workflow_runtimes.task_state import (
+    is_cadence_override_superseded,
+    read_task_cadence_revisions,
+)
 from forersi.workflow_runtimes.telemetry_header import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
     Turn1Briefing,
+    VerifiedFact,
+    build_default_boundary_briefing,
     check_boundary_rotation_due,
     retire_agent_onto_successor_seat,
+    write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
@@ -848,7 +856,7 @@ class LeadCheckerPoolWorkflow[
             if existing_member.agent_runtime.closed or existing_member.state.is_terminal:
                 await group.discard_member(existing_member)
                 continue
-            await existing_member.retire_if_over_quota()
+            await self.retire_member_if_over_quota(existing_member)
         if (
             group.agents
             and not self.agent_scheduler.can_reuse_workgroup(group)
@@ -981,20 +989,81 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.checker_name = checker.agent_name
         return cast("CheckerT", checker)
 
+    def build_quota_failover_briefing(
+        self,
+        exhausted_agent: BaseAgent,
+        *,
+        reason: str,
+    ) -> Turn1Briefing:
+        """Build a 4D `kind='boundary'` Turn-1 handoff briefing before quota failover onto `-2/-3`."""
+        base = build_default_boundary_briefing(exhausted_agent, kind="boundary")
+        prior_full = exhausted_agent.get_full_name()
+        ckpt_path = str((self.workflow_runtime_directory / CHECKPOINT_FILENAME).resolve())
+        verified_facts: list[VerifiedFact] = [
+            VerifiedFact(
+                source=ckpt_path,
+                fact=(
+                    f"`{prior_full}` hit model quota ({reason}); durable checkpoint, working "
+                    "register, and on-disk workspace state remain authoritative."
+                ),
+            ),
+            *(
+                VerifiedFact(source=ckpt_path, fact=line)
+                for line in exhausted_agent.handoff_state_lines()[:6]
+                if line.strip()
+            ),
+            *base.verified_code_and_env_facts,
+        ]
+        return base.model_copy(
+            update={
+                "verified_code_and_env_facts": tuple(verified_facts[:16]),
+            }
+        )
+
+    async def retire_member_if_over_quota(self, member: BaseAgent) -> bool:
+        """Retire an idle over-quota lead or checker member, preserving 4D handoff onto `-2/-3` when lead quota remains."""
+        if not member.can_retire_if_over_quota():
+            return False
+        prior_name = member.agent_name
+        prior_full = member.get_full_name()
+        role_cls = type(member)
+        if member.role_name != "Checker" and self.agent_scheduler.has_healthy_role_quota(role_cls):
+            successor_name = await retire_agent_onto_successor_seat(
+                member,
+                reason=f"Live backend/model switch from {prior_full}",
+                planned=False,
+            )
+            if self.saved_lead_agent_name == prior_name:
+                self.set_saved_lead_agent_name(successor_name)
+            member.workgroup.saved_agent_names[member.role_name] = successor_name
+            self.save_checkpoint()
+            return True
+        return await member.retire_if_over_quota()
+
     async def failover_exhausted_agent(
         self,
         error: AgentQuotaExhaustedError,
         *,
         required_roles: tuple[type[BaseAgent], ...],
     ) -> bool:
-        """Mark the exhausted agent's model depleted; replace only when healthy backup quota exists."""
+        """Mark the exhausted agent's model depleted; replace onto `-2/-3` with 4D heritage when backup quota exists."""
         exhausted_agent = error.agent
+        prior_name = exhausted_agent.agent_name if exhausted_agent is not None else ""
+        prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""
+        successor_name = ""
+        failover_briefing: Turn1Briefing | None = None
 
-        def assign_successor_role_name() -> None:
+        async def assign_successor_before_replace() -> None:
+            nonlocal successor_name, failover_briefing
             if exhausted_agent is None:
                 return
-            prior_name = exhausted_agent.agent_name
             successor_name = exhausted_agent.workgroup.allocate_successor_member_name(prior_name)
+            if exhausted_agent.role_name != "Checker":
+                failover_briefing = await asyncio.to_thread(
+                    self.build_quota_failover_briefing,
+                    exhausted_agent,
+                    reason=str(error),
+                )
             if self.saved_lead_agent_name == prior_name:
                 setattr(self.checkpoint, self.lead_checkpoint_field, successor_name)
                 exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
@@ -1010,9 +1079,40 @@ class LeadCheckerPoolWorkflow[
             exhausted_agent,
             error,
             required_roles=required_roles,
-            before_replace=assign_successor_role_name,
+            before_replace=assign_successor_before_replace,
         )
         if replaced:
+            if (
+                exhausted_agent is not None
+                and exhausted_agent.role_name != "Checker"
+                and prior_name
+                and successor_name
+            ):
+                if moved_inbox := exhausted_agent.workgroup.saved_inboxes.pop(prior_name, None):
+                    exhausted_agent.workgroup.stash_saved_inbox(
+                        successor_name,
+                        moved_inbox,
+                        prepend=True,
+                    )
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    exhausted_agent,
+                    predecessor_member=prior_full,
+                    target_agent_name=successor_name,
+                )
+                successor_full = f"{exhausted_agent.workgroup.workgroup_name}/{successor_name}"
+                write_pending_turn1_briefing(
+                    self.workflow_runtime_directory,
+                    successor_full,
+                    kind="boundary",
+                    reason=f"Quota failover from {prior_full}: {error}",
+                    role=exhausted_agent.role_name,
+                    slot_reserved=True,
+                    briefing=failover_briefing,
+                    predecessor_member=prior_full,
+                    ledger_member=prior_full,
+                )
+                self.save_checkpoint()
             logger.warning("Failing over after model quota exhaustion: {}", error)
         return replaced
 
@@ -1644,36 +1744,67 @@ class LeadCheckerPoolWorkflow[
         previous: TaskRevision | None,
         current: TaskRevision | None,
     ) -> None:
-        """Yield Watchdog `knowledge_curation_interval_override` when a newer revision edits `TaskConstraints`."""
+        """Yield Watchdog knowledge and reflection cadence overrides when a newer revision edits `TaskConstraints`."""
         rev = current or self.task.current_task
         ckpt: Any = self.checkpoint
-        if rev is None or not hasattr(ckpt, "knowledge_curation_interval_override"):
+        if rev is None or not (
+            hasattr(ckpt, "knowledge_curation_interval_override")
+            or hasattr(ckpt, "watchdog_reflection_interval_override")
+        ):
             return
-        override_val = getattr(ckpt, "knowledge_curation_interval_override", None)
-        if override_val is None:
+        kb_override = getattr(ckpt, "knowledge_curation_interval_override", None)
+        wd_override = getattr(ckpt, "watchdog_reflection_interval_override", None)
+        if kb_override is None and wd_override is None:
             if hasattr(ckpt, "exploration_policy_revision"):
                 ckpt.exploration_policy_revision = 0
             return
         policy_rev = int(getattr(ckpt, "exploration_policy_revision", 0) or 0)
-        baseline_rev = previous
-        if baseline_rev is None and policy_rev > 0 and rev.revision_number != policy_rev:
-            baseline_rev = next(
+        recorded_rev = (
+            next(
                 (cand for cand in self.task.task_revisions if cand.revision_number == policy_rev),
-                None,
+                previous,
             )
-        if (
-            baseline_rev is not None
-            and baseline_rev.task_submission.constraints.knowledge_curation_interval
-            != rev.task_submission.constraints.knowledge_curation_interval
+            if policy_rev > 0
+            else previous
+        )
+        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
+        curr_c = rev.task_submission.constraints
+        explicit_revs = read_task_cadence_revisions(self.session_directory)
+        eff_policy_rev = (
+            policy_rev
+            if policy_rev > 0
+            else (previous.revision_number if previous is not None else 0)
+        )
+        if hasattr(ckpt, "knowledge_curation_interval_override") and is_cadence_override_superseded(
+            "knowledge_curation_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.knowledge_curation_interval,
+            recorded_value=(
+                recorded_c.knowledge_curation_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
         ):
             ckpt.knowledge_curation_interval_override = None
+        if hasattr(
+            ckpt, "watchdog_reflection_interval_override"
+        ) and is_cadence_override_superseded(
+            "watchdog_reflection_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.watchdog_reflection_interval,
+            recorded_value=(
+                recorded_c.watchdog_reflection_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.watchdog_reflection_interval_override = None
         if hasattr(ckpt, "exploration_policy_revision"):
-            next_rev = (
-                rev.revision_number
-                if getattr(ckpt, "knowledge_curation_interval_override", None) is not None
-                else 0
+            has_any = (
+                getattr(ckpt, "knowledge_curation_interval_override", None) is not None
+                or getattr(ckpt, "watchdog_reflection_interval_override", None) is not None
             )
-            ckpt.exploration_policy_revision = next_rev
+            ckpt.exploration_policy_revision = rev.revision_number if has_any else 0
 
     async def notify_task_revision_updated(
         self,
@@ -1687,7 +1818,7 @@ class LeadCheckerPoolWorkflow[
         for wg_name in dict.fromkeys((self.lead_workgroup_name, self.checker_workgroup_name)):
             if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
                 for member in tuple(group.agents.values()):
-                    await member.retire_if_over_quota()
+                    await self.retire_member_if_over_quota(member)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if callable(notify_kb := getattr(self, "notify_knowledge_curation_progress", None)):

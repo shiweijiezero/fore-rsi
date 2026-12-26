@@ -254,7 +254,7 @@ class InFlightWakeCriteria:
     min_repeated_error_signature_streak: int = 6
     min_unprobed_writes: int = 6
     min_unprobed_added_lines: int = 240
-    step_churn_tool_calls: int = 40
+    step_churn_tool_calls: int = 64
     max_turn_micro_slice_reads: int = 16
     min_idle_lease_turn_calls: int = 14
     min_idle_lease_micro_slice_reads: int = 10
@@ -614,6 +614,20 @@ class InFlightPulseMonitor:
                     pulse.repeated_error_signature_streak,
                 )
 
+                clean_full_block_turn = (
+                    pulse.turn_micro_slice_reads == 0
+                    and streak == 0
+                    and (
+                        crit.min_unprobed_writes <= 0
+                        or pulse.writes_since_last_exec < crit.min_unprobed_writes
+                    )
+                )
+                effective_churn_stride = (
+                    crit.step_churn_tool_calls * 2
+                    if crit.step_churn_tool_calls > 0 and clean_full_block_turn
+                    else crit.step_churn_tool_calls
+                )
+
                 if (
                     not suppressed
                     and not is_coord
@@ -621,7 +635,7 @@ class InFlightPulseMonitor:
                     and pulse.compaction_events >= 3
                     and (
                         pulse.writes_since_last_exec >= (crit.min_unprobed_writes or 6)
-                        or pulse.turn_tool_calls >= (crit.step_churn_tool_calls or 40)
+                        or pulse.turn_tool_calls >= (effective_churn_stride or 64)
                     )
                 ):
                     wm.alerted_compaction_count = pulse.compaction_events
@@ -683,7 +697,7 @@ class InFlightPulseMonitor:
                         next_wm := _advance_stride_watermark(
                             pulse.turn_tool_calls,
                             wm.turn_churn_watermark,
-                            crit.step_churn_tool_calls,
+                            effective_churn_stride,
                         )
                     ) is not None:
                         wm.turn_churn_watermark = next_wm

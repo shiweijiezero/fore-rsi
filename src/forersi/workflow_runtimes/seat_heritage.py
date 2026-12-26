@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.turn1_briefing import BRIEFINGS_DIR_NAME
 from forersi.workflow_runtimes.working_register import (
     build_and_persist_working_register,
     read_task_goal_and_constraints,
+    working_register_path,
 )
 
 if TYPE_CHECKING:
@@ -136,14 +137,17 @@ def persist_rotation_seat_heritage(
     agent: BaseAgent,
     *,
     predecessor_member: str | None = None,
+    target_agent_name: str | None = None,
 ) -> SeatHeritageBundle:
     """Persist 4D rotation heritage files (`shift`, `lineage`, `live`, `register`) for healthy shifts.
 
-    Called by `turn1_briefing.build_agent_turn1_briefing` strictly on `kind in ('boundary', 'overflow')`.
+    Accepts optional `target_agent_name` (such as `watchdog-1-2`) so pre-spawn successor handoffs
+    write `<successor>_shift_heritage.md` directly after `discard_member` archives the predecessor.
     """
     return _persist_seat_heritage(
         agent,
         predecessor_member=predecessor_member,
+        target_agent_name=target_agent_name,
         write_rotation_files=True,
         write_live_file=True,
     )
@@ -162,6 +166,7 @@ def refresh_seat_live_heritage(
     return _persist_seat_heritage(
         agent,
         predecessor_member=predecessor_member,
+        target_agent_name=None,
         write_rotation_files=False,
         write_live_file=True,
     ).live_file
@@ -171,6 +176,7 @@ def _persist_seat_heritage(
     agent: BaseAgent,
     *,
     predecessor_member: str | None,
+    target_agent_name: str | None,
     write_rotation_files: bool,
     write_live_file: bool,
 ) -> SeatHeritageBundle:
@@ -181,8 +187,9 @@ def _persist_seat_heritage(
     session_dir = agent.base_workflow.session_directory.expanduser().resolve()
     target_session_dir = agent.resolve_operator_intent_session_dir()
     wg_name = agent.workgroup.workgroup_name
-    agent_short = agent.agent_name
+    agent_short = (target_agent_name or "").strip().strip("/") or agent.agent_name
     current_label = f"{wg_name}/{agent_short}"
+    source_label = agent.get_full_name()
     seat_base, qualified_seat, _ = resolve_logical_seat_identity(wg_name, agent_short)
     is_human_chat_role = agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator"
 
@@ -194,6 +201,29 @@ def _persist_seat_heritage(
             predecessor_member=predecessor_member,
         )
     )
+    for retired_member, retired_paths in tuple(agent.workgroup.retired_records.items()):
+        ret_wg, sep, ret_short = retired_member.strip().strip("/").partition("/")
+        if not (sep and ret_wg == wg_name and ret_short):
+            continue
+        if resolve_logical_seat_identity(ret_wg, ret_short)[0] != seat_base:
+            continue
+        resolved_retired = tuple(resolve_heritage_transcript_paths(retired_paths))
+        if not resolved_retired:
+            continue
+        ret_label = f"{ret_wg}/{ret_short}"
+        existing_idx = next(
+            (idx for idx, (lbl, _) in enumerate(rotation_generations) if lbl == ret_label),
+            None,
+        )
+        if existing_idx is not None:
+            lbl, existing_files = rotation_generations[existing_idx]
+            rotation_generations[existing_idx] = (
+                lbl,
+                tuple(resolve_heritage_transcript_paths((*existing_files, *resolved_retired))),
+            )
+        else:
+            rotation_generations.append((ret_label, resolved_retired))
+
     if not rotation_generations and predecessor_member:
         pred_wg, sep, pred_short = predecessor_member.strip().strip("/").partition("/")
         if sep and pred_wg and pred_short:
@@ -203,15 +233,30 @@ def _persist_seat_heritage(
             if fallback_files:
                 rotation_generations.append((f"{pred_wg}/{pred_short}", fallback_files))
 
-    all_generations = list(rotation_generations)
     runtime_live_files: tuple[Path, ...] = ()
     with suppress(OSError):
         runtime_live_files = tuple(
             resolve_heritage_transcript_paths(agent.agent_runtime.conversation_files())
         )
+    if runtime_live_files and source_label != current_label:
+        src_idx = next(
+            (idx for idx, (lbl, _) in enumerate(rotation_generations) if lbl == source_label),
+            None,
+        )
+        if src_idx is not None:
+            lbl, existing_files = rotation_generations[src_idx]
+            rotation_generations[src_idx] = (
+                lbl,
+                tuple(resolve_heritage_transcript_paths((*existing_files, *runtime_live_files))),
+            )
+        else:
+            rotation_generations.append((source_label, runtime_live_files))
+
+    all_generations = list(rotation_generations)
     if runtime_live_files:
+        live_owner_label = source_label if source_label != current_label else current_label
         cur_idx = next(
-            (idx for idx, (lbl, _) in enumerate(all_generations) if lbl == current_label),
+            (idx for idx, (lbl, _) in enumerate(all_generations) if lbl == live_owner_label),
             None,
         )
         if cur_idx is not None:
@@ -221,7 +266,7 @@ def _persist_seat_heritage(
                 tuple(resolve_heritage_transcript_paths((*existing_files, *runtime_live_files))),
             )
         else:
-            all_generations.append((current_label, runtime_live_files))
+            all_generations.append((live_owner_label, runtime_live_files))
 
     lineage_file = lineage_heritage_path(session_dir, wg_name, agent_short)
     live_file = live_heritage_path(session_dir, wg_name, agent_short)
@@ -257,7 +302,8 @@ def _persist_seat_heritage(
             ),
         )
         shift_md = _render_immediate_shift_markdown(
-            agent,
+            role_name=agent.role_name,
+            target_member=current_label,
             session_name=session_dir.name,
             qualified_seat=qualified_seat,
             imm_label=imm_label,
@@ -277,7 +323,7 @@ def _persist_seat_heritage(
         doc: list[str] = [
             f"# {title_prefix} (`{qualified_seat}`)",
             "",
-            f"- Logical seat: `{qualified_seat}` (`{seat_base}`) | Current member: `{agent.get_full_name()}` | Preserved shifts: `{len(prior_gen_order)}`",
+            f"- Logical seat: `{qualified_seat}` (`{seat_base}`) | Current member: `{current_label}` | Preserved shifts: `{len(prior_gen_order)}`",
         ]
         if goal or constraint_lines:
             doc.append("\n## 1. User Origin Goal & Hard Invariants")
@@ -322,7 +368,11 @@ def _persist_seat_heritage(
     ):
         written_live = live_file
 
-    register_file = agent.persistent_register_path()
+    register_file = (
+        working_register_path(session_dir, current_label)
+        if agent_short != agent.agent_name
+        else agent.persistent_register_path()
+    )
     if (
         write_rotation_files
         and register_file is not None
@@ -333,7 +383,7 @@ def _persist_seat_heritage(
             build_and_persist_working_register(
                 session_dir,
                 active_step=agent.active_step_name,
-                active_member=agent.get_full_name(),
+                active_member=current_label,
                 compaction_events=agent.observed_compaction_events,
             )
     if register_file is not None and not register_file.is_file():
@@ -390,8 +440,9 @@ def _render_generation_heritage_block(
 
 
 def _render_immediate_shift_markdown(
-    agent: BaseAgent,
     *,
+    role_name: str,
+    target_member: str,
     session_name: str,
     qualified_seat: str,
     imm_label: str,
@@ -400,8 +451,8 @@ def _render_immediate_shift_markdown(
 ) -> str:
     """Render 100% uncapped immediate-predecessor shift heritage Markdown, or `""` when empty."""
     lines = [
-        f"# Immediate Predecessor Shift Heritage (`{imm_label}` -> `{agent.get_full_name()}`)",
-        f"- Seat: `{qualified_seat}` | Role: `{agent.role_name}` | Session: `{session_name}`",
+        f"# Immediate Predecessor Shift Heritage (`{imm_label}` -> `{target_member}`)",
+        f"- Seat: `{qualified_seat}` | Role: `{role_name}` | Session: `{session_name}`",
         "- Source transcripts (raw tool stdout/stderr stripped; 100% of visible Q&A or settled step conclusions preserved without byte or turn caps): "
         + ", ".join(f"`{p}`" for p in imm_files),
     ]

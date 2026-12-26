@@ -50,3 +50,4 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     watchdog_auto_allocation: AgentAllocation | None = None
     exploration_policy_revision: int = 0
     knowledge_curation_interval_override: int | None = None
+    watchdog_reflection_interval_override: int | None = None

@@ -49,11 +49,14 @@ from forersi.workflow_runtimes.metric_comparisons import (
     compute_ancestors_map,
     format_declared_expected_vs_parents,
 )
+from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
 from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.turn1_briefing import (
     Turn1Briefing,
     VerifiedFact,
-    rebind_pending_turn1_briefing,
+    build_default_boundary_briefing,
+    check_boundary_rotation_due,
+    retire_agent_onto_successor_seat,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
@@ -165,7 +168,6 @@ class ExperimentLeaseTable:
         self.saved_agent_names: list[str] = []
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
-        self._pending_handoff_by_worker: dict[int, str] = {}
         self._preferred_worker_settings: dict[
             int, tuple[ModelSettings, AllocationProfileTuple]
         ] = {}
@@ -229,7 +231,7 @@ class ExperimentLeaseTable:
             ):
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     async with self._worker_lock(worker_index):
-                        retired, _, _ = await self._retire_worker_agent_if_over_quota(
+                        retired = await self._retire_worker_agent_if_over_quota(
                             worker_index,
                             agent,
                             preserve_seat=False,
@@ -2012,7 +2014,6 @@ class ExperimentLeaseTable:
         """Clear tracked `run_experimenter_worker` handles when `run_workflow` tears down."""
         self._worker_tasks.clear()
         self._live_worker_agents.clear()
-        self._pending_handoff_by_worker.clear()
         self._preferred_worker_settings.clear()
         self._workers_in_run_step.clear()
 
@@ -2868,46 +2869,62 @@ class ExperimentLeaseTable:
             verified_code_and_env_facts=tuple(facts),
         )
 
+    def _set_worker_saved_agent_name(self, worker_index: int, agent_name: str) -> None:
+        """Record `agent_name` into `self.saved_agent_names[worker_index]`, extending empty slots as needed."""
+        while len(self.saved_agent_names) <= worker_index:
+            self.saved_agent_names.append("")
+        self.saved_agent_names[worker_index] = agent_name
+
     async def _retire_worker_agent_if_over_quota(
         self,
         worker_index: int,
         agent: ExperimenterAgent,
         *,
         preserve_seat: bool = True,
-    ) -> tuple[bool, str | None, str | None]:
-        """Retire idle over-quota `agent` while keeping its running `active_leases` untouched."""
-        has_owned = any(lease.owner == agent.agent_name for lease in self.active_leases.values())
-        briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
+    ) -> bool:
+        """Retire idle over-quota `agent` onto its successor seat while keeping running `active_leases` untouched."""
+        if not agent.can_retire_if_over_quota():
+            return False
         prior_full = agent.get_full_name()
         prior_short = agent.agent_name
+        has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+        if preserve_seat:
+            briefing = (
+                self._build_lease_handoff_briefing(agent)
+                if has_owned
+                else await asyncio.to_thread(
+                    build_default_boundary_briefing,
+                    agent,
+                    kind="boundary",
+                )
+            )
+            successor_name = await retire_agent_onto_successor_seat(
+                agent,
+                reason=f"Live backend/model switch from {prior_full}",
+                briefing=briefing,
+                planned=False,
+            )
+            if self._live_worker_agents.get(worker_index) is agent:
+                self._live_worker_agents.pop(worker_index, None)
+            self._set_worker_saved_agent_name(worker_index, successor_name)
+            for lease in self.active_leases.values():
+                if lease.owner == prior_short:
+                    lease.owner = successor_name
+            self.workflow.save_checkpoint()
+            return True
         if not await agent.retire_if_over_quota():
-            return False, None, None
+            return False
         if self._live_worker_agents.get(worker_index) is agent:
             self._live_worker_agents.pop(worker_index, None)
         if (
             worker_index < len(self.saved_agent_names)
             and self.saved_agent_names[worker_index] == prior_short
         ):
-            self.saved_agent_names[worker_index] = (
-                agent.workgroup.allocate_successor_member_name(prior_short) if preserve_seat else ""
-            )
+            self.saved_agent_names[worker_index] = ""
         for lease in self.active_leases.values():
             if lease.owner == prior_short:
                 lease.owner = ""
-        handoff_member: str | None = None
-        if briefing is not None:
-            write_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
-                prior_full,
-                kind="boundary",
-                reason=f"Live backend/model switch from {prior_full}",
-                role=agent.role_name,
-                slot_reserved=True,
-                briefing=briefing,
-            )
-            handoff_member = prior_full
-            self._pending_handoff_by_worker[worker_index] = prior_full
-        return True, prior_short, handoff_member
+        return True
 
     async def _rotate_worker_agent_if_needed(
         self,
@@ -2915,11 +2932,6 @@ class ExperimentLeaseTable:
         agent: ExperimenterAgent,
     ) -> ExperimenterAgent | None:
         """Retire a watermark-degraded `ExperimenterAgent` into `RETIRED` and advance its seat (`experimenter-N-2`)."""
-        from forersi.workflow_runtimes.turn1_briefing import (
-            check_boundary_rotation_due,
-            retire_agent_onto_successor_seat,
-        )
-
         reason = check_boundary_rotation_due(agent)
         if reason is None:
             return agent
@@ -2947,12 +2959,7 @@ class ExperimentLeaseTable:
             )
             if self._live_worker_agents.get(worker_index) is agent:
                 self._live_worker_agents.pop(worker_index, None)
-            if worker_index < len(self.saved_agent_names):
-                self.saved_agent_names[worker_index] = successor_name
-            else:
-                while len(self.saved_agent_names) < worker_index:
-                    self.saved_agent_names.append("")
-                self.saved_agent_names.append(successor_name)
+            self._set_worker_saved_agent_name(worker_index, successor_name)
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:
                     lease.owner = successor_name
@@ -2978,13 +2985,12 @@ class ExperimentLeaseTable:
             group = self.workflow.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
             await group.reactivate_members(self.workflow)
             active = self._live_worker_agents.get(worker_index, current)
-            handoff_from: str | None = None
             if (
                 active is not None
                 and not active.agent_runtime.closed
                 and active.state not in (AgentState.RETIRED, AgentState.FAILED)
             ):
-                retired, _, handoff_from = await self._retire_worker_agent_if_over_quota(
+                retired = await self._retire_worker_agent_if_over_quota(
                     worker_index,
                     active,
                 )
@@ -2993,11 +2999,6 @@ class ExperimentLeaseTable:
                     return active
             elif active is not None and self._live_worker_agents.get(worker_index) is active:
                 self._live_worker_agents.pop(worker_index, None)
-            pending_handoff = self._pending_handoff_by_worker.get(worker_index)
-            if handoff_from is None:
-                handoff_from = pending_handoff
-            elif handoff_from:
-                self._pending_handoff_by_worker[worker_index] = handoff_from
             saved_name = (
                 self.saved_agent_names[worker_index]
                 if (
@@ -3033,12 +3034,7 @@ class ExperimentLeaseTable:
                 preferred_profile=pref_entry[1] if pref_entry is not None else None,
             )
             self._live_worker_agents[worker_index] = created
-            if worker_index < len(self.saved_agent_names):
-                self.saved_agent_names[worker_index] = created.agent_name
-            else:
-                while len(self.saved_agent_names) < worker_index:
-                    self.saved_agent_names.append("")
-                self.saved_agent_names.append(created.agent_name)
+            self._set_worker_saved_agent_name(worker_index, created.agent_name)
             for adopted_eid in self.owned_lease_ids_for_worker(
                 worker_index,
                 created,
@@ -3046,13 +3042,6 @@ class ExperimentLeaseTable:
             ):
                 if (adopted_lease := self.active_leases.get(adopted_eid)) is not None:
                     adopted_lease.owner = created.agent_name
-            self._pending_handoff_by_worker.pop(worker_index, None)
-            if handoff_from:
-                rebind_pending_turn1_briefing(
-                    self.workflow.workflow_runtime_directory,
-                    handoff_from,
-                    created.get_full_name(),
-                )
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             return created
@@ -3093,7 +3082,7 @@ class ExperimentLeaseTable:
                 if self._live_worker_agents.get(w_idx) is not current_agent:
                     continue
                 preserve_seat = w_idx < desired_workers
-                retired, _, _ = await self._retire_worker_agent_if_over_quota(
+                retired = await self._retire_worker_agent_if_over_quota(
                     w_idx,
                     current_agent,
                     preserve_seat=preserve_seat,
@@ -3135,12 +3124,15 @@ class ExperimentLeaseTable:
         error: AgentQuotaExhaustedError,
     ) -> None:
         """Fail over onto backup quota when available, or pause `agent` in place with its leases intact."""
+        prior_short = agent.agent_name if agent is not None else ""
+        prior_full = agent.get_full_name() if agent is not None else ""
+        successor_short = ""
+        failover_briefing: Turn1Briefing | None = None
 
-        def handoff_leases_before_replace() -> None:
+        async def assign_worker_successor_before_replace() -> None:
+            nonlocal successor_short, failover_briefing
             if agent is None:
                 return
-            prior_full = agent.get_full_name()
-            prior_short = agent.agent_name
             cfg = agent.agent_runtime.agent_config
             prior_slot = self.workflow.agent_scheduler.active_agents.get(agent)
             prior_settings: ModelSettings = (
@@ -3149,48 +3141,67 @@ class ExperimentLeaseTable:
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
-            briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
+            failover_briefing = (
+                self._build_lease_handoff_briefing(agent)
+                if has_owned
+                else await asyncio.to_thread(
+                    build_default_boundary_briefing,
+                    agent,
+                    kind="boundary",
+                )
+            )
             matched_worker_idx: int | None = None
             for w_idx, live in list(self._live_worker_agents.items()):
                 if live is agent:
                     matched_worker_idx = w_idx
                     self._live_worker_agents.pop(w_idx, None)
-                    if (
-                        w_idx < len(self.saved_agent_names)
-                        and self.saved_agent_names[w_idx] == prior_short
-                    ):
-                        self.saved_agent_names[w_idx] = (
-                            agent.workgroup.allocate_successor_member_name(prior_short)
-                        )
-            target_w_idx = 0 if matched_worker_idx is None else matched_worker_idx
-            self._preferred_worker_settings[target_w_idx] = (
+            if matched_worker_idx is None:
+                matched_worker_idx = next(
+                    (
+                        idx
+                        for idx, saved in enumerate(self.saved_agent_names)
+                        if saved == prior_short
+                    ),
+                    0,
+                )
+            successor_short = agent.workgroup.allocate_successor_member_name(prior_short)
+            self._set_worker_saved_agent_name(matched_worker_idx, successor_short)
+            self._preferred_worker_settings[matched_worker_idx] = (
                 prior_settings,
                 (agent.specialty, cfg.skills, cfg.knowledge),
             )
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:
-                    lease.owner = ""
-            if briefing is not None:
-                write_pending_turn1_briefing(
-                    self.workflow.workflow_runtime_directory,
-                    prior_full,
-                    kind="boundary",
-                    reason=f"Quota failover from {prior_full}: {error}",
-                    role=agent.role_name,
-                    slot_reserved=True,
-                    briefing=briefing,
-                )
-                self._pending_handoff_by_worker[
-                    0 if matched_worker_idx is None else matched_worker_idx
-                ] = prior_full
+                    lease.owner = successor_short
 
         if not await self.workflow.resolve_quota_exhaustion(
             agent,
             error,
             required_roles=(ExperimenterAgent,),
-            before_replace=handoff_leases_before_replace,
+            before_replace=assign_worker_successor_before_replace,
         ):
             raise error
         if agent is not None:
+            if prior_short and successor_short:
+                if moved_inbox := agent.workgroup.saved_inboxes.pop(prior_short, None):
+                    agent.workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    agent,
+                    predecessor_member=prior_full,
+                    target_agent_name=successor_short,
+                )
+                write_pending_turn1_briefing(
+                    self.workflow.workflow_runtime_directory,
+                    f"{EXPERIMENTERS_WORKGROUP_NAME}/{successor_short}",
+                    kind="boundary",
+                    reason=f"Quota failover from {prior_full}: {error}",
+                    role=agent.role_name,
+                    slot_reserved=True,
+                    briefing=failover_briefing,
+                    predecessor_member=prior_full,
+                    ledger_member=prior_full,
+                )
+                self.workflow.save_checkpoint()
             self.notify_queue()
         return None

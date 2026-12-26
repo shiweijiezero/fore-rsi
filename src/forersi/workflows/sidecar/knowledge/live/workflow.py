@@ -130,7 +130,8 @@ class SidecarKnowledgeLiveWorkflow(
             mode_label="live",
         )
         agent = await self.ensure_lead_member(workspace_id)
-        await self.rotate_lead_if_needed(agent)
+        if await self.rotate_lead_if_needed(agent):
+            agent = await self.ensure_lead_member(workspace_id)
         outcome = await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/curate_batch.j2",
@@ -153,4 +154,5 @@ class SidecarKnowledgeLiveWorkflow(
                 self.checkpoint.processed_node_ids.append(nid)
                 seen.add(nid)
         self.save_checkpoint()
+        await self.rotate_lead_if_needed(agent)
         return outcome

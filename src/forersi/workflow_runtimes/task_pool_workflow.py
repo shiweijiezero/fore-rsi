@@ -103,6 +103,12 @@ from forersi.workflow_runtimes.task import (
     read_task_budgets,
     write_discovered_landmarks,
 )
+from forersi.workflow_runtimes.task_state import (
+    CADENCE_CONSTRAINT_FIELDS,
+    CADENCE_DEFAULT_VALUES,
+    read_latest_task_revision_with_number,
+    resolve_exploration_cadence_policy,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
     HandoffSection,
@@ -140,6 +146,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "min_non_merge_nodes_between_syntheses": True,
         "impasse_restudy_streak": True,
         "knowledge_curation_interval": True,
+        "watchdog_reflection_interval": True,
     },
     "extra_knowledge": True,
 }
@@ -2428,6 +2435,23 @@ async def commit_coordinator_task_submission(
     # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 
+    explicit_cadence_fields = set(
+        task_submission.constraints.model_fields_set & set(CADENCE_CONSTRAINT_FIELDS)
+    )
+    if (prior_task := workflow.task.current_task) is not None:
+        prior_constraints = prior_task.task_submission.constraints
+        carried_cadence = {
+            field_name: getattr(prior_constraints, field_name)
+            for field_name in CADENCE_CONSTRAINT_FIELDS
+            if field_name not in explicit_cadence_fields
+        }
+        if carried_cadence:
+            task_submission = task_submission.model_copy(
+                update={
+                    "constraints": task_submission.constraints.model_copy(update=carried_cadence)
+                }
+            )
+
     disk_auto_resume = (
         quota_auto_resume_preference(workflow.session_directory)
         if workflow.task.current_task is None
@@ -2488,10 +2512,34 @@ async def commit_coordinator_task_submission(
             f"per-1M-token USD rates in {user_pricing_path()} or use constraints.token_budget instead."
         )
     if parent_outer_dir is not None:
+        inherited_cadence: dict[str, object] = {}
+        outer_rev_num, outer_rev_payload = read_latest_task_revision_with_number(parent_outer_dir)
+        if outer_rev_num > 0:
+            outer_cadence = resolve_exploration_cadence_policy(
+                parent_outer_dir,
+                revision_payload=outer_rev_payload,
+                revision_number=outer_rev_num,
+            )
+            inherited_cadence["watchdog_reflection_interval"] = (
+                outer_cadence.watchdog_reflection_interval
+            )
+            for field_name in CADENCE_CONSTRAINT_FIELDS:
+                if field_name == "watchdog_reflection_interval":
+                    continue
+                outer_val = getattr(outer_cadence, field_name)
+                if (
+                    outer_val != CADENCE_DEFAULT_VALUES[field_name]
+                    or outer_rev_num > 1
+                    or outer_cadence.has_overrides
+                    or field_name not in explicit_cadence_fields
+                ):
+                    inherited_cadence[field_name] = outer_val
+            explicit_cadence_fields.update(inherited_cadence.keys())
         task_submission = task_submission.model_copy(
             update={
                 "constraints": task_submission.constraints.model_copy(
                     update={
+                        **inherited_cadence,
                         "cost_budget": None,
                         "token_budget": None,
                         "time_budget": None,
@@ -2581,9 +2629,41 @@ async def commit_coordinator_task_submission(
         ):
             workflow._watchdog_quota_overrides = (0, {})
             previous = workflow.task.current_task
+            force_new_revision = False
+            if previous is not None and explicit_cadence_fields:
+                wf_ckpt = getattr(workflow, "checkpoint", None)
+                if wf_ckpt is not None and any(
+                    getattr(wf_ckpt, f"{f}_override", None) is not None
+                    for f in explicit_cadence_fields
+                ):
+                    force_new_revision = True
+                if not force_new_revision and callable(
+                    eff_pol_fn := getattr(workflow, "effective_exploration_policy", None)
+                ):
+                    eff_pol = eff_pol_fn()
+                    if eff_pol.has_overrides or any(
+                        getattr(eff_pol, f) != getattr(task_submission.constraints, f)
+                        for f in explicit_cadence_fields
+                    ):
+                        force_new_revision = True
+                if not force_new_revision and callable(
+                    list_inners := getattr(
+                        workflow, "list_existing_managed_inner_directories", None
+                    )
+                ):
+                    for inner_dir in list_inners():
+                        inner_pol = resolve_exploration_cadence_policy(inner_dir)
+                        if inner_pol.has_overrides or any(
+                            getattr(inner_pol, f) != getattr(task_submission.constraints, f)
+                            for f in explicit_cadence_fields
+                        ):
+                            force_new_revision = True
+                            break
             revision = workflow.task.publish_task(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
+                explicit_cadence_fields=frozenset(explicit_cadence_fields),
+                force_new_revision=force_new_revision,
             )
             workflow.subworkflow_reparse_task = False
             workflow.can_clear_task_stop = False

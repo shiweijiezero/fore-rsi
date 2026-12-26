@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from jinja2 import TemplateError
 from loguru import logger
+from pydantic import BaseModel
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
@@ -52,21 +53,30 @@ from forersi.workflow_runtimes.subworkflows import (
 from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
+from forersi.workflow_runtimes.task_state import (
+    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+    ExplorationCadencePolicy,
+    is_cadence_override_superseded,
+    parse_task_exploration_policy,
+    read_latest_task_revision_with_number,
+    read_task_cadence_revisions,
+    read_task_revision_by_number,
+    resolve_exploration_cadence_policy,
+)
 
 from . import PROMPTS_DIR
 from .checkpoint import (
     AUDITORS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     SidecarWatchdogCheckpoint,
+    format_active_wake_policy_summary,
 )
-from .watchdog_loop import (
+from .tools import (
     AuditorAgent,
     CoordinatorAgent,
-    format_active_wake_policy_summary,
     resolve_target_task_declaration_path,
-    run_watchdog_loop,
 )
+from .watchdog_loop import run_watchdog_loop
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -176,7 +186,7 @@ class SidecarWatchdogWorkflow(
                 group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
             ) is not None:
                 for member in list(group.agents.values()):
-                    await member.retire_if_over_quota()
+                    await self.retire_member_if_over_quota(member)
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self)
 
@@ -400,7 +410,47 @@ class SidecarWatchdogWorkflow(
         raw_decl_path = resolve_target_task_declaration_path(target_root) or (
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
         )
-        policy = resolve_exploration_cadence_policy(inner_dir or target_root)
+        parent_ckpt = getattr(parent, "checkpoint", None) if parent is not None else None
+        parent_ckpt_json = (
+            parent_ckpt.model_dump(mode="json")
+            if isinstance(parent_ckpt, BaseModel)
+            and hasattr(parent_ckpt, "watchdog_reflection_interval_override")
+            else None
+        )
+        target_policy = resolve_exploration_cadence_policy(
+            target_root,
+            checkpoint_data=parent_ckpt_json,
+        )
+        reflection_interval = self.effective_watchdog_reflection_interval(
+            target_root,
+            inner_dir=inner_dir,
+        )
+        if (
+            inner_dir is not None
+            and inner_dir != target_root
+            and read_latest_task_revision_with_number(inner_dir)[0] > 0
+        ):
+            inner_policy = resolve_exploration_cadence_policy(inner_dir)
+            policy = ExplorationCadencePolicy(
+                max_inflight_syntheses=inner_policy.max_inflight_syntheses,
+                min_non_merge_nodes_between_syntheses=inner_policy.min_non_merge_nodes_between_syntheses,
+                impasse_restudy_streak=inner_policy.impasse_restudy_streak,
+                knowledge_curation_interval=target_policy.knowledge_curation_interval,
+                watchdog_reflection_interval=reflection_interval,
+                has_overrides=target_policy.has_overrides or inner_policy.has_overrides,
+            )
+        else:
+            policy = ExplorationCadencePolicy(
+                max_inflight_syntheses=target_policy.max_inflight_syntheses,
+                min_non_merge_nodes_between_syntheses=target_policy.min_non_merge_nodes_between_syntheses,
+                impasse_restudy_streak=target_policy.impasse_restudy_streak,
+                knowledge_curation_interval=target_policy.knowledge_curation_interval,
+                watchdog_reflection_interval=reflection_interval,
+                has_overrides=(
+                    target_policy.has_overrides
+                    or reflection_interval != target_policy.watchdog_reflection_interval
+                ),
+            )
         return {
             **inherited,
             "session_directory": self.session_directory,
@@ -430,11 +480,104 @@ class SidecarWatchdogWorkflow(
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
+            "watchdog_reflection_interval": reflection_interval,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,
             ),
         }
+
+    def _resolve_reflection_policy_root(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> Path:
+        """Return the authoritative session root owning `watchdog_reflection_interval`."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        if read_latest_task_revision_with_number(resolved_target)[0] > 0:
+            return resolved_target
+        resolved_inner = inner_dir or self.resolve_managed_inner_session_dir(resolved_target)
+        if (
+            resolved_inner is not None
+            and read_latest_task_revision_with_number(resolved_inner)[0] > 0
+        ):
+            return resolved_inner
+        return resolved_target
+
+    def effective_watchdog_reflection_interval(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> int:
+        """Resolve active `watchdog_reflection_interval` (`0` disables periodic owner reflection)."""
+        policy_root = self._resolve_reflection_policy_root(target_dir, inner_dir=inner_dir)
+        parent = self.attached_parent
+        parent_ckpt = getattr(parent, "checkpoint", None) if parent is not None else None
+        if isinstance(parent_ckpt, BaseModel) and hasattr(
+            parent_ckpt, "watchdog_reflection_interval_override"
+        ):
+            if self.checkpoint.watchdog_reflection_interval_override is not None:
+                self.checkpoint.watchdog_reflection_interval_override = None
+                self.checkpoint.reflection_policy_revision = 0
+            return resolve_exploration_cadence_policy(
+                policy_root,
+                checkpoint_data=parent_ckpt.model_dump(mode="json"),
+            ).watchdog_reflection_interval
+
+        latest_num, latest_payload = read_latest_task_revision_with_number(policy_root)
+        local_override = self.checkpoint.watchdog_reflection_interval_override
+        if local_override is not None:
+            rec_rev = self.checkpoint.reflection_policy_revision
+            if rec_rev > 0 and latest_num > rec_rev and latest_payload is not None:
+                prior_payload = read_task_revision_by_number(policy_root, rec_rev)
+                if is_cadence_override_superseded(
+                    "watchdog_reflection_interval",
+                    policy_revision=rec_rev,
+                    latest_revision=latest_num,
+                    current_value=parse_task_exploration_policy(
+                        latest_payload
+                    ).watchdog_reflection_interval,
+                    recorded_value=(
+                        parse_task_exploration_policy(prior_payload).watchdog_reflection_interval
+                        if prior_payload is not None
+                        else None
+                    ),
+                    explicit_cadence_revisions=read_task_cadence_revisions(policy_root),
+                ):
+                    self.checkpoint.watchdog_reflection_interval_override = None
+                    self.checkpoint.reflection_policy_revision = 0
+                    local_override = None
+        if local_override is not None:
+            return max(0, int(local_override))
+        if latest_num > 0:
+            return resolve_exploration_cadence_policy(
+                policy_root,
+                revision_payload=latest_payload,
+                revision_number=latest_num,
+            ).watchdog_reflection_interval
+        own_rev = self.task.current_task
+        if own_rev is not None:
+            return max(0, int(own_rev.task_submission.constraints.watchdog_reflection_interval))
+        return DEFAULT_WATCHDOG_REFLECTION_INTERVAL
+
+    def apply_local_reflection_interval_override(
+        self,
+        interval: int,
+        *,
+        target_dir: Path | None = None,
+        inner_dir: Path | None = None,
+    ) -> int:
+        """Persist a live `watchdog_reflection_interval` override on `SidecarWatchdogCheckpoint`."""
+        clean_val = max(0, int(interval))
+        policy_root = self._resolve_reflection_policy_root(target_dir, inner_dir=inner_dir)
+        latest_num, _ = read_latest_task_revision_with_number(policy_root)
+        self.checkpoint.watchdog_reflection_interval_override = clean_val
+        self.checkpoint.reflection_policy_revision = latest_num if latest_num > 0 else 1
+        return clean_val
 
     # ------------------------------------------------------------------
     # Target-session binding, parent sync, member provisioning, and prompt rendering
@@ -526,6 +669,18 @@ class SidecarWatchdogWorkflow(
         ):
             had_synced_revision = self.synced_parent_revision >= 0
             revision_bumped = parent_revision.revision_number != self.synced_parent_revision
+            previous_parent_rev = (
+                next(
+                    (
+                        cand
+                        for cand in parent.task.task_revisions
+                        if cand.revision_number == self.synced_parent_revision
+                    ),
+                    None,
+                )
+                if had_synced_revision
+                else None
+            )
             self.cached_standby_targets = parent.cached_standby_targets
             effective_roles = await self.with_standby_harness_allocations(
                 self.effective_team_roles(new_submission.agent_team.roles),
@@ -553,10 +708,14 @@ class SidecarWatchdogWorkflow(
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
             self.synced_auditor_allocations = next_auditor_allocs
+            requirements_changed = had_synced_revision and (
+                previous_parent_rev is None
+                or not parent.same_task_requirements(previous_parent_rev, parent_revision)
+            )
             if (
                 not disabled_on_parent
-                and had_synced_revision
                 and revision_bumped
+                and requirements_changed
                 and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
             ):
                 self.checkpoint.pending_wake_reasons.append("task_revision_updated")
@@ -564,7 +723,7 @@ class SidecarWatchdogWorkflow(
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
         if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:
             for member in list(group.agents.values()):
-                await member.retire_if_over_quota()
+                await self.retire_member_if_over_quota(member)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if disabled_on_parent:

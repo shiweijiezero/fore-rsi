@@ -49,6 +49,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
 from forersi.workflow_runtimes.pool_handoff import (
     collect_recent_dead_end_autopsies,
 )
+from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
@@ -72,9 +73,9 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
+    build_default_boundary_briefing,
     check_boundary_rotation_due,
     clear_pending_turn1_briefing,
-    rebind_pending_turn1_briefing,
     retire_agent_onto_successor_seat,
     write_pending_turn1_briefing,
 )
@@ -2680,12 +2681,11 @@ class ExplorerPoolDriver:
                     prior_full,
                 )
                 slot.agent = None
-            if slot.pending_failover_briefing_member:
+            if prior_short_name:
                 clear_pending_turn1_briefing(
                     self.workflow.workflow_runtime_directory,
-                    slot.pending_failover_briefing_member,
+                    f"{EXPLORERS_WORKGROUP_NAME}/{prior_short_name}",
                 )
-                slot.pending_failover_briefing_member = None
             slot.preferred_settings = None
             slot.preferred_profile = None
             if slot.slot_index >= self.workflow.authorized_explorer_slots():
@@ -2810,15 +2810,9 @@ class ExplorerPoolDriver:
         record_draft: Path | None = None,
         spec_draft: Path | None = None,
     ) -> bool:
-        """Retire idle over-quota `slot.agent` under `self._slot_lock(slot.slot_index)`, preserving Turn-1 state."""
+        """Retire idle over-quota `slot.agent` under `self._slot_lock(slot.slot_index)` onto its successor seat."""
         agent = slot.agent
-        if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
-            return False
-        if (
-            agent.foreground_turn_lock.locked()
-            or agent.agent_runtime.turn_active
-            or not self.workflow.agent_scheduler.is_agent_over_quota(agent)
-        ):
+        if agent is None or not agent.can_retire_if_over_quota():
             return False
         locked_family = self._locked_slot_model_family(slot)
         family_still_configured = locked_family is None or (
@@ -2834,40 +2828,45 @@ class ExplorerPoolDriver:
         ):
             return False
         prior_full_name = agent.get_full_name()
-        draft_dir = self.workflow.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
-        rec_path = record_draft or (draft_dir / "record_draft.md")
-        spc_path = spec_draft or (draft_dir / "spec_draft.md")
-        failover_briefing: Turn1Briefing | None = None
-        if slot.active_item_id is not None and family_still_configured:
-            slot.preserve_existing_drafts_once = True
-            failover_briefing = await asyncio.to_thread(
-                self.build_quota_failover_briefing,
-                slot,
-                prior_member=prior_full_name,
-                reason="Live backend/model allocation switch",
-                record_draft=rec_path,
-                spec_draft=spc_path,
+        keep_seat = (
+            family_still_configured or slot.slot_index < self.workflow.authorized_explorer_slots()
+        )
+        if keep_seat:
+            draft_dir = (
+                self.workflow.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
             )
-        if not await agent.retire_if_over_quota():
-            return False
-        if failover_briefing is not None:
-            write_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
-                prior_full_name,
-                kind="boundary",
+            rec_path = record_draft or (draft_dir / "record_draft.md")
+            spc_path = spec_draft or (draft_dir / "spec_draft.md")
+            if slot.active_item_id is not None and family_still_configured:
+                slot.preserve_existing_drafts_once = True
+                failover_briefing = await asyncio.to_thread(
+                    self.build_quota_failover_briefing,
+                    slot,
+                    prior_member=prior_full_name,
+                    reason="Live backend/model allocation switch",
+                    record_draft=rec_path,
+                    spec_draft=spc_path,
+                )
+            else:
+                failover_briefing = await asyncio.to_thread(
+                    build_default_boundary_briefing,
+                    agent,
+                    kind="boundary",
+                )
+            successor_name = await retire_agent_onto_successor_seat(
+                agent,
                 reason=f"Live backend/model switch from {prior_full_name}",
-                role=agent.role_name,
-                slot_reserved=True,
                 briefing=failover_briefing,
+                planned=False,
             )
-            slot.pending_failover_briefing_member = prior_full_name
+            slot.saved_agent_name = successor_name
+        else:
+            if not await agent.retire_if_over_quota():
+                return False
+            slot.saved_agent_name = None
         slot.agent = None
         slot.preferred_settings = None
         slot.preferred_profile = None
-        if family_still_configured or slot.slot_index < self.workflow.authorized_explorer_slots():
-            slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
-        else:
-            slot.saved_agent_name = None
         self.workflow.save_checkpoint()
         return True
 
@@ -2896,7 +2895,6 @@ class ExplorerPoolDriver:
             successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
             slot.agent = None
             slot.saved_agent_name = successor_name
-            slot.pending_failover_briefing_member = None
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             return True
@@ -2999,13 +2997,6 @@ class ExplorerPoolDriver:
                 preferred_profile=pref_profile,
                 required_family=locked_family,
             )
-            if slot.pending_failover_briefing_member:
-                rebind_pending_turn1_briefing(
-                    self.workflow.workflow_runtime_directory,
-                    slot.pending_failover_briefing_member,
-                    created.get_full_name(),
-                )
-                slot.pending_failover_briefing_member = None
             slot.agent = created
             slot.saved_agent_name = created.agent_name
             created.bound_slot = slot
@@ -3135,7 +3126,12 @@ class ExplorerPoolDriver:
             if self.baseline_claim_owner_slot == slot.slot_index:
                 self.baseline_claim_owner_slot = None
 
-        async def handoff_slot_before_replace() -> None:
+        prior_short = agent.agent_name
+        successor_short = ""
+        failover_briefing: Turn1Briefing | None = None
+
+        async def assign_slot_successor_before_replace() -> None:
+            nonlocal successor_short, failover_briefing
             if slot.active_item_id is not None:
                 slot.preserve_existing_drafts_once = True
                 failover_briefing = await asyncio.to_thread(
@@ -3146,33 +3142,52 @@ class ExplorerPoolDriver:
                     record_draft=record_draft,
                     spec_draft=spec_draft,
                 )
-                write_pending_turn1_briefing(
-                    self.workflow.workflow_runtime_directory,
-                    prior_full_name,
+            else:
+                failover_briefing = await asyncio.to_thread(
+                    build_default_boundary_briefing,
+                    agent,
                     kind="boundary",
-                    reason=f"Quota failover from {prior_full_name}: {error}",
-                    role=agent.role_name,
-                    slot_reserved=True,
-                    briefing=failover_briefing,
                 )
-                slot.pending_failover_briefing_member = prior_full_name
             slot.agent = None
-            slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
+            successor_short = agent.workgroup.allocate_successor_member_name(prior_short)
+            slot.saved_agent_name = successor_short
 
         locked_family = self._locked_slot_model_family(slot)
-        if not await self.workflow.resolve_quota_exhaustion(
+        replaced = await self.workflow.resolve_quota_exhaustion(
             agent,
             error,
             required_roles=(ExplorerAgent,),
             required_family=locked_family,
             on_pause=preserve_slot_on_pause,
-            before_replace=handoff_slot_before_replace,
-        ):
+            before_replace=assign_slot_successor_before_replace,
+        )
+        if not replaced:
             if locked_family is not None and self._session_has_other_live_progress(slot):
                 await agent.set_state(AgentState.QUOTA_EXHAUSTED)
                 self.workflow.publish_agent_states()
                 return
             raise error
+        if successor_short:
+            if moved_inbox := agent.workgroup.saved_inboxes.pop(prior_short, None):
+                agent.workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+            await asyncio.to_thread(
+                persist_rotation_seat_heritage,
+                agent,
+                predecessor_member=prior_full_name,
+                target_agent_name=successor_short,
+            )
+            write_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                f"{EXPLORERS_WORKGROUP_NAME}/{successor_short}",
+                kind="boundary",
+                reason=f"Quota failover from {prior_full_name}: {error}",
+                role=agent.role_name,
+                slot_reserved=True,
+                briefing=failover_briefing,
+                predecessor_member=prior_full_name,
+                ledger_member=prior_full_name,
+            )
+            self.workflow.save_checkpoint()
 
 
 def _select_starting_anchor_entries(

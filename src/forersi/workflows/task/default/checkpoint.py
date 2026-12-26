@@ -117,6 +117,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     min_non_merge_nodes_between_syntheses_override: int | None = None
     impasse_restudy_streak_override: int | None = None
     knowledge_curation_interval_override: int | None = None
+    watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
     last_infra_frontier_id: str | None = None

@@ -1373,7 +1373,7 @@ def _summarize_evaluation_queue_backlog(
 
 
 def _format_synthesis_policy_line(ctx: _SessionTelemetryContext, *, label: str) -> str:
-    """Render active multi-parent synthesis, impasse-restudy, and knowledge-curation cadence."""
+    """Render active multi-parent synthesis, impasse-restudy, knowledge, and Watchdog reflection cadence."""
     pol = ctx.exploration_policy
     cadence_txt = pool_mod.format_synthesis_cadence_summary(
         ctx.items,
@@ -1386,16 +1386,21 @@ def _format_synthesis_policy_line(ctx: _SessionTelemetryContext, *, label: str) 
         if pol.knowledge_curation_interval > 0
         else "`0` (disabled)"
     )
+    refl_txt = (
+        f"every `{pol.watchdog_reflection_interval}` check-in(s)"
+        if pol.watchdog_reflection_interval > 0
+        else "`0` (disabled)"
+    )
     return (
         f"- {label}{ovr}: {cadence_txt}; impasse restudy streak `{pol.impasse_restudy_streak}`; "
-        f"live knowledge curation interval {cur_txt}."
+        f"live knowledge curation interval {cur_txt}; Watchdog owner reflection {refl_txt}."
     )
 
 
 def _build_eval_pipeline_lines(
     ctx: _SessionTelemetryContext, *, frontier: _FrontierSummary
 ) -> list[str]:
-    """Assemble shared evaluation queue backlog, turnaround economics, expected ambition, longitudinal accuracy, and unabsorbed node lines."""
+    """Assemble shared evaluation queue backlog, turnaround economics, node velocity/ROI, expected ambition, longitudinal accuracy, and unabsorbed node lines."""
     q_stats, q_line = _summarize_evaluation_queue_backlog(ctx)
     turnaround = summarize_evaluation_turnaround_telemetry(
         ctx.items, oldest_queued_wait_seconds=int(q_stats.get("oldest_wait_seconds") or 0)
@@ -1412,6 +1417,7 @@ def _build_eval_pipeline_lines(
     candidates = (
         q_line,
         f"- Evaluation turnaround economics: {turnaround}." if turnaround else "",
+        _build_node_velocity_and_token_roi_line(ctx, frontier=frontier),
         _build_inflight_expected_ambition_line(ctx, frontier=frontier),
         (
             f"- Longitudinal expectation vs actual trajectory ({longitudinal})."
@@ -1421,6 +1427,193 @@ def _build_eval_pipeline_lines(
         _build_unabsorbed_adoptable_nodes_line(ctx),
     )
     return [ln for ln in candidates if ln]
+
+
+def _format_brief_node_seconds(seconds: float) -> str:
+    """Format node wall/active seconds compactly as `XhYm`, `Xm`, or `Xs`."""
+    total_s = max(0, round(seconds))
+    mins, secs = divmod(total_s, 60)
+    if mins >= 60:
+        hrs, rem_m = divmod(mins, 60)
+        return f"{hrs}h{rem_m:02d}m" if rem_m else f"{hrs}h"
+    return (
+        f"{mins}m{secs:02d}s" if mins > 0 and secs > 0 else (f"{mins}m" if mins > 0 else f"{secs}s")
+    )
+
+
+def _best_node_net_gain_vs_strongest_parent(
+    item: ExplorationItem,
+    ctx: _SessionTelemetryContext,
+    frontier: _FrontierSummary,
+) -> tuple[float | None, str]:
+    """Return `(best_relative_pct, parent_label)` across `item`'s valid (or reference) measurements."""
+    valid_ms = [m for m in item.measurements if m.status == "valid" and m.value is not None]
+    pool_ms = valid_ms or [
+        m for m in item.measurements if m.status == "reference" and m.value is not None
+    ]
+    best_pct: float | None = None
+    best_lbl = ""
+    adopted = set(item.adopted_conditions)
+    ordered_ms = sorted(pool_ms, key=lambda m: 0 if m.condition in adopted else 1)
+    for m in ordered_ms:
+        if m.value is None:
+            continue
+        ckey = mc.comparison_key(m)
+        p_sum = mc.resolve_parent_metric_anchors(
+            item, ckey, ctx.items_by_id, same_run_controls=m.parents
+        )
+        if (sp := p_sum.strongest_parent) is not None:
+            rval, rlbl = sp.value, f"#{sp.resolved_id}"
+        elif (fb := frontier.baselines_by_key.get(ckey)) is not None:
+            rval, rlbl = fb.value, f"#{fb.source.exploration_id}"
+        else:
+            continue
+        pct = mc.relative_improvement_percent(m, rval)
+        if pct is not None and (best_pct is None or pct > best_pct):
+            best_pct = pct
+            best_lbl = f"{rlbl}{' (screen)' if m.status == 'reference' else ''}"
+    return best_pct, best_lbl
+
+
+def _build_node_velocity_and_token_roi_line(
+    ctx: _SessionTelemetryContext, *, frontier: _FrontierSummary
+) -> str:
+    """Summarize wave-over-wave node turnaround acceleration, per-node net breakthrough, and token/USD ROI."""
+    ordered_items = [
+        it
+        for _, it in sorted(
+            enumerate(ctx.items), key=lambda e: pool_mod.item_settlement_order_key(e[0], e[1])
+        )
+        if it.exploration_id not in (None, BASELINE_ID) and it.reused_from is None
+    ]
+    settled_emp = [
+        it
+        for it in ordered_items
+        if it.status in ("mature", "retired") and not pool_mod.is_zero_hardware_local_retirement(it)
+    ]
+    active_items = [
+        it
+        for it in ctx.items
+        if it.exploration_id not in (None, BASELINE_ID)
+        and it.reused_from is None
+        and it.status in pool_mod.ACTIVE_EXPLORATION_STATUSES
+    ]
+    if not settled_emp and not active_items:
+        return ""
+
+    clauses: list[str] = []
+    durs = [
+        float(d)
+        for _, it in sorted(
+            enumerate(ctx.items),
+            key=lambda e: (
+                float(e[1].started_at_seconds)
+                if e[1].started_at_seconds is not None
+                else float("inf"),
+                e[0],
+            ),
+        )
+        if it.exploration_id not in (None, BASELINE_ID)
+        and it.reused_from is None
+        and it.status in ("mature", "retired")
+        and not pool_mod.is_zero_hardware_local_retirement(it)
+        and (d := it.node_duration_seconds(ctx.usage.active_seconds)) is not None
+        and d > 0
+    ]
+    settled_p50 = float(median(durs)) if durs else 0.0
+    if len(durs) >= 4:
+        mid = len(durs) // 2
+        early_p50 = float(median(durs[:mid]))
+        recent_p50 = float(median(durs[mid:]))
+        if early_p50 > 0 and recent_p50 > 0:
+            if recent_p50 <= early_p50 * 0.9:
+                trend_tag = f"{early_p50 / recent_p50:.1f}x faster"
+            elif recent_p50 >= early_p50 * 1.1:
+                trend_tag = f"{recent_p50 / early_p50:.1f}x slower"
+            else:
+                trend_tag = "steady pace"
+            clauses.append(
+                f"turnaround trend: early wave p50 `{_format_brief_node_seconds(early_p50)}` -> "
+                f"recent wave p50 `{_format_brief_node_seconds(recent_p50)}` ({trend_tag})"
+            )
+    elif durs:
+        clauses.append(
+            f"settled node turnaround p50 `{_format_brief_node_seconds(settled_p50)}` across {len(durs)} node(s)"
+        )
+
+    recent_entries: list[str] = []
+    for it in settled_emp[-4:]:
+        eid = it.exploration_id or "?"
+        nu = ctx.usage.by_node.get(eid)
+        dur_val = it.node_duration_seconds(ctx.usage.active_seconds) or 0.0
+        pct, plbl = _best_node_net_gain_vs_strongest_parent(it, ctx, frontier)
+        if pct is not None:
+            gain_tag = f"{mc.format_improvement_percent(pct)} vs {plbl}"
+        elif it.status == "mature" and not it.adopted_conditions:
+            gain_tag = "stepping-stone `adopted_conditions=[]`"
+        else:
+            gain_tag = "no valid gain"
+        cost_tag = (
+            f"{format_usd(nu.cost_usd)} / {format_token_count(nu.total_tokens)} tok"
+            if nu is not None and (nu.cost_usd > 0 or nu.total_tokens > 0)
+            else "0 tok"
+        )
+        recent_entries.append(
+            f"`#{eid}` (`{it.status}`, {_format_brief_node_seconds(dur_val)}, {cost_tag} -> {gain_tag})"
+        )
+    if recent_entries:
+        clauses.append(f"recent node breakthrough & spend ROI: {', '.join(recent_entries)}")
+
+    zero_win_nodes: list[tuple[str, float, int]] = []
+    for it in ordered_items:
+        if it.status not in ("mature", "retired"):
+            continue
+        eid = it.exploration_id or ""
+        nu = ctx.usage.by_node.get(eid)
+        if nu is None or (nu.cost_usd <= 0.0 and nu.total_tokens <= 0):
+            continue
+        pct, _ = _best_node_net_gain_vs_strongest_parent(it, ctx, frontier)
+        is_positive_or_stone = it.status == "mature" and (
+            not it.adopted_conditions or (pct is not None and pct > 0.0)
+        )
+        if not is_positive_or_stone:
+            zero_win_nodes.append((eid, nu.cost_usd, nu.total_tokens))
+    if zero_win_nodes:
+        zw_usd = sum(r[1] for r in zero_win_nodes)
+        zw_tok = sum(r[2] for r in zero_win_nodes)
+        top_zw = sorted(zero_win_nodes, key=lambda r: (-r[1], -r[2]))[:2]
+        top_txt = ", ".join(
+            f"`#{eid}` {format_usd(c)}/{format_token_count(t)} tok" for eid, c, t in top_zw
+        )
+        clauses.append(
+            f"non-advancing settled burn: {format_usd(zw_usd)} ({format_token_count(zw_tok)} tok) "
+            f"across {len(zero_win_nodes)} node(s) (heaviest: {top_txt})"
+        )
+
+    drag_floor_s = max(settled_p50 * 1.25, 900.0) if settled_p50 > 0 else 1800.0
+    inflight_drags: list[str] = []
+    for it in active_items:
+        eid = it.exploration_id or "?"
+        dur_val = float(it.node_duration_seconds(ctx.usage.active_seconds) or 0.0)
+        nu = ctx.usage.by_node.get(eid)
+        tok = nu.total_tokens if nu is not None else 0
+        usd = nu.cost_usd if nu is not None else 0.0
+        has_eval = bool(it.measurements or it.prior_stage_evaluations)
+        if (
+            it.status == "exploring"
+            and not has_eval
+            and (dur_val >= drag_floor_s or tok >= 250_000)
+        ):
+            inflight_drags.append(
+                f"`#{eid}` (`exploring` {_format_brief_node_seconds(dur_val)}, "
+                f"{format_usd(usd)}/{format_token_count(tok)} tok, 0 shared evals yet)"
+            )
+    if inflight_drags:
+        clauses.append(f"in-flight high-burn unqueued watch: {', '.join(inflight_drags[:3])}")
+
+    return (
+        f"- Node breakthrough velocity and token/USD ROI: {'; '.join(clauses)}." if clauses else ""
+    )
 
 
 def _resolve_inflight_item_eval_mode(ctx: _SessionTelemetryContext, eid: str) -> str:

@@ -72,6 +72,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
     exploration_policy_revision: int = 0
     knowledge_curation_interval_override: int | None = None
+    watchdog_reflection_interval_override: int | None = None
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

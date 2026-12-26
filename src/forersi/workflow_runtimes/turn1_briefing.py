@@ -102,6 +102,7 @@ __all__ = [
     "Turn1Briefing",
     "VerifiedFact",
     "build_agent_compaction_note",
+    "build_default_boundary_briefing",
     "check_boundary_rotation_due",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",
@@ -109,7 +110,6 @@ __all__ = [
     "observe_agent_prompt_tokens",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
-    "rebind_pending_turn1_briefing",
     "render_turn1_briefing_markdown",
     "retire_agent_onto_successor_seat",
     "rotate_agent_conversation",
@@ -566,30 +566,46 @@ async def retire_agent_onto_successor_seat(
     briefing: Turn1Briefing | None = None,
     planned: bool = True,
 ) -> str:
-    """Archive `agent` as `RETIRED` in its workgroup and arm a Turn-1 briefing for its `-2/-3/-4` successor seat."""
+    """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
+    import asyncio
+
+    from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
+
     wg = agent.workgroup
     prior_short = agent.agent_name
     prior_full = agent.get_full_name()
     role_name = agent.role_name
+    is_non_blind = role_name != "Checker"
     runtime_dir = agent.base_workflow.workflow_runtime_directory
-    effective_briefing = briefing or build_default_boundary_briefing(agent, kind="boundary")
+    effective_briefing = (
+        (briefing or build_default_boundary_briefing(agent, kind="boundary"))
+        if is_non_blind
+        else None
+    )
     successor_name = wg.allocate_successor_member_name(prior_short)
     successor_full = f"{wg.workgroup_name}/{successor_name}"
     await wg.discard_member(agent, forget_saved_name=True)
-    if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
-        wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
-    write_pending_turn1_briefing(
-        runtime_dir,
-        successor_full,
-        kind="boundary",
-        reason=reason,
-        role=role_name,
-        planned=planned,
-        slot_reserved=True,
-        briefing=effective_briefing,
-        predecessor_member=prior_full,
-        ledger_member=prior_full,
-    )
+    if is_non_blind:
+        if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
+            wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
+        await asyncio.to_thread(
+            persist_rotation_seat_heritage,
+            agent,
+            predecessor_member=prior_full,
+            target_agent_name=successor_name,
+        )
+        write_pending_turn1_briefing(
+            runtime_dir,
+            successor_full,
+            kind="boundary",
+            reason=reason,
+            role=role_name,
+            planned=planned,
+            slot_reserved=True,
+            briefing=effective_briefing,
+            predecessor_member=prior_full,
+            ledger_member=prior_full,
+        )
     logger.info(
         "Retired {} at clean boundary ({}) onto successor seat {} with pending Turn-1 briefing.",
         prior_full,
@@ -812,34 +828,6 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
     with suppress(OSError):
         (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
-
-
-def rebind_pending_turn1_briefing(
-    runtime_dir: Path,
-    from_member: str,
-    to_member: str,
-) -> bool:
-    """Atomically transfer a slot's `.pending.json` marker from `from_member` to `to_member`."""
-    clean_from = from_member.strip().strip("/")
-    clean_to = to_member.strip().strip("/")
-    if not clean_from or not clean_to or clean_from == clean_to:
-        return False
-    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
-    src_stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_from) or "member"
-    dst_stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_to) or "member"
-    src_marker = briefings_dir / f"{src_stem}.pending.json"
-    dst_marker = briefings_dir / f"{dst_stem}.pending.json"
-    if not src_marker.is_file():
-        return False
-    with suppress(OSError, json.JSONDecodeError, TypeError):
-        raw = json.loads(src_marker.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            raw["member"] = clean_to
-            raw.pop("slot_reserved", None)
-            write_private_text(src_marker, json.dumps(raw, ensure_ascii=False) + "\n")
-        replace_path(src_marker, dst_marker)
-        return True
-    return False
 
 
 def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:

@@ -353,7 +353,7 @@ class AttachedKnowledgeLiveSidecar:
                         ) is not None:
                             for member in list(group.members_of_role(KnowledgeAgent)):
                                 if not member.is_starting:
-                                    await member.retire_if_over_quota()
+                                    await sub_wf.retire_member_if_over_quota(member)
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)

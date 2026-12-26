@@ -287,7 +287,6 @@ class ExplorerSlot:
     kick_reset_target: ExplorerStep | None = None
     kick_preserve_node: bool = False
     preserve_existing_drafts_once: bool = False
-    pending_failover_briefing_member: str | None = None
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
