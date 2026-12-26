@@ -406,7 +406,12 @@ class SidecarWatchdogWorkflow(
         raw_decl_path = resolve_target_task_declaration_path(target_root) or (
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
         )
-        policy = resolve_exploration_cadence_policy(inner_dir or target_root)
+        policy_root = (
+            inner_dir
+            if inner_dir is not None and read_latest_task_revision_with_number(inner_dir)[0] > 0
+            else target_root
+        )
+        policy = resolve_exploration_cadence_policy(policy_root)
         reflection_interval = self.effective_watchdog_reflection_interval(
             target_root,
             inner_dir=inner_dir,
@@ -447,6 +452,24 @@ class SidecarWatchdogWorkflow(
             ),
         }
 
+    def _resolve_reflection_policy_root(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> Path:
+        """Return the active session root owning `TaskRevision` cadence constraints."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        resolved_inner = inner_dir or self.resolve_managed_inner_session_dir(resolved_target)
+        if (
+            resolved_inner is not None
+            and read_latest_task_revision_with_number(resolved_inner)[0] > 0
+        ):
+            return resolved_inner
+        return resolved_target
+
     def effective_watchdog_reflection_interval(
         self,
         target_dir: Path | None = None,
@@ -454,11 +477,7 @@ class SidecarWatchdogWorkflow(
         inner_dir: Path | None = None,
     ) -> int:
         """Resolve active `watchdog_reflection_interval` (`0` disables periodic owner reflection)."""
-        resolved_target = (
-            target_dir or self.resolve_target_session_dir() or self.session_directory
-        ).resolve()
-        resolved_inner = inner_dir or self.resolve_managed_inner_session_dir(resolved_target)
-        policy_root = resolved_inner or resolved_target
+        policy_root = self._resolve_reflection_policy_root(target_dir, inner_dir=inner_dir)
         latest_num, latest_payload = read_latest_task_revision_with_number(policy_root)
         local_override = self.checkpoint.watchdog_reflection_interval_override
         if local_override is not None:
@@ -495,10 +514,7 @@ class SidecarWatchdogWorkflow(
     ) -> int:
         """Persist a live `watchdog_reflection_interval` override on `SidecarWatchdogCheckpoint`."""
         clean_val = max(0, int(interval))
-        resolved_target = (
-            target_dir or self.resolve_target_session_dir() or self.session_directory
-        ).resolve()
-        policy_root = inner_dir or self.resolve_managed_inner_session_dir(resolved_target) or resolved_target
+        policy_root = self._resolve_reflection_policy_root(target_dir, inner_dir=inner_dir)
         latest_num, _ = read_latest_task_revision_with_number(policy_root)
         self.checkpoint.watchdog_reflection_interval_override = clean_val
         self.checkpoint.reflection_policy_revision = latest_num if latest_num > 0 else 1
@@ -594,6 +610,18 @@ class SidecarWatchdogWorkflow(
         ):
             had_synced_revision = self.synced_parent_revision >= 0
             revision_bumped = parent_revision.revision_number != self.synced_parent_revision
+            previous_parent_rev = (
+                next(
+                    (
+                        cand
+                        for cand in parent.task.task_revisions
+                        if cand.revision_number == self.synced_parent_revision
+                    ),
+                    None,
+                )
+                if had_synced_revision
+                else None
+            )
             self.cached_standby_targets = parent.cached_standby_targets
             effective_roles = await self.with_standby_harness_allocations(
                 self.effective_team_roles(new_submission.agent_team.roles),
@@ -621,10 +649,14 @@ class SidecarWatchdogWorkflow(
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
             self.synced_auditor_allocations = next_auditor_allocs
+            requirements_changed = had_synced_revision and (
+                previous_parent_rev is None
+                or not parent.same_task_requirements(previous_parent_rev, parent_revision)
+            )
             if (
                 not disabled_on_parent
-                and had_synced_revision
                 and revision_bumped
+                and requirements_changed
                 and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
             ):
                 self.checkpoint.pending_wake_reasons.append("task_revision_updated")
@@ -632,7 +664,7 @@ class SidecarWatchdogWorkflow(
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
         if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:
             for member in list(group.agents.values()):
-                await member.retire_if_over_quota()
+                await self.retire_member_if_over_quota(member)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if disabled_on_parent:

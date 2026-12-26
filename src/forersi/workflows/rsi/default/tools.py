@@ -76,7 +76,7 @@ from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.principles import PRINCIPLES_DIR, resolve_principle_paths
-from forersi.workflows.sidecar.watchdog.watchdog_loop import WATCHDOG_CAUSAL_RESET_FILENAME
+from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
 from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
@@ -484,6 +484,7 @@ class SupervisorAgent(BaseAgent):
                 if resolved_outer_kbs:
                     snapshot_session_knowledge(inner_dir, resolved_outer_kbs, additive=True)
 
+        outer_cadence = self.workflow.effective_exploration_policy()
         inner_rev_path: str | None = None
         if has_explicit_submission:
             base_sub = resolve_coordinator_task_submission(
@@ -491,8 +492,21 @@ class SupervisorAgent(BaseAgent):
                 submission_file,
                 session_directory=self.workflow.session_directory,
             )
+            explicit_c_fields = base_sub.constraints.model_fields_set
+            inherited_cadence = {
+                field_name: getattr(outer_cadence, field_name)
+                for field_name in (
+                    "max_inflight_syntheses",
+                    "min_non_merge_nodes_between_syntheses",
+                    "impasse_restudy_streak",
+                    "knowledge_curation_interval",
+                    "watchdog_reflection_interval",
+                )
+                if field_name not in explicit_c_fields
+            }
             delegated_constraints = base_sub.constraints.model_copy(
                 update={
+                    **inherited_cadence,
                     "cost_budget": None,
                     "token_budget": None,
                     "time_budget": None,
@@ -555,6 +569,11 @@ class SupervisorAgent(BaseAgent):
             )
             delegated_constraints = base_sub.constraints.model_copy(
                 update={
+                    "max_inflight_syntheses": outer_cadence.max_inflight_syntheses,
+                    "min_non_merge_nodes_between_syntheses": outer_cadence.min_non_merge_nodes_between_syntheses,
+                    "impasse_restudy_streak": outer_cadence.impasse_restudy_streak,
+                    "knowledge_curation_interval": outer_cadence.knowledge_curation_interval,
+                    "watchdog_reflection_interval": outer_cadence.watchdog_reflection_interval,
                     "cost_budget": None,
                     "token_budget": None,
                     "time_budget": None,

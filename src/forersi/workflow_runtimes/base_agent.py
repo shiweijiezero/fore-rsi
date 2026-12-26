@@ -2526,14 +2526,8 @@ class BaseAgent:
         """Rotate to a fresh conversation with an on-disk handoff card when thresholds are met."""
         return await rotate_agent_conversation(self)
 
-    async def retire_if_over_quota(self) -> bool:
-        """Retire and discard this agent at an idle turn boundary when its scheduler slot is over quota.
-
-        Never interrupts an active foreground turn (`foreground_turn_lock` or `turn_active`) and
-        never retires the user-facing entry `Coordinator`. Returns `True` when this member was
-        retired and removed from its `Workgroup` so the caller can spawn a replacement on the
-        updated backend or model.
-        """
+    def can_retire_if_over_quota(self) -> bool:
+        """Return whether this agent is idle, non-entry, and over its current scheduler quota."""
         if (
             self.base_workflow.shutting_down
             or self.is_starting
@@ -2546,7 +2540,17 @@ class BaseAgent:
             or self.state.is_terminal
         ):
             return False
-        if not self.agent_scheduler.is_agent_over_quota(self):
+        return self.agent_scheduler.is_agent_over_quota(self)
+
+    async def retire_if_over_quota(self) -> bool:
+        """Retire and discard this agent at an idle turn boundary when its scheduler slot is over quota.
+
+        Never interrupts an active foreground turn (`foreground_turn_lock` or `turn_active`) and
+        never retires the user-facing entry `Coordinator`. Returns `True` when this member was
+        retired and removed from its `Workgroup` so the caller can spawn a replacement on the
+        updated backend or model.
+        """
+        if not self.can_retire_if_over_quota():
             return False
         logger.info(
             "Retiring idle over-quota agent {} ({}/{}) after live role allocation update.",

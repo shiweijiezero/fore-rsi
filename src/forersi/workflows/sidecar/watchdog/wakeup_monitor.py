@@ -150,7 +150,7 @@ async def wait_for_watchdog_anomaly(
             if not cleaned:
                 continue
             is_urgent = cleaned in urgent_explicit or "all_explorer_slots_parked" in cleaned
-            if cleaned == "operator_intent_updated":
+            if cleaned in ("operator_intent_updated", "task_revision_updated"):
                 if is_urgent or (policy.wake_on_intent_update and not in_quiet_window):
                     reasons.append(cleaned)
                 elif cleaned not in ckpt.deferred_wake_reasons:
@@ -180,12 +180,11 @@ async def wait_for_watchdog_anomaly(
                 reasons.append(cleaned)
 
         if not in_quiet_window:
-            if (
-                policy.wake_on_intent_update
-                and "operator_intent_updated" in ckpt.deferred_wake_reasons
-            ):
-                ckpt.deferred_wake_reasons.remove("operator_intent_updated")
-                reasons.append("operator_intent_updated")
+            if policy.wake_on_intent_update:
+                for intent_reason in ("operator_intent_updated", "task_revision_updated"):
+                    if intent_reason in ckpt.deferred_wake_reasons:
+                        ckpt.deferred_wake_reasons.remove(intent_reason)
+                        reasons.append(intent_reason)
             buffered_parks = [
                 r
                 for r in ckpt.deferred_wake_reasons
@@ -447,7 +446,11 @@ async def wait_for_watchdog_anomaly(
             ):
                 ckpt.next_check_after_seconds = MAX_WATCHDOG_CHECKIN_SECONDS
                 ckpt.next_check_at_epoch = max_due
-        if ckpt.next_check_at_epoch is not None and now_wall >= ckpt.next_check_at_epoch:
+        if (
+            ckpt.next_check_at_epoch is not None
+            and now_wall >= ckpt.next_check_at_epoch
+            and (not in_quiet_window or ckpt.horizon_mode == "tight")
+        ):
             ckpt.next_check_at_epoch = None
             reasons.append("scheduled_adaptive_checkin")
 
@@ -496,7 +499,28 @@ def derive_watchdog_checkin_horizon_seconds(
     inner_dir: Path | None = None,
     fallback_elapsed_seconds: float = 0.0,
 ) -> int | None:
-    """Derive a bounded fallback check-in interval from active experiment leases, node p50, or turn pacing."""
+    """Derive a bounded fallback check-in interval respecting cold-start `#0` coalescing and quiet posture."""
+    ckpt = workflow.checkpoint
+    if not ckpt.initial_checkin_done and not ckpt.seen_baseline_settled:
+        configured_interval = MAX_WATCHDOG_CHECKIN_SECONDS
+        current_rev = workflow.task.current_task
+        if current_rev is not None:
+            raw_cfg = getattr(
+                current_rev.task_submission.agent_team,
+                "watchdog_interval_seconds",
+                None,
+            )
+            if isinstance(raw_cfg, int | float) and not isinstance(raw_cfg, bool) and raw_cfg > 0:
+                configured_interval = int(raw_cfg)
+        return min(
+            MAX_WATCHDOG_CHECKIN_SECONDS,
+            max(300, int(ckpt.wake_policy.min_quiet_seconds), configured_interval),
+        )
+
+    mode = ckpt.horizon_mode
+    mode_floor = 60 if mode == "tight" else (600 if mode == "relaxed" else 300)
+    quiet_floor = max(mode_floor, int(ckpt.wake_policy.min_quiet_seconds))
+
     live_estimates: list[int] = []
     if workflow.attached_parent is not None:
         active_leases = getattr(
@@ -517,18 +541,19 @@ def derive_watchdog_checkin_horizon_seconds(
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
         if inner_base is not None and inner_base > 0:
-            return max(inner_base * 2, 180)
+            return max(inner_base * 2, quiet_floor)
         outer_base = derive_session_checkin_horizon_seconds(
             snap,
             active_estimated_seconds=live_estimates,
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
-        return max(outer_base * 2, 180) if outer_base is not None else None
-    return derive_session_checkin_horizon_seconds(
+        return max(outer_base * 2, quiet_floor) if outer_base is not None else None
+    raw_derived = derive_session_checkin_horizon_seconds(
         snap,
         active_estimated_seconds=live_estimates,
         fallback_elapsed_seconds=fallback_elapsed_seconds,
     )
+    return max(int(raw_derived), quiet_floor) if raw_derived is not None and raw_derived > 0 else None
 
 
 def cap_watchdog_checkin_horizon(

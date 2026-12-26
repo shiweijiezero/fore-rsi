@@ -2253,7 +2253,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 slot_reserved=True,
                 briefing=briefing,
             )
-            slot.pending_failover_briefing_member = slot_member_name
             self.save_checkpoint()
             self.explorers.wake_all()
             return True

@@ -21,7 +21,7 @@ from forersi.workflow_runtimes.subworkflows import (
 )
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
-from .watchdog_loop import AuditorAgent
+from .tools import AuditorAgent
 from .workflow import SidecarWatchdogWorkflow
 
 if TYPE_CHECKING:

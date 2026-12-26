@@ -852,7 +852,7 @@ class LeadCheckerPoolWorkflow[
             if existing_member.agent_runtime.closed or existing_member.state.is_terminal:
                 await group.discard_member(existing_member)
                 continue
-            await existing_member.retire_if_over_quota()
+            await self.retire_member_if_over_quota(existing_member)
         if (
             group.agents
             and not self.agent_scheduler.can_reuse_workgroup(group)
@@ -1016,6 +1016,26 @@ class LeadCheckerPoolWorkflow[
             }
         )
 
+    async def retire_member_if_over_quota(self, member: BaseAgent) -> bool:
+        """Retire an idle over-quota lead or checker member, preserving 4D handoff onto `-2/-3` when lead quota remains."""
+        if not member.can_retire_if_over_quota():
+            return False
+        prior_name = member.agent_name
+        prior_full = member.get_full_name()
+        role_cls = type(member)
+        if member.role_name != "Checker" and self.agent_scheduler.has_healthy_role_quota(role_cls):
+            successor_name = await retire_agent_onto_successor_seat(
+                member,
+                reason=f"Live backend/model switch from {prior_full}",
+                planned=False,
+            )
+            if self.saved_lead_agent_name == prior_name:
+                self.set_saved_lead_agent_name(successor_name)
+            member.workgroup.saved_agent_names[member.role_name] = successor_name
+            self.save_checkpoint()
+            return True
+        return await member.retire_if_over_quota()
+
     async def failover_exhausted_agent(
         self,
         error: AgentQuotaExhaustedError,
@@ -1025,36 +1045,20 @@ class LeadCheckerPoolWorkflow[
         """Mark the exhausted agent's model depleted; replace onto `-2/-3` with 4D heritage when backup quota exists."""
         exhausted_agent = error.agent
         prior_name = exhausted_agent.agent_name if exhausted_agent is not None else ""
+        prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""
         successor_name = ""
+        failover_briefing: Turn1Briefing | None = None
 
-        async def handoff_and_assign_successor() -> None:
-            nonlocal successor_name
+        async def assign_successor_before_replace() -> None:
+            nonlocal successor_name, failover_briefing
             if exhausted_agent is None:
                 return
-            prior_full = exhausted_agent.get_full_name()
             successor_name = exhausted_agent.workgroup.allocate_successor_member_name(prior_name)
-            successor_full = f"{exhausted_agent.workgroup.workgroup_name}/{successor_name}"
             if exhausted_agent.role_name != "Checker":
-                await asyncio.to_thread(
-                    persist_rotation_seat_heritage,
-                    exhausted_agent,
-                    predecessor_member=prior_full,
-                )
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
                     exhausted_agent,
                     reason=str(error),
-                )
-                write_pending_turn1_briefing(
-                    self.workflow_runtime_directory,
-                    successor_full,
-                    kind="boundary",
-                    reason=f"Quota failover from {prior_full}: {error}",
-                    role=exhausted_agent.role_name,
-                    slot_reserved=True,
-                    briefing=failover_briefing,
-                    predecessor_member=prior_full,
-                    ledger_member=prior_full,
                 )
             if self.saved_lead_agent_name == prior_name:
                 setattr(self.checkpoint, self.lead_checkpoint_field, successor_name)
@@ -1071,7 +1075,7 @@ class LeadCheckerPoolWorkflow[
             exhausted_agent,
             error,
             required_roles=required_roles,
-            before_replace=handoff_and_assign_successor,
+            before_replace=assign_successor_before_replace,
         )
         if replaced:
             if (
@@ -1079,12 +1083,30 @@ class LeadCheckerPoolWorkflow[
                 and exhausted_agent.role_name != "Checker"
                 and prior_name
                 and successor_name
-                and (moved_inbox := exhausted_agent.workgroup.saved_inboxes.pop(prior_name, None))
             ):
-                exhausted_agent.workgroup.stash_saved_inbox(
-                    successor_name,
-                    moved_inbox,
-                    prepend=True,
+                if moved_inbox := exhausted_agent.workgroup.saved_inboxes.pop(prior_name, None):
+                    exhausted_agent.workgroup.stash_saved_inbox(
+                        successor_name,
+                        moved_inbox,
+                        prepend=True,
+                    )
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    exhausted_agent,
+                    predecessor_member=prior_full,
+                    target_agent_name=successor_name,
+                )
+                successor_full = f"{exhausted_agent.workgroup.workgroup_name}/{successor_name}"
+                write_pending_turn1_briefing(
+                    self.workflow_runtime_directory,
+                    successor_full,
+                    kind="boundary",
+                    reason=f"Quota failover from {prior_full}: {error}",
+                    role=exhausted_agent.role_name,
+                    slot_reserved=True,
+                    briefing=failover_briefing,
+                    predecessor_member=prior_full,
+                    ledger_member=prior_full,
                 )
                 self.save_checkpoint()
             logger.warning("Failing over after model quota exhaustion: {}", error)
@@ -1771,7 +1793,7 @@ class LeadCheckerPoolWorkflow[
         for wg_name in dict.fromkeys((self.lead_workgroup_name, self.checker_workgroup_name)):
             if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
                 for member in tuple(group.agents.values()):
-                    await member.retire_if_over_quota()
+                    await self.retire_member_if_over_quota(member)
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
         if callable(notify_kb := getattr(self, "notify_knowledge_curation_progress", None)):

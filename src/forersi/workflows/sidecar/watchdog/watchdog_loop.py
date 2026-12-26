@@ -50,29 +50,17 @@ from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tr
 from forersi.workflows.principles import resolve_principle_paths
 
 from .checkpoint import (
-    DEFAULT_FRONTIER_STALL_THRESHOLD,
-    DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS,
-    WatchdogInterventionRecord,
-    WatchdogWakePolicy,
     capture_applied_interventions,
     format_active_wake_policy_summary,
     format_watchdog_self_utilization_telemetry,
-    normalize_watchdog_member_key,
     reconcile_pending_interventions,
 )
 from .tools import (
     AuditorAgent,
-    CoordinatorAgent,
-    WatchdogActionKind,
     WatchdogDecision,
-    WatchdogHorizonMode,
-    WatchdogKickDisposition,
-    resolve_preemptable_target_roles,
-    resolve_steerable_target_members,
     resolve_target_task_declaration_path,
 )
 from .wakeup_monitor import (
-    MAX_WATCHDOG_CHECKIN_SECONDS,
     WATCHDOG_CAUSAL_RESET_FILENAME,
     cap_watchdog_checkin_horizon,
     derive_watchdog_checkin_horizon_seconds,
@@ -83,28 +71,9 @@ if TYPE_CHECKING:
     from .workflow import SidecarWatchdogWorkflow
 
 __all__ = [
-    "DEFAULT_FRONTIER_STALL_THRESHOLD",
-    "DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS",
-    "MAX_WATCHDOG_CHECKIN_SECONDS",
-    "WATCHDOG_CAUSAL_RESET_FILENAME",
-    "AuditorAgent",
-    "CoordinatorAgent",
-    "WatchdogActionKind",
-    "WatchdogDecision",
-    "WatchdogHorizonMode",
-    "WatchdogInterventionRecord",
-    "WatchdogKickDisposition",
-    "WatchdogWakePolicy",
     "apply_watchdog_decision",
-    "derive_watchdog_checkin_horizon_seconds",
-    "format_active_wake_policy_summary",
     "maybe_rotate_watchdog_causally",
-    "normalize_watchdog_member_key",
-    "resolve_preemptable_target_roles",
-    "resolve_steerable_target_members",
-    "resolve_target_task_declaration_path",
     "run_watchdog_loop",
-    "wait_for_watchdog_anomaly",
 ]
 
 
@@ -520,21 +489,29 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         current_fb[len(clean_disp) :].strip() or None
                     )
 
+            if decision.wake_policy is not None:
+                workflow.checkpoint.wake_policy = decision.wake_policy
+            workflow.checkpoint.horizon_mode = decision.horizon_mode
+            active_policy = workflow.checkpoint.wake_policy
+
             metrics_now = await asyncio.to_thread(
                 collect_session_telemetry_metrics,
                 target_dir,
                 pulses=pulses,
             )
-            raw_horizon = (
-                decision.next_check_after_seconds
-                if decision.next_check_after_seconds is not None
-                else derive_watchdog_checkin_horizon_seconds(
+            if decision.next_check_after_seconds is not None:
+                raw_horizon: int | None = (
+                    max(int(decision.next_check_after_seconds), int(active_policy.min_quiet_seconds))
+                    if decision.horizon_mode != "tight" and active_policy.min_quiet_seconds > 0
+                    else int(decision.next_check_after_seconds)
+                )
+            else:
+                raw_horizon = derive_watchdog_checkin_horizon_seconds(
                     workflow,
                     target_dir,
                     inner_dir=inner_target_dir,
                     fallback_elapsed_seconds=float(metrics_now.get("elapsed_seconds") or 0.0),
                 )
-            )
             has_active_work = any(
                 int(metrics_now.get(k) or 0) > 0
                 for k in ("exploring_nodes", "queued_for_experiment_nodes", "experimenting_nodes")
@@ -548,9 +525,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 inner_dir=inner_target_dir,
             )
             now_wall = time.time()
-            if decision.wake_policy is not None:
-                workflow.checkpoint.wake_policy = decision.wake_policy
-            active_policy = workflow.checkpoint.wake_policy
             workflow.checkpoint.quiet_until_epoch = (
                 now_wall + float(active_policy.min_quiet_seconds)
                 if active_policy.min_quiet_seconds > 0
@@ -572,7 +546,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 else None
             )
             workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
-            workflow.checkpoint.horizon_mode = decision.horizon_mode
             workflow.checkpoint.last_checkin_metrics = metrics_now
             workflow.checkpoint.initial_checkin_done = True
             workflow.checkpoint.prior_due_reason = ", ".join(effective_wake_reasons)

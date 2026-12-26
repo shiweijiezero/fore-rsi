@@ -48,7 +48,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
     read_task_stop,
-    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -405,12 +404,19 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 for token in ("rolled_back", "rejected", "kick", "rework", "stagnation")
             )
         )
-        next_review_num = workflow.checkpoint.supervisor_review_number + 1
-        policy_root = inner_dir if inner_dir is not None and inner_dir.is_dir() else workflow.session_directory
-        active_cadence = resolve_exploration_cadence_policy(policy_root)
+        is_diagnose_cycle = state != RsiStep.BOOTSTRAP_BASELINE
+        next_review_num = (
+            workflow.checkpoint.supervisor_review_number + 1
+            if is_diagnose_cycle
+            else workflow.checkpoint.supervisor_review_number
+        )
+        active_cadence = workflow.effective_exploration_policy(inner_dir)
         refl_interval = active_cadence.watchdog_reflection_interval
         is_owner_reflection_turn = (
-            refl_interval > 0 and next_review_num > 0 and next_review_num % refl_interval == 0
+            is_diagnose_cycle
+            and refl_interval > 0
+            and next_review_num > 0
+            and next_review_num % refl_interval == 0
         )
         reflection_cycle_number = (
             next_review_num // refl_interval if is_owner_reflection_turn else 0
@@ -543,7 +549,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         agent=supervisor,
                         step=RsiStep.DIAGNOSE_INNER.value,
                     )
-                workflow.checkpoint.supervisor_review_number += 1
                 last_reviewed_kicks = read_inner_kick_counts(inner_dir)
                 last_reviewed_overlay_settled = (
                     await asyncio.to_thread(
@@ -561,6 +566,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     inner_dir=inner_dir,
                     inner_snap=inner_snap,
                 ):
+                    workflow.checkpoint.supervisor_review_number = next_review_num
                     workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
                     workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
                     feedback = None
@@ -680,6 +686,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 continue
             raise
 
+        if is_diagnose_cycle:
+            workflow.checkpoint.supervisor_review_number = next_review_num
         workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
         if decision.first_lap_hypothesis is not None:

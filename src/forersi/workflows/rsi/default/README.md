@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `rsi-default`
 
-`RsiDefaultWorkflow` (`--workflow rsi-default`) is ForeRSI's default entry workflow when `--workflow` is omitted. It launches or attaches to an inner Task-layer session (`task-default`, `task-inference`, or a custom workflow directory) while an outer `Supervisor` wakes at low frequency on macro milestones or progress anomalies to diagnose raw trajectories, author candidate workflow directories, and test them live on the inner run.
+`RsiDefaultWorkflow` (`--workflow rsi-default`) is ForeRSI's default entry workflow when `--workflow` is omitted. It launches or attaches to an inner Task-layer session (`task-default`, `task-inference`, or a custom workflow directory) while an outer `Supervisor` wakes at low frequency on macro milestones or progress anomalies to diagnose raw trajectories, author candidate workflow directories, and test them live on the inner run. Every `constraints.watchdog_reflection_interval` supervision cycles (default 5, set to 0 to disable; dynamically adjustable through outer `Coordinator` revisions and synchronized across managed inner sessions), `Supervisor` steps back for a full-owner strategic reflection across primary bottlenecks, single-node breakthrough magnitude, wave-over-wave turnaround acceleration, per-node token/USD efficiency, and combined supervision spend share.
 
 Use `rsi-default` when you want ForeRSI to improve the task workflow itself as well as the target codebase, or when evolving an existing workflow directory from saved `--reference` runs. Pass `--workflow task-default` or `--workflow task-inference` instead when you want a direct single-layer task run with no outer supervisor.
 
