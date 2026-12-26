@@ -14,6 +14,7 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.subworkflows import (
     reclaim_disabled_subworkflow_if_empty,
     subworkflows_directory,
@@ -283,12 +284,14 @@ def _signal_mounted_watchdog_stop(
 def build_watchdog_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
+    *,
+    allow_zero_quota: bool = False,
 ) -> TaskSubmission | None:
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
     parent_sub = revision.task_submission
     effective_roles = parent.effective_revision_team_roles(revision)
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
-    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
+    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs) and not allow_zero_quota:
         return None
 
     auditor_allocs = [
@@ -321,6 +324,15 @@ def build_watchdog_sidecar_submission(
             auditor_allocs.append(
                 donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
             )
+    if not auditor_allocs:
+        auditor_allocs.append(
+            AgentAllocation(
+                harness=default_harness,
+                model=parent.config.entry_model or "gpt-5.4",
+                effort=parent.config.entry_effort or "medium",
+                quota=0,
+            )
+        )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {

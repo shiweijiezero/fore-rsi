@@ -221,7 +221,7 @@ class AttachedKnowledgeLiveSidecar:
                 if self.subworkflow is not None or self.runner_task is not None:
                     await self.sync_with_parent(revision)
                     await self._stop_and_reclaim_if_disabled(
-                        reason="Knowledge quota set to 0 on parent session"
+                        reason="Knowledge role disabled on parent session"
                     )
                 return False
             sub_wf = await self._ensure_started()

@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     ROLLING_QUOTA_KEYWORDS,
     format_compact_eta_seconds,
+    is_controlled_operator_stop_reason,
     parse_quota_stop_actor_and_model,
 )
 
@@ -1132,6 +1133,33 @@ def summarize_pause_reason(
             trivial=not raw_multiline or ("\n" not in raw_multiline and len(clean_raw) <= 52),
         )
 
+    is_standard_operator_msg = is_controlled_operator_stop_reason(raw)
+    if task_stop_cause == "operator" or is_standard_operator_msg:
+        is_term = task_stop_cause == "operator"
+        title = (
+            ("已手动终止" if is_term else "已暂停")
+            if is_zh
+            else ("Terminated" if is_term else "Paused")
+        )
+        detail = (
+            ("会话已手动终止。" if is_term else "会话处于暂停待命状态。")
+            if is_zh
+            else ("Session terminated by operator." if is_term else "Session is paused.")
+        )
+        has_custom_note = bool(
+            raw_multiline
+            and not is_standard_operator_msg
+            and ("\n" in raw_multiline or len(clean_raw) > 52)
+        )
+        return _diag(
+            "operator",
+            "stopped" if is_term else "paused",
+            title,
+            title,
+            detail,
+            trivial=not has_custom_note,
+        )
+
     if fault_branches and all(
         "per-harness budget reached" in branch or any(kw in branch for kw in ROLLING_QUOTA_KEYWORDS)
         for branch in fault_branches
@@ -1252,37 +1280,6 @@ def summarize_pause_reason(
             "当前运行后端需要登录授权。" if is_zh else "The active backend requires authentication."
         )
         return _diag("auth", "paused_auth", title, title, detail)
-
-    is_standard_operator_msg = (
-        not raw
-        or lower in ("paused from ui", "stopped from ui", "paused by user", "stopped by user")
-        or lower.startswith(("paused by ", "stopped by user", "paused from ui", "stopped from ui"))
-    )
-    if task_stop_cause == "operator" or is_standard_operator_msg:
-        is_term = task_stop_cause == "operator"
-        title = (
-            ("已手动终止" if is_term else "已暂停")
-            if is_zh
-            else ("Terminated" if is_term else "Paused")
-        )
-        detail = (
-            ("会话已手动终止。" if is_term else "会话处于暂停待命状态。")
-            if is_zh
-            else ("Session terminated by operator." if is_term else "Session is paused.")
-        )
-        has_custom_note = bool(
-            raw_multiline
-            and not is_standard_operator_msg
-            and ("\n" in raw_multiline or len(clean_raw) > 52)
-        )
-        return _diag(
-            "operator",
-            "stopped" if is_term else "paused",
-            title,
-            title,
-            detail,
-            trivial=not has_custom_note,
-        )
 
     if fault_branches and all(
         any(

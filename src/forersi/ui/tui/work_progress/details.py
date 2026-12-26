@@ -348,6 +348,8 @@ class ProgressDetails(Vertical):
         if switcher.current != pane_id:
             switcher.current = pane_id
 
+        is_root = self.app.is_root_view
+        session_scope = (self.app.session_directory, is_root)
         section_sig = tuple(sorted(self.section_states.items()))
         charts_view = getattr(self.app, "charts_view", None)
         active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
@@ -369,20 +371,24 @@ class ProgressDetails(Vertical):
             prenode_sig = tuple(active_prenode_activities(self))
             active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
             sig = (
+                session_scope,
                 lang,
                 avail_width,
                 self.app.task_goal,
                 self.app.workflow_state,
                 self.app.stop_reason,
                 self.app.task_stop,
+                self.app.show_live_progress,
+                round(self.app.usage_summary.active_seconds or 0.0) // 60,
                 pause_sig,
                 self.app.has_task_report,
+                tuple(self.app.report_paths),
                 self.app.session_progress,
                 prenode_sig,
                 active_timing_sig,
                 tuple(self.app.items),
-                self.app.root_inner_sessions,
-                getattr(self.app, "inner_experiment_pulse", None),
+                self.app.root_inner_sessions if is_root else (),
+                getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
                 baseline_sig,
                 active_chart_kind,
                 active_y_mode,
@@ -403,6 +409,7 @@ class ProgressDetails(Vertical):
             usage = self.app.usage_summary
             hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
             sig = (
+                session_scope,
                 lang,
                 usage.total,
                 tuple(usage.by_harness.items()),
@@ -436,6 +443,7 @@ class ProgressDetails(Vertical):
                 if self.is_shared_entry_expanded(entry)
             )
             sig = (
+                session_scope,
                 lang,
                 tuple(self.app.shared_entries),
                 frozenset(self.expanded_shared_keys),
@@ -462,6 +470,7 @@ class ProgressDetails(Vertical):
                 if (key := entry.unique_key) in self.expanded_knowledge_keys
             )
             sig = (
+                session_scope,
                 lang,
                 tuple(self.app.knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
@@ -481,9 +490,11 @@ class ProgressDetails(Vertical):
             )
             cached = self.file_cache.get(selected)
             sig = (
+                session_scope,
                 lang,
                 selected,
                 number,
+                tuple(self.app.report_paths),
                 cached[:2] if cached else None,
                 self.read_error,
                 section_sig,
@@ -518,7 +529,7 @@ class ProgressDetails(Vertical):
 
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
         if not isinstance(selected, ExplorationItem):
-            self.update_pane_if_changed(pane_id, body_id, (lang, None), Text(""))
+            self.update_pane_if_changed(pane_id, body_id, (session_scope, lang, None), Text(""))
             return
         item = selected
 
@@ -535,6 +546,7 @@ class ProgressDetails(Vertical):
                 it for it in self.app.items if it.exploration_id in parent_id_set
             )
             sig = (
+                session_scope,
                 lang,
                 self.available_content_width(),
                 item,
@@ -557,6 +569,7 @@ class ProgressDetails(Vertical):
         record_path = self.item_record_path(item)
         record_cached = self.file_cache.get(record_path) if record_path is not None else None
         sig = (
+            session_scope,
             lang,
             item,
             status_label,

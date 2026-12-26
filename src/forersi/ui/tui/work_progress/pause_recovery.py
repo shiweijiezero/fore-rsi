@@ -36,8 +36,10 @@ from forersi.workflow_runtimes.quota_recovery import (
     ROLLING_QUOTA_KEYWORDS,
     effective_quota_auto_resume_enabled,
     inspect_paused_session_quota_state,
+    is_controlled_operator_stop_reason,
     read_saved_paused_at_epoch,
 )
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.task import HarnessBudget, Task
 from forersi.workflow_runtimes.task_state import (
     TaskBudgets,
@@ -161,6 +163,7 @@ def diagnose_session_pause(
         and paused_at is not None
         and paused_at > 0.0
         and "per-harness budget reached" not in lower_raw
+        and not is_controlled_operator_stop_reason(compact_raw)
         and any(kw in lower_raw for kw in ROLLING_QUOTA_KEYWORDS)
     ):
         _, det_reset, switched_ready = inspect_paused_session_quota_state(
@@ -309,9 +312,30 @@ def resolve_pause_alert_targets(
     elif root_live and child_target is not None:
         global_target = child_target
 
+    viewed_resolved = viewed_directory.resolve()
+    viewed_is_subworkflow = resolve_enclosing_parent_session_dir(viewed_resolved) is not None
+    viewed_inner_entry = (
+        None
+        if is_root_view
+        else next(
+            (child for child in inner_sessions if child.directory.resolve() == viewed_resolved),
+            None,
+        )
+    )
+    viewed_actionable = (
+        True
+        if is_root_view
+        else (
+            False
+            if viewed_is_subworkflow
+            else (viewed_inner_entry.actionable if viewed_inner_entry is not None else True)
+        )
+    )
+
     active_target: PauseAlertTarget | None = None
     if (
-        not viewed_live
+        viewed_actionable
+        and not viewed_live
         and viewed_diagnostic is not None
         and viewed_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
     ):

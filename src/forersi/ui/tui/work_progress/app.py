@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.quota_recovery import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -820,6 +821,23 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._last_team_render_sig = None
         self._last_tab_labels_sig = None
 
+    def is_independently_actionable_session(self, target_dir: Path | None = None) -> bool:
+        """Return `True` when `target_dir` owns a standalone host process eligible for `resume`.
+
+        In-process attached sidecars under `<parent>/subworkflows/<name>` (`actionable=False`) are
+        driven by their parent workflow process and must never spawn detached orphan hosts.
+        """
+        resolved = (target_dir or self.session_directory).resolve()
+        if resolve_enclosing_parent_session_dir(resolved) is not None:
+            return False
+        if resolved == self.root_session_directory.resolve():
+            return True
+        matched = next(
+            (s for s in self.root_inner_sessions if s.directory.resolve() == resolved),
+            None,
+        )
+        return matched.actionable if matched is not None else True
+
     def rebind_session_directory(self, target_dir: Path) -> None:
         """Re-point read-only session stores to `target_dir` for instant nested-session switching."""
         resolved = target_dir.resolve()
@@ -830,6 +848,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.graph.initial_viewport_centered = False
         if hasattr(self, "charts_view"):
             self.charts_view.reset_for_session()
+        self.details.pane_signatures.clear()
+        self.details.pane_render_history.clear()
+        self.details.disclosed_lines_cache.clear()
         self.details.overview_static_cache = None
         self.details.overview_benchmark_cache = None
         self.details.reset_node_state()
@@ -1752,7 +1773,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         spec = build_pause_bar_spec(target, language=self.language)
         primary_lbl = (
-            spec.primary_label if target.diagnostic.kind in ACTIONABLE_PAUSE_KINDS else None
+            spec.primary_label
+            if (
+                target.diagnostic.kind in ACTIONABLE_PAUSE_KINDS
+                and self.is_independently_actionable_session(target.session_directory)
+            )
+            else None
         )
         context = await asyncio.to_thread(load_pause_detail_context, target)
 
@@ -1847,10 +1873,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
 
     async def resume_target_session(self, target_dir: Path) -> None:
-        """Resume `target_dir`, dispatching root interactively and child sessions detached or over SSH."""
+        """Resume `target_dir`, dispatching root interactively and standalone child sessions detached/SSH."""
         resolved_target = target_dir.resolve()
         if resolved_target == self.root_session_directory.resolve():
             await self.action_resume_session()
+            return
+        if not self.is_independently_actionable_session(resolved_target):
             return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
@@ -1858,7 +1886,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self._schedule_refresh(0.8)
 
     async def action_resume_viewed_session(self) -> None:
-        """Resume a stopped session, or confirm in-place Coordinator refresh when live and degraded."""
+        """Resume a stopped standalone session, or confirm in-place Coordinator refresh when live."""
         coord = find_rotatable_coordinator_member(
             self.team_snapshot,
             show_live_progress=self.show_live_progress,
@@ -1875,6 +1903,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
 
             self.push_screen(modal, handle_decision)
+            return
+        if not self.is_independently_actionable_session(self.session_directory):
+            if self.can_resume_session:
+                await self.action_resume_session()
             return
         await self.resume_target_session(self.session_directory)
 

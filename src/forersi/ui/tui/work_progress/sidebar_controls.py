@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -399,8 +400,10 @@ async def publish_sidebar_resume_metadata(
 
 
 async def resume_child_session(target_directory: Path) -> bool:
-    """Resume a non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
+    """Resume a standalone non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
     resolved_target = target_directory.resolve()
+    if resolve_enclosing_parent_session_dir(resolved_target) is not None:
+        return False
     child_record = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
     if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
         return False
@@ -501,6 +504,8 @@ async def build_budget_settings_modal(
 ) -> BudgetHarnessModal:
     """Construct `BudgetHarnessModal` for `active_target`, loading off-view session state when needed."""
     resolved_target = active_target.resolve()
+    if (enclosing_parent := resolve_enclosing_parent_session_dir(resolved_target)) is not None:
+        resolved_target = enclosing_parent.resolve()
     if resolved_target == viewed_session_directory.resolve():
         target_usage = viewed_usage_summary
         target_state = viewed_workflow_state
@@ -530,7 +535,7 @@ async def build_budget_settings_modal(
     return BudgetHarnessModal(
         session_directory=resolved_target,
         root_session_directory=root_session_directory,
-        child_session_directories=[s.directory for s in root_inner_sessions],
+        child_session_directories=[s.directory for s in root_inner_sessions if s.actionable],
         fallback_auto_resume=is_managed_target and root_auto_resume,
         output_dir=root_session_directory.parent,
         language=language,

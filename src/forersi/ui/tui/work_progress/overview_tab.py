@@ -121,11 +121,12 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     pause_diag = app.current_pause_diagnostic()
     pause_target = app.resolve_pause_alerts().active_bar_target
     diag_for_overview = pause_target.diagnostic if pause_target is not None else pause_diag
-    if not goal and not items and not app.root_inner_sessions and diag_for_overview is None:
+    is_root = getattr(app, "is_root_view", True)
+    inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
+    if not goal and not items and not inner_sessions and diag_for_overview is None:
         return Text(app.empty_message(), style="dim")
 
     active_conditions = active_benchmark_conditions(details)
-    is_root = getattr(app, "is_root_view", True)
     inner_pulse = (
         (
             app.inner_experiment_pulse
@@ -135,7 +136,6 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         if is_root
         else None
     )
-    inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
     prenode_rows = tuple(active_prenode_activities(details))
     static_section_sig = tuple(
         (k, v)
@@ -146,10 +146,13 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
     static_key = (
+        app.session_directory,
+        is_root,
         app.language,
         details.available_content_width(),
         goal,
         diag_for_overview,
+        tuple(app.report_paths),
         tuple(items),
         baseline_sig,
         inner_pulse,
@@ -758,6 +761,8 @@ def render_overview_measurements(
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
     skel_key = (
+        app.session_directory,
+        getattr(app, "is_root_view", True),
         app.language,
         avail_width,
         tuple(items),

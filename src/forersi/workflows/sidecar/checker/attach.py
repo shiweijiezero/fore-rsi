@@ -255,7 +255,7 @@ class AttachedCheckerSidecar:
             if self.subworkflow is not None or self.runner_task is not None:
                 await self.sync_with_parent(active_rev)
                 await self._stop_and_reclaim_if_disabled(
-                    reason="Checker quota set to 0 on parent session"
+                    reason="Checker role disabled on parent session"
                 )
             return None
         return await self.ensure_started()

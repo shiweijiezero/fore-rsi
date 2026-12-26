@@ -19,6 +19,7 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge import (
@@ -71,7 +72,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from forersi.agent_runtimes.tool_mcp import AgentTool
-    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -168,6 +168,17 @@ class SidecarWatchdogWorkflow(
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the anomaly-triggered `AuditorAgent` Priority-0 supervision loop."""
         await run_watchdog_loop(self, workspace_id)
+
+    async def after_lead_subflow(self) -> None:
+        """Retire `watchdog-*` seats cleanly if disabled on the parent session mid-turn."""
+        if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
+            if (
+                group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+            ) is not None:
+                for member in list(group.agents.values()):
+                    await member.retire_if_over_quota()
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self)
 
     # ------------------------------------------------------------------
     # Read-only directory access, handoff, and prompt context queries
@@ -500,11 +511,14 @@ class SidecarWatchdogWorkflow(
                 if prompts_changed:
                     member.refresh_system_prompt()
 
-        new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
-        if new_submission is None:
-            self.attached_close_event.set()
-            self.request_operator_stop("Watchdog disabled on parent session")
-            return
+        active_submission = build_watchdog_sidecar_submission(parent, parent_revision)
+        disabled_on_parent = active_submission is None
+        new_submission = active_submission or build_watchdog_sidecar_submission(
+            parent,
+            parent_revision,
+            allow_zero_quota=True,
+        )
+        assert new_submission is not None
         next_auditor_allocs = tuple(new_submission.agent_team.roles.get(AuditorAgent.role_name, ()))
         if (
             parent_revision.revision_number != self.synced_parent_revision
@@ -517,6 +531,20 @@ class SidecarWatchdogWorkflow(
                 self.effective_team_roles(new_submission.agent_team.roles),
                 constraints=parent_revision.task_submission.constraints,
             )
+            if not any(a.quota != 0 for a in next_auditor_allocs):
+                zeroed_auditors = [
+                    a.model_copy(update={"quota": 0})
+                    for a in (
+                        next_auditor_allocs or effective_roles.get(AuditorAgent.role_name, ())
+                    )
+                ]
+                effective_roles[AuditorAgent.role_name] = zeroed_auditors or [
+                    AgentAllocation(
+                        model=parent.config.entry_model or "gpt-5.4",
+                        effort=parent.config.entry_effort or "medium",
+                        quota=0,
+                    )
+                ]
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
                 auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
@@ -526,7 +554,8 @@ class SidecarWatchdogWorkflow(
             self.synced_parent_revision = parent_revision.revision_number
             self.synced_auditor_allocations = next_auditor_allocs
             if (
-                had_synced_revision
+                not disabled_on_parent
+                and had_synced_revision
                 and revision_bumped
                 and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
             ):
@@ -538,6 +567,9 @@ class SidecarWatchdogWorkflow(
                 await member.retire_if_over_quota()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
+        if disabled_on_parent:
+            self.attached_close_event.set()
+            self.request_operator_stop("Watchdog disabled on parent session")
 
     def render_role_prompt(
         self,
