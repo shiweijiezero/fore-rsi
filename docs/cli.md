@@ -106,7 +106,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
 | `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
-| `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount one or more read-only knowledge packages by bare name, category subpath, or local directory path (`local/knowledge/`, `knowledge/`, or `<user_config_dir>/knowledge/`); expands parent category folders, validates `knowledge/index.md` and `meta-knowledge/index.md` trees, snapshots into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and read-only `check` walkthroughs |
+| `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount one or more read-only knowledge packages or `<pkg>/<category>` subtopic slices by name or local directory path (`local/knowledge/`, `knowledge/`, or `<user_config_dir>/knowledge/`); validates flat 9-section `index.md` trees, snapshots into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |
@@ -161,8 +161,8 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ├── report_assets/            # Generated SVG and PNG progress charts
 ├── explorations/             # Node records, frontier_brief.md summary, and lineage.sqlite3 database
 ├── workspaces/               # Isolated Git checkouts per candidate branch
-├── knowledge_base/           # Promoted domain and workflow knowledge articles
-├── shared/                   # Experiment runbooks, target profiles, research corpus, and team inbox
+├── knowledge/                # Verified 9-section domain and mechanism articles synthesized in this session
+├── shared/                   # Operator intent, target profile, experiment runbook, and team inbox
 ├── watchdog/                 # Published Watchdog review reports and published.json index
 ├── subworkflows/             # Attached sidecars and child subworkflows (rsi-default inner runs live at <output-dir>/<inner-session>/)
 └── runtime/                  # Session state, task revisions, backend transcripts, logs, and checkpoints

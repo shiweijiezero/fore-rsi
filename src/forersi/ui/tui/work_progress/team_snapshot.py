@@ -168,14 +168,18 @@ def build_agent_team_snapshot(
                 role_stem = ck_key.removesuffix("_name")
                 wg_hint, bare_ag = split_member_reference(ck_val)
                 ag_name = bare_ag or ck_val.strip()
-                wg_name = wg_hint or ("global" if role_stem == "coordinator" else f"{role_stem}s")
+                wg_name = wg_hint or (
+                    "global"
+                    if role_stem == "coordinator"
+                    else ("knowledge" if role_stem == "knowledge" else f"{role_stem}s")
+                )
                 role_title = infer_role_name(role_stem, {})
                 saved_members[wg_name, ag_name] = (role_title, "paused")
                 if observing_cid and role_stem == "supervisor":
                     checkpoint_agent_items.setdefault(ag_name, observing_cid)
             elif ck_key.endswith("_pool_agents"):
                 role_stem = ck_key.removesuffix("_pool_agents")
-                wg_name = f"{role_stem}s"
+                wg_name = "knowledge" if role_stem == "knowledge" else f"{role_stem}s"
                 role_title = infer_role_name(role_stem, {})
                 names = (
                     list(ck_val.keys())
@@ -535,7 +539,9 @@ def partition_team_workgroups(
         kept_global = [m for m in global_members if m.role == entry_role]
         for member in global_members:
             if member.role != entry_role:
-                grouped.setdefault(f"{member.role.lower()}s", []).append(member)
+                role_low = member.role.lower()
+                wg_key = "knowledge" if role_low == "knowledge" else f"{role_low}s"
+                grouped.setdefault(wg_key, []).append(member)
         global_members = kept_global
 
     if include_pending_explorers and "explorers" not in grouped:
@@ -562,7 +568,7 @@ def layout_pool_columns(
         return [], []
 
     default_ctrl = control_pools | (
-        {"watchdogs", "checkers"} if len(non_global_groups) >= 3 else set()
+        {"watchdogs", "checkers", "knowledge"} if len(non_global_groups) >= 3 else set()
     )
     aux_groups = [(wg, ms) for wg, ms in non_global_groups if wg in default_ctrl]
     stage_raw = [(wg, ms) for wg, ms in non_global_groups if wg not in default_ctrl]
@@ -625,7 +631,7 @@ def infer_order_workgroup(
         if field_key.startswith("assigned_"):
             role_stem = field_key.removeprefix("assigned_")
             if role_stem:
-                return f"{role_stem}s"
+                return "knowledge" if role_stem == "knowledge" else f"{role_stem}s"
     non_global = [wg for wg, _ in saved_members if wg not in ("global", "supervisors", "watchdogs")]
     return non_global[0] if non_global else None
 

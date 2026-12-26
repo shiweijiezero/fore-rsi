@@ -87,7 +87,6 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
     "maintainer": "Maintainer",
     "auditor": "Auditor",
     "verifier": "Verifier",
-    "curator": "Curator",
     "designer": "Designer",
     "explorer": "Explorer",
     "checker": "Checker",
@@ -106,7 +105,6 @@ ROLE_LABELS_ZH: dict[str, str] = {
     "Verifier": "核验",
     "Supervisor": "监督",
     "Maintainer": "维护",
-    "Curator": "编纂",
     "Designer": "设计",
     "Knowledge": "知识",
 }
@@ -121,9 +119,8 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Verifier": "核验者",
     "Supervisor": "监督者",
     "Maintainer": "维护者",
-    "Curator": "编纂者",
     "Designer": "设计者",
-    "Knowledge": "知识编纂者",
+    "Knowledge": "知识",
 }
 
 MAX_CACHED_TRANSCRIPTS = 16_384
@@ -1082,7 +1079,6 @@ def workgroup_rank(workgroup_name: str) -> int:
         return 1
     if workgroup_name in (
         "explorers",
-        "curators",
         "verifiers",
         "designers",
         "knowledge",

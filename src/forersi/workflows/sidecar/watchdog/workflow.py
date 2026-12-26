@@ -22,15 +22,14 @@ from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge import (
-    SnapshottedKnowledgeBase,
-    load_snapshotted_session_knowledge_bases,
-    session_knowledge_bases_root,
+    SnapshottedKnowledge,
+    load_snapshotted_session_knowledge,
+    session_knowledge_snapshots_root,
 )
-from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
-    extract_recent_decision_ledger_lines,
     extract_recent_operator_intent_lines,
 )
 from forersi.workflow_runtimes.session_monitor import (
@@ -49,7 +48,6 @@ from forersi.workflow_runtimes.subworkflows import (
     resolve_session_sibling_root,
 )
 from forersi.workflow_runtimes.task_pool_workflow import (
-    decision_ledger_file_path,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
@@ -259,12 +257,10 @@ class SidecarWatchdogWorkflow(
                 scan_roots.append(inner_dir)
         for root_dir in scan_roots:
             candidates: list[Path] = [
-                decision_ledger_file_path(root_dir),
+                operator_intent_file_path(root_dir),
                 (root_dir / "shared" / "target_profile.md").resolve(),
                 (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
             ]
-            if target_dir is not None and root_dir != target_dir:
-                candidates.insert(0, operator_intent_file_path(root_dir))
             for candidate in candidates:
                 if candidate.is_file() and candidate not in priority:
                     priority.append(candidate)
@@ -274,18 +270,15 @@ class SidecarWatchdogWorkflow(
         return tuple(priority)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
-        """Include monitored `<target_session>` task requirements and decision ledger lines."""
+        """Include monitored `<target_session>` task requirements."""
         sections = list(super().handoff_sections(agent))
         target_dir = self.resolve_target_session_dir()
         if target_dir is not None and target_dir != self.session_directory.resolve():
-            target_lines = [
-                *extract_recent_operator_intent_lines(operator_intent_file_path(target_dir)),
-                *extract_recent_decision_ledger_lines(decision_ledger_file_path(target_dir))[0],
-            ]
+            target_lines = list(
+                extract_recent_operator_intent_lines(operator_intent_file_path(target_dir))
+            )
             if target_lines:
-                sections.insert(
-                    0, ("Monitored Target Session Directives & Decisions", tuple(target_lines))
-                )
+                sections.insert(0, ("Monitored Target Session Directives", tuple(target_lines)))
         return tuple(sections)
 
     def target_shared_docs(self) -> SharedDocs:
@@ -303,15 +296,15 @@ class SidecarWatchdogWorkflow(
             self._cached_target_shared_docs = (resolved_target, SharedDocs(resolved_target))
         return self._cached_target_shared_docs[1]
 
-    def target_knowledge_base(self) -> KnowledgeBase:
-        """Return `KnowledgeBase` bound to the monitored target session."""
+    def target_knowledge_store(self) -> KnowledgeStore:
+        """Return `KnowledgeStore` bound to the monitored target session."""
         if self.attached_parent is not None:
-            return self.attached_parent.knowledge_base
+            return self.attached_parent.knowledge_store
         target_dir = self.resolve_target_session_dir()
         return (
-            KnowledgeBase(target_dir)
+            KnowledgeStore(target_dir)
             if target_dir and target_dir != self.session_directory.resolve()
-            else self.knowledge_base
+            else self.knowledge_store
         )
 
     def target_session_skills(
@@ -343,13 +336,13 @@ class SidecarWatchdogWorkflow(
                 )
         return None, ()
 
-    def target_session_knowledge_bases(
+    def target_session_knowledge(
         self,
         target_dir: Path | None = None,
         *,
         inner_dir: Path | None = None,
-    ) -> tuple[Path | None, tuple[SnapshottedKnowledgeBase, ...]]:
-        """Return `(knowledge_bases_directory, snapshotted_knowledge_bases)` mounted on the target session."""
+    ) -> tuple[Path | None, tuple[SnapshottedKnowledge, ...]]:
+        """Return `(knowledge_snapshots_directory, snapshotted_knowledge)` mounted on the target session."""
         resolved_target = (
             target_dir or self.resolve_target_session_dir() or self.session_directory
         ).resolve()
@@ -357,21 +350,21 @@ class SidecarWatchdogWorkflow(
         if (
             parent is not None
             and parent.session_directory.resolve() == resolved_target
-            and parent.session_knowledge_bases
+            and parent.session_knowledge
         ):
             return (
-                parent.session_knowledge_bases_root.resolve(),
-                parent.session_knowledge_bases,
+                session_knowledge_snapshots_root(parent.session_directory).resolve(),
+                parent.session_knowledge,
             )
         for candidate_root in (resolved_target, inner_dir):
             if candidate_root is None or not candidate_root.is_dir():
                 continue
-            if loaded := load_snapshotted_session_knowledge_bases(candidate_root):
-                return session_knowledge_bases_root(candidate_root).resolve(), loaded
+            if loaded := load_snapshotted_session_knowledge(candidate_root):
+                return session_knowledge_snapshots_root(candidate_root).resolve(), loaded
         return None, ()
 
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Expose target-session paths, mounted skills, and inherited parent overlay prompt variables."""
+        """Expose target-session paths, mounted skills/knowledge, and inherited parent overlay variables."""
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
@@ -382,7 +375,7 @@ class SidecarWatchdogWorkflow(
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
         skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
-        kbs_dir, target_kbs = self.target_session_knowledge_bases(target_root, inner_dir=inner_dir)
+        kbs_dir, target_kbs = self.target_session_knowledge(target_root, inner_dir=inner_dir)
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -407,7 +400,7 @@ class SidecarWatchdogWorkflow(
             "raw_task_declaration_path": raw_decl_path,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
-            "knowledge_base": self.target_knowledge_base(),
+            "knowledge_store": self.target_knowledge_store(),
             "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
             "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
             "upstream_graduation_path": (
@@ -416,12 +409,13 @@ class SidecarWatchdogWorkflow(
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
             "target_session_skills": target_skills,
             "target_session_skills_directory": skills_dir,
-            "target_session_knowledge_bases": target_kbs,
-            "target_session_knowledge_bases_directory": kbs_dir,
+            "target_session_knowledge": target_kbs,
+            "target_session_knowledge_directory": kbs_dir,
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
+            "knowledge_curation_interval": policy.knowledge_curation_interval,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,
@@ -549,7 +543,7 @@ class SidecarWatchdogWorkflow(
                 "shared_directory": self.shared_directory,
                 "shared_docs": self.target_shared_docs(),
                 "shared_cache": self.shared_cache,
-                "knowledge_base": self.target_knowledge_base(),
+                "knowledge_store": self.target_knowledge_store(),
                 "overview_report_path": self.overview_report_path,
                 "frontier_brief_path": self.frontier_brief_path,
                 "reference_sessions": self.reference_sessions,

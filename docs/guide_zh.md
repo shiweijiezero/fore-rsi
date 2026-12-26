@@ -23,7 +23,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`shared/target_profile.md` 与 `shared/experiment_runbook.md`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 数小时以上的无人值守长跑且流程规则可能成为瓶颈，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 启动并监督内层 `task-default` 或 `task-inference` 会话（共享同一总预算），在流程规则反复拖慢进展时在线修改工作流提示词与钩子 |
 
-此外，仓库自维护使用 `forersi-maintain`，离线独立盲审、会话体检修复与知识整理可单独调用 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge`。
+此外，仓库自维护使用 `forersi-maintain`，独立盲审、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
 
 希望把全部 Token 预算直接用于推理集群攻坚时，单层启动 `task-inference`：
 
@@ -109,13 +109,13 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 ## 团队分工
 - Explorer（共 4 槽位，开启弹性并发槽位）：
     - 1 名通用槽位 codex (gpt-5.4, medium)：挂载会话全部技能
-    - 1 名第一性原理槽位 claude (claude-opus-4-6, medium)：仅挂载
+    - 1 名第一性原理槽位 agy (gemini-4-carbon, medium)：仅挂载
       `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
     - 2 名专项槽位 codex (gpt-5.4, medium)：分别聚焦 `kernel-and-attention`
       与 `scheduler-and-ipc`，挂载对应子系统技能
 - Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
   `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
-- Checker：1 名 claude (claude-opus-4-6, medium)
+- Checker：1 名 agy (gemini-4-carbon, medium)
 - Watchdog：1 名 codex (gpt-5.4-mini, low)
 
 ## 评测命令
@@ -189,25 +189,27 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 
 ## 挂载自定义与私有知识包
 
-启动时在命令行传入 `--knowledge`，ForeRSI 会将对应只读知识包物理快照至 `<session>/runtime/knowledge/`，与单场会话运行期可写产出的 `<output-dir>/<session>/knowledge_base/` 清晰分开。Coordinator 在解析任务书时也会自动发现 `local/knowledge/` 与 `knowledge/` 下尚未挂载的可选知识包按需快照，`--reference` 接力会话则自动继承前序快照。内置工作流通过 `BaseWorkflow.knowledge_bases` 默认挂载配套知识包（`task-default` 挂载 `task-default`，`task-inference` 挂载 `task-inference` 与 `task-default`）。
+启动时在命令行传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`，与单场运行期间由 `sidecar-knowledge-live` 维护的 `<output-dir>/<session>/knowledge/` 清晰隔开。Coordinator 在解析任务书时也会自动发现 `local/knowledge/` 与 `knowledge/` 下尚未挂载的可选知识包按需快照，`--reference` 接力会话则自动继承前序已挂载知识包快照。内置工作流通过 `BaseWorkflow.knowledge` 默认挂载配套领域知识包（`task-default` 挂载 `general`，`task-inference` 挂载 `general` 与 `inference`，`rsi-default` 与 `forersi-maintain` 挂载 `workflows`）。
 
-ForeRSI 按以下五级顺序查找 `--knowledge` 目标（双分支 `knowledge/index.md` 与 `meta-knowledge/index.md` 五段式结构说明见[知识包目录](../knowledge/README_zh.md)）：
+一线执行角色将一切知识文章、已挂载 `SKILL.md`、外部论文与前序节点记录都视为带具体前提的可证伪先验假设：借鉴正面方案前先核对实验环境与边界小节是否契合当前硬件与主瓶颈，并在当前源码上用 `< 15 s` 本地探针验证；遇到前人记录的负面死路时，只要原先失效的物理前提已变就重新用探针检验突破，并在实验推翻旧判断时记录一手反证，由 `Knowledge`（`knowledge-1`）原地修订或删除过时卡片。
+
+ForeRSI 按以下五级顺序查找 `--knowledge` 目标（扁平零 Frontmatter 九小节 `index.md` 结构说明见[知识包目录](../knowledge/README_zh.md)）：
 
 | 存放位置 | Git 跟踪策略 | 典型用途 |
 | --- | --- | --- |
-| 显式路径（`./my-kb` 或 `/abs/path/to/kbs`） | 由调用方管理 | 直接挂载本地知识包目录，或传入父级分类目录自动展开其下全部叶子知识包 |
+| 显式路径（`./my-kb` 或 `/abs/path/to/kb`） | 由调用方管理 | 直接挂载本地知识包目录 |
 | `local/knowledge/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置内部芯片参数、私有架构总结与调优经验，避免误提交（同名优先覆盖公共与内置包） |
 | 项目 `knowledge/` | 由调用方管理 | 在自有项目仓库内共享团队公共知识包 |
 | `~/.config/forersi/knowledge/`（Windows 为 `%APPDATA%\forersi\knowledge`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有知识包 |
-| 随包内置 `knowledge/` | 随仓库或安装包发行 | ForeRSI 内置的 `task-default`、`task-inference`、`rsi-default` 与 `forersi-maintain` 四套知识包 |
+| 随包内置 `knowledge/` | 随仓库或安装包发行 | ForeRSI 内置的 `general`、`inference`、`quantum` 与 `workflows` 四套领域知识包 |
 
-启动时可按包名或目录路径同时挂载多个知识包，也可在 `forersi resume` 恢复时向已有会话增量追加：
+启动时可按包名、`<pkg>/<category>` 子专题切片或目录路径挂载多个知识目标，也可在 `forersi resume` 恢复时向已有会话增量追加：
 
 ```bash
 forersi --session serving-opt \
   --workflow task-inference \
   --task my-task.md \
-  --knowledge sm90-serving \
+  --knowledge inference/kernels \
   --knowledge ./project-kb \
   --detach
 ```
@@ -218,18 +220,18 @@ forersi resume --session serving-opt --knowledge ./new-comm-kb --detach
 
 ### 按角色与 Explorer 分组差异化挂载知识包
 
-与技能分流对称，Coordinator 支持将已快照的知识包按探索席位差异化分配（独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载可选知识包）：
+与技能分流对称，Coordinator 支持将已快照的知识包及 `<pkg>/<category>` 子专题切片按探索席位差异化分配（独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载知识包）：
 
-- 未限定范围的席位默认全挂：角色或某组 `Explorer` 未指定知识包列表时，可读取当前会话挂载的全部知识包索引与 `<session>/knowledge_base/`。
-- 指定知识包列表的席位聚焦对应子集：为某组 `Explorer` 点名列出知识包名称后，该席位在首轮简报与各执行步骤只看到所分配知识包的索引加本场可写的 `<session>/knowledge_base/`，避免其他大型无关知识包分散注意力，并在上下文达到水位轮换至 `-2`、`-3` 继任席位时完整继承绑定。
+- 未限定范围的席位默认全挂：角色或某组 `Explorer` 未指定知识列表时，可读取当前会话挂载的全部知识索引与 `<session>/knowledge/`。
+- 指定切片的席位聚焦对应子集：为某组 `Explorer` 点名列出包名或 `<pkg>/<category>` 子专题后，该席位在首轮简报与各执行步骤只看到所分配切片的索引加本场 `<session>/knowledge/`，避免其他无关目录分散注意力，并在上下文达到水位轮换至 `-2`、`-3` 继任席位时完整继承绑定。
 
 在 `my-task.md` 的团队分工小节与技能一并写明即可：
 
 ```markdown
 ## 团队分工
 - Explorer（共 3 槽位）：
-    - 1 名第一性原理槽位：仅挂载 `task-default` 知识包
-    - 1 名算子专项槽位：挂载 `task-inference` 与 `sm90-serving` 知识包
+    - 1 名第一性原理槽位：仅挂载 `general` 知识包
+    - 1 名算子专项槽位：挂载 `inference/kernels` 与 `sm90-serving` 知识
     - 1 名全局综合槽位：挂载会话全部知识包
 ```
 
@@ -378,8 +380,8 @@ forersi --session sglang-round2 \
 
 传入 `--reference` 后，原会话目录始终以只读方式挂载，不会被新团队改动：
 
-- 任务工作流接力：在任务约束与评测标准一致时，新团队可以直接沿用历史会话中已验证的最优节点作为新基线 `#0`，也可以把多条有价值的候选分支作为只读快照导入，在其上拉出干净的新子分支继续深挖，同时跨多个参考会话吸收 `shared/` 手册与 `knowledge_base/` 经验。
-- 工作流演进与独立复核：`rsi-default` 与各 `sidecar-*` 子工作流会直接读取参考会话的探索图、代码差异与原始日志，用于定位流程瓶颈、盲审节点或提炼知识库。
+- 任务工作流接力：在任务约束与评测标准一致时，新团队可以直接沿用历史会话中已验证的最优节点作为新基线 `#0`，也可以将多条互补的 `mature` 分支作为只读快照导入并在其上拉出干净子分支继续推进，不会自动盲拷旧会话的单场运行画像与零散草稿（需要跨场保留可迁移经验时，运行 `sidecar-knowledge-distill` 提炼至持久知识包即可）。
+- 工作流演进与独立复核：`rsi-default` 与各 `sidecar-*` 子工作流会直接读取参考会话的探索图、代码差异与原始日志，用于定位流程瓶颈、盲审节点或提炼持久知识。
 
 需要把会话搬到算力更强的机器时，直接复制整个 `<output-dir>/<session>/` 目录并在新机器上按路径恢复：
 
@@ -395,7 +397,7 @@ forersi resume --session /data/runs/sglang-round1
 
 - 调整探索方向：通知 Coordinator 停掉低收益分支、补充新的技术线索（空闲的 Explorer 会按序接手），或开关弹性并发槽位。
 - 热更新预算与团队规模：在 `Work progress` 按 `b` 打开账号与预算面板，可在不中断在跑成员的前提下修改时长、Token 与美元上限、各后端分项限额、角色并发数与模型，也可直接在聊天窗让 Coordinator 修改。
-- 异常巡检与按需子工作流：内置 Watchdog 在运行平稳时保持零 Token 休眠，仅在捕获物理进度异常时唤醒，核对代码差异与退出码、向健康槽位同步新事实、秒级打断跑偏回合并用干净交接书重开，以及修正无效测量记录；节点突破经验则在晋升时由 Checker 一并核验入库。你也可以随时用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，或单独运行 `sidecar-knowledge` 整理知识库。
+- 异常巡检与知识子工作流：内置 Watchdog 在运行平稳时保持零 Token 休眠，仅在捕获物理进度异常时唤醒，核对代码差异与退出码、向健康槽位同步新事实、秒级打断跑偏回合并用干净交接书重开，以及修正无效测量记录；`sidecar-knowledge-live` 则按可调结算批次将全角色实验证据整理进 `<session>/knowledge/`（改动经 `sidecar-checker` 独立盲审，支持通过 Coordinator 或 Watchdog 按需即时刷盘）。你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，用 `sidecar-knowledge-distill` 从历史会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
 
 <details>
 <summary>手动执行外部集群实验与解除资源清理受阻状态</summary>
@@ -469,7 +471,7 @@ forersi resume --session /data/runs/sglang-round1
 | `h` / `l` 或 `[` / `]` | 左右平移探索图；按大写 `H` / `L` 以大步长快速平移 |
 | `y` / `Y` | 在原始值、提升 % 与倍数 × 三种纵轴量纲之间循环切换（曲线图、里程碑条与概览实验对比表同步更新） |
 | `x` / `X` | 在进展曲线页循环切换活跃时间、评测步数、美元花费、调用次数、Token 与实验算力横轴 |
-| `o` / `c` / `m` / `k` | 在下方详情区切换概览、成本与用量、消息空间与任务知识库（选中节点卡片时额外展示方案、实验或巡查报告页） |
+| `o` / `c` / `m` / `k` | 在下方详情区切换概览、成本与用量、消息空间与知识（选中节点卡片时额外展示方案、实验或巡查报告页） |
 | `b` 或 `a` | 打开账号与预算管理面板 |
 | `d` | 当会话存在完整暂停或故障说明时，打开或关闭完整异常与暂停诊断弹窗 |
 | `r` 或 `R` | 从断点恢复已暂停或意外中断的会话；当运行中且空闲的 Coordinator 达到多次压缩换新水位时，按 `R` 可在确认后原位无损换新对话窗口 |
@@ -486,5 +488,5 @@ forersi resume --session /data/runs/sglang-round1
 
 - 任务概览与核心指标进展：汇总当前优化目标、最新巡查报告链接，以及各评测工况相对基线 `#0` 的最优成绩。
 - 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、热加载与常驻热复用相对冷启动的命中次数、启动加载与有效压测耗时占比、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
-- 探索节点、知识库与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识条目、按工况分组的测量对比表，以及待确认资源清理提示。
+- 探索节点、知识与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识文章、按工况分组的测量对比表，以及待确认资源清理提示。
 - 里程碑与搜索轨迹图：同时生成动态 SVG 与高清 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，在按活跃时间展开的曲线下方同步绘出各成员工作区间与花费泳道，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。

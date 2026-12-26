@@ -351,7 +351,6 @@ def write_coordinator_register(
     )
     spend_split = compute_oversight_spend_breakdown(session_dir, eff_budget.own_usage)
     intent_path = workflow.shared_directory / "operator_intent.md"
-    ledger_path = workflow.shared_directory / "decision_ledger.md"
     profile_path = workflow.shared_directory / "target_profile.md"
     runbook_path = workflow.shared_directory / "experiment_runbook.md"
 
@@ -391,7 +390,6 @@ def write_coordinator_register(
         f"- Task revision: `{rev.revision_number if rev is not None else 0}` — {goal_line}",
         f"- Stop conditions: {', '.join(f'`{c}`' for c in stop_conds) if stop_conds else '(open-ended deliverable closeout)'}",
         f"- Authoritative operator intent: `{intent_path}` ({'present' if intent_path.is_file() else 'missing'})",
-        f"- Shared decision ledger: `{ledger_path}` ({'present' if ledger_path.is_file() else 'not created yet'})",
         f"- Target profile / experiment runbook: `{profile_path.name}`={'ready' if profile_path.is_file() else 'pending'}, `{runbook_path.name}`={'ready' if runbook_path.is_file() else 'pending'}",
         "",
         "## Merged Budget & Spend Ledger",
@@ -749,7 +747,6 @@ async def _dispatch_coordinator_event_turn(
         "session_directory": workflow.session_directory,
         "shared_directory": workflow.shared_directory,
         "operator_intent_path": workflow.shared_directory / "operator_intent.md",
-        "decision_ledger_path": workflow.shared_directory / "decision_ledger.md",
         "coordinator_register_path": coordinator_register_path(workflow.session_directory),
         "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
         "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),

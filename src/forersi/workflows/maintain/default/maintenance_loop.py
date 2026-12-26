@@ -23,7 +23,6 @@ from forersi.workflow_runtimes.host_pulse import compute_touched_file_line_delta
 from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
-    append_decision_ledger_entry,
     coordinator_transcript_paths,
     operator_intent_digest,
 )
@@ -730,17 +729,11 @@ async def execute_maintenance_decision(
             analysis_summary=decision.analysis_summary,
             record_entry=f"\n## Retired by Maintainer\n\n{decision.analysis_summary}\n",
         )
-        append_decision_ledger_entry(
-            workflow.session_directory,
-            candidate_id=decision.candidate_id,
-            title=cand.name,
-            outcome="retired",
-            rationale=decision.analysis_summary,
-        )
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        workflow.notify_knowledge_curation_progress()
         return False, ("candidate_retired_continue",)
 
     if decision.action == "promote_candidate":
@@ -886,20 +879,14 @@ async def execute_maintenance_decision(
                 f"### Maintainer Summary\n\n{decision.analysis_summary}\n"
             ),
         )
-        append_decision_ledger_entry(
-            workflow.session_directory,
-            candidate_id=decision.candidate_id,
-            title=cand.name,
-            outcome="promoted",
-            rationale=decision.analysis_summary,
-            invariant_note=verdict.reason,
-        )
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        workflow.notify_knowledge_curation_progress()
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
         if stop_cond or decision.finalize_session:
+            await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
             approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
                 candidate_id=decision.candidate_id,
                 stop_condition=stop_cond,
@@ -950,6 +937,7 @@ async def execute_maintenance_decision(
     finish_cid = (
         target_candidate.exploration_id if target_candidate is not None else decision.candidate_id
     )
+    await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
     approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
         candidate_id=finish_cid,
         stop_condition=stop_cond,

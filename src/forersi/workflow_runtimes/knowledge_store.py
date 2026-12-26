@@ -1,0 +1,1364 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Single-track flat 9-section Markdown knowledge store, `<3ms` validator, and in-memory snapshots.
+
+Every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`, `~/.config/forersi/knowledge/<pkg>/`)
+and every per-session `<session>/knowledge/` directory uses one flat, frontmatter-free layout:
+
+    <root>/
+    ├── index.md
+    └── <category>/
+        ├── <slug>.md
+        └── <slug>/          # optional companion multi-file source, kernels, test vectors, & probes
+
+Each `<category>/<slug>.md` article begins directly with `# <Propositional Title>` (no YAML
+frontmatter), followed by a 1-2 sentence plain-language lead summary paragraph before the first
+`## ` heading, and strictly contains all 9 level-2 sections in order (uniformly English or
+Simplified Chinese):
+    1. `## Motivation` / `## 动机`
+    2. `## Applicability` / `## 适用场景`
+    3. `## Principles and Analysis` / `## 原理与分析`
+    4. `## Method and Implementation` / `## 方法与实现`
+    5. `## Experimental Setup` / `## 实验环境与任务设定`
+    6. `## Results and Boundaries` / `## 效果与边界`
+    7. `## Pitfalls and Troubleshooting` / `## 常见坑与排查`
+    8. `## Related Work` / `## 相关工作与知识关联`
+    9. `## References` / `## 参考资料`
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import shutil
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.text import contains_cjk
+
+__all__ = [
+    "HTML_COMMENT_RE",
+    "IGNORED_KNOWLEDGE_ASSET_NAMES",
+    "INDEX_FILENAME",
+    "KNOWLEDGE_DIR_NAME",
+    "KNOWLEDGE_SECTIONS_EN",
+    "KNOWLEDGE_SECTIONS_ZH",
+    "KnowledgeEntry",
+    "KnowledgeStore",
+    "KnowledgeTurnDiff",
+    "copy_knowledge_tree",
+    "diff_knowledge_snapshots",
+    "discover_effective_session_knowledge_roots",
+    "discover_persisted_session_knowledge_roots",
+    "extract_lead_summary",
+    "infer_knowledge_package_name",
+    "initialize_empty_knowledge_tree",
+    "knowledge_template_path",
+    "mirror_knowledge_tree",
+    "parse_knowledge_markdown",
+    "rebuild_knowledge_index",
+    "resolve_session_knowledge_directory",
+    "restore_knowledge_files",
+    "snapshot_knowledge_files",
+    "validate_knowledge_markdown",
+    "validate_knowledge_tree",
+]
+
+KNOWLEDGE_DIR_NAME = "knowledge"
+INDEX_FILENAME = "index.md"
+_TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates" / KNOWLEDGE_DIR_NAME).resolve()
+
+KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
+    "Motivation",
+    "Applicability",
+    "Principles and Analysis",
+    "Method and Implementation",
+    "Experimental Setup",
+    "Results and Boundaries",
+    "Pitfalls and Troubleshooting",
+    "Related Work",
+    "References",
+)
+KNOWLEDGE_SECTIONS_ZH: tuple[str, ...] = (
+    "动机",
+    "适用场景",
+    "原理与分析",
+    "方法与实现",
+    "实验环境与任务设定",
+    "效果与边界",
+    "常见坑与排查",
+    "相关工作与知识关联",
+    "参考资料",
+)
+
+IGNORED_KNOWLEDGE_ASSET_NAMES: frozenset[str] = frozenset(
+    {".DS_Store", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
+
+_SLUG_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_LOG_STYLE_SLUG_RE = re.compile(
+    r"^(?:item|exp|experiment|exploration|review|watchdog|round|note|step|attempt|run|node)-\d+$"
+)
+_INDEX_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
+_INDEX_CATEGORY_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
+_INDEX_BULLET_RE = re.compile(
+    r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)\)"
+    r"\s*[:：]\s*(.+?)\s*$"
+)
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+HTML_COMMENT_RE = _HTML_COMMENT_RE
+_YAML_FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n")
+_DISPLAY_MATH_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+?(?<!\\)\$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?])(?:\s+|$)|[。！？；]+|;\s+)")
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\n]*\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+_INLINE_REL_LINK_RE = re.compile(
+    r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+    r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
+)
+_PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*<[^>\n]+>\s*$"),
+    re.compile(r"\b(?:TODO|TBD|FIXME)\b"),
+)
+
+_MIN_LEAD_CHARS_ZH = 15
+_MIN_LEAD_CHARS_EN = 30
+_MIN_SUMMARY_CHARS = 10
+_MAX_SUMMARY_CHARS = 360
+_MAX_CAPSULES_PER_SENTENCE = 2
+_MAX_ASSET_FILE_BYTES = 2 * 1024 * 1024
+_MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeEntry:
+    """Metadata and resolved file path for one indexed 9-section `<category>/<slug>.md` article."""
+
+    category: str
+    category_title: str
+    slug: str
+    title: str
+    summary: str
+    path: Path
+    source: Literal["session", "builtin"]
+    package_name: str = ""
+
+    @property
+    def relative_path(self) -> str:
+        """Return `<category>/<slug>.md` relative to its knowledge package root."""
+        return f"{self.category}/{self.slug}.md"
+
+    @property
+    def unique_key(self) -> str:
+        """Return a collision-free disclosure key across session and multi-package entries."""
+        scope = f"{self.source}:{self.package_name}" if self.package_name else self.source
+        return f"{scope}:{self.relative_path}"
+
+    @property
+    def assets_directory(self) -> Path:
+        """Return the optional companion `<category>/<slug>/` asset directory beside `self.path`."""
+        return self.path.with_suffix("")
+
+    def list_asset_files(self) -> tuple[Path, ...]:
+        """Return sorted regular, symlink-free companion files under `self.assets_directory`."""
+        assets_dir = self.assets_directory
+        try:
+            if assets_dir.is_symlink() or not assets_dir.is_dir():
+                return ()
+            resolved_assets = assets_dir.resolve(strict=True)
+        except OSError:
+            return ()
+        files: list[Path] = []
+        for candidate in _iter_tree_paths(resolved_assets):
+            rel_parts = candidate.relative_to(resolved_assets).parts
+            if _is_ignored_asset_parts(rel_parts):
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            files.append(candidate)
+        return tuple(files)
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeTurnDiff:
+    """In-memory snapshot comparison produced after an in-place `Knowledge` turn settles."""
+
+    added: tuple[str, ...]
+    modified: tuple[str, ...]
+    removed: tuple[str, ...]
+    cards_before: int
+    cards_after: int
+    added_lines: int
+    removed_lines: int
+    unified_diff: str
+
+    @property
+    def has_changes(self) -> bool:
+        """Return whether any card or companion file changed relative to `before_files`."""
+        return bool(self.added or self.modified or self.removed)
+
+    @property
+    def net_lines_delta(self) -> int:
+        """Return net line-count delta (`added_lines - removed_lines`)."""
+        return self.added_lines - self.removed_lines
+
+    def compact_badge(self) -> str:
+        """Format a concise summary line (`cards 4 -> 3 | +1 ~1 -2 | -48 net lines`)."""
+        return (
+            f"cards {self.cards_before} -> {self.cards_after} | "
+            f"+{len(self.added)} ~{len(self.modified)} -{len(self.removed)} files | "
+            f"{self.net_lines_delta:+d} net lines (+{self.added_lines}/-{self.removed_lines})"
+        )
+
+
+class KnowledgeStore:
+    """Read-only view over `<session>/knowledge/` and mounted `<session>/runtime/knowledge/*` packages.
+
+    Does not create directories on construction so inspecting saved or offline sessions never
+    mutates disk. Only `sidecar-knowledge-*` workflows write to knowledge directories.
+    """
+
+    def __init__(
+        self,
+        session_directory: Path,
+        *,
+        directory: Path | None = None,
+        package_roots: Sequence[Path] | None = None,
+        on_update: Callable[[], None] | None = None,
+    ) -> None:
+        """Bind `<session_directory>/knowledge` (or explicit `directory`) and read-only `package_roots`."""
+        self.session_directory = session_directory.expanduser().resolve()
+        self.directory = (
+            directory.expanduser().resolve()
+            if directory is not None
+            else (self.session_directory / KNOWLEDGE_DIR_NAME)
+        )
+        resolved_roots = (
+            discover_persisted_session_knowledge_roots(self.session_directory)
+            if package_roots is None
+            else package_roots
+        )
+        self.package_roots: tuple[Path, ...] = tuple(
+            dict.fromkeys(Path(root).expanduser().resolve() for root in resolved_roots)
+        )
+        self.on_update = on_update
+
+    @property
+    def session_index_path(self) -> Path:
+        """Return `<session>/knowledge/index.md`."""
+        return self.directory / INDEX_FILENAME
+
+    def active_package_index_paths(self) -> list[Path]:
+        """Return mounted `<package_root>/index.md` paths containing at least one indexed article."""
+        return [
+            root / INDEX_FILENAME
+            for root in self.package_roots
+            if _read_indexed_entries(root, source="builtin")
+        ]
+
+    def session_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return a deterministic `(rel_path, mtime_ns, size)` signature for `<session>/knowledge/`."""
+        return _tree_signature(self.directory, prefix="session")
+
+    def combined_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return a deterministic signature covering `<session>/knowledge/` and mounted `package_roots`."""
+        rows: list[tuple[str, int, int]] = list(self.session_signature())
+        for root in self.package_roots:
+            pkg = infer_knowledge_package_name(root)
+            index_file = root / INDEX_FILENAME
+            with suppress(OSError):
+                if not index_file.is_symlink() and index_file.is_file():
+                    st = index_file.stat()
+                    rows.append((f"pkg:{pkg}:{INDEX_FILENAME}", st.st_mtime_ns, st.st_size))
+        return tuple(rows)
+
+    def list_session(self) -> list[KnowledgeEntry]:
+        """Return published session `KnowledgeEntry` items from `<session>/knowledge/index.md`."""
+        return _read_indexed_entries(self.directory, source="session")
+
+    def list_packages(self) -> list[KnowledgeEntry]:
+        """Return mounted package `KnowledgeEntry` items across `self.package_roots`."""
+        seen: set[tuple[str, str]] = set()
+        entries: list[KnowledgeEntry] = []
+        for root in self.package_roots:
+            for entry in _read_indexed_entries(root, source="builtin"):
+                key = (entry.package_name, entry.relative_path)
+                if key not in seen:
+                    seen.add(key)
+                    entries.append(entry)
+        return entries
+
+    def list_all(self) -> list[KnowledgeEntry]:
+        """Return session entries followed by mounted package entries."""
+        session_entries = self.list_session()
+        seen_paths = {entry.path for entry in session_entries}
+        combined = list(session_entries)
+        for entry in self.list_packages():
+            if entry.path not in seen_paths:
+                seen_paths.add(entry.path)
+                combined.append(entry)
+        return combined
+
+
+# ------------------------------------------------------------------
+# Public validation, `<1ms` index generation, and `<0.5ms` snapshots
+# ------------------------------------------------------------------
+
+
+def knowledge_template_path(*, language: Literal["en", "zh"] = "en") -> Path:
+    """Return the packaged 9-section Markdown reference template path in `'en'` or `'zh'`."""
+    if language not in ("en", "zh"):
+        raise ValueError(f"Invalid template language {language!r}; expected 'en' or 'zh'.")
+    suffix = "_zh" if language == "zh" else ""
+    return _TEMPLATES_DIR / f"article{suffix}.md"
+
+
+def parse_knowledge_markdown(
+    markdown_text: str,
+    *,
+    source_label: str = "<markdown>",
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Parse `(title, lead_paragraph, [(h2_heading, body), ...])` while rejecting YAML frontmatter."""
+    without_bom = markdown_text.lstrip("\ufeff")
+    stripped_leading = _HTML_COMMENT_RE.sub("", without_bom).lstrip("\r\n ")
+    if not stripped_leading:
+        raise ValueError(f"{source_label}: knowledge article is empty.")
+    if _YAML_FRONTMATTER_RE.match(stripped_leading):
+        raise ValueError(
+            f"{source_label}: YAML frontmatter (`---`) is not allowed; start directly with "
+            "`# <Propositional Title>` followed by a 1-2 sentence opening summary paragraph."
+        )
+
+    cleaned = _HTML_COMMENT_RE.sub("", without_bom).strip()
+    title: str | None = None
+    lead_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    active_fence: str | None = None
+    fence_open_line = 0
+
+    for line_no, raw_line in enumerate(cleaned.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                if title is not None and not sections:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: opening summary paragraph before the first "
+                        "`## ` section must be plain text without fenced code blocks."
+                    )
+                active_fence = marker[0] * len(marker)
+                fence_open_line = line_no
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            if sections:
+                sections[-1][1].append(raw_line)
+            continue
+
+        if active_fence is None:
+            if raw_line.startswith("# ") and not raw_line.startswith("## "):
+                if title is not None:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: use only one top-level `# <Title>` heading; "
+                        "use `## ` and `### ` inside sections."
+                    )
+                if sections:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: place `# <Title>` at line 1 before `## ` sections."
+                    )
+                title = raw_line[2:].strip()
+                continue
+            if raw_line.startswith("## ") and not raw_line.startswith("### "):
+                if title is None:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: start with `# <Title>` before `## ` sections."
+                    )
+                sections.append((raw_line[3:].strip(), []))
+                continue
+
+        if title is None:
+            if stripped:
+                raise ValueError(
+                    f"{source_label}:{line_no}: start with `# <Title>` before body text."
+                )
+        elif not sections:
+            lead_lines.append(raw_line)
+        else:
+            sections[-1][1].append(raw_line)
+
+    if active_fence is not None:
+        raise ValueError(
+            f"{source_label}:{fence_open_line}: unclosed fenced code block `{active_fence}`."
+        )
+    if not title:
+        raise ValueError(f"{source_label}: missing top-level `# <Title>` heading.")
+    return (
+        title,
+        "\n".join(lead_lines).strip(),
+        [(heading, "\n".join(lines).strip()) for heading, lines in sections],
+    )
+
+
+def extract_lead_summary(lead_paragraph: str) -> str:
+    """Collapse the opening lead paragraph below `# <Title>` into a single-line index summary."""
+    lines = [
+        line.strip()
+        for line in lead_paragraph.splitlines()
+        if line.strip() and not line.lstrip().startswith((">", "<!--"))
+    ]
+    collapsed = " ".join(" ".join(lines).split())
+    if len(collapsed) <= _MAX_SUMMARY_CHARS:
+        return collapsed
+    clipped = collapsed[: _MAX_SUMMARY_CHARS - 1].rsplit(" ", 1)[0].rstrip(",;:")
+    return f"{clipped}…"
+
+
+def validate_knowledge_markdown(
+    markdown_text: str,
+    *,
+    source_label: str = "<markdown>",
+) -> tuple[str, str]:
+    """Validate `markdown_text` against the 9-section contract and return `(title, summary)`.
+
+    Enforces in `<0.5ms`:
+        1. Zero YAML frontmatter, single `# <Propositional Title>`, and substantive 1-2 sentence
+           plain-language opening summary before the first `## ` heading.
+        2. Exact 9 ordered `## ` sections (uniformly English or Simplified Chinese), all non-empty.
+        3. Zero `**` Markdown bold walls in body prose and headings outside code/math spans.
+        4. At most 2 inline backtick landmarks (`<= 2`) in any single prose sentence.
+    """
+    title, lead, sections = parse_knowledge_markdown(markdown_text, source_label=source_label)
+    if _has_unfilled_placeholder(title):
+        raise ValueError(f"{source_label}: replace placeholder in `# <Title>` with a real title.")
+
+    lead_summary = extract_lead_summary(lead)
+    lead_chars = _compact_char_count(lead_summary)
+    min_lead = _MIN_LEAD_CHARS_ZH if contains_cjk(lead_summary) else _MIN_LEAD_CHARS_EN
+    if lead_chars < min_lead or _has_unfilled_placeholder(lead):
+        raise ValueError(
+            f"{source_label}: write a 1-2 sentence plain-language summary right below `# <Title>` "
+            "(before the first `## ` section) stating the core mechanism and applicability."
+        )
+
+    actual_headings = tuple(heading for heading, _ in sections)
+    if actual_headings not in (KNOWLEDGE_SECTIONS_EN, KNOWLEDGE_SECTIONS_ZH):
+        en_expected = " -> ".join(f"`## {h}`" for h in KNOWLEDGE_SECTIONS_EN)
+        zh_expected = " -> ".join(f"`## {h}`" for h in KNOWLEDGE_SECTIONS_ZH)
+        got = " -> ".join(f"`## {h}`" for h in actual_headings) if actual_headings else "none"
+        raise ValueError(
+            f"{source_label}: invalid `## ` section sequence (got {got}). "
+            f"Include all 9 sections in exact order: {en_expected} (or Chinese: {zh_expected})."
+        )
+
+    for heading, body in sections:
+        if not body.strip() or _has_unfilled_placeholder(body):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` must contain substantive content."
+            )
+
+    ref_heading, ref_body = sections[-1]
+    _validate_references_section(ref_body, heading=ref_heading, source_label=source_label)
+    _validate_prose_craft(markdown_text, source_label=source_label)
+    return " ".join(title.split()), lead_summary
+
+
+def rebuild_knowledge_index(
+    root: Path,
+    *,
+    title: str | None = None,
+) -> Path:
+    """Scan `<root>/<category>/<slug>.md` in `<1ms` and deterministically write `<root>/index.md`."""
+    resolved_root = root.expanduser().resolve()
+    resolved_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    index_path = resolved_root / INDEX_FILENAME
+
+    leading_html_comment = ""
+    existing_top_title: str | None = None
+    existing_category_titles: dict[str, str] = {}
+    if index_path.is_file() and not index_path.is_symlink():
+        with suppress(OSError, UnicodeError):
+            full_existing = index_path.read_text(encoding="utf-8")
+            if m_comment := re.match(r"^\ufeff?(<!--.*?-->)[ \t]*\r?\n", full_existing, re.DOTALL):
+                leading_html_comment = m_comment.group(1).strip()
+            raw_existing = _HTML_COMMENT_RE.sub("", full_existing)
+            last_cat_heading: str | None = None
+            for raw_line in raw_existing.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if existing_top_title is None and (m_top := _INDEX_TOP_HEADING_RE.match(raw_line)):
+                    if not raw_line.startswith("## "):
+                        existing_top_title = m_top.group(1).strip()
+                    continue
+                if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
+                    if not raw_line.startswith("### "):
+                        last_cat_heading = m_cat.group(1).strip()
+                    continue
+                if (m_bul := _INDEX_BULLET_RE.match(raw_line)) and last_cat_heading:
+                    cat_slug = m_bul.group(2).split("/", 1)[0]
+                    existing_category_titles.setdefault(cat_slug, last_cat_heading)
+
+    entries_by_cat: dict[str, list[tuple[str, str, str]]] = {}
+    all_cjk = False
+    for cat_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if (
+            not cat_dir.is_dir()
+            or cat_dir.is_symlink()
+            or cat_dir.name.startswith(".")
+            or cat_dir.name in IGNORED_KNOWLEDGE_ASSET_NAMES
+        ):
+            continue
+        if (cat_dir / INDEX_FILENAME).exists():
+            raise ValueError(
+                f"Nested `{cat_dir.name}/index.md` is not supported under {resolved_root}; "
+                "place `<category>/<slug>.md` directly under the root directory."
+            )
+        for md_file in sorted(cat_dir.glob("*.md"), key=lambda p: p.name):
+            if md_file.is_symlink() or md_file.name == INDEX_FILENAME:
+                continue
+            slug = md_file.stem
+            _validate_category_and_slug(cat_dir.name, slug, root=resolved_root)
+            raw_md = md_file.read_text(encoding="utf-8")
+            art_title, art_summary = validate_knowledge_markdown(
+                raw_md,
+                source_label=str(md_file),
+            )
+            if contains_cjk(art_title) or contains_cjk(art_summary):
+                all_cjk = True
+            entries_by_cat.setdefault(cat_dir.name, []).append(
+                (f"{cat_dir.name}/{slug}.md", art_title, art_summary)
+            )
+        if cat_dir.name not in entries_by_cat:
+            with suppress(OSError):
+                if not any(cat_dir.iterdir()):
+                    cat_dir.rmdir()
+
+    top_heading = (
+        title.strip()
+        if title and title.strip()
+        else (existing_top_title or ("知识索引" if all_cjk else "Knowledge Index"))
+    )
+    lines: list[str] = []
+    if leading_html_comment:
+        lines.extend((leading_html_comment, ""))
+    lines.append(f"# {top_heading}")
+    for cat_slug in sorted(entries_by_cat):
+        cat_heading = existing_category_titles.get(cat_slug) or _humanize_category_slug(cat_slug)
+        lines.extend(("", f"## {cat_heading}", ""))
+        for rel_posix, art_title, art_summary in entries_by_cat[cat_slug]:
+            lines.append(f"- [{art_title}]({rel_posix}): {art_summary}")
+
+    write_private_text(index_path, "\n".join(lines).rstrip() + "\n")
+    with suppress(OSError):
+        index_path.chmod(0o644)
+    return index_path
+
+
+def validate_knowledge_tree(
+    root: Path,
+    *,
+    source: Literal["session", "builtin"] = "builtin",
+) -> list[KnowledgeEntry]:
+    """Deterministically validate a flat 9-section knowledge tree in `<3ms`.
+
+    Verifies:
+        - `root` is a non-symlink directory with `<root>/index.md` and zero nested `<subdir>/index.md`
+          subtrees.
+        - Every indexed `<category>/<slug>.md` passes `validate_knowledge_markdown()` (9 non-empty
+          sections, zero YAML frontmatter, zero `**` bold walls, `<= 2` backtick landmarks/sentence)
+          and matches its `# <Title>` in `index.md`.
+        - 100% of `../<category>/<slug>.md` and `./<slug>/...` relative links across ALL articles
+          in the tree resolve to real files on disk inside `root`.
+        - Zero unindexed files and zero orphan companion `<category>/<slug>/` directories exist.
+    """
+    candidate_root = Path(root)
+    if candidate_root.is_symlink():
+        raise ValueError(f"Knowledge root {candidate_root} must not be a symlink.")
+    resolved_root = candidate_root.resolve(strict=True)
+    if not resolved_root.is_dir():
+        raise ValueError(f"Knowledge root {resolved_root} is not a directory.")
+
+    for child_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if (
+            child_dir.is_dir()
+            and not child_dir.is_symlink()
+            and (child_dir / INDEX_FILENAME).exists()
+        ):
+            raise ValueError(
+                f"Nested `{child_dir.name}/index.md` found under {resolved_root}; "
+                "use flat `<root>/index.md` + `<root>/<category>/<slug>.md`."
+            )
+
+    index_path = resolved_root / INDEX_FILENAME
+    if index_path.is_symlink() or not index_path.is_file():
+        raise ValueError(f"Missing required knowledge index {index_path}.")
+
+    pkg_name = infer_knowledge_package_name(resolved_root) if source == "builtin" else ""
+    raw_index = _HTML_COMMENT_RE.sub("", index_path.read_text(encoding="utf-8").lstrip("\ufeff"))
+    top_heading: str | None = None
+    current_category_title: str | None = None
+    entries: list[KnowledgeEntry] = []
+    seen_relpaths: set[str] = set()
+    article_texts: list[tuple[Path, str]] = []
+
+    for line_no, raw_line in enumerate(raw_index.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if top_heading is None:
+            m_top = _INDEX_TOP_HEADING_RE.match(raw_line)
+            if m_top is None or raw_line.startswith("## "):
+                raise ValueError(
+                    f"{index_path}:{line_no}: start index.md with a top-level `# <Title>` heading."
+                )
+            top_heading = m_top.group(1).strip()
+            continue
+        if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
+            if raw_line.startswith("### "):
+                raise ValueError(
+                    f"{index_path}:{line_no}: use `## <Category>` headings in index.md."
+                )
+            current_category_title = m_cat.group(1).strip()
+            continue
+        m_bul = _INDEX_BULLET_RE.match(raw_line)
+        if m_bul is None:
+            raise ValueError(
+                f"{index_path}:{line_no}: invalid index line {raw_line!r}; expected "
+                "`## <Category>` or `- [Title](<category>/<slug>.md): <summary>`."
+            )
+        if not current_category_title:
+            raise ValueError(
+                f"{index_path}:{line_no}: place bullet `{raw_line}` under a `## <Category>` heading."
+            )
+        indexed_title, rel_posix, raw_summary = m_bul.groups()
+        if rel_posix in seen_relpaths:
+            raise ValueError(f"{index_path}:{line_no}: duplicate index entry {rel_posix!r}.")
+        category, filename = rel_posix.split("/", 1)
+        slug = filename.removesuffix(".md")
+        _validate_category_and_slug(category, slug, root=resolved_root)
+        target_path = resolved_root / category / filename
+        if target_path.is_symlink() or not target_path.is_file():
+            raise ValueError(
+                f"{index_path}:{line_no}: indexed article `{rel_posix}` does not exist as a regular file."
+            )
+        raw_article = target_path.read_text(encoding="utf-8")
+        actual_title, extracted_summary = validate_knowledge_markdown(
+            raw_article,
+            source_label=str(target_path),
+        )
+        norm_indexed = " ".join(indexed_title.split())
+        if norm_indexed != actual_title:
+            raise ValueError(
+                f"{index_path}:{line_no}: indexed title {norm_indexed!r} does not match "
+                f"`# {actual_title}` in {target_path}."
+            )
+        clean_summary = " ".join(raw_summary.split()) or extracted_summary
+        if len(clean_summary) < _MIN_SUMMARY_CHARS:
+            raise ValueError(
+                f"{index_path}:{line_no}: summary for `{rel_posix}` is too short ({clean_summary!r})."
+            )
+        seen_relpaths.add(rel_posix)
+        article_texts.append((target_path, raw_article))
+        entries.append(
+            KnowledgeEntry(
+                category=category,
+                category_title=current_category_title,
+                slug=slug,
+                title=actual_title,
+                summary=clean_summary,
+                path=target_path.resolve(strict=True),
+                source=source,
+                package_name=pkg_name,
+            )
+        )
+
+    if top_heading is None:
+        raise ValueError(f"{index_path} is empty; include a top-level `# <Title>` heading.")
+
+    valid_asset_dirs: set[Path] = set()
+    for entry in entries:
+        assets_dir = entry.assets_directory
+        _validate_entry_assets_directory(assets_dir)
+        if assets_dir.is_dir():
+            valid_asset_dirs.add(assets_dir.resolve(strict=True))
+
+    valid_category_dirs = {
+        (resolved_root / entry.category).resolve(strict=True) for entry in entries
+    }
+    for path in _iter_tree_paths(resolved_root):
+        rel_parts = path.relative_to(resolved_root).parts
+        if _is_ignored_asset_parts(rel_parts):
+            continue
+        if path.is_symlink():
+            raise ValueError(f"Symlink {path} is not permitted inside {resolved_root}.")
+        resolved_candidate = path.resolve(strict=True)
+        if any(
+            resolved_candidate == asset_root or resolved_candidate.is_relative_to(asset_root)
+            for asset_root in valid_asset_dirs
+        ):
+            continue
+        if resolved_candidate == index_path.resolve(strict=True):
+            continue
+        if path.is_dir():
+            if resolved_candidate not in valid_category_dirs:
+                raise ValueError(
+                    f"Orphan directory {path} under {resolved_root}; companion directories must "
+                    "match an indexed `<category>/<slug>.md` article."
+                )
+            continue
+        rel_posix = path.relative_to(resolved_root).as_posix()
+        if rel_posix not in seen_relpaths:
+            raise ValueError(
+                f"Unindexed file {path} under {resolved_root}; rebuild `{INDEX_FILENAME}` or place "
+                "companion files inside `<category>/<slug>/`."
+            )
+
+    for article_path, raw_article in article_texts:
+        _validate_article_relative_links(article_path, raw_article, resolved_root=resolved_root)
+
+    return entries
+
+
+def snapshot_knowledge_files(root: Path) -> dict[str, bytes]:
+    """Read `{rel_posix: raw_bytes}` across `root` in `<0.5ms` for zero-staging rollback & diffing."""
+    resolved = root.expanduser().resolve()
+    if not resolved.is_dir():
+        return {}
+    snapshot: dict[str, bytes] = {}
+    for candidate in _iter_tree_paths(resolved):
+        rel_parts = candidate.relative_to(resolved).parts
+        if _is_ignored_asset_parts(rel_parts) or candidate.is_symlink() or not candidate.is_file():
+            continue
+        snapshot[candidate.relative_to(resolved).as_posix()] = candidate.read_bytes()
+    return snapshot
+
+
+def restore_knowledge_files(root: Path, snapshot: Mapping[str, bytes]) -> None:
+    """Losslessly roll `root` back to `snapshot` in `<1ms` without leaving orphan files or dirs."""
+    resolved = root.expanduser().resolve()
+    if not snapshot:
+        if resolved.is_dir() and not resolved.is_symlink():
+            remove_directory_tree(resolved)
+        return
+
+    resolved.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for existing in reversed(_iter_tree_paths(resolved)):
+        if existing == resolved:
+            continue
+        rel = existing.relative_to(resolved).as_posix()
+        if existing.is_symlink() or (existing.is_file() and rel not in snapshot):
+            existing.unlink(missing_ok=True)
+
+    for rel_posix, payload in sorted(snapshot.items()):
+        target = resolved / rel_posix
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if not target.is_file() or target.read_bytes() != payload:
+            target.write_bytes(payload)
+            with suppress(OSError):
+                target.chmod(0o644)
+
+    for directory in sorted(
+        (p for p in _iter_tree_paths(resolved) if p.is_dir() and not p.is_symlink()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    ):
+        with suppress(OSError):
+            if not any(directory.iterdir()):
+                directory.rmdir()
+
+
+def diff_knowledge_snapshots(
+    before_files: Mapping[str, bytes],
+    after_files: Mapping[str, bytes],
+) -> KnowledgeTurnDiff:
+    """Compute card counts, added/modified/removed paths, and `difflib` unified diff across snapshots."""
+
+    def is_card_rel(rel_posix: str) -> bool:
+        parts = rel_posix.split("/")
+        return len(parts) == 2 and parts[1].endswith(".md") and parts[1] != INDEX_FILENAME
+
+    cards_before = sum(1 for k in before_files if is_card_rel(k))
+    cards_after = sum(1 for k in after_files if is_card_rel(k))
+    added = tuple(sorted(k for k in after_files if k not in before_files and k != INDEX_FILENAME))
+    removed = tuple(sorted(k for k in before_files if k not in after_files and k != INDEX_FILENAME))
+    modified = tuple(
+        sorted(
+            k
+            for k in after_files
+            if k in before_files and k != INDEX_FILENAME and after_files[k] != before_files[k]
+        )
+    )
+
+    diff_chunks: list[str] = []
+    added_lines = 0
+    removed_lines = 0
+    all_keys = sorted((set(before_files) | set(after_files)) - {INDEX_FILENAME})
+    for rel_key in all_keys:
+        old_bytes = before_files.get(rel_key)
+        new_bytes = after_files.get(rel_key)
+        if old_bytes == new_bytes:
+            continue
+        try:
+            old_lines = old_bytes.decode("utf-8").splitlines() if old_bytes is not None else []
+            new_lines = new_bytes.decode("utf-8").splitlines() if new_bytes is not None else []
+        except UnicodeDecodeError:
+            old_len = len(old_bytes) if old_bytes is not None else 0
+            new_len = len(new_bytes) if new_bytes is not None else 0
+            diff_chunks.append(f"Binary file {rel_key} changed ({old_len} -> {new_len} bytes)")
+            continue
+        from_label = f"a/{rel_key}" if old_bytes is not None else "/dev/null"
+        to_label = f"b/{rel_key}" if new_bytes is not None else "/dev/null"
+        hunk_lines = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=from_label,
+                tofile=to_label,
+                lineterm="",
+            )
+        )
+        for line in hunk_lines:
+            if line.startswith("+") and not line.startswith("+++"):
+                added_lines += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed_lines += 1
+        if hunk_lines:
+            diff_chunks.append("\n".join(hunk_lines))
+
+    return KnowledgeTurnDiff(
+        added=added,
+        modified=modified,
+        removed=removed,
+        cards_before=cards_before,
+        cards_after=cards_after,
+        added_lines=added_lines,
+        removed_lines=removed_lines,
+        unified_diff="\n\n".join(diff_chunks),
+    )
+
+
+def initialize_empty_knowledge_tree(
+    destination_dir: Path,
+    *,
+    title: str = "Knowledge Index",
+) -> Path:
+    """Create a schema-valid empty flat knowledge directory with `<destination_dir>/index.md`."""
+    resolved = destination_dir.expanduser().resolve()
+    resolved.mkdir(mode=0o755, parents=True, exist_ok=True)
+    index_file = resolved / INDEX_FILENAME
+    if not index_file.is_file():
+        write_private_text(index_file, f"# {title.strip() or 'Knowledge Index'}\n")
+        with suppress(OSError):
+            index_file.chmod(0o644)
+    validate_knowledge_tree(resolved, source="builtin")
+    return resolved
+
+
+def copy_knowledge_tree(source_dir: Path, destination_dir: Path) -> Path:
+    """Copy a flat knowledge tree cleanly into `destination_dir`, omitting cache noise."""
+    src = source_dir.expanduser().resolve()
+    dst = destination_dir.expanduser().resolve()
+    if not src.is_dir():
+        raise ValueError(f"Source knowledge directory does not exist: {src}")
+    if src == dst:
+        return dst
+    if dst.exists():
+        remove_directory_tree(dst)
+    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    def ignore_names(_directory: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith(".pyc")}
+
+    shutil.copytree(src, dst, symlinks=False, ignore=ignore_names)
+    index_file = dst / INDEX_FILENAME
+    if not index_file.is_file():
+        rebuild_knowledge_index(dst)
+    return dst
+
+
+def mirror_knowledge_tree(source_dir: Path, target_dir: Path) -> Path:
+    """Validate `source_dir` and atomically swap it into `target_dir`."""
+    src = source_dir.expanduser().resolve()
+    dst = target_dir.expanduser().resolve()
+    validate_knowledge_tree(src, source="builtin")
+    if src == dst:
+        return dst
+
+    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staging = dst.parent / f".{dst.name}.staging"
+    backup = dst.parent / f".{dst.name}.backup"
+    if staging.exists():
+        remove_directory_tree(staging)
+    if backup.exists():
+        remove_directory_tree(backup)
+
+    copy_knowledge_tree(src, staging)
+    validate_knowledge_tree(staging, source="builtin")
+    had_existing = dst.exists()
+    if had_existing:
+        replace_path(dst, backup)
+    try:
+        replace_path(staging, dst)
+    except BaseException:
+        if had_existing and backup.exists() and not dst.exists():
+            replace_path(backup, dst)
+        raise
+    finally:
+        if staging.exists():
+            remove_directory_tree(staging)
+        if backup.exists():
+            remove_directory_tree(backup)
+    return dst
+
+
+def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
+    """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
+    runtime_kb_root = session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
+    if not runtime_kb_root.is_dir():
+        return ()
+    manifest_file = runtime_kb_root / "manifest.json"
+    ordered: list[Path] = []
+    seen: set[Path] = set()
+    if manifest_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+            raw_list = payload.get("knowledge") if isinstance(payload, dict) else None
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    slug = str(item.get("slug") or "").strip()
+                    if not slug or "/" in slug or "\\" in slug:
+                        continue
+                    cand = (runtime_kb_root / slug).resolve()
+                    if cand not in seen and (cand / INDEX_FILENAME).is_file():
+                        seen.add(cand)
+                        ordered.append(cand)
+    with suppress(OSError):
+        for child in sorted(runtime_kb_root.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and not child.is_symlink() and (child / INDEX_FILENAME).is_file():
+                resolved_child = child.resolve()
+                if resolved_child not in seen:
+                    seen.add(resolved_child)
+                    ordered.append(resolved_child)
+    return tuple(ordered)
+
+
+def resolve_session_knowledge_directory(
+    session_directory: Path,
+    raw_checkpoint: Mapping[str, object] | None = None,
+) -> Path:
+    """Resolve the active output `knowledge/` directory for root, standalone, or subworkflow views."""
+    resolved = session_directory.expanduser().resolve()
+    own_kb = (resolved / KNOWLEDGE_DIR_NAME).resolve()
+    is_knowledge_subworkflow = resolved.parent.name == "subworkflows" and resolved.name.startswith(
+        "sidecar-knowledge"
+    )
+    parent_kb = (
+        (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve()
+        if is_knowledge_subworkflow
+        else None
+    )
+    ckpt = raw_checkpoint
+    if ckpt is None:
+        ckpt_path = resolved / "runtime" / "workflow" / "checkpoint.json"
+        if ckpt_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, Mapping):
+                    ckpt = parsed
+    if isinstance(ckpt, Mapping):
+        raw_out = ckpt.get("output_target_dir")
+        if isinstance(raw_out, str) and raw_out.strip():
+            cand = Path(raw_out.strip()).expanduser()
+            if cand.exists():
+                return cand.resolve()
+            if (own_kb / INDEX_FILENAME).is_file():
+                return own_kb
+            if parent_kb is not None and (parent_kb / INDEX_FILENAME).is_file():
+                return parent_kb
+            return cand.resolve()
+    if (own_kb / INDEX_FILENAME).is_file():
+        return own_kb
+    if parent_kb is not None and ((parent_kb / INDEX_FILENAME).is_file() or not own_kb.is_dir()):
+        return parent_kb
+    return own_kb
+
+
+def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
+    """Return snapshotted `runtime/knowledge/*` package roots, inheriting parent roots on sidecars."""
+    resolved = session_directory.expanduser().resolve()
+    roots = discover_persisted_session_knowledge_roots(resolved)
+    if roots:
+        return roots
+    if resolved.parent.name == "subworkflows":
+        return discover_persisted_session_knowledge_roots(resolved.parent.parent)
+    return ()
+
+
+def infer_knowledge_package_name(root: Path) -> str:
+    """Infer display package name (`general`, `inference`, `workflows`, etc.) for `root`."""
+    resolved = root.expanduser().resolve()
+    return resolved.name
+
+
+# ------------------------------------------------------------------
+# Private craft, relative-link, index-reading, and signature helpers
+# ------------------------------------------------------------------
+
+
+def _validate_category_and_slug(category: str, slug: str, *, root: Path) -> None:
+    if slug == "index" or slug.endswith("_zh"):
+        raise ValueError(
+            f"Reserved entry filename `{category}/{slug}.md` under {root}; write a topic slug."
+        )
+    if not _SLUG_SEGMENT_RE.match(category) or not _SLUG_SEGMENT_RE.match(slug):
+        raise ValueError(
+            "Use lowercase kebab-case ASCII directory and file names (`<category>/<slug>.md`, "
+            f"letters/digits/hyphens only); got `{category}/{slug}.md` under {root}."
+        )
+    if _LOG_STYLE_SLUG_RE.match(slug):
+        raise ValueError(
+            f"Name `{category}/{slug}.md` after its core mechanism rather than a numbered run log."
+        )
+
+
+_HIDDEN_LINK_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:(?:\s|$)")
+_NUMBERED_REF_BULLET_RE = re.compile(r"^-\s+\[(\d+)\]\s+(\S.*)$")
+_CLICKABLE_HTTP_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*https?://[^)\s]+\s*\)")
+_RAW_HTTP_URL_RE = re.compile(r"https?://\S+")
+
+
+def _validate_references_section(
+    body: str,
+    *,
+    heading: str,
+    source_label: str,
+) -> None:
+    """Verify `## References` / `## 参考资料` uses `- [1] ...` items and clickable `https://` links."""
+    without_comments = _HTML_COMMENT_RE.sub("", body)
+    active_fence: str | None = None
+    numbered_indices: list[int] = []
+    for raw_line in without_comments.splitlines():
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        if _HIDDEN_LINK_DEF_RE.match(raw_line):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` uses `[n]: ...` link-reference definition "
+                f"syntax (`{stripped[:90]}`), which CommonMark hides from rendered output; "
+                "write explicit hyphenated bullets `- [1] ...` instead."
+            )
+
+        if m_ref := _NUMBERED_REF_BULLET_RE.match(stripped):
+            numbered_indices.append(int(m_ref.group(1)))
+        elif stripped.startswith(("- ", "* ")) and not raw_line.startswith(("  ", "\t")):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` bullet `{stripped[:90]}` must start with "
+                "an explicit numbered citation prefix `- [1] ...`, `- [2] ...`."
+            )
+
+        without_clickable_links = _CLICKABLE_HTTP_LINK_RE.sub(" ", raw_line)
+        if m_bare := _RAW_HTTP_URL_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` contains a non-clickable URL "
+                f"`{m_bare.group(0)[:80]}`; format external URLs as clickable Markdown links "
+                "`[label](https://...)`."
+            )
+
+    if not numbered_indices:
+        raise ValueError(
+            f"{source_label}: section `## {heading}` must list numbered `- [1] ...` reference items."
+        )
+    expected_indices = list(range(1, len(numbered_indices) + 1))
+    if numbered_indices != expected_indices:
+        raise ValueError(
+            f"{source_label}: section `## {heading}` reference numbers must run sequentially "
+            f"`1..{len(numbered_indices)}` (`- [1] ...`, `- [2] ...`); got `{numbered_indices}`."
+        )
+
+
+def _validate_prose_craft(markdown_text: str, *, source_label: str) -> None:
+    """Verify zero `**` Markdown bold walls and `<= 2` inline backtick landmarks per prose sentence."""
+    without_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        markdown_text.lstrip("\ufeff"),
+    )
+    without_display_math = _DISPLAY_MATH_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        without_comments,
+    )
+    active_fence: str | None = None
+    for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        prose_no_math = _INLINE_MATH_RE.sub(" ", raw_line)
+        prose_no_code = _INLINE_CODE_RE.sub(" ", prose_no_math)
+        if "**" in prose_no_code:
+            raise ValueError(
+                f"{source_label}:{line_no}: remove `**` bold emphasis in prose (`{stripped[:100]}`); "
+                "write plain natural sentences without bold walls."
+            )
+
+        # Skip Markdown table rows when counting single-sentence inline-code capsule density.
+        if stripped.startswith("|") and stripped.endswith("|"):
+            continue
+        for sentence in _SENTENCE_SPLIT_RE.split(prose_no_math):
+            clean_sentence = sentence.strip()
+            if not clean_sentence:
+                continue
+            capsules = _INLINE_CODE_RE.findall(clean_sentence)
+            if len(capsules) > _MAX_CAPSULES_PER_SENTENCE:
+                raise ValueError(
+                    f"{source_label}:{line_no}: single prose sentence stacks {len(capsules)} "
+                    f"backtick capsules (max {_MAX_CAPSULES_PER_SENTENCE}); rewrite in plain prose "
+                    f"or move enumerations to a table/code block (`{clean_sentence[:110]}`)."
+                )
+
+
+def _validate_article_relative_links(
+    article_path: Path,
+    markdown_text: str,
+    *,
+    resolved_root: Path,
+) -> None:
+    """Verify every `../<category>/<slug>.md` and `./<slug>/...` link in `article_path` exists."""
+    without_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        markdown_text.lstrip("\ufeff"),
+    )
+    active_fence: str | None = None
+    article_dir = article_path.parent.resolve(strict=True)
+
+    for line_no, raw_line in enumerate(without_comments.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        targets: list[str] = []
+        line_without_code = _INLINE_CODE_RE.sub(" ", raw_line)
+        for m_link in _MARKDOWN_LINK_RE.finditer(line_without_code):
+            targets.append(m_link.group(1).strip())
+        for m_inline in _INLINE_REL_LINK_RE.finditer(raw_line):
+            targets.append(m_inline.group(1).strip())
+
+        for raw_target in targets:
+            if not raw_target or raw_target.startswith(
+                ("http://", "https://", "mailto:", "#", "file://")
+            ):
+                continue
+            path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not path_part or "<" in path_part or ">" in path_part or "{" in path_part:
+                continue
+            resolved_target = (article_dir / path_part).resolve(strict=False)
+            if not resolved_target.is_relative_to(resolved_root):
+                raise ValueError(
+                    f"{article_path}:{line_no}: relative link `{raw_target}` escapes knowledge root "
+                    f"`{resolved_root}`."
+                )
+            if path_part.endswith("/"):
+                exists = resolved_target.is_dir() and not resolved_target.is_symlink()
+            else:
+                exists = resolved_target.is_file() and not resolved_target.is_symlink()
+            if not exists:
+                raise ValueError(
+                    f"{article_path}:{line_no}: broken relative knowledge link `{raw_target}` "
+                    f"(missing `{resolved_target.relative_to(resolved_root).as_posix()}`)."
+                )
+
+
+def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
+    """Validate optional `<category>/<slug>/` companion files."""
+    if assets_directory.is_symlink():
+        raise ValueError(f"Companion asset directory {assets_directory} must not be a symlink.")
+    if not assets_directory.exists():
+        return []
+    if not assets_directory.is_dir():
+        raise ValueError(f"Companion asset path {assets_directory} must be a directory.")
+    resolved_assets = assets_directory.resolve(strict=True)
+    total_bytes = 0
+    files: list[Path] = []
+    for candidate in _iter_tree_paths(resolved_assets):
+        rel_parts = candidate.relative_to(resolved_assets).parts
+        if _is_ignored_asset_parts(rel_parts):
+            continue
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Symlink {candidate} is not permitted inside companion assets {resolved_assets}."
+            )
+        if candidate.is_dir():
+            continue
+        if not candidate.is_file():
+            raise ValueError(f"Companion asset {candidate} must be a regular file.")
+        size = candidate.stat().st_size
+        if size > _MAX_ASSET_FILE_BYTES:
+            raise ValueError(
+                f"Companion asset {candidate} ({size:,} bytes) exceeds 2 MiB per-file limit."
+            )
+        total_bytes += size
+        if total_bytes > _MAX_ENTRY_ASSETS_BYTES:
+            raise ValueError(
+                f"Companion assets under {resolved_assets} ({total_bytes:,} bytes) exceed 16 MiB limit."
+            )
+        files.append(candidate)
+    if not files:
+        raise ValueError(
+            f"Empty companion directory {resolved_assets}; remove it or add companion files."
+        )
+    return files
+
+
+def _read_indexed_entries(
+    root: Path,
+    *,
+    source: Literal["session", "builtin"],
+) -> list[KnowledgeEntry]:
+    """Read indexed `KnowledgeEntry` records from `<root>/index.md` tolerating read-only views."""
+    index_path = root / INDEX_FILENAME
+    if (
+        not root.is_dir()
+        or root.is_symlink()
+        or not index_path.is_file()
+        or index_path.is_symlink()
+    ):
+        return []
+    try:
+        resolved_root = root.resolve(strict=True)
+        raw_index = _HTML_COMMENT_RE.sub(
+            "", index_path.read_text(encoding="utf-8").lstrip("\ufeff")
+        )
+    except (OSError, UnicodeError):
+        return []
+
+    pkg_name = infer_knowledge_package_name(resolved_root) if source == "builtin" else ""
+    current_heading = ""
+    entries: list[KnowledgeEntry] = []
+    seen: set[str] = set()
+    for raw_line in raw_index.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if raw_line.startswith("# ") and not raw_line.startswith("## "):
+            continue
+        if m_cat := _INDEX_CATEGORY_HEADING_RE.match(raw_line):
+            if not raw_line.startswith("### "):
+                current_heading = m_cat.group(1).strip()
+            continue
+        m_bul = _INDEX_BULLET_RE.match(raw_line)
+        if m_bul is None:
+            continue
+        indexed_title, rel_posix, raw_summary = m_bul.groups()
+        if rel_posix in seen:
+            continue
+        category, filename = rel_posix.split("/", 1)
+        target_path = resolved_root / category / filename
+        if target_path.is_symlink() or not target_path.is_file():
+            continue
+        seen.add(rel_posix)
+        entries.append(
+            KnowledgeEntry(
+                category=category,
+                category_title=current_heading or _humanize_category_slug(category),
+                slug=filename.removesuffix(".md"),
+                title=" ".join(indexed_title.split()),
+                summary=" ".join(raw_summary.split()),
+                path=target_path,
+                source=source,
+                package_name=pkg_name,
+            )
+        )
+    return entries
+
+
+def _tree_signature(directory: Path, *, prefix: str) -> tuple[tuple[str, int, int], ...]:
+    if not directory.is_dir() or directory.is_symlink():
+        return ()
+    rows: list[tuple[str, int, int]] = []
+    with suppress(OSError):
+        resolved = directory.resolve()
+        for candidate in _iter_tree_paths(resolved):
+            rel_parts = candidate.relative_to(resolved).parts
+            if (
+                _is_ignored_asset_parts(rel_parts)
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            st = candidate.stat()
+            rows.append(
+                (
+                    f"{prefix}:{candidate.relative_to(resolved).as_posix()}",
+                    st.st_mtime_ns,
+                    st.st_size,
+                )
+            )
+    return tuple(rows)
+
+
+def _iter_tree_paths(root: Path) -> list[Path]:
+    """Return sorted descendant paths under `root` without following directory symlinks."""
+    found: list[Path] = []
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            found.append(child)
+            if not child.is_symlink() and child.is_dir():
+                stack.append(child)
+    found.sort()
+    return found
+
+
+def _humanize_category_slug(category: str) -> str:
+    return category.replace("-", " ").replace("_", " ").strip().capitalize() or "General"
+
+
+def _is_ignored_asset_parts(parts: Sequence[str]) -> bool:
+    return any(part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc") for part in parts)
+
+
+def _compact_char_count(text: str) -> int:
+    return len("".join(text.split()))
+
+
+def _has_unfilled_placeholder(text: str) -> bool:
+    return any(pattern.search(text) is not None for pattern in _PLACEHOLDER_PATTERNS)

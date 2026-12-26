@@ -105,7 +105,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
     baseline_measured_profile_sha256: str | None = None
-    reference_profile_needs_refresh: bool = False
     inherited_target_profile_sha256: str = ""
     impasse_restudy_pending: bool = False
     study_rounds: int = 0
@@ -114,6 +113,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     max_inflight_syntheses_override: int | None = None
     min_non_merge_nodes_between_syntheses_override: int | None = None
     impasse_restudy_streak_override: int | None = None
+    knowledge_curation_interval_override: int | None = None
     exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
     last_infra_frontier_id: str | None = None

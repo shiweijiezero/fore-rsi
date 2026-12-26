@@ -1,0 +1,306 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Full-lifecycle `0..N` multi-role empirical dossier builder for `live` and `distill` curation."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+
+from forersi.agent_runtimes.saved_transcript import (
+    discover_saved_members,
+    list_saved_member_transcript_files,
+    workgroup_order,
+)
+from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
+    ExplorationPool,
+    is_zero_hardware_local_retirement,
+)
+from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspace_change_ledger import (
+    WORKSPACE_PATCH_FILENAME,
+    summarize_artifacts_inventory,
+)
+
+__all__ = [
+    "collect_settled_empirical_node_ids",
+    "write_empirical_dossier",
+]
+
+_KNOWLEDGE_COUNTEREVIDENCE_RE = re.compile(
+    r"(?:knowledge/|\.\./[a-z0-9-]+/[a-z0-9-]+\.md|[a-z0-9-]+/[a-z0-9-]+\.md|falsif|disprov|supersede|证伪|推翻|收窄|修正)",
+    re.IGNORECASE,
+)
+
+
+def collect_settled_empirical_node_ids(items: Sequence[ExplorationItem]) -> list[str]:
+    """Return ordered non-baseline settled empirical node IDs (`mature` or hardware-tested `retired`)."""
+    settled_ids: list[str] = []
+    for item in items:
+        eid = (item.exploration_id or "").strip()
+        if not eid or eid == BASELINE_ID:
+            continue
+        if item.status == "mature" or (
+            item.status == "retired" and not is_zero_hardware_local_retirement(item)
+        ):
+            settled_ids.append(eid)
+    return settled_ids
+
+
+def write_empirical_dossier(
+    output_path: Path,
+    *,
+    target_sessions: Sequence[Path],
+    target_knowledge_dir: Path,
+    focus_node_ids: Sequence[str] = (),
+    mode_label: str = "live",
+) -> tuple[Path, tuple[Path, ...]]:
+    """Materialize a `0..N` multi-role empirical dossier on disk and return `(dossier_path, evidence_roots)`.
+
+    Called by `SidecarKnowledgeLiveWorkflow` and `SidecarKnowledgeDistillWorkflow` before launching
+    a `knowledge-1` turn so `knowledge-1` and `sidecar-checker` inspect complete `0..N` trajectories
+    across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside raw `artifacts/` and diffs.
+    """
+    focus_set = {nid.strip() for nid in focus_node_ids if nid.strip()}
+    evidence_roots: list[Path] = []
+    if target_knowledge_dir.exists():
+        evidence_roots.append(target_knowledge_dir.resolve())
+
+    lines: list[str] = [
+        f"# Full-Lifecycle `0..N` Empirical Dossier (`{mode_label}`)",
+        "",
+        f"- Target knowledge directory: `{target_knowledge_dir.resolve()}` "
+        f"(existing index: `{(target_knowledge_dir / 'index.md').resolve()}`)",
+        "- Verification rule: treat every `record.md` narrative, `target_profile.md` note, and existing "
+        "knowledge card as a conditioned hypothesis. Cross-check all numbers and mechanisms against raw "
+        "`artifacts/`, candidate workspace diffs (`workspace.patch` / checkout), `experiment_report.json`, "
+        "and `Checker` / `Watchdog` logs before writing or revising any 9-section card.",
+    ]
+    if focus_set:
+        ordered_focus = ", ".join(f"`#{nid}`" for nid in focus_node_ids if nid.strip())
+        lines.append(f"- Newly settled empirical batch triggering this turn: {ordered_focus}")
+
+    for raw_session in target_sessions:
+        session_dir = raw_session.expanduser().resolve()
+        if not session_dir.is_dir():
+            continue
+        evidence_roots.append(session_dir)
+        lit_dir, repos_dir = resolve_cache_subdirs(session_dir)
+        for cache_sub in (lit_dir, repos_dir):
+            if cache_sub.is_dir() and cache_sub.resolve() not in evidence_roots:
+                evidence_roots.append(cache_sub.resolve())
+
+        lines.extend(
+            [
+                "",
+                f"## Session `{session_dir.name}` (`{session_dir}`)",
+                "",
+                "### Shared Context & Primary Cache Roots",
+            ]
+        )
+        for rel_shared in (
+            "shared/operator_intent.md",
+            "shared/target_profile.md",
+            "shared/experiment_runbook.md",
+            "shared/reference_landmarks.json",
+            "explorations/frontier_brief.md",
+        ):
+            candidate = session_dir / rel_shared
+            if candidate.is_file():
+                lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
+        for label, cdir in (("Literature cache", lit_dir), ("Repository cache", repos_dir)):
+            if cdir.is_dir():
+                entries = sorted(p.name for p in _safe_iterdir(cdir) if not p.name.startswith("."))
+                preview = ", ".join(f"`{name}`" for name in entries[:8]) or "empty"
+                more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
+                lines.append(
+                    f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
+                )
+
+        lines.extend(["", "### All-Role `0..N` Full-Lifecycle Transcripts & Oversight Logs"])
+        transcript_rows = _collect_all_role_transcripts(session_dir)
+        if transcript_rows:
+            lines.extend(transcript_rows)
+        else:
+            lines.append("- No saved member JSONL transcripts recorded on disk.")
+
+        watchdog_files = WatchdogReports(session_dir).list()
+        if watchdog_files:
+            shown_wd = ", ".join(f"`{p.resolve()}`" for p in watchdog_files[-6:])
+            lines.append(
+                f"- Published `Watchdog` reviews ({len(watchdog_files)} total, latest): {shown_wd}"
+            )
+
+        lines.extend(["", "### `0..N` Exploration Nodes, Raw `artifacts/`, and Counter-Evidence"])
+        pool, items = _load_pool_readonly(session_dir)
+        if pool is None or not items:
+            lines.append("- No `ExplorationPool` items recorded in `explorations/lineage.sqlite3`.")
+            continue
+
+        for item in items:
+            eid = item.exploration_id or "?"
+            if (
+                eid != BASELINE_ID
+                and item.status not in ("mature", "retired")
+                and eid not in focus_set
+            ):
+                continue
+            lines.extend(_format_node_dossier_block(pool, item, is_focus=(eid in focus_set)))
+
+    output_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(output_path, "\n".join(lines).rstrip() + "\n")
+    dedup_roots = tuple(dict.fromkeys(evidence_roots))
+    return output_path.resolve(), dedup_roots
+
+
+def _collect_all_role_transcripts(session_dir: Path) -> list[str]:
+    """Enumerate `0..N` transcripts across primary session workgroups and attached sidecars."""
+    roots: list[tuple[str, Path]] = [("session", session_dir)]
+    sub_root = session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    for sidecar_name in ("sidecar-checker", "sidecar-watchdog"):
+        cand = sub_root / sidecar_name
+        if cand.is_dir():
+            roots.append((sidecar_name, cand))
+
+    rows: list[str] = []
+    for scope_label, root_dir in roots:
+        members = sorted(
+            discover_saved_members(root_dir),
+            key=lambda pair: (int(workgroup_order(pair[0])), pair[0], pair[1]),
+        )
+        for wg_name, ag_name in members:
+            files = list_saved_member_transcript_files(root_dir, wg_name, ag_name)
+            if not files:
+                continue
+            total_kb = sum(_file_size_bytes(f) for f in files) / 1024.0
+            latest = files[-1].resolve()
+            first = files[0].resolve()
+            span = (
+                f"`{first}` .. `{latest}` ({len(files)} transcript file(s), {total_kb:.1f} KB)"
+                if len(files) > 1
+                else f"`{latest}` (1 transcript file, {total_kb:.1f} KB)"
+            )
+            prefix = "" if scope_label == "session" else f"[{scope_label}] "
+            rows.append(f"- {prefix}`{wg_name}/{ag_name}` (`0..N` trajectory): {span}")
+    return rows
+
+
+def _load_pool_readonly(session_dir: Path) -> tuple[ExplorationPool | None, list[ExplorationItem]]:
+    """Open `ExplorationPool` read-only when `explorations/lineage.sqlite3` exists."""
+    db_file = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    if not db_file.is_file():
+        return None, []
+    with suppress(OSError, sqlite3.Error, ValueError):
+        pool = ExplorationPool(session_dir, read_only=True)
+        return pool, pool.list()
+    return None, []
+
+
+def _format_node_dossier_block(
+    pool: ExplorationPool,
+    item: ExplorationItem,
+    *,
+    is_focus: bool,
+) -> list[str]:
+    """Render primary on-disk coordinates, measurements, and counter-evidence cues for one node."""
+    eid = item.exploration_id or "?"
+    item_dir = pool.item_directory(eid, item.name)
+    focus_badge = " [NEWLY SETTLED BATCH TARGET]" if is_focus else ""
+    parents = ", ".join(f"`#{p}`" for p in item.parent_exploration_ids) or "none"
+    adopted = (
+        ", ".join(f"`{c}`" for c in item.adopted_conditions)
+        if item.adopted_conditions
+        else "none (`adopted_conditions=[]`)"
+    )
+    out = [
+        f"#### Node `#{eid}` — `{item.name}` (`{item.status}`, parents: {parents}, adopted: {adopted}){focus_badge}",
+    ]
+    if item.measurements:
+        m_bits = [
+            f"`{m.condition}/{m.metric}`={m.value}{f' {m.unit}' if m.unit else ''} ({m.status})"
+            for m in item.measurements[:6]
+            if m.value is not None
+        ]
+        if m_bits:
+            out.append("- Recorded measurements: " + "; ".join(m_bits))
+    if item.reusable_contributions:
+        out.append(
+            "- Verified reusable contributions: " + "; ".join(item.reusable_contributions[:4])
+        )
+    if item.branch_stop_reason:
+        out.append(
+            f"- Settlement / retirement reason: {' '.join(item.branch_stop_reason.split())[:240]}"
+        )
+    if item.external_refs:
+        out.append(
+            "- Cited external references: "
+            + ", ".join(f"`{ref}`" for ref in item.external_refs[:6])
+        )
+
+    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+        out.append(f"- Workspace checkout: `{Path(item.code_workspace_path).resolve()}`")
+    patch_path = item_dir / WORKSPACE_PATCH_FILENAME
+    if patch_path.is_file():
+        out.append(f"- Workspace diff patch: `{patch_path.resolve()}`")
+    exp_json = item_dir / EXPERIMENT_REPORT_FILENAME
+    if exp_json.is_file():
+        out.append(f"- Experiment report JSON: `{exp_json.resolve()}`")
+    artifacts_dir = item_dir / "artifacts"
+    if artifacts_dir.is_dir():
+        out.append(
+            f"- Raw `artifacts/` (`{artifacts_dir.resolve()}`): "
+            f"{summarize_artifacts_inventory(artifacts_dir)}"
+        )
+    rec_path = item_dir / item.exploration_record_path
+    if rec_path.is_file():
+        out.append(
+            f"- Author `record.md` (untrusted narrative to cross-check): `{rec_path.resolve()}`"
+        )
+        counter_lines = _extract_counterevidence_mentions(rec_path)
+        if counter_lines:
+            out.append(
+                "- Counter-evidence / prior-card revision cues in `record.md`: "
+                + " | ".join(counter_lines)
+            )
+    return out
+
+
+def _extract_counterevidence_mentions(record_path: Path) -> list[str]:
+    """Surface up to 3 lines in `record.md` flagging disproved or narrowed prior knowledge cards."""
+    matches: list[str] = []
+    with suppress(OSError, UnicodeError):
+        for raw_line in record_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = " ".join(raw_line.strip().split())
+            if (
+                cleaned
+                and not cleaned.startswith("#")
+                and _KNOWLEDGE_COUNTEREVIDENCE_RE.search(cleaned)
+            ):
+                matches.append(cleaned[:180])
+                if len(matches) >= 3:
+                    break
+    return matches
+
+
+def _safe_iterdir(directory: Path) -> list[Path]:
+    with suppress(OSError):
+        return list(directory.iterdir())
+    return []
+
+
+def _file_size_bytes(path: Path) -> int:
+    with suppress(OSError):
+        return path.stat().st_size
+    return 0

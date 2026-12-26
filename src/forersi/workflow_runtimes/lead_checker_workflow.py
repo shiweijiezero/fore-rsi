@@ -4,8 +4,8 @@
 """Shared 3-role (`Coordinator` + `Lead` + blind `Checker`) workflow runtime and checkpointing.
 
 Workflows built around one continuous warm lead role paired with an independent blind `Checker`
-(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker` and `SidecarKnowledgeWorkflow` with `Curator`
-+ `Checker`) share the same standby/resume lifecycle, cross-vendor model diversification, quota
+(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker` and `ForersiMaintainWorkflow` with
+`Maintainer` + `Checker`) share the same standby/resume lifecycle, cross-vendor model diversification, quota
 failover, steering inbox buffering, and crash-safe `checkpoint.json` persistence on top of
 `TaskPoolWorkflow`. `LeadCheckerPoolWorkflow` owns those mechanics in one workflow-neutral base
 class so concrete workflows only implement their domain tools, prompts, and subflow decisions.
@@ -53,7 +53,6 @@ from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop, TaskSub
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     TaskPoolWorkflow,
-    append_decision_ledger_entry,
     commit_coordinator_task_submission,
     record_operator_intent,
     resolve_coordinator_task_submission,
@@ -249,7 +248,6 @@ class LeadCheckerPoolWorkflow[
         followup_directions: Sequence[str] = (),
     ) -> dict[str, object]:
         """Settle `VERIFY_CLOSEOUT` and wake the in-loop `await_coordinator_closeout_verdict` caller."""
-        cid = self.checkpoint.pending_closeout_candidate_id or "closeout"
         stop_cond = self.checkpoint.pending_closeout_stop_condition
         prior_evidence = (self.checkpoint.pending_closeout_evidence or "").strip()
         self.checkpoint.pending_closeout_due = False
@@ -260,13 +258,6 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.coordinator_open_watchpoints = list(self.coordinator_open_watchpoints)
 
         if approved:
-            append_decision_ledger_entry(
-                self.session_directory,
-                candidate_id=cid,
-                title="Coordinator closeout verification",
-                outcome="approved_closeout",
-                rationale=summary,
-            )
             if self.task.recorded_stop is None:
                 rev = self.task.current_task
                 merged_evidence = (
@@ -289,14 +280,6 @@ class LeadCheckerPoolWorkflow[
             feedback_text = (
                 f"Hold off on closing out the session yet — {summary}\n"
                 f"Please finish these items before closing out:\n{dir_text}"
-            )
-            append_decision_ledger_entry(
-                self.session_directory,
-                candidate_id=cid,
-                title="Coordinator closeout verification",
-                outcome="rejected_closeout",
-                rationale=summary,
-                invariant_note="; ".join(cleaned_dirs),
             )
             existing = (self.checkpoint.pending_feedback or "").strip()
             self.checkpoint.pending_feedback = (
@@ -473,17 +456,51 @@ class LeadCheckerPoolWorkflow[
         active_donors = [
             alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0
         ]
+        avoid_opus = "rsi" in (self.workflow_name or "").lower()
+        eligible_donors = [
+            a for a in active_donors if not (avoid_opus and "opus" in (a.model or "").lower())
+        ] or active_donors
         if not checker_allocations and lead_allocations:
             lead_fam = alloc_family(lead_allocations[0])
             chosen = next(
-                (a for a in active_donors if alloc_family(a) != lead_fam),
+                (a for a in eligible_donors if alloc_family(a) != lead_fam),
                 lead_allocations[0],
             )
             normalized[checker_role] = [
                 chosen.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
             ]
+        elif (
+            checker_role != lead_role
+            and checker_allocations
+            and lead_allocations
+            and len({alloc_family(a) for a in lead_allocations}) == 1
+            and {alloc_family(a) for a in checker_allocations}
+            <= {alloc_family(lead_allocations[0])}
+        ):
+            lead_fam = alloc_family(lead_allocations[0])
+            cross_donor = next(
+                (a for a in eligible_donors if alloc_family(a) != lead_fam),
+                None,
+            )
+            if cross_donor is not None:
+                preserved_quota = (
+                    "unlimited"
+                    if any(a.quota == "unlimited" for a in checker_allocations)
+                    else max(1, sum(int(a.quota) for a in checker_allocations))
+                )
+                normalized[checker_role] = [
+                    cross_donor.model_copy(
+                        update={
+                            "quota": preserved_quota,
+                            "specialty": "",
+                            "skills": (),
+                            "knowledge": (),
+                        }
+                    ),
+                    *[a.model_copy(update={"quota": 0}) for a in checker_allocations],
+                ]
         elif not lead_allocations and checker_allocations:
             checker_fam = alloc_family(checker_allocations[0])
             chosen = next(
@@ -492,21 +509,21 @@ class LeadCheckerPoolWorkflow[
             )
             normalized[lead_role] = [
                 chosen.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
             ]
         elif not lead_allocations and not checker_allocations:
             donor = active_donors[0] if active_donors else None
             if donor is not None:
                 fallback = donor.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
                 cross_donor = next(
                     (a for a in active_donors if alloc_family(a) != alloc_family(fallback)),
                     fallback,
                 )
                 checker_fb = cross_donor.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
             else:
                 allocation_kwargs: dict[str, object] = {
@@ -553,7 +570,7 @@ class LeadCheckerPoolWorkflow[
                                 "quota": 0,
                                 "specialty": "",
                                 "skills": (),
-                                "knowledge_bases": (),
+                                "knowledge": (),
                             }
                         )
                     )
@@ -774,7 +791,7 @@ class LeadCheckerPoolWorkflow[
 
     @property
     def saved_lead_agent_name(self) -> str | None:
-        """Read the saved lead agent name (`supervisor_name` / `curator_name`) from `checkpoint`."""
+        """Read the saved lead agent name (`supervisor_name` / `maintainer_name`) from `checkpoint`."""
         saved_name = getattr(self.checkpoint, self.lead_checkpoint_field, None)
         return str(saved_name) if isinstance(saved_name, str) and saved_name else None
 
@@ -902,12 +919,12 @@ class LeadCheckerPoolWorkflow[
                         saved_cfg.effort,
                     )
                 if pref_profile is None and (
-                    saved_cfg.specialty or saved_cfg.skills or saved_cfg.knowledge_bases
+                    saved_cfg.specialty or saved_cfg.skills or saved_cfg.knowledge
                 ):
                     pref_profile = (
                         saved_cfg.specialty,
                         saved_cfg.skills,
-                        saved_cfg.knowledge_bases,
+                        saved_cfg.knowledge,
                     )
         while True:
             try:
@@ -1287,7 +1304,7 @@ class LeadCheckerPoolWorkflow[
         )
         self._preferred_role_settings[role_name] = (
             prior_settings,
-            (agent.specialty, cfg.skills),
+            (agent.specialty, cfg.skills, cfg.knowledge),
         )
         workgroup = agent.workgroup
         successor_name = await retire_agent_onto_successor_seat(

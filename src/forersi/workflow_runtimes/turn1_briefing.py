@@ -446,7 +446,7 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1536) -> s
         )
         msg = (
             "Your earlier conversation context was just compacted."
-            f"{heritage_hint} Re-read `shared/operator_intent.md` and `shared/decision_ledger.md` "
+            f"{heritage_hint} Re-read `shared/operator_intent.md` "
             "before updating task requirements or steering teammates."
         )
     else:
@@ -877,9 +877,12 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         lit, repos = getattr(cache, "literature_dir", None), getattr(cache, "repos_dir", None)
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
-    if mounted_kbs := agent.mounted_knowledge_bases():
-        kb_items = ", ".join(f"`{kb.slug}` (`{kb.directory}`)" for kb in mounted_kbs)
-        anchors.append(f"- Mounted seat knowledge bases: {kb_items}")
+    if mounted_slices := agent.mounted_knowledge_slices():
+        kb_items = ", ".join(
+            f"`{kb.slug}/{sub}` (`{focus_dir}`)" if sub else f"`{kb.slug}` (`{focus_dir}`)"
+            for kb, sub, focus_dir in mounted_slices
+        )
+        anchors.append(f"- Mounted seat knowledge: {kb_items}")
     if probe_cmds := extract_live_probe_commands(shared_dir):
         anchors.append("- Verified probe commands: " + ", ".join(probe_cmds[:6]))
     return tuple(anchors)
@@ -962,11 +965,14 @@ def build_default_boundary_briefing(
     clarified_goal = " ".join(goal_parts).strip()
 
     facts: list[VerifiedFact] = []
-    if isinstance(shared_dir, Path) and (corpus := shared_dir / "research_corpus.md").is_file():
+    if (
+        isinstance(shared_dir, Path)
+        and (session_kb := session_dir / "knowledge" / "index.md").is_file()
+    ):
         facts.append(
             VerifiedFact(
-                source=str(corpus.resolve()),
-                fact="Primary external papers, cloned open-source repos, and untested leads.",
+                source=str(session_kb.resolve()),
+                fact="Session empirical knowledge index (`<session>/knowledge/index.md`).",
             )
         )
     pool = getattr(base, "exploration_pool", None)
@@ -1121,8 +1127,8 @@ def build_agent_turn1_briefing(
             f"`{cand}`"
             for rel_doc in (
                 "shared/operator_intent.md",
-                "shared/decision_ledger.md",
                 "explorations/frontier_brief.md",
+                "knowledge/index.md",
                 "shared/target_profile.md",
                 "shared/experiment_runbook.md",
             )

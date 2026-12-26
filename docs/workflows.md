@@ -23,9 +23,11 @@ Each built-in workflow documents its own roles, directory conventions, and exten
 | Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
-| Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
+| Sidecar | `sidecar-checker` | Reviews baselines, imports, candidate promotions, and knowledge diffs in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Wakes on physical anomalies and self-tuned wakeup thresholds to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
-| Sidecar | `sidecar-knowledge` | Turns papers, repos, and past runs into `knowledge_base/` articles | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| Sidecar | `sidecar-knowledge-live` | Synthesizes settled empirical trajectories into `<session>/knowledge/` during live task runs | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 
 ## How a workflow runs
 
@@ -199,11 +201,16 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 By default, agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` instructions do not leak into task runs, while `self.working_directory` points to the host launch directory for relative path resolution and workspace provisioning. Set `binds_launch_repository_cwd = True` on a `BaseWorkflow` subclass only when agents are meant to work directly inside the launch repository and inherit its instructions, as `forersi-maintain` does.
 
-When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Once a unit of work settles, call `await author.rotate_conversation_if_needed()` (or `retire_agent_onto_successor_seat` on pooled seats) to hand off cleanly at context watermarks: intra-seat auto-compactions refresh 100% uncapped noise-stripped pre-compaction dialogue or settled step heritage to `<session>/runtime/workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` and pass it in `compaction_reanchor_paths()` and `Coordinator` compaction notices, while healthy boundary rotations write immediate-predecessor dialogue or step conclusions to `<session>/runtime/briefings/<seat>_shift_heritage.md`, accumulate cross-generation (`-1` through `-k`) decisions and dead ends in `<session>/runtime/briefings/<seat_base>_lineage_heritage.md`, inherit the seat-persistent register under `<session>/runtime/registers/<seat>.md`, and assemble live `shared/` and frontier state on Turn 1 (while `kick_and_respawn` isolates poisoned reasoning and `Checker` stays zero-context).
+When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Once a unit of work settles, call `await author.rotate_conversation_if_needed()` (or `retire_agent_onto_successor_seat` on pooled seats) to hand off cleanly at context watermarks while keeping `Checker` blind reviews zero-context and isolating poisoned reasoning on `kick_and_respawn`:
+
+| Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
+| --- | --- | --- |
+| Intra-seat auto-compaction | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | Full noise-stripped pre-compaction dialogue or step conclusions passed via `compaction_reanchor_paths()` |
+| Healthy boundary rotation | `briefings/<seat>_shift_heritage.md`, `briefings/<seat_base>_lineage_heritage.md`, `registers/<seat>.md` | Predecessor visible Q&A, cumulative cross-generation (`-1..-k`) decisions and dead ends, seat register, and live `shared/` state |
 
 ## Extend `TaskDefaultWorkflow`
 
-If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. Subclasses inherit `complete_primary_study` persistence into `shared/research_corpus.md` and `shared/reference_landmarks.json` (pairing native harness search and shell tools with `SharedCache`), asynchronous multi-candidate co-leasing and `<5s` `experiment_report.json` settlement, `shared/` capability-probe conventions, and reflection hooks, and can layer domain Jinja2 prompt blocks, built-in knowledge articles, and submission checks in a small package:
+If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. Subclasses inherit dual-engine primary research across mounted `knowledge/` packages and external repositories or papers cached in `SharedCache`, treating every article and prior result as a falsifiable hypothesis tested with a local probe under 15 seconds on current code and flagging disproved cards for `sidecar-knowledge-live` repair. They also inherit multi-candidate co-leasing, fast JSON report settlement, and `shared/` probe conventions while letting you layer domain prompts, knowledge packages, and validation hooks in a small package:
 
 ```python
 from pathlib import Path
@@ -220,12 +227,12 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         PACKAGE_DIR / "prompts",
         *TaskDefaultWorkflow.prompts_dirs,
     )
-    knowledge_bases: ClassVar[tuple[str | Path, ...]] = (
-        *TaskDefaultWorkflow.knowledge_bases,
+    knowledge: ClassVar[tuple[str | Path, ...]] = (
+        *TaskDefaultWorkflow.knowledge,
     )
-    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
-        PACKAGE_DIR / "knowledge_base",
-        *TaskDefaultWorkflow.knowledge_base_dirs,
+    knowledge_dirs: ClassVar[tuple[Path, ...]] = (
+        PACKAGE_DIR / "knowledge",
+        *TaskDefaultWorkflow.knowledge_dirs,
     )
     skills: ClassVar[tuple[str | Path, ...]] = ()
 
@@ -245,11 +252,25 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("Include a concise measured outcome summary.")
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings summarize cumulative frontier line-count changes against `#0`, largest modified module growth, live active-slot `+added/-removed` line deltas, evaluation turnaround economics (recent `screen` vs `full` median duration and `t_screen / t_full` ratio, `startup_load_seconds` share, warm/hot reuse rate, and oldest queued wait), active search-tree synthesis and restudy thresholds (`TaskConstraints.max_inflight_syntheses`, `min_non_merge_nodes_between_syntheses`, and `impasse_restudy_streak`, tunable live by `Coordinator` and `Watchdog`), in-flight candidate `target_metrics.expected_value` net deltas and percentage ambition relative to each node's own strongest parent, unabsorbed adoptable nodes awaiting synthesis, and direct `actual vs pre-run expected` metric comparisons. Teams adapt the `shared/` evaluation funnel to each task's measured cost structure: using two-stage `screen -> queue_full_directly=true` refinement when a fast proxy satisfies `t_screen << t_full`, or folding opening correctness and early-stop regression gates into a single-pass `"full"` pipeline when startup overhead dominates or `t_screen` approaches `t_full`, streaming multi-condition or multi-fold outputs per stage to `artifacts/` zero-gap while aligning `check_after_seconds` to sub-stage milestones (preserving 100%-completed independent condition `"valid"` / `"reference"` measurements and marking only skipped tail conditions `"failed"` with `value: null` on early stop), and running compile/smoke and `<0.1s` offline static/AST live-reload compatibility pre-checks outside multi-unit leases. Stepping-stone promotions (`adopted_conditions=[]`) keep orthogonal sub-module or sub-metric wins verified on older parents after a parallel trunk promoted (at zero extra full-sweep burn), verified correctness or evaluation-fidelity `fix bug` repairs, reusable diagnostic/evaluation tooling, behavior-preserving subtractive decoupling, and clean first-generation foundations of higher-ceiling solver paradigms in the `mature` lineage (`[stepping-stone: adopted=[]]` in `explorations/frontier_brief.md`) without overwriting canonical condition score leaders, while multi-unit `Experimenter` seats saturate parallel hardware groups fairly first and co-lease queued surpluses onto their already-held units. Direction menus (`starting_anchors`) and `explorations/frontier_brief.md` pair diverse `mature` starting anchors and `#0` with dedicated slots for unabsorbed `adopted_conditions=[]` stepping stones and reconstructible `retired` nodes carrying `reusable_contributions` until a newly promoted `mature` leader absorbs them into `parent_exploration_ids`. Base submission hooks verify parent anchors, released hardware resources, non-empty `artifacts/` directories on `"valid"` measurements, and `"valid"`-backed adopted conditions before calling your subclass overrides. Call `super()` first and raise `WorkflowValidationError` to reject invalid agent arguments without rolling back a live-switched workflow overlay; unexpected runtime exceptions, including accidental `ValueError` or `json.JSONDecodeError` parse errors, roll back to the previous verified workflow in under 1 ms.
+Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in Screen-1 briefings summarize frontier line-count deltas against `#0`, largest modified module sizes, evaluation turnaround ratios, active search-tree cadence settings in `TaskConstraints`, candidate expected net gains over their strongest parent, and unabsorbed stepping stones awaiting synthesis.
 
-To bundle optional Agent Skills or read-only knowledge packages on any `BaseWorkflow` subclass, declare names or relative directories in `skills` and `knowledge_bases` on the class (keeping `knowledge_base_dirs` available for package-local `knowledge_base/` overlays), or mount them per run from the CLI with `--skill` and `--knowledge`. Packages under `knowledge/` and `local/knowledge/` are reusable read-only inputs; ForeRSI snapshots mounted packages into `<session>/runtime/knowledge/`, keeping them separate from each session's writable `<session>/knowledge_base/` output folder. ForeRSI searches explicit paths, project-private `local/skills/` and `local/knowledge/`, project `skills/` and `knowledge/`, user config folders, and packaged built-in directories, and carries snapshotted assets forward across `--reference` continuations (plus managed inner runs for skills and extra non-`rsi-default` knowledge packages). Inside team allocations, the Coordinator can mount extra discoverable knowledge packages dynamically via `submit_task` and assign per-seat `skills` and `knowledge_bases` subsets so `Experimenter` mounts evaluation, warm-environment or live-reload, and diagnostic playbooks across leased evaluation units while specialized Explorer tracks focus on matching skill and knowledge subsets (preserved across `-2` and `-3` seat rotations). Screen-1 situational briefings list each role's mounted skills and knowledge packages alongside on-disk `shared/` diagnostic outputs and session warm-reuse/hot-reload versus cold-start run counts, whereas blind `Checker` reviews and `forersi check` walkthroughs stay unmounted. When an in-process Watchdog or Checker attaches under `subworkflows/`, `send_team_message` routes messages across attached sidecar members and attached sidecars inherit read-only inspection tools from `extra_role_tools`.
+Teams adapt the `shared/` evaluation funnel to each task's measured startup and runtime split. When a fast proxy is much shorter than a full sweep, branches refine on `screen` and promote unchanged winners directly to `full` runs; when startup dominates or proxy runtime approaches full runtime, teams fold correctness and early-stop regression checks into a single-pass `full` pipeline, streaming multi-stage outputs to `artifacts/` while checking intermediate milestones. Compile checks and sub-second static hot-reload checks run outside multi-unit hardware leases, and multi-unit `Experimenter` seats saturate parallel hardware groups fairly before co-leasing queued runs onto held units.
 
-To publish global deliverables only after blind review approves a candidate, place a script at `<session>/shared/on_mature_promoted.py` or override `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None` on your `TaskDefaultWorkflow` subclass. Once `Checker` approves promotion and `status="mature"` is committed to `lineage.sqlite3`, the default hook runs `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>` with `FRSI_SESSION_DIR`, `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, and `FRSI_ADOPTED_CONDITIONS` set, writing combined output to `<session>/runtime/hooks/on_mature_promoted-<id>.log`. Mid-run promotions run this hook serialized in the background so `Explorer` slots keep moving without stalling on long clean-room rebuilds, whereas final `finish` promotions wait for it to finish before recording session completion. Pure stepping-stone promotions (`adopted_conditions=[]`) skip this global deliverable export once the pool already has a condition-adopting `mature` leader, while open-ended tasks without scalar conditions run the hook on every promotion. Non-zero exits keep the `mature` promotion intact while alerting `Watchdog` and `Experimenter`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
+Candidates that verify an orthogonal sub-module gain on an older parent after a sibling trunk advances, fix a verified correctness or evaluation bug, add reusable evaluation tooling, or establish a clean higher-ceiling solver foundation promote to `mature` with empty `adopted_conditions` as stepping stones. Both `starting_anchors` and `explorations/frontier_brief.md` surface diverse mature anchors alongside unabsorbed stepping stones and reconstructible retired nodes until a new mature trunk merges them.
+
+Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` directories on valid measurements, and valid-backed adopted conditions before calling your overrides. Call `super()` first and raise `WorkflowValidationError` to ask an agent to fix invalid arguments in the same turn; unexpected runtime exceptions roll back a live-switched workflow overlay to the previous verified snapshot in under 1 ms.
+
+### Bundle skills, knowledge packages, and promotion hooks
+
+Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI. Knowledge packages under `knowledge/` and `local/knowledge/` follow a flat nine-section Markdown layout (`index.md` plus `<category>/<slug>.md`, with multi-file implementations, kernels, and 15-second probes placed in `<category>/<slug>/`). ForeRSI snapshots mounted packages into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
+
+| Capability | Class attribute or hook | Runtime behavior |
+| --- | --- | --- |
+| Domain skills and knowledge | `skills`, `knowledge`, `knowledge_dirs` | Resolves explicit paths, `local/`, project, user config, and packaged built-ins; Coordinator can shard slices per seat across rotations while `Checker` stays unmounted |
+| Attached sidecar tools | `extra_role_tools(agent)` | Exposes read-only inspection tools to attached Watchdog, Checker, and Knowledge sidecars alongside cross-subworkflow `send_team_message` |
+| Post-promotion deliverable export | `shared/on_mature_promoted.py` or `on_mature_promoted(item)` | Runs after `Checker` approves a condition-adopting `mature` leader (background mid-run, synchronous on final `finish`), logging to `runtime/hooks/on_mature_promoted-<id>.log` |
+
+When `shared/on_mature_promoted.py` runs, ForeRSI passes `--session-dir`, `--exploration-id`, and `--workspace` alongside `FRSI_SESSION_DIR`, `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, and `FRSI_ADOPTED_CONDITIONS`. Pure stepping-stone promotions skip global deliverable export once a condition-adopting leader exists, and non-zero hook exits preserve the `mature` record while alerting `Watchdog` and `Experimenter`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for all overridable hooks.
 
 ## Run a subworkflow
 
@@ -257,8 +278,8 @@ Any workflow can invoke a built-in sidecar or another workflow inside `<session>
 
 ```python
 result = await self.run_subworkflow(
-    "sidecar-knowledge",
-    task="Turn verified kernel findings from this session into knowledge articles.",
+    "sidecar-knowledge-distill",
+    task="Distill verified kernel mechanisms from this session into local/knowledge/inference.",
     node_id="3",
 )
 ```
@@ -267,7 +288,9 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 runs in about a second with zero LLM tokens: it checks package structure, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), FastMCP tool and parameter parity, Python call-site to Jinja2 variable bindings, multi-turn prompt growth, checkpoint flag closure, slot-capacity functions, and blocking I/O calls inside `async def` paths. When `--reference` is passed, Layer 1 also checks Python syntax across `shared/*.py` and inspects sandbox copies of the exploration databases without modifying a single byte or timestamp in the referenced directories. Layer 2 mounts a read-only (`0o400`) snapshot of the workflow Python and Jinja2 source, inherited base workflows, imported runtime helpers, unfolded prompt cross-sections, `prompt_growth.md`, and `--reference` context files alongside a compact `INDEX.md` source map (pairing `rsi-default` automatically with its inner task workflow) so a read-only reviewer can inspect real implementation lines with `read`, `grep`, `find`, and `ls`.
+Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 finishes in about a second at zero LLM tokens, checking package layout, `StateGraph` reachability, companion sidecars, FastMCP tool parity, Jinja2 variable bindings, multi-turn prompt growth, checkpoint closure, slot capacity, and blocking calls inside async functions. When `--reference` is passed, Layer 1 checks `shared/*.py` syntax and inspects sandbox copies of exploration databases without touching a single byte or timestamp in the referenced directories.
+
+Layer 2 mounts a read-only snapshot of workflow Python and Jinja2 files, base classes, runtime helpers, unfolded prompt cross-sections, `prompt_growth.md`, and `--reference` context alongside `INDEX.md`, pairing `rsi-default` automatically with its inner task workflow so a read-only reviewer can inspect exact implementation lines.
 
 Open the interactive TUI inspector to browse the gate report, `StateGraph` steps, static check tables, MCP signatures, `INDEX.md`, and full unfolded prompts while Layer 2 runs in the background:
 
@@ -283,7 +306,13 @@ forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --b
 forersi check --workflow ./my_workflow --task task.md --detach --allow-risk
 ```
 
-The Layer 2 report opens with a three-pillar gate table rating `Pillar 1`, `Pillar 2`, and `Pillar 3` as `READY`, `RISK`, or `BLOCKED`, with every `RISK` and `BLOCKED` finding verified against exact `path.py:line` ranges in the read-only mount. All three pillars `READY` exits with code `0`. Conditional throughput bubbles, cold-start serialization, or herding risks that do not corrupt deliverables mark the affected pillar `RISK` and exit with code `3` (or `0` when `--allow-risk` is passed). Any `BLOCKED` pillar, fabricated or out-of-range source citation, or missing three-pillar table prints `Workflow pre-flight check BLOCKED` above and below the report and exits with code `1`. Every full report is saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), leaving `--output-dir` and `--reference` untouched.
+The Layer 2 report opens with a three-pillar gate table rating each pillar against exact `path.py:line` citations in the read-only mount, and saves every full report under `check-reports/` in the ForeRSI state directory without modifying `--output-dir` or `--reference`:
+
+| Gate outcome | Exit code | Meaning |
+| --- | --- | --- |
+| All three pillars `READY` | `0` | Contracts, prompts, and concurrency paths are verified ready to launch |
+| Conditional `RISK` (no `BLOCKED`) | `3` (`0` with `--allow-risk`) | Core path works, with throughput, startup, or herding risks noted for review |
+| Any `BLOCKED` or invalid citation | `1` | Prints `Workflow pre-flight check BLOCKED` and halts before spending run budget |
 
 ## Package as a plugin
 

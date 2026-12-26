@@ -735,7 +735,7 @@ def reconcile_pending_interventions(
         else:
             followups.append(
                 f"Check-in #{rec.review_number} escalation to `Coordinator` "
-                f'("{rec.directive_summary}"): check `shared/operator_intent.md` and '
-                "`shared/decision_ledger.md` for any updated task arbitration."
+                f'("{rec.directive_summary}"): check `shared/operator_intent.md` '
+                "for any updated task arbitration."
             )
     return followups, still_open

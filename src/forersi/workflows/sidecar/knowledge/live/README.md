@@ -1,0 +1,22 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
+# `sidecar-knowledge-live`
+
+`sidecar-knowledge-live` curates `<session>/knowledge/` incrementally during an active task, workflow-evolution, or infrastructure-maintenance session, and can also watch a read-only `--reference` session standalone.
+
+## How it runs
+
+When `constraints.knowledge_curation_interval` is positive (default 3 settled empirical nodes; 0 disables automatic live and closeout wakes so only explicit manual flushes run), a single background coroutine compares settled `ExplorationPool` empirical node IDs against `processed_node_ids` in `checkpoint.json`. Explicit flushes from `Coordinator` or `Watchdog` wake curation immediately, and healthy session completions run a bounded tail flush while skipping immediately if the parent exits on budget, quota, or operator stop.
+
+On each batch, `knowledge-1` inspects trajectories across all roles alongside workspace diffs and raw `artifacts/`, editing nine-section Markdown cards directly in place inside the target directory. Attached runs write to the host `<parent_session>/knowledge/`, while standalone runs write to their own `<session>/knowledge/` or an explicit `output_dir` package so `--reference` directories stay strictly read-only. Every turn rebuilds `index.md`, validates sections and relative links in under 3 ms, and passes the diff through `sidecar-checker` with sub-millisecond memory rollback on rejection.
+
+## Standalone launch
+
+```bash
+forersi run --workflow sidecar-knowledge-live \
+  --reference my-task-run \
+  --task "Curate verified empirical breakthroughs and failure boundaries from my-task-run"
+```

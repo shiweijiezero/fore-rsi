@@ -8,8 +8,9 @@ Resolves the four lifecycle phases (`exploring`, `queued`, `experimenting`, `rev
 live sessions and historical `lineage.sqlite3` databases:
   1. `ExplorationPool` (`prior_stage_evaluations`, `prior_retry_evaluations`, and current-round
      measurements) paired with `runtime/activity.jsonl` (`ActivityRecord` intervals on the
-     pause-excluded active clock): exact exploring spans, multi-round experiment spans, blind
-     `Checker` review spans, and historical queue-gap derivation for legacy databases.
+     pause-excluded active clock): exact `Explorer`/`Supervisor`/`Maintainer`/`Knowledge`
+     exploring spans, multi-round experiment spans, blind `Checker` review spans, and historical
+     queue-gap derivation for legacy databases.
   2. `runtime/agent_states.json` and `runtime/workflow/checkpoint.json`: in-flight `running`
      turn start timestamps (including `Experimenter` foreground turns), active hardware lease
      execution metadata (`units`, `pid`, `pid_running`, `experiment_commands`, `shared_pipeline`,

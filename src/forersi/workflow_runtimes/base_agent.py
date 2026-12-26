@@ -105,8 +105,8 @@ from forersi.workflow_runtimes.working_register import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.knowledge import SnapshottedKnowledgeBase
-    from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+    from forersi.workflow_runtimes.knowledge import SnapshottedKnowledge
+    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
     from forersi.workflow_runtimes.skills import SnapshottedSkill
     from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -179,7 +179,7 @@ class BaseAgent:
     activity_kind: ClassVar[RoleActivityKind] = "working"
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
-    mounts_session_knowledge_bases: ClassVar[bool] = True
+    mounts_session_knowledge: ClassVar[bool] = True
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = None
     turn_timeout_retry_limit: ClassVar[int] = 1
@@ -211,7 +211,7 @@ class BaseAgent:
         self.workflow_config = workflow.config
         self.specialty: str = agent_config.specialty.strip()
         self._allocated_skill_names: tuple[str, ...] = agent_config.skills
-        self._allocated_knowledge_base_names: tuple[str, ...] = agent_config.knowledge_bases
+        self._allocated_knowledge_names: tuple[str, ...] = agent_config.knowledge
         self.system_prompt: str | None = None
         self.model_verified = False
         self.state = AgentState.READY
@@ -374,76 +374,125 @@ class BaseAgent:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
         return tuple(skill.directory for skill in self.mounted_skills())
 
-    def mounted_knowledge_bases(self) -> tuple["SnapshottedKnowledgeBase", ...]:
-        """Return session knowledge packages mounted onto this member (empty when `mounts_session_knowledge_bases` is `False`)."""
-        if not self.mounts_session_knowledge_bases:
+    def mounted_knowledge_slices(
+        self,
+    ) -> tuple[tuple["SnapshottedKnowledge", str | None, Path], ...]:
+        """Return `(snapshotted_pkg, subtopic, focus_directory)` slices mounted onto this member."""
+        from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
+
+        if not self.mounts_session_knowledge:
             return ()
-        all_kbs = self.base_workflow.session_knowledge_bases
+        all_kbs = self.base_workflow.session_knowledge
         if not all_kbs:
             return ()
         requested = (
-            self.agent_runtime.agent_config.knowledge_bases
+            self.agent_runtime.agent_config.knowledge
             if hasattr(self, "agent_runtime")
-            else self._allocated_knowledge_base_names
+            else self._allocated_knowledge_names
         )
         if not requested:
-            return all_kbs
-        requested_exact = set(requested)
-        requested_lower = {item.lower() for item in requested}
+            return tuple((kb, None, kb.directory) for kb in all_kbs)
+
+        slices: list[tuple[SnapshottedKnowledge, str | None, Path]] = []
+        seen: set[tuple[str, str | None]] = set()
+        for raw_spec in requested:
+            pkg_tok, subtopic = parse_knowledge_slice_spec(raw_spec)
+            pkg_low = pkg_tok.lower()
+            matched = next(
+                (
+                    kb
+                    for kb in all_kbs
+                    if kb.slug == pkg_tok
+                    or kb.name == pkg_tok
+                    or kb.slug.lower() == pkg_low
+                    or kb.name.lower() == pkg_low
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            key = (matched.slug, subtopic)
+            if key in seen:
+                continue
+            seen.add(key)
+            focus_dir = matched.resolve_focus_directory(subtopic) if subtopic else matched.directory
+            slices.append((matched, subtopic, focus_dir))
+        return tuple(slices)
+
+    def mounted_knowledge(self) -> tuple["SnapshottedKnowledge", ...]:
+        """Return unique session knowledge packages mounted onto this member."""
+        ordered: list[SnapshottedKnowledge] = []
+        seen_slugs: set[str] = set()
+        for kb, _, _ in self.mounted_knowledge_slices():
+            if kb.slug not in seen_slugs:
+                seen_slugs.add(kb.slug)
+                ordered.append(kb)
+        return tuple(ordered)
+
+    def mounted_knowledge_specs(self) -> tuple[str, ...]:
+        """Return `<slug>` or `<slug>/<subtopic>` labels mounted onto this member."""
         return tuple(
-            kb
-            for kb in all_kbs
-            if kb.slug in requested_exact
-            or kb.name in requested_exact
-            or kb.slug.lower() in requested_lower
-            or kb.name.lower() in requested_lower
+            f"{kb.slug}/{sub}" if sub else kb.slug for kb, sub, _ in self.mounted_knowledge_slices()
         )
 
-    def mounted_knowledge_base_directories(self) -> tuple[Path, ...]:
+    def mounted_knowledge_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/knowledge/<slug>` directories mounted onto this member."""
-        return tuple(kb.directory for kb in self.mounted_knowledge_bases())
+        return tuple(kb.directory for kb in self.mounted_knowledge())
 
-    def seat_knowledge_base(self, base_kb: "KnowledgeBase") -> "KnowledgeBase":
-        """Return a `KnowledgeBase` view scoped to this member's allocated `knowledge_bases` plus `<session>/knowledge_base/`."""
-        from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+    def seat_knowledge_store(self, base_store: "KnowledgeStore") -> "KnowledgeStore":
+        """Return a `KnowledgeStore` view scoped to this member's allocated `knowledge` plus `<session>/knowledge/`."""
+        from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 
-        if not self.mounts_session_knowledge_bases:
-            return KnowledgeBase(base_kb.session_directory, builtin_roots=())
+        if not self.mounts_session_knowledge:
+            return KnowledgeStore(base_store.session_directory, package_roots=())
         requested = (
-            self.agent_runtime.agent_config.knowledge_bases
+            self.agent_runtime.agent_config.knowledge
             if hasattr(self, "agent_runtime")
-            else self._allocated_knowledge_base_names
+            else self._allocated_knowledge_names
         )
         if not requested:
-            return base_kb
-        snap_root = self.base_workflow.session_knowledge_bases_root.resolve()
+            return base_store
+        snap_root = self.base_workflow.session_knowledge_root.resolve()
         overlay_roots = tuple(
-            root for root in base_kb.builtin_roots if root.resolve().parent != snap_root
+            root for root in base_store.package_roots if root.resolve().parent != snap_root
         )
-        return KnowledgeBase(
-            base_kb.session_directory,
-            builtin_roots=(*overlay_roots, *self.mounted_knowledge_base_directories()),
+        return KnowledgeStore(
+            base_store.session_directory,
+            package_roots=(*overlay_roots, *self.mounted_knowledge_directories()),
         )
 
-    def seat_prompt_knowledge_context(self, base_kb: "KnowledgeBase") -> dict[str, Any]:
-        """Build per-seat `knowledge_base` and `mounted_knowledge_bases` prompt variables."""
-        mounted_kbs = self.mounted_knowledge_bases()
-        scoped_kb = self.seat_knowledge_base(base_kb)
+    def seat_prompt_knowledge_context(self, base_store: "KnowledgeStore") -> dict[str, Any]:
+        """Build per-seat `knowledge_store`, `mounted_knowledge`, and `mounted_knowledge_slices` variables."""
+        slices = self.mounted_knowledge_slices()
+        mounted_kbs = self.mounted_knowledge()
+        scoped_store = self.seat_knowledge_store(base_store)
         out: dict[str, Any] = {
-            "knowledge_base": scoped_kb,
-            "mounted_knowledge_bases": mounted_kbs,
+            "knowledge_store": scoped_store,
+            "mounted_knowledge": mounted_kbs,
+            "mounted_knowledge_slices": tuple(
+                {
+                    "slug": kb.slug,
+                    "name": kb.name,
+                    "subtopic": sub,
+                    "spec": f"{kb.slug}/{sub}" if sub else kb.slug,
+                    "directory": kb.directory,
+                    "focus_directory": focus_dir,
+                    "index_path": kb.index_path,
+                }
+                for kb, sub, focus_dir in slices
+            ),
         }
         requested = (
-            self.agent_runtime.agent_config.knowledge_bases
+            self.agent_runtime.agent_config.knowledge
             if hasattr(self, "agent_runtime")
-            else self._allocated_knowledge_base_names
+            else self._allocated_knowledge_names
         )
-        if not self.mounts_session_knowledge_bases or requested:
+        if not self.mounts_session_knowledge or requested:
             inf_dir = next(
                 (
-                    kb.directory
-                    for kb in mounted_kbs
-                    if kb.slug == "task-inference" or kb.name == "task-inference"
+                    focus_dir
+                    for kb, _, focus_dir in slices
+                    if kb.slug == "inference" or kb.name == "inference"
                 ),
                 None,
             )
@@ -2926,7 +2975,7 @@ class BaseAgent:
                         **result,
                         "context_reanchor_notice": (
                             "Your earlier context just compacted, so please re-read "
-                            f"`shared/operator_intent.md`, `shared/decision_ledger.md`{extra_refs}"
+                            f"`shared/operator_intent.md`{extra_refs}"
                             f"{heritage_clause} in full before updating task requirements or steering teammates."
                         ),
                     }

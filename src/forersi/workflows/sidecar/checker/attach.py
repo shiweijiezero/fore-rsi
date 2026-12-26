@@ -36,6 +36,8 @@ from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_
 from .checker import (
     CheckerAgent,
     ConclusionValidator,
+    KnowledgeCheckVerdict,
+    KnowledgeReviewSpec,
     PublicationCandidateSpec,
     PublicationCheck,
     provision_verification_workspace,
@@ -170,6 +172,21 @@ class AttachedCheckerSidecar:
             checker.get_full_name(),
             checker.agent_runtime.agent_config.model,
         )
+
+    async def review_knowledge_turn(
+        self,
+        spec: KnowledgeReviewSpec,
+        *,
+        author: BaseAgent | None = None,
+    ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
+        """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
+        await self.ensure_started()
+        await self.sync_with_parent(self.parent.task.current_task)
+        checker, verdict = await self.execute_with_failover(
+            author=author,
+            run_fn=lambda c: c.verify_knowledge_turn(spec),
+        )
+        return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
@@ -674,17 +691,69 @@ class AttachedCheckerSidecar:
                 self.fast_approval_streak = 0
 
 
+_KERNEL_INFERENCE_OR_RSI_KEYWORDS: tuple[str, ...] = (
+    "sglang",
+    "vllm",
+    "tensorrt",
+    "triton",
+    "cuda",
+    "rocm",
+    "maca",
+    "cutlass",
+    "flashinfer",
+    "tilelang",
+    "speculative decoding",
+    "kv cache",
+    "kv-cache",
+    "kernel",
+    "recursive self-improvement",
+    "算子",
+    "推理引擎",
+    "投机解码",
+)
+
+
+def _is_opus_model(model: str | None) -> bool:
+    """Return `True` when `model` selects an Anthropic Claude Opus variant."""
+    return "opus" in (model or "").strip().lower()
+
+
+def _is_kernel_inference_or_rsi_task(
+    parent: TaskPoolWorkflow,
+    submission: TaskSubmission,
+) -> bool:
+    """Return `True` when `parent` or `submission` targets kernels, LLM serving, or RSI evolution."""
+    wf_low = (parent.workflow_name or "").strip().lower()
+    if "inference" in wf_low or "rsi" in wf_low:
+        return True
+    mounted_tokens = {
+        str(entry).strip().lower()
+        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
+    }
+    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
+        return True
+    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
+    return any(keyword in haystack for keyword in _KERNEL_INFERENCE_OR_RSI_KEYWORDS)
+
+
 def build_checker_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
 ) -> TaskSubmission:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` from `parent`."""
+    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` strictly within authorized `team_roles`."""
     parent_sub = revision.task_submission
     effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
     live_companion_checker = parent.agent_scheduler.companion_allocations.get("Checker", ())
-    source_checker = live_companion_checker or effective_roles.get("Checker", ())
+    source_checker = list(live_companion_checker or effective_roles.get("Checker", ()))
     checker_allocs = [a for a in source_checker if a.quota != 0]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
+
+    def alloc_family(alloc: AgentAllocation) -> str:
+        return infer_model_family(
+            canonical_harness_name(alloc.harness) if alloc.harness is not None else default_harness,
+            alloc.model,
+        )
+
     explorer_allocs = [a for a in effective_roles.get("Explorer", ()) if a.quota != 0]
     target_parallel = 1
     if explorer_allocs:
@@ -694,42 +763,112 @@ def build_checker_sidecar_submission(
             else sum(int(a.quota) for a in explorer_allocs)
         )
         target_parallel = min(MAX_ON_DEMAND_PARALLEL_CHECKERS, max(1, parallel_explorers))
+
+    author_allocs = [
+        a
+        for author_role in ("Explorer", "Supervisor", "Maintainer", "Knowledge")
+        for a in effective_roles.get(author_role, ())
+        if a.quota != 0
+    ]
+    authorized_donors = [
+        a
+        for donor_role in (
+            "Explorer",
+            "Supervisor",
+            "Maintainer",
+            "Knowledge",
+            "Watchdog",
+            "Experimenter",
+        )
+        for a in effective_roles.get(donor_role, ())
+        if a.quota != 0
+    ]
+    avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)
+
+    if avoid_opus and checker_allocs:
+        non_opus_checkers = [a for a in checker_allocs if not _is_opus_model(a.model)]
+        has_non_opus_donor = any(not _is_opus_model(a.model) for a in authorized_donors)
+        if non_opus_checkers:
+            checker_allocs = non_opus_checkers
+        elif has_non_opus_donor:
+            checker_allocs = []
+
+    eligible_donors = [
+        a for a in authorized_donors if not (avoid_opus and _is_opus_model(a.model))
+    ] or authorized_donors
+    author_families = list(
+        dict.fromkeys(alloc_family(a) for a in (author_allocs or eligible_donors))
+    )
+
     if not checker_allocs:
-        active_donors = [
-            a
-            for fallback_role in ("Explorer", "Supervisor", "Watchdog", "Experimenter")
-            for a in effective_roles.get(fallback_role, ())
-            if a.quota != 0
-        ]
-        if active_donors:
-            primary_family = infer_model_family(
-                canonical_harness_name(active_donors[0].harness)
-                if active_donors[0].harness is not None
-                else default_harness,
-                active_donors[0].model,
+        if eligible_donors:
+            primary_family = (
+                author_families[0] if author_families else alloc_family(eligible_donors[0])
             )
             cross_seeds: list[AgentAllocation] = []
             same_seed: list[AgentAllocation] = []
             seen_families: set[str] = set()
-            for cand in active_donors:
-                fam = infer_model_family(
-                    canonical_harness_name(cand.harness)
-                    if cand.harness is not None
-                    else default_harness,
-                    cand.model,
-                )
+            for cand in eligible_donors:
+                fam = alloc_family(cand)
                 if fam in seen_families:
                     continue
                 seen_families.add(fam)
                 seed = cand.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
                 if fam != primary_family:
                     cross_seeds.append(seed)
                 else:
                     same_seed.append(seed)
-            ordered_seeds = [*cross_seeds, *same_seed]
+            ordered_seeds = cross_seeds or same_seed
             checker_allocs = ordered_seeds[: max(1, target_parallel)]
+    elif author_families:
+        checker_families = list(dict.fromkeys(alloc_family(a) for a in checker_allocs))
+        if len(author_families) == 1 and set(checker_families) <= {author_families[0]}:
+            only_author_family = author_families[0]
+            cross_seeds = []
+            seen_cross_families: set[str] = set()
+            for cand in eligible_donors:
+                fam = alloc_family(cand)
+                if fam == only_author_family or fam in seen_cross_families:
+                    continue
+                seen_cross_families.add(fam)
+                cross_seeds.append(
+                    cand.model_copy(
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                    )
+                )
+            if cross_seeds:
+                preserved_total = (
+                    target_parallel
+                    if any(a.quota == "unlimited" for a in checker_allocs)
+                    else max(sum(int(a.quota) for a in checker_allocs), 1)
+                )
+                chosen = cross_seeds[: max(1, min(len(cross_seeds), preserved_total))]
+                quotas = [1] * len(chosen)
+                for idx in range(max(0, preserved_total - len(chosen))):
+                    quotas[idx % len(quotas)] += 1
+                checker_allocs = [
+                    seed.model_copy(update={"quota": q})
+                    for seed, q in zip(chosen, quotas, strict=True)
+                ]
+        elif len(author_families) >= 2 and len(checker_families) == 1:
+            sole_checker_family = checker_families[0]
+            extra_cross = next(
+                (cand for cand in eligible_donors if alloc_family(cand) != sole_checker_family),
+                None,
+            )
+            if extra_cross is not None:
+                checker_allocs.append(
+                    extra_cross.model_copy(
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                    )
+                )
+                target_parallel = max(
+                    target_parallel,
+                    min(MAX_ON_DEMAND_PARALLEL_CHECKERS, len(checker_allocs)),
+                )
+
     if (
         explorer_allocs
         and not all(a.elastic_slots is False for a in checker_allocs)
@@ -756,9 +895,15 @@ def build_checker_sidecar_submission(
     ordered_donors = sorted(
         (
             donor
-            for donor_role, donor_allocs in effective_roles.items()
-            if donor_role not in ("Coordinator", "Checker")
-            for donor in donor_allocs
+            for donor in (
+                *source_checker,
+                *(
+                    d
+                    for donor_role, donor_allocs in effective_roles.items()
+                    if donor_role not in ("Coordinator", "Checker")
+                    for d in donor_allocs
+                ),
+            )
         ),
         key=lambda d: 0 if d.quota != 0 else 1,
     )
@@ -772,9 +917,7 @@ def build_checker_sidecar_submission(
             continue
         seen_models.add(donor_key)
         checker_allocs.append(
-            donor.model_copy(
-                update={"quota": 0, "specialty": "", "skills": (), "knowledge_bases": ()}
-            )
+            donor.model_copy(update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()})
         )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}

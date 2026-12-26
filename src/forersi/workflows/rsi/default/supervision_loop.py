@@ -43,8 +43,6 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task_pool_workflow import (
-    append_decision_ledger_entry,
-    decision_ledger_file_path,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import (
@@ -450,7 +448,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             ),
             "operator_intent_path": intent_path,
             "operator_intent_exists": intent_path.is_file(),
-            "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
             "inner_telemetry_header": inner_header,
         }
 
@@ -728,6 +725,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 if workflow.checkpoint.observing_candidate_id == cid:
                     workflow.checkpoint.observing_candidate_id = None
+                workflow.notify_knowledge_curation_progress()
             supervisor.active_candidate_id = None
             next_s = (
                 RsiStep.DIAGNOSE_INNER
@@ -774,14 +772,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     checker_name=checker.get_full_name(),
                     checker_model=checker.agent_runtime.agent_config.model,
                 )
-                append_decision_ledger_entry(
-                    workflow.session_directory,
-                    candidate_id=cid,
-                    title=cand_item.name,
-                    outcome="mature",
-                    rationale=verdict.reason,
-                )
             supervisor.active_candidate_id = None
+            workflow.notify_knowledge_curation_progress()
             await asyncio.to_thread(workflow.write_upstream_graduation_handoff)
             is_rsi_closeout = bool(
                 verdict.confirmed_stop_condition
@@ -789,6 +781,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 or decision.action == "finish"
             )
             if is_rsi_closeout:
+                await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
                 stop_cond_txt = (
                     verdict.confirmed_stop_condition or decision.confirmed_stop_condition
                 )
@@ -846,14 +839,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 checker_name=checker.get_full_name(),
                 checker_model=checker.agent_runtime.agent_config.model,
             )
-            append_decision_ledger_entry(
-                workflow.session_directory,
-                candidate_id=cid,
-                title=cand_item.name,
-                outcome="retired (checker rejection)",
-                rationale=verdict.reason,
-            )
             supervisor.active_candidate_id = None
+            workflow.notify_knowledge_curation_progress()
             await supervisor.kick_and_respawn(
                 KickDirective(
                     reason=f"RSI Checker Option-A rejection on #{cid}: {verdict.reason[:180]}",
@@ -863,12 +850,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         attribution_categories=("stochastic_worker_drift",),
                         clarified_stage_goal=(
                             "Re-read `workflows/principles/` and `docs/code-style.md` plus inner "
-                            "`shared/research_corpus.md`, candidate business source files, and raw "
-                            "`artifacts/` in full from a blank sheet, and author a minimal, "
-                            "task-agnostic delta-only workflow overlay."
+                            "`shared/target_profile.md`, `knowledge/`, candidate business source "
+                            "files, and raw `artifacts/` in full from a blank sheet, and author a "
+                            "minimal, task-agnostic delta-only workflow overlay."
                         ),
                         applicable_principles=(
-                            "Never inspect `git diff` hunks alone: read complete inner candidate source modules, `shared/research_corpus.md`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full; never judge from diff snippets, `record.md`, `watchdog` digests, or runtime status counters.",
+                            "Never inspect `git diff` hunks alone: read complete inner candidate source modules, `shared/target_profile.md`, `knowledge/`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full; never judge from diff snippets, `record.md`, `watchdog` digests, or runtime status counters.",
                             "Anchor workflow edits on real progress per unit time and compute cost: stand on strongest external floors, verify real behavior distributions, and drive full training convergence to target while upholding code/doc style standards.",
                             "Store only delta files in candidate overlays while subtracting superseded prose in the same edit, with zero hardcoded task answers or trivial plumbing micromanagement.",
                         ),
@@ -958,7 +945,6 @@ async def run_blind_rsi_checker(
                 "candidate": candidate,
                 "baseline_path": base_dir,
                 "operator_intent_path": operator_intent_file_path(workflow.session_directory),
-                "decision_ledger_path": decision_ledger_file_path(workflow.session_directory),
                 "principle_paths": resolve_principle_paths(
                     ("code_review", "code_style", "oversight")
                 ),
@@ -1067,9 +1053,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     for skill_path in skill_paths:
         cli_tokens.extend(["--skill", skill_path])
     extra_outer_kbs = [
-        kb
-        for kb in workflow.session_knowledge_bases
-        if kb.slug != "rsi-default" and kb.name != "rsi-default"
+        kb for kb in workflow.session_knowledge if kb.slug != "workflows" and kb.name != "workflows"
     ]
     kb_paths = [str(kb.directory) for kb in extra_outer_kbs]
     for kb_path in kb_paths:
@@ -1088,7 +1072,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     if skill_paths:
         defaults["skills"] = [skill.slug for skill in workflow.session_skills]
     if kb_paths:
-        defaults["knowledge_bases"] = [kb.slug for kb in extra_outer_kbs]
+        defaults["knowledge"] = [kb.slug for kb in extra_outer_kbs]
     return defaults
 
 
@@ -1148,13 +1132,13 @@ def _resolve_bootstrap_inner_workflow_target(workflow: RsiDefaultWorkflow) -> st
 
 
 def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | None:
-    """Resolve primary inner `shared/{operator_intent,target_profile,research_corpus,reference_landmarks,experiment_runbook}` and source directories."""
+    """Resolve primary inner `shared/{operator_intent,target_profile,reference_landmarks,experiment_runbook}`, `knowledge/`, and source directories."""
     if inner_dir is None:
         return None
     shared_dir = (inner_dir / "shared").resolve()
     operator_intent = shared_dir / "operator_intent.md"
     target_profile = shared_dir / "target_profile.md"
-    research_corpus = shared_dir / "research_corpus.md"
+    knowledge_index = (inner_dir / "knowledge" / "index.md").resolve()
     reference_landmarks = shared_dir / "reference_landmarks.json"
     experiment_runbook = shared_dir / "experiment_runbook.md"
     return {
@@ -1163,8 +1147,8 @@ def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | Non
         "operator_intent_exists": operator_intent.is_file(),
         "target_profile_path": str(target_profile),
         "target_profile_exists": target_profile.is_file(),
-        "research_corpus_path": str(research_corpus),
-        "research_corpus_exists": research_corpus.is_file(),
+        "knowledge_index_path": str(knowledge_index),
+        "knowledge_index_exists": knowledge_index.is_file(),
         "reference_landmarks_path": str(reference_landmarks),
         "reference_landmarks_exists": reference_landmarks.is_file(),
         "experiment_runbook_path": str(experiment_runbook),
@@ -1457,8 +1441,8 @@ def build_supervisor_observe_briefing(
                 source=str(inner_dir),
                 fact=(
                     f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`; "
-                    f"read `{inner_dir / 'shared' / 'research_corpus.md'}`, "
-                    f"`{inner_dir / 'shared' / 'target_profile.md'}`, "
+                    f"read `{inner_dir / 'shared' / 'target_profile.md'}`, "
+                    f"`{inner_dir / 'knowledge' / 'index.md'}`, "
                     f"`{inner_dir / 'shared' / 'reference_landmarks.json'}`, "
                     f"`{inner_dir / 'workspaces'}`, and `{inner_dir / 'explorations'}` raw `artifacts/` directly."
                 ),
@@ -1526,7 +1510,7 @@ def build_supervisor_observe_briefing(
             "re-reading primary principles and raw inner corpus/source/artifacts in full."
         ),
         applicable_principles=(
-            "Never inspect `git diff` hunks alone: read complete inner `shared/research_corpus.md`, `shared/target_profile.md`, `shared/reference_landmarks.json`, complete candidate business source modules, and raw experiment/training `artifacts/` directly, plus complete target workflow `.py` files, upstream/downstream runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
+            "Never inspect `git diff` hunks alone: read complete inner `shared/target_profile.md`, `knowledge/`, `shared/reference_landmarks.json`, complete candidate business source modules, and raw experiment/training `artifacts/` directly, plus complete target workflow `.py` files, upstream/downstream runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
             "Re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery, citing concrete primary evidence in diagnoses and handoffs.",
             "Keep workflow overlays minimal, task-agnostic, and delta-only, targeting exploration guidance, behavioral probes, training convergence to target, and blind-review mechanisms.",
         ),
@@ -1575,7 +1559,7 @@ def append_rsi_working_register(
         ),
         f"- Wake reasons: {list(wake_reasons)}",
         f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
-        "- Full-source & raw-artifact discipline (never inspect `git diff` hunks alone): re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/research_corpus.md`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
+        "- Full-source & raw-artifact discipline (never inspect `git diff` hunks alone): re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/target_profile.md` and `knowledge/`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
     ]
     if first_lap_summary is not None:
         rsi_dyn_rows.append(

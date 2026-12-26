@@ -10,7 +10,6 @@ import re
 import shutil
 import socket
 import time
-from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,8 +32,6 @@ __all__ = [
     "SharedDocs",
     "SharedVisibilityScope",
     "count_cached_corpus_entries",
-    "extract_session_untested_leads",
-    "extract_untested_corpus_leads",
     "normalize_team_message_newlines",
     "probe_network_reachability",
 ]
@@ -45,10 +42,6 @@ type NetworkReachability = Literal["open", "search_only", "offline"]
 NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
 _REACHABILITY_TTL_SECONDS = 120.0
 _CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
-_EXTERNAL_URL_OR_ARXIV_RE = re.compile(
-    r"(?:https?://[^\s<>()\[\]\"'`,;]+|arXiv:\d{4}\.\d{4,5})",
-    re.IGNORECASE,
-)
 
 SHARED_DIR_NAME = "shared"
 MESSAGES_DIR_NAME = "messages"
@@ -581,48 +574,3 @@ def count_cached_corpus_entries(
                 ):
                     repos += 1
     return papers, repos
-
-
-def extract_session_untested_leads(corpus_path: Path, items: Sequence[object]) -> list[str]:
-    """Read `corpus_path` and return external leads not yet referenced across non-rejected `items`."""
-    if not corpus_path.is_file():
-        return []
-    corpus_text = ""
-    with suppress(OSError, UnicodeError):
-        corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
-    if not corpus_text.strip():
-        return []
-    tested_refs: list[str] = []
-    for item in items:
-        if getattr(item, "status", None) == "rejected":
-            continue
-        tested_refs.extend(getattr(item, "external_refs", ()) or ())
-        if desc := getattr(item, "description", None):
-            tested_refs.append(str(desc))
-        if summary := getattr(item, "analysis_summary", None):
-            tested_refs.append(str(summary))
-    return extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
-
-
-def extract_untested_corpus_leads(
-    corpus_markdown: str,
-    *,
-    tested_references: Sequence[str],
-) -> list[str]:
-    """Return distinct external URLs / arXiv IDs in `corpus_markdown` absent from `tested_references`."""
-    if not corpus_markdown.strip():
-        return []
-    tested_blob = "\n".join(tested_references).lower()
-    untested: list[str] = []
-    seen: set[str] = set()
-    for match in _EXTERNAL_URL_OR_ARXIV_RE.finditer(corpus_markdown):
-        lead = match.group(0).rstrip(".,;:)]}")
-        norm = lead.lower()
-        arxiv_num_match = re.search(r"(\d{4}\.\d{4,5})", norm)
-        key = arxiv_num_match.group(1) if arxiv_num_match else norm
-        if key in seen:
-            continue
-        seen.add(key)
-        if key not in tested_blob and norm not in tested_blob:
-            untested.append(lead)
-    return untested

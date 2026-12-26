@@ -310,16 +310,19 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
 
-    if config.workflow.knowledge_bases:
+    if config.workflow.knowledge:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--knowledge` is omitted.
-        from forersi.workflow_runtimes.knowledge import resolve_knowledge_base_specs
+        from forersi.workflow_runtimes.knowledge import resolve_knowledge_specs
 
         try:
-            resolved_kbs = resolve_knowledge_base_specs(
-                config.workflow.knowledge_bases,
+            resolved_kbs = resolve_knowledge_specs(
+                config.workflow.knowledge,
                 working_directory=Path.cwd(),
             )
-            config.workflow.knowledge_bases = tuple(str(kb.source_directory) for kb in resolved_kbs)
+            config.workflow.knowledge = tuple(
+                f"{kb.source_directory}/{kb.subtopic}" if kb.subtopic else str(kb.source_directory)
+                for kb in resolved_kbs
+            )
         except (OSError, ValueError) as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None

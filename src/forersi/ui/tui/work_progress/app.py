@@ -46,7 +46,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     SessionProgress,
 )
-from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
+from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry
 from forersi.workflow_runtimes.quota_recovery import (
     set_quota_auto_resume_enabled,
     spawn_detached_session_resume,
@@ -843,7 +843,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.usage_summary = SessionUsageSummary()
         self.report_paths: list[Path] = []
         self.knowledge_entries: list[KnowledgeEntry] = []
-        self.meta_knowledge_entries: list[KnowledgeEntry] = []
         self.shared_entries: list[SharedDocEntry] = []
         self.items: list[ExplorationItem] = []
         self.items_by_id: dict[str, ExplorationItem] = {}
@@ -1042,7 +1041,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.has_task_report = snapshot.has_task_report
         self.usage_summary = snapshot.usage_summary
         self.knowledge_entries = list(snapshot.knowledge_entries)
-        self.meta_knowledge_entries = list(snapshot.meta_knowledge_entries)
         self.shared_entries = list(snapshot.shared_entries)
         self.team_snapshot = snapshot.team_snapshot
         self.phase_timing_context = snapshot.phase_timing_context
@@ -1487,7 +1485,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.select_node(event.item)
 
     async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
-        """Expand or collapse one session knowledge or meta-knowledge article inside `ProgressDetails`."""
+        """Expand or collapse one knowledge article inside `ProgressDetails`."""
         if entry_key in self.details.expanded_knowledge_keys:
             self.details.expanded_knowledge_keys.remove(entry_key)
             self.details.show_selection()
@@ -2067,7 +2065,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
             ("shared-tab", "Message space"),
-            ("knowledge-tab", "Task knowledge"),
+            ("knowledge-tab", "Knowledge"),
             ("proposal-tab", "Proposal"),
             ("experiment", "Experiments"),
             ("watchdog-tab", "Watchdog report"),

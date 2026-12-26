@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -68,7 +67,6 @@ from forersi.workflow_runtimes.workspace_reclamation import (
     provision_workspace_from_parent,
     resolve_parent_checkout_source,
 )
-from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 from .experiment_timing import (
@@ -197,6 +195,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
         *,
+        flush_knowledge_curation: bool = False,
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
         """Publish or revise the task declaration via `task_submission` or `submission_file`, persisting `shared/operator_intent.md`."""
@@ -229,11 +228,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         await workflow.activate_from_coordinator()
         if previous is not None:
             await workflow.on_coordinator_task_revised(previous, revision)
+        if flush_knowledge_curation:
+            workflow.request_knowledge_curation_flush(
+                reason=f"coordinator_revision_{revision.revision_number}"
+            )
+        else:
+            workflow.notify_knowledge_curation_progress()
         return {
             "revision_number": revision.revision_number,
             "operator_intent_path": str(
                 (workflow.session_directory / "shared" / "operator_intent.md").resolve()
             ),
+            "knowledge_curation_flushed": bool(flush_knowledge_curation),
         }
 
     async def request_exploration_direction(
@@ -423,7 +429,7 @@ class ExplorerAgent(BaseAgent):
                         "role_name": self.role_name,
                         "member_specialty": self.specialty,
                         "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_base),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
                     },
                     exploration_id=exploration_id,
                 ),
@@ -442,7 +448,7 @@ class ExplorerAgent(BaseAgent):
         no_external_benchmarks: bool = False,
         continue_study: bool = False,
     ) -> dict[str, object]:
-        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md`, `target_profile.md`, and `reference_landmarks.json`."""
+        """Advance or complete `STUDY_PRIMARY` while persisting `target_profile.md` and `reference_landmarks.json`."""
         self.require_tool_submission("complete_primary_study")
         if not continue_study and not self.workflow.target_profile_path.is_file():
             raise ToolError(
@@ -453,32 +459,10 @@ class ExplorerAgent(BaseAgent):
                 "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
             )
         cleaned_summary = summary.strip()
-        if study_mode == "refresh_reference_ceiling":
-            if continue_study and not cleaned_summary:
-                raise ToolError(
-                    "Record fresh external ceiling-gap findings in `summary` so `research_corpus.md` is updated."
-                )
-            if not continue_study:
-                has_refresh_corpus = bool(cleaned_summary) or (
-                    self.workflow.research_corpus_path.is_file()
-                    and "(refresh_reference_ceiling)"
-                    in self.workflow.research_corpus_path.read_text(
-                        encoding="utf-8", errors="replace"
-                    )
-                )
-                if not has_refresh_corpus:
-                    raise ToolError(
-                        "Run fresh external ceiling-gap research and record findings in `research_corpus.md` (`summary`) before settling `refresh_reference_ceiling`."
-                    )
-                inherited_sha = self.workflow.checkpoint.inherited_target_profile_sha256
-                if inherited_sha:
-                    current_sha = hashlib.sha256(
-                        self.workflow.target_profile_path.read_bytes()
-                    ).hexdigest()
-                    if current_sha == inherited_sha:
-                        raise ToolError(
-                            f"Update `{self.workflow.target_profile_path}` on disk with fresh ceiling-gap mechanisms and discriminating probes rather than rubber-stamping the inherited `--reference` profile."
-                        )
+        if study_mode == "refresh_reference_ceiling" and not cleaned_summary:
+            raise ToolError(
+                "Record fresh external ceiling-gap findings in `summary` before settling `refresh_reference_ceiling`."
+            )
         if not continue_study:
             prospective_landmarks = list(read_reference_landmarks(self.workflow.session_directory))
             if superseded_landmark_labels:
@@ -528,16 +512,6 @@ class ExplorerAgent(BaseAgent):
             self.workflow.request_report_refresh()
         next_round = self.workflow.checkpoint.study_rounds + 1
         self.workflow.checkpoint.study_rounds = next_round
-        if cleaned_summary:
-            existing_corpus = (
-                self.workflow.research_corpus_path.read_text(
-                    encoding="utf-8", errors="replace"
-                ).strip()
-                if self.workflow.research_corpus_path.is_file()
-                else "# Shared Cross-Disciplinary Research Corpus"
-            )
-            block = f"\n\n## Study Round {next_round} ({study_mode})\n\n{cleaned_summary}\n"
-            write_private_text(self.workflow.research_corpus_path, existing_corpus + block)
 
         if continue_study:
             if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
@@ -561,8 +535,6 @@ class ExplorerAgent(BaseAgent):
         if study_mode == "calibrate_baseline":
             self.workflow.checkpoint.target_profile_baseline_calibrated = True
         elif study_mode == "refresh_reference_ceiling":
-            self.workflow.reference_profile_needs_refresh = False
-            self.workflow.checkpoint.reference_profile_needs_refresh = False
             self.workflow.checkpoint.inherited_target_profile_sha256 = ""
             self.workflow.checkpoint.target_profile_baseline_calibrated = True
         elif study_mode == "restudy_impasse":
@@ -719,20 +691,14 @@ class ExplorerAgent(BaseAgent):
         self.workflow.experiments.notify_queue()
         if committed_ids:
             self.workflow.checkpoint.baseline_settled = True
-            if self.workflow.reference_profile_needs_refresh:
-                self.workflow.checkpoint.reference_profile_needs_refresh = True
+            if not self.workflow.target_profile_path.is_file():
                 self.workflow.checkpoint.target_profile_baseline_calibrated = False
-                if self.workflow.target_profile_path.is_file():
-                    self.workflow.checkpoint.inherited_target_profile_sha256 = hashlib.sha256(
-                        self.workflow.target_profile_path.read_bytes()
-                    ).hexdigest()
                 if self.bound_slot is not None:
-                    self.bound_slot.study_mode = "refresh_reference_ceiling"
+                    self.bound_slot.study_mode = "calibrate_baseline"
                     self.workflow.explorers.primary_study_owner_slot = self.bound_slot.slot_index
                 self.step_next_state = ExplorerStep.STUDY_PRIMARY
             else:
-                if self.workflow.target_profile_path.is_file():
-                    self.workflow.checkpoint.target_profile_baseline_calibrated = True
+                self.workflow.checkpoint.target_profile_baseline_calibrated = True
                 self.step_next_state = ExplorerStep.SELECT_DIRECTION
             self.workflow.explorers.wake_all()
         else:
@@ -1208,7 +1174,6 @@ class ExplorerAgent(BaseAgent):
         queue_full_directly: bool = False,
         required_units: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
-        knowledge_note: KnowledgeNoteProposal | None = None,
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
@@ -1233,12 +1198,6 @@ class ExplorerAgent(BaseAgent):
             cleaned_reflection,
         )
         spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
-
-        if knowledge_note is not None:
-            try:
-                knowledge_note.validated_markdown()
-            except DOMAIN_TOOL_ERRORS as error:
-                raise ToolError(f"Invalid `knowledge_note`: {error}") from error
 
         try:
             self.workflow.validate_conclusion_submission(
@@ -1351,7 +1310,6 @@ class ExplorerAgent(BaseAgent):
                 latest_base = self.workflow.exploration_pool.get(BASELINE_ID)
                 can_fast_promote = (
                     action != "finish"
-                    and knowledge_note is None
                     and self.workflow.has_team_experimenter()
                     and bool(latest_base.experimenter_name)
                     and any(
@@ -1383,7 +1341,6 @@ class ExplorerAgent(BaseAgent):
                 analysis_summary=analysis_summary.strip(),
                 adopted_conditions=tuple(clean_adopted),
                 publish=True,
-                knowledge_note=knowledge_note,
                 working_mode_reflection=cleaned_reflection or slot.latest_working_mode_reflection,
                 reusable_contributions=clean_reusable,
             )
@@ -1739,7 +1696,7 @@ class ExperimenterAgent(BaseAgent):
                         **role_context,
                         "member_specialty": self.specialty,
                         "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_base),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
                     },
                 ),
             ]

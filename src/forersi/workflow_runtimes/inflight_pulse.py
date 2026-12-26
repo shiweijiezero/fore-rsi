@@ -114,6 +114,17 @@ _SKILL_PATH_RE = re.compile(
 _SHARED_PATH_RE = re.compile(
     r"(?:^|[/\\'\s\"=])shared/([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)",
 )
+_KNOWLEDGE_PATH_RE = re.compile(
+    r"(?:^|([A-Za-z0-9_.-]+/))knowledge/([a-z0-9][a-z0-9_-]*)/([a-z0-9][a-z0-9_.-]*)(?:/([A-Za-z0-9_./-]+))?",
+)
+_KNOWLEDGE_SKIP_PREFIXES = frozenset(
+    {"sidecar/", "workflows/", "templates/", "ui/", "tests/", "forersi/"}
+)
+_KNOWLEDGE_SKIP_FILENAMES = frozenset({"index.md", "readme.md", "readme_zh.md"})
+_KNOWLEDGE_SHELL_SKIP_RE = re.compile(
+    r"\b(?:ls|find|tree|mkdir|rm\s+-rf?\b|rm\b|mv\b|cp\b)\b",
+    re.IGNORECASE,
+)
 _CACHE_DOWNLOAD_WRITE_RE = re.compile(
     r"\b(?:git\s+clone|curl\b.*?\s-(?:o|O)|wget\b|mkdir\b|rm\s+-rf?\b|mv\b|cp\b)",
     re.IGNORECASE,
@@ -123,9 +134,7 @@ _GITHUB_REPO_URL_RE = re.compile(
     r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
     re.IGNORECASE,
 )
-_IGNORED_SHARED_READ_RELS = frozenset(
-    {"operator_intent.md", "decision_ledger.md", "working_register_notes.md"}
-)
+_IGNORED_SHARED_READ_RELS = frozenset({"operator_intent.md", "working_register_notes.md"})
 _NON_PROSE_BLOCK_TYPES = frozenset(
     {
         "thinking",
@@ -143,7 +152,7 @@ _NON_PROSE_BLOCK_TYPES = frozenset(
 _MAX_TRACKED_EVIDENCE_ITEMS = 32
 _PASSIVE_CHURN_EXEMPT_STEPS = frozenset({"await_experiment", "check_experiments", "blind_check"})
 _READ_ONLY_WORKSPACE_ROLES = frozenset(
-    {"experimenter", "checker", "watchdog", "auditor", "curator"}
+    {"experimenter", "checker", "watchdog", "auditor", "knowledge"}
 )
 _HARD_EMERGENCY_ERROR_STREAK = 10
 _HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK = 8
@@ -157,7 +166,7 @@ class MemberInFlightPulse:
     role: str | None = None
     specialty: str | None = None
     mounted_skills: tuple[str, ...] = ()
-    mounted_knowledge_bases: tuple[str, ...] = ()
+    mounted_knowledge: tuple[str, ...] = ()
     state: str = "unknown"
     step: str | None = None
     turn_started_at_seconds: float | None = None
@@ -187,6 +196,7 @@ class MemberInFlightPulse:
     silent_tool_steps: int = 0
     silent_tool_step_streak: int = 0
     cache_sources_read: tuple[str, ...] = ()
+    knowledge_articles_read: tuple[str, ...] = ()
     shared_artifacts_read: tuple[str, ...] = ()
     mounted_skills_read: tuple[str, ...] = ()
     diagnostic_commands_run: tuple[str, ...] = ()
@@ -280,6 +290,7 @@ class TranscriptIncrementalCursor:
     step_had_visible_prose: bool = False
     step_had_tool_call: bool = False
     cache_sources_read: tuple[str, ...] = ()
+    knowledge_articles_read: tuple[str, ...] = ()
     shared_artifacts_read: tuple[str, ...] = ()
     mounted_skills_read: tuple[str, ...] = ()
     diagnostic_commands_run: tuple[str, ...] = ()
@@ -461,7 +472,7 @@ class InFlightPulseMonitor:
                     role=raw_role,
                     specialty=specialty,
                     mounted_skills=_dedup_str_tuple(row.get("skills")),
-                    mounted_knowledge_bases=_dedup_str_tuple(row.get("knowledge_bases")),
+                    mounted_knowledge=_dedup_str_tuple(row.get("knowledge")),
                     state=str(row.get("state") or "running"),
                     step=str(row["step"]) if row.get("step") else None,
                     turn_started_at_seconds=turn_started,
@@ -497,6 +508,7 @@ class InFlightPulseMonitor:
                     silent_tool_steps=cur.silent_tool_steps,
                     silent_tool_step_streak=cur.silent_tool_step_streak,
                     cache_sources_read=cur.cache_sources_read,
+                    knowledge_articles_read=cur.knowledge_articles_read,
                     shared_artifacts_read=cur.shared_artifacts_read,
                     mounted_skills_read=cur.mounted_skills_read,
                     diagnostic_commands_run=cur.diagnostic_commands_run,
@@ -890,13 +902,43 @@ def _append_bounded_evidence(existing: tuple[str, ...], item: str) -> tuple[str,
     return (*existing, cleaned)
 
 
+def _extract_knowledge_article_path(
+    prefix: str,
+    seg1: str,
+    seg2: str,
+    tail: str,
+) -> str | None:
+    """Normalize a genuine `<category>/<slug>.md` or `<pkg>/<category>/<slug>.md` read path."""
+    if prefix.lower() in _KNOWLEDGE_SKIP_PREFIXES or seg1 in (
+        "prompts",
+        "live",
+        "distill",
+        "survey",
+    ):
+        return None
+    clean_tail = tail.split("/", 1)[0].strip(".") if tail else ""
+    if seg2.endswith(".md"):
+        return None if seg2.lower() in _KNOWLEDGE_SKIP_FILENAMES else f"{seg1}/{seg2}"
+    if clean_tail.endswith(".md"):
+        return (
+            None
+            if clean_tail.lower() in _KNOWLEDGE_SKIP_FILENAMES
+            else f"{seg1}/{seg2}/{clean_tail}"
+        )
+    if tail and "/" in tail.strip("/"):
+        return f"{seg1}/{seg2}/{clean_tail}"
+    if clean_tail and "." in clean_tail:
+        return f"{seg1}/{seg2}"
+    return None
+
+
 def _record_genuine_read_paths(
     cursor: TranscriptIncrementalCursor,
     raw_text: str,
     *,
     is_shell_command: bool = False,
 ) -> None:
-    """Extract primary `cache/`, `shared/`, and mounted `skills/` reads from tool arguments."""
+    """Extract primary `cache/`, `knowledge/`, `shared/`, and mounted `skills/` reads from tool arguments."""
     if not raw_text:
         return
     norm = raw_text.replace("\\", "/")
@@ -910,6 +952,18 @@ def _record_genuine_read_paths(
             ):
                 cursor.cache_sources_read = _append_bounded_evidence(
                     cursor.cache_sources_read, f"{kind}/{entry}"
+                )
+    if not (is_shell_command and _KNOWLEDGE_SHELL_SKIP_RE.search(norm)):
+        for km in _KNOWLEDGE_PATH_RE.finditer(norm):
+            article_ref = _extract_knowledge_article_path(
+                km.group(1) or "",
+                km.group(2),
+                km.group(3),
+                km.group(4) or "",
+            )
+            if article_ref:
+                cursor.knowledge_articles_read = _append_bounded_evidence(
+                    cursor.knowledge_articles_read, article_ref
                 )
     for match in _SKILL_PATH_RE.finditer(norm):
         if (slug := match.group(1).strip(".")) and slug != "skills":
@@ -1410,7 +1464,7 @@ def _extract_agent_state_rows(payload: Mapping[str, object] | None) -> list[dict
             "role": entry.get("role"),
             "specialty": entry.get("specialty"),
             "skills": entry.get("skills") or [],
-            "knowledge_bases": entry.get("knowledge_bases") or [],
+            "knowledge": entry.get("knowledge") or [],
             "state": entry.get("state"),
             "step": entry.get("step"),
             "turn_started_at_seconds": entry.get("turn_started_at_seconds"),
