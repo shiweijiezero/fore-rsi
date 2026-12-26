@@ -333,8 +333,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 "and `knowledge_curation_interval > 0`)."
             ),
         )
-        workflow.sync_knowledge_policy_on_revision(prior_revision, workflow.task.current_task)
-        workflow.save_checkpoint()
         if flush_knowledge_curation:
             workflow.request_knowledge_curation_flush(
                 reason="Coordinator requested live knowledge curation flush."

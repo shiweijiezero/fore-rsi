@@ -31,7 +31,11 @@ from pathlib import Path
 
 from loguru import logger
 
-from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
+from forersi.agent_runtimes.base_runtime import (
+    AGENT_STATE_METADATA_KEY,
+    member_pane_key,
+    parse_member_pane_key,
+)
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,
@@ -49,6 +53,7 @@ from forersi.utils.terminal import (
     PANE_FOCUS_SUBSCRIPTIONS,
     can_subscribe_terminal_events,
     ensure_terminal_pane,
+    remove_terminal_pane,
     subscribe_terminal_events,
 )
 from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
@@ -593,6 +598,7 @@ class RemoteSessionMirror:
         if self.entry_archive_path is not None:
             console_environment["PYTHONPATH"] = str(self.entry_archive_path)
         working_directory = self.mirror_directory
+        active_pane_keys: set[str] = set()
 
         for (
             workgroup_name,
@@ -614,6 +620,7 @@ class RemoteSessionMirror:
                 and member_state == "retired"
             ):
                 continue
+            active_pane_keys.add(pane_key)
             is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)
             attach_live_now = bool(is_live_coordinator and is_pane_viewed)
             hydrate_full_dormant = (not session_live) or is_pane_viewed
@@ -695,6 +702,20 @@ class RemoteSessionMirror:
                     workgroup_name,
                     agent_name,
                     error,
+                )
+
+        for managed_key, (_, terminal_id, is_dormant) in panes_by_key.items():
+            if not is_dormant or managed_key in active_pane_keys:
+                continue
+            parsed_pair = parse_member_pane_key(managed_key)
+            if parsed_pair is None or parsed_pair in saved_pairs:
+                continue
+            self.member_pane_signatures.pop(parsed_pair, None)
+            with suppress(OSError, subprocess.CalledProcessError):
+                await remove_terminal_pane(
+                    self.local_session_name,
+                    key=managed_key,
+                    terminal_id=terminal_id,
                 )
 
     async def run_sync_loop(self) -> None:

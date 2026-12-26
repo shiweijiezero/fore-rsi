@@ -670,6 +670,16 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
         if not wake_reasons or workflow.shutting_down:
             return
+        if workflow.attached_parent is not None:
+            await workflow.sync_from_attached_parent()
+            if (
+                workflow.shutting_down
+                or workflow.attached_close_event.is_set()
+                or workflow.stop_requested.is_set()
+                or workflow.task.should_stop
+                or not workflow._has_active_role_quota(AuditorAgent)
+            ):
+                return
 
         rev_num = workflow.checkpoint.review_number + 1
         decision_applied = False
@@ -1080,13 +1090,18 @@ async def wait_for_watchdog_anomaly(
         and not workflow.stop_requested.is_set()
         and not workflow.task.should_stop
     ):
-        if parent is not None and (
-            workflow.attached_close_event.is_set()
-            or parent.shutting_down
-            or parent.stop_requested.is_set()
-            or parent.task.should_stop
-        ):
-            return [], ()
+        if parent is not None:
+            await workflow.sync_from_attached_parent()
+            if (
+                workflow.shutting_down
+                or workflow.attached_close_event.is_set()
+                or workflow.stop_requested.is_set()
+                or workflow.task.should_stop
+                or parent.shutting_down
+                or parent.stop_requested.is_set()
+                or parent.task.should_stop
+            ):
+                return [], ()
 
         now_wall = time.time()
         ckpt = workflow.checkpoint
@@ -1495,10 +1510,10 @@ async def wait_for_watchdog_anomaly(
             workflow.stop_requested.wait(),
             workflow.operator_interrupt.wait(),
         ]
-        if parent is not None and isinstance(
-            parent_wake := getattr(parent, "watchdog_wake", None), asyncio.Event
-        ):
-            wait_events.append(parent_wake.wait())
+        if parent is not None:
+            wait_events.append(parent.agent_scheduler.quota_changed.wait())
+            if isinstance(parent_wake := getattr(parent, "watchdog_wake", None), asyncio.Event):
+                wait_events.append(parent_wake.wait())
         with suppress(TimeoutError):
             await asyncio.wait_for(
                 workflow.wait_for_first_signal(*wait_events),

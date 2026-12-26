@@ -468,7 +468,7 @@ Keyboard shortcuts when `Work progress` is focused:
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | Switch the upper canvas between Exploration graph, Agent team, and Progress charts (always visible on Kitty-capable terminals) |
+| `1` / `2` / `3` | Switch the upper canvas between Exploration graph, Agent team, and Progress charts (shown on workflows with numeric progress charts in Kitty-capable terminals) |
 | `-`, `0`, `+` or `=` | Zoom out, reset to 100%, or zoom in on the graph (or click the divider zoom buttons) |
 | `h` / `l` or `[` / `]` | Pan horizontally across the graph; hold Shift (`H` / `L`) for larger steps |
 | `y` / `Y` | Cycle the chart and Overview Y-axis scale across Raw, Gain %, and Multiple × |

@@ -65,6 +65,7 @@ from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
     ensure_terminal_pane,
+    remove_terminal_pane,
     report_terminal_metadata,
     run_terminal,
     terminal_executable,
@@ -1961,24 +1962,11 @@ class AgentRuntime(ABC):
     async def remove_failed_pane(self) -> None:
         """Remove a newly created terminal pane left behind by an incomplete `open_runtime()` attempt."""
         if self.failed_pane_id is not None:
-            rpc_removed = await call_terminal_rpc(
+            await remove_terminal_pane(
                 self.terminal_session_name,
-                "pane.remove",
-                {"key": self.pane_key, "terminal_id": self.failed_pane_id},
+                key=self.pane_key,
+                terminal_id=self.failed_pane_id,
             )
-            if rpc_removed is None:
-                await run_terminal(
-                    [
-                        "pane",
-                        "remove",
-                        "--key",
-                        self.pane_key,
-                        "--terminal-id",
-                        self.failed_pane_id,
-                    ],
-                    self.terminal_session_name,
-                    capture_output=True,
-                )
             self.failed_pane_id = None
 
     async def release_runtime(
@@ -2005,17 +1993,11 @@ class AgentRuntime(ABC):
                     kept_retired_pane = True
             if target is not None and not kept_retired_pane:
                 with suppress(OSError, subprocess.CalledProcessError):
-                    rpc_removed = await call_terminal_rpc(
+                    await remove_terminal_pane(
                         self.terminal_session_name,
-                        "pane.remove",
-                        {"key": self.pane_key, "terminal_id": target},
+                        key=self.pane_key,
+                        terminal_id=target,
                     )
-                    if rpc_removed is None:
-                        await run_terminal(
-                            ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
-                            self.terminal_session_name,
-                            capture_output=True,
-                        )
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False

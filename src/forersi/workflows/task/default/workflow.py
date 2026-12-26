@@ -62,10 +62,7 @@ from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
     evict_dynamic_workflow_package,
 )
-from forersi.workflow_runtimes.member_state_snapshot import (
-    build_saved_member_state_entry,
-    sync_workflow_sidebar_panes,
-)
+from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -78,6 +75,7 @@ from forersi.workflow_runtimes.session_location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.workflow_runtimes.shared_docs import NETWORK_REACHABILITY_ENV_VAR
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.skills import snapshot_session_skills
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -2319,6 +2317,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if rev := self.task.current_task:
                 await self.checker_sidecar.ensure_ready_if_enabled(rev)
             self.notify_knowledge_curation_progress()
+            self.watchdog_wake.set()
             await self.explorers.rotate_over_quota_idle_agents()
             await self.experiments.rotate_over_quota_idle_agents()
             self.experiments.notify_queue()

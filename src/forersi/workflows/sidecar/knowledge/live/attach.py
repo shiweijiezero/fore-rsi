@@ -15,8 +15,11 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.subworkflows import subworkflows_directory
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.subworkflows import (
+    reclaim_disabled_subworkflow_if_empty,
+    subworkflows_directory,
+)
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
 from forersi.workflows.sidecar.checker.attach import (
@@ -191,7 +194,7 @@ class AttachedKnowledgeLiveSidecar:
         Readiness & batch flow:
             check parent budget/quota/stop guard --> read `knowledge_curation_interval` & revision
                 +-- [interval <= 0 & not explicit_flush] or [zero Knowledge/donor quota]
-                    --> sync existing subworkflow to shrink/retire if mounted --> return False
+                    --> stop active subworkflow & reclaim empty zero-history shell --> return False
                 +-> ensure `<session>/subworkflows/sidecar-knowledge-live/` ready at 0 LLM tokens
                     --> sync quotas & dormant `knowledge-1` sidebar state
                     --> count newly settled non-reused empirical nodes
@@ -205,33 +208,49 @@ class AttachedKnowledgeLiveSidecar:
                 self.parent.session_directory
             ).knowledge_curation_interval
             if interval <= 0 and not explicit_flush:
-                if self.subworkflow is not None:
-                    await self.sync_with_parent(revision)
+                if self.subworkflow is not None or self.runner_task is not None:
+                    if revision is not None:
+                        await self.sync_with_parent(revision)
+                    await self._stop_and_reclaim_if_disabled(
+                        reason="Live knowledge curation interval set to 0"
+                    )
                 return False
             if revision is None:
                 return False
             if build_knowledge_live_sidecar_submission(self.parent, revision) is None:
-                if self.subworkflow is not None:
+                if self.subworkflow is not None or self.runner_task is not None:
                     await self.sync_with_parent(revision)
+                    await self._stop_and_reclaim_if_disabled(
+                        reason="Knowledge quota set to 0 on parent session"
+                    )
                 return False
             sub_wf = await self._ensure_started()
             if sub_wf is None:
                 return False
-            await self.sync_with_parent(
-                revision,
-                allow_curation_when_zero_interval=explicit_flush,
-            )
-            if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
-                return False
-            settled_ids = await asyncio.to_thread(
-                lambda: collect_settled_empirical_node_ids(self.parent.exploration_pool.list())
-            )
-            done_set = set(sub_wf.checkpoint.processed_node_ids)
-            unprocessed = [nid for nid in settled_ids if nid not in done_set]
-            if not unprocessed or (not explicit_flush and len(unprocessed) < interval):
-                return False
-            await sub_wf.curate_settled_batch(sub_wf.active_workspace_id, unprocessed)
-            return True
+            try:
+                await self.sync_with_parent(
+                    revision,
+                    allow_curation_when_zero_interval=explicit_flush,
+                )
+                if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
+                    return False
+                settled_ids = await asyncio.to_thread(
+                    lambda: collect_settled_empirical_node_ids(self.parent.exploration_pool.list())
+                )
+                done_set = set(sub_wf.checkpoint.processed_node_ids)
+                unprocessed = [nid for nid in settled_ids if nid not in done_set]
+                if not unprocessed or (not explicit_flush and len(unprocessed) < interval):
+                    return False
+                await sub_wf.curate_settled_batch(sub_wf.active_workspace_id, unprocessed)
+                return True
+            finally:
+                latest_interval = resolve_exploration_cadence_policy(
+                    self.parent.session_directory
+                ).knowledge_curation_interval
+                if latest_interval <= 0 and not self.closing:
+                    await self._stop_and_reclaim_if_disabled(
+                        reason="Manual knowledge flush finished while automatic interval is 0"
+                    )
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
         """Resolve active parent or live `.workflow-switch` overlay prompt roots."""
@@ -305,9 +324,19 @@ class AttachedKnowledgeLiveSidecar:
                             a.quota != 0
                             for a in new_sub.agent_team.roles.get(KnowledgeAgent.role_name, ())
                         ):
-                            effective[KnowledgeAgent.role_name] = [
+                            zeroed_kb_eff = [
                                 a.model_copy(update={"quota": 0})
-                                for a in effective.get(KnowledgeAgent.role_name, ())
+                                for a in (
+                                    new_sub.agent_team.roles.get(KnowledgeAgent.role_name, ())
+                                    or effective.get(KnowledgeAgent.role_name, ())
+                                )
+                            ]
+                            effective[KnowledgeAgent.role_name] = zeroed_kb_eff or [
+                                AgentAllocation(
+                                    model=self.parent.config.entry_model or "gpt-5.4",
+                                    effort=self.parent.config.entry_effort or "medium",
+                                    quota=0,
+                                )
                             ]
                         async with sub_wf.agent_scheduler.role_quota_update(
                             effective,
@@ -350,6 +379,33 @@ class AttachedKnowledgeLiveSidecar:
                 await asyncio.gather(self.runner_task, return_exceptions=True)
         self.runner_task = None
         self.subworkflow = None
+
+    async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
+        """Stop the attached `SidecarKnowledgeLiveWorkflow` when disabled and reclaim empty shells."""
+        async with self._start_lock:
+            sub_wf = self.subworkflow
+            runner_task = self.runner_task
+            if sub_wf is not None:
+                sub_wf.attached_close_event.set()
+                sub_wf.request_operator_stop(reason)
+            if runner_task is not None and not runner_task.done():
+                with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+                    await asyncio.wait_for(runner_task, timeout=10.0)
+                if not runner_task.done():
+                    runner_task.cancel()
+                    await asyncio.gather(runner_task, return_exceptions=True)
+            self.runner_task = None
+            self.subworkflow = None
+            self._synced_revision_number = 0
+            self._synced_role_allocations = ((), ())
+            self._synced_prompts_dirs = ()
+            await reclaim_disabled_subworkflow_if_empty(
+                self.parent.session_directory,
+                ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
+                terminal_session_name=(
+                    self.parent.terminal_session_name if self.parent.active_workspace_id else None
+                ),
+            )
 
     async def _ensure_started(self) -> SidecarKnowledgeLiveWorkflow | None:
         """Start `<session>/subworkflows/sidecar-knowledge-live/` at 0 LLM tokens when enabled."""
@@ -446,9 +502,8 @@ def build_knowledge_live_sidecar_submission(
     if not allow_zero_quota and _remaining_parent_budgets(parent, revision) is None:
         return None
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    companion_allocs = parent.agent_scheduler.companion_allocations.get("Knowledge", ())
-    raw_allocs = list(companion_allocs or effective_roles.get("Knowledge", ()))
+    effective_roles = parent.effective_revision_team_roles(revision)
+    raw_allocs = list(effective_roles.get("Knowledge", ()))
     if raw_allocs and not any(a.quota != 0 for a in raw_allocs) and not allow_zero_quota:
         return None
     avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)

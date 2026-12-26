@@ -28,7 +28,6 @@ from forersi.workflow_runtimes.knowledge import (
 )
 from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
     extract_recent_operator_intent_lines,
@@ -39,6 +38,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.skills import (
     SnapshottedSkill,
     load_snapshotted_session_skills,
@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from forersi.agent_runtimes.tool_mcp import AgentTool
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -113,6 +114,7 @@ class SidecarWatchdogWorkflow(
         self.attached_parent: TaskPoolWorkflow | None = None
         self.parent_prompts_dirs: tuple[Path, ...] = ()
         self.synced_parent_revision: int = -1
+        self.synced_auditor_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_parent_prompts: tuple[Path, ...] = ()
         self.attached_close_event = asyncio.Event()
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
@@ -498,12 +500,18 @@ class SidecarWatchdogWorkflow(
                 if prompts_changed:
                     member.refresh_system_prompt()
 
-        if parent_revision.revision_number != self.synced_parent_revision:
+        new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
+        if new_submission is None:
+            self.attached_close_event.set()
+            self.request_operator_stop("Watchdog disabled on parent session")
+            return
+        next_auditor_allocs = tuple(new_submission.agent_team.roles.get(AuditorAgent.role_name, ()))
+        if (
+            parent_revision.revision_number != self.synced_parent_revision
+            or next_auditor_allocs != self.synced_auditor_allocations
+        ):
             had_synced_revision = self.synced_parent_revision >= 0
-            new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
-            if new_submission is None:
-                self.request_operator_stop("Watchdog disabled on parent session")
-                return
+            revision_bumped = parent_revision.revision_number != self.synced_parent_revision
             self.cached_standby_targets = parent.cached_standby_targets
             effective_roles = await self.with_standby_harness_allocations(
                 self.effective_team_roles(new_submission.agent_team.roles),
@@ -516,8 +524,10 @@ class SidecarWatchdogWorkflow(
             ):
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
+            self.synced_auditor_allocations = next_auditor_allocs
             if (
                 had_synced_revision
+                and revision_bumped
                 and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
             ):
                 self.checkpoint.pending_wake_reasons.append("task_revision_updated")

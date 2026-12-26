@@ -14,7 +14,10 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.subworkflows import subworkflows_directory
+from forersi.workflow_runtimes.subworkflows import (
+    reclaim_disabled_subworkflow_if_empty,
+    subworkflows_directory,
+)
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
 from .watchdog_loop import AuditorAgent
@@ -146,6 +149,9 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             *,
             bound_prompts: tuple[Path, ...] = prompts_dirs,
             bound_rev: int = revision.revision_number if revision else -1,
+            bound_allocs: tuple[Any, ...] = tuple(
+                submission.agent_team.roles.get(AuditorAgent.role_name, ())
+            ),
             bound_mounted: list[SidecarWatchdogWorkflow] = mounted,
         ) -> None:
             assert isinstance(sub_base, SidecarWatchdogWorkflow)
@@ -153,6 +159,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             sub_base.cached_standby_targets = parent.cached_standby_targets
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
+            sub_base.synced_auditor_allocations = bound_allocs
             sub_base.synced_parent_prompts = bound_prompts
             bound_mounted.append(sub_base)
 
@@ -216,6 +223,21 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                     continue
                 if callable(mark_running):
                     mark_running(running=False)
+                disabled_by_parent = bool(mounted and mounted[0].attached_close_event.is_set())
+                if (
+                    disabled_by_parent
+                    and not parent.shutting_down
+                    and not parent.task.should_stop
+                    and not parent.stop_requested.is_set()
+                ):
+                    await reclaim_disabled_subworkflow_if_empty(
+                        parent.session_directory,
+                        ATTACHED_WATCHDOG_SIDECAR_NAME,
+                        terminal_session_name=(
+                            parent.terminal_session_name if parent.active_workspace_id else None
+                        ),
+                    )
+                    continue
                 if not parent.shutting_down and not parent.task.should_stop:
                     await parent.wait_for_first_signal(
                         parent.agent_scheduler.quota_changed.wait(),
@@ -264,7 +286,7 @@ def build_watchdog_sidecar_submission(
 ) -> TaskSubmission | None:
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
+    effective_roles = parent.effective_revision_team_roles(revision)
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
     if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
         return None

@@ -42,7 +42,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
-from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.pool_handoff import (
     collect_recent_dead_end_autopsies,
@@ -54,6 +53,7 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.shared_docs import (
     probe_network_reachability,
 )
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_digest,
     operator_intent_file_path,
