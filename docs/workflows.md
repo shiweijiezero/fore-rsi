@@ -262,7 +262,7 @@ Base submission hooks check parent anchors, released hardware resources, non-emp
 
 ### Bundle skills, knowledge packages, and promotion hooks
 
-Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI. Knowledge packages under `knowledge/` and `local/knowledge/` follow a flat nine-section Markdown layout (`index.md` plus `<category>/<slug>.md`, with multi-file implementations, kernels, and 15-second probes placed in `<category>/<slug>/`). ForeRSI snapshots mounted packages into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
+Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI. Knowledge packages under `knowledge/` and `local/knowledge/` follow a flat nine-section Markdown layout (`index.md` plus pure-cognitive `<category>/<slug>.md`, with `code_refs.md` coordinates, optional 15-second probes, and `local/knowledge/<pkg>/<cat>/<slug>/` private companion overlays placed in `<category>/<slug>/`). ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
 
 | Capability | Class attribute or hook | Runtime behavior |
 | --- | --- | --- |

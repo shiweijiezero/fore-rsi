@@ -21,7 +21,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 方法与实现
 
-写明模块接入边界与硬正确性不变量。80 行以内即可连带 15 秒内自检探针独立跑通的短小机制直接内嵌于本节。完整多模块实现、算子内核、复用诊断脚本或测试向量集统一放入同名目录 `./<slug>/`（公开源码文件开头带 Apache-2.0 SPDX 许可证头），并在本节通过 `./<slug>/verify_probe.py` 链接验证探针。
+写明模块接入边界、硬正确性不变量与精炼核心接口骨架（约 60 至 80 行以内），不在主文档内混塞几百行业务源码或长串文件路径表。代码定位与版本坐标放入独立配套文件 `./<slug>/code_refs.md`（公开包记录固定 commit、仓内相对路径与核心符号；私有包与场内知识记录项目或工作区相对路径、版本摘要与函数符号），确有独立验证价值时在 `./<slug>/` 下按需选配 `< 15 s` 可运行探针 `./<slug>/verify_probe.py` 或算子源码（公开源码开头带 Apache-2.0 SPDX 许可证头，不强制凑数空壳脚本，也不建操作系统软链接）；公开卡片需关联私有本地代码时，直接放入 Git 忽略的 `local/knowledge/<pkg>/<category>/<slug>/` 叠加目录即可。
 
 ```python
 def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:

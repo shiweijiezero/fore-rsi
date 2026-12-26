@@ -262,7 +262,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### 绑定技能、知识包与晋级发布钩子
 
-你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包统一采用九小节扁平 Markdown 结构（`index.md` 加 `<category>/<slug>.md`，多文件源码、算子内核与 15 秒探针放入同名 `<category>/<slug>/` 目录）。ForeRSI 会将已挂载知识包快照至 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 产出目录分开存放：
+你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包统一采用九小节扁平 Markdown 结构（`index.md` 加纯认知 `<category>/<slug>.md`，代码定位 `code_refs.md`、按需选配的 15 秒探针以及 `local/knowledge/<pkg>/<cat>/<slug>/` 本地私有叠加配套文件放入同名 `<category>/<slug>/` 目录）。ForeRSI 会将已挂载知识包连同本地叠加配套文件快照至 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 产出目录分开存放：
 
 | 扩展能力 | 类属性或可覆盖钩子 | 运行期行为 |
 | --- | --- | --- |

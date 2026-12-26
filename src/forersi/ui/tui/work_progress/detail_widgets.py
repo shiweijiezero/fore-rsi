@@ -278,7 +278,8 @@ class SelectableBody(Static):
         self.cached_width: int = -1
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
-        self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int]] = {}
+        self.action_lines: dict[str, int] = {}
+        self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int, dict[str, int]]] = {}
 
     @property
     def link_style(self) -> Style:
@@ -296,6 +297,7 @@ class SelectableBody(Static):
         self.cache_token = cache_token
         self.cached_width = -1
         self.cached_visual = None
+        self.action_lines = {}
         if cache_token is None:
             self.visual_cache.clear()
         self.refresh(layout=True)
@@ -318,21 +320,34 @@ class SelectableBody(Static):
         hit = self.visual_cache.get(cache_key)
         if hit is not None:
             self.visual_cache[cache_key] = self.visual_cache.pop(cache_key)
-            self.cached_visual, self.cached_lines = hit
+            self.cached_visual, self.cached_lines, self.action_lines = hit
             self.cached_width = target_width
             return self.cached_visual
         rendered = renderable_to_selectable_text(
             self.app.console, self.raw_renderable, target_width
         )
+        action_lines: dict[str, int] = {}
+        for span in rendered.spans:
+            if isinstance(span.style, Style):
+                click_act = span.style.meta.get("@click")
+                if isinstance(click_act, str) and click_act not in action_lines:
+                    action_lines[click_act] = rendered.plain.count("\n", 0, span.start)
         line_count = rendered.plain.count("\n") + 1
         visual = Content.from_rich_text(rendered, console=self.app.console)
         if len(self.visual_cache) >= 10:
             self.visual_cache.pop(next(iter(self.visual_cache)))
-        self.visual_cache[cache_key] = (visual, line_count)
+        self.visual_cache[cache_key] = (visual, line_count, action_lines)
         self.cached_width = target_width
         self.cached_lines = line_count
         self.cached_visual = visual
+        self.action_lines = action_lines
         return visual
+
+    def find_action_line(self, action: str) -> int | None:
+        """Return the 0-based wrapped line offset of `@click` `action` at the active body width."""
+        width = self.content_size.width or max(20, self.app.size.width - 4)
+        self.ensure_visual(width)
+        return self.action_lines.get(action)
 
     def render(self) -> Content:
         """Return the current width-wrapped `Content` visual with selection offsets intact."""

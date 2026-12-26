@@ -21,7 +21,7 @@ from rich.theme import Theme
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches, WrongType
 from textual.dom import DOMNode
 from textual.screen import ModalScreen
@@ -748,6 +748,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Schedule a strongly referenced one-shot `refresh_items` wake after `delay` seconds."""
         if self._deferred_refresh_timer is not None:
             self._deferred_refresh_timer.stop()
+            self._deferred_refresh_timer = None
+        if delay <= 0.0:
+            self.call_later(self.refresh_items)
+            return
         self._deferred_refresh_timer = self.set_timer(delay, self.refresh_items)
 
     def mark_graph_tabs_ready(self) -> None:
@@ -821,6 +825,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.inner_experiment_pulse_polled = False
         self.selected: GraphNode | None = None
         self.last_data_signature = None
+        self._last_pool_revision: int = -1
         self._pool_version += 1
         self._last_dag_render_sig = None
         self._last_team_render_sig = None
@@ -1008,7 +1013,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await asyncio.gather(snapshot_task, return_exceptions=True)
             raise
         if (
-            self.poll_cache.pool_changes_closed
+            self.poll_cache.closed
             or not self.query("#session-status")
             or self.check_snapshot_reload(snapshot)
         ):
@@ -1021,8 +1026,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         next_sig = snapshot.data_signature()
         changed = snapshot.pool_changed or (next_sig != self.last_data_signature)
-        if snapshot.pool_changed or len(snapshot.items) != len(self.items):
+        if (
+            snapshot.pool_changed
+            or snapshot.pool_revision != self._last_pool_revision
+            or len(snapshot.items) != len(self.items)
+        ):
             self._pool_version += 1
+        self._last_pool_revision = snapshot.pool_revision
 
         self.items = list(snapshot.items)
         self.items_by_id = {
@@ -1497,15 +1507,57 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Handle mouse click or arrow-key selection emitted by `ExplorationGraph`."""
         await self.select_node(event.item)
 
+    def _discard_entry_companion_keys(self, entry_key: str) -> None:
+        prefix = f"{entry_key}::asset::"
+        stale = [k for k in self.details.expanded_knowledge_asset_keys if k.startswith(prefix)]
+        for key in stale:
+            self.details.expanded_knowledge_asset_keys.discard(key)
+
     async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
         """Expand or collapse one knowledge article inside `ProgressDetails`."""
         if entry_key in self.details.expanded_knowledge_keys:
             self.details.expanded_knowledge_keys.remove(entry_key)
+            self._discard_entry_companion_keys(entry_key)
             self.details.show_selection()
             return
         self.details.expanded_knowledge_keys.add(entry_key)
         await self.details.refresh_file()
         self.details.show_selection()
+
+    def action_collapse_knowledge_entry(self, entry_key: str) -> None:
+        """Collapse `entry_key` from its bottom pill and keep its header smoothly in view."""
+        if entry_key not in self.details.expanded_knowledge_keys:
+            return
+        before_y = self.details.query_one("#knowledge-pane", VerticalScroll).scroll_y
+        self.details.expanded_knowledge_keys.discard(entry_key)
+        self._discard_entry_companion_keys(entry_key)
+        self.details.show_selection()
+        self.details.scroll_knowledge_anchor_if_above(
+            f"app.toggle_knowledge_entry({entry_key!r})",
+            before_scroll_y=before_y,
+        )
+
+    async def action_toggle_knowledge_asset(self, asset_key: str) -> None:
+        """Expand or collapse one companion file inside an expanded knowledge card."""
+        if asset_key in self.details.expanded_knowledge_asset_keys:
+            self.details.expanded_knowledge_asset_keys.discard(asset_key)
+            self.details.show_selection()
+            return
+        self.details.expanded_knowledge_asset_keys.add(asset_key)
+        await self.details.refresh_file()
+        self.details.show_selection()
+
+    def action_collapse_knowledge_asset(self, asset_key: str) -> None:
+        """Collapse `asset_key` from its bottom pill and keep its header smoothly in view."""
+        if asset_key not in self.details.expanded_knowledge_asset_keys:
+            return
+        before_y = self.details.query_one("#knowledge-pane", VerticalScroll).scroll_y
+        self.details.expanded_knowledge_asset_keys.discard(asset_key)
+        self.details.show_selection()
+        self.details.scroll_knowledge_anchor_if_above(
+            f"app.toggle_knowledge_asset({asset_key!r})",
+            before_scroll_y=before_y,
+        )
 
     async def action_toggle_shared_entry(self, entry_key: str) -> None:
         """Expand or collapse one shared profile, runbook, or benchmark script inside `ProgressDetails`."""

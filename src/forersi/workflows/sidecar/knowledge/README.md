@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar/knowledge`: Three-Mode Knowledge Sidecars
 
-`src/forersi/workflows/sidecar/knowledge/` implements ForeRSI's three knowledge workflows around a single `Knowledge` (`knowledge-1`) role and flat nine-section Markdown packages. Articles contain zero YAML frontmatter, store multi-file implementations, kernels, and 15-second probes in optional `<category>/<slug>/` companion directories, rebuild `index.md` and validate links in under 3 ms, and pass every in-place turn diff through `sidecar-checker` with sub-millisecond memory-snapshot rollback:
+`src/forersi/workflows/sidecar/knowledge/` implements ForeRSI's three knowledge workflows around a single `Knowledge` (`knowledge-1`) role and flat nine-section Markdown packages. Articles contain zero YAML frontmatter and zero OS symlinks, keep `<category>/<slug>.md` purely cognitive while storing `code_refs.md` coordinates and optional 15-second probes or kernels in `<category>/<slug>/` companion directories (supporting zero-fork `local/knowledge/<pkg>/<cat>/<slug>/` private overlays on public cards), rebuild `index.md` and validate links and public-scope path hygiene in under 3 ms, and pass every in-place turn diff through `sidecar-checker` with sub-millisecond memory-snapshot rollback:
 
 | Workflow | Guide | Mode and target output |
 | --- | --- | --- |

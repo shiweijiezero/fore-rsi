@@ -60,6 +60,7 @@ if TYPE_CHECKING:
         snapshot_session_knowledge,
     )
     from forersi.workflow_runtimes.knowledge_store import (
+        CompanionAsset,
         KnowledgeEntry,
         KnowledgeStore,
         KnowledgeTurnDiff,
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
         rebuild_knowledge_index,
         restore_knowledge_files,
         snapshot_knowledge_files,
+        validate_companion_overlay_tree,
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
@@ -170,6 +172,7 @@ LAZY_EXPORTS = {
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.turn1_briefing:BriefingKind",
+    "CompanionAsset": "forersi.workflow_runtimes.knowledge_store:CompanionAsset",
     "DeadEndAutopsy": "forersi.workflow_runtimes.turn1_briefing:DeadEndAutopsy",
     "ExecutionMode": "forersi.workflow_runtimes.experiment_report:ExecutionMode",
     "ExpectedToolCalls": "forersi.workflow_runtimes.step_tools:ExpectedToolCalls",
@@ -267,6 +270,7 @@ LAZY_EXPORTS = {
     "snapshot_session_knowledge": "forersi.workflow_runtimes.knowledge:snapshot_session_knowledge",
     "summarize_session_agent_conversations": "forersi.workflow_runtimes.session_monitor:summarize_session_agent_conversations",
     "validate_and_select_parent_anchors": "forersi.workflow_runtimes.exploration_pool:validate_and_select_parent_anchors",
+    "validate_companion_overlay_tree": "forersi.workflow_runtimes.knowledge_store:validate_companion_overlay_tree",
     "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge_store:validate_knowledge_markdown",
     "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge_store:validate_knowledge_tree",
     "working_register_path": "forersi.workflow_runtimes.working_register:working_register_path",
@@ -289,6 +293,7 @@ __all__ = [
     "BaseCoordinatorAgent",
     "BaseWorkflow",
     "BriefingKind",
+    "CompanionAsset",
     "DeadEndAutopsy",
     "ExecutionMode",
     "ExpectedToolCalls",
@@ -380,6 +385,7 @@ __all__ = [
     "snapshot_session_knowledge",
     "summarize_session_agent_conversations",
     "validate_and_select_parent_anchors",
+    "validate_companion_overlay_tree",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
     "working_register_path",

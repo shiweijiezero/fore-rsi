@@ -19,4 +19,4 @@ In structured YAML or JSON task files, set explicit `output_dir: local/knowledge
 ## Two-stage pipeline
 
 1. `SURVEY_AND_SCREEN` pulls shallow-cloned open-source repositories under `cache/repos/`, full-text papers or manuals under `cache/literature/`, and failure-boundary Issues or PRs, screening weak-baseline inflation and planning local verification probes under 15 seconds.
-2. `AUTHOR_KNOWLEDGE` runs those local verification probes, writes or revises 9-section Markdown cards in place inside the target 5-tier knowledge directory (revising or removing disproved cards), validates sections and relative links, and passes the turn diff through `sidecar-checker`.
+2. `AUTHOR_KNOWLEDGE` runs local verification probes when executable, writes or revises pure-cognitive 9-section `<category>/<slug>.md` cards plus `<category>/<slug>/code_refs.md` coordinates and on-demand probes in place inside the target 5-tier knowledge directory (revising or removing disproved cards and enforcing public vs private path hygiene), validates sections and relative links, and passes the turn diff through `sidecar-checker`.

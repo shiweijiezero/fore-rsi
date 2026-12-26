@@ -200,7 +200,7 @@ ForeRSI searches five locations in priority order when resolving `--knowledge` t
 | Location | Git tracking | Typical use |
 | --- | --- | --- |
 | Explicit path (`./my-kb` or `/abs/path/to/kb`) | Caller-managed | Mount a local knowledge package directory directly |
-| `local/knowledge/` | Ignored by `.gitignore` | Store proprietary hardware bounds, internal architecture notes, and private lessons without committing them (overrides same-named public packages) |
+| `local/knowledge/` | Ignored by `.gitignore` | Store private packages (overrides same-named public packages when `index.md` is present), or drop private companion overlays under `local/knowledge/<pkg>/<cat>/<slug>/` onto public cards without forking `<slug>.md` |
 | `knowledge/` (project checkout) | Caller-managed | Share team knowledge packages inside your own project repository |
 | `~/.config/forersi/knowledge/` (`%APPDATA%\forersi\knowledge` on Windows) | Outside repo | Reuse personal or team private knowledge packages across projects on one machine |
 | Packaged `knowledge/` | Bundled with ForeRSI | Built-in `general`, `inference`, `quantum`, and `workflows` domain packages |

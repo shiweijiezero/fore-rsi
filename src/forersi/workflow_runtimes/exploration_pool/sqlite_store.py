@@ -180,11 +180,13 @@ _ARCHIVED_ATTEMPT_FILE_RE = re.compile(r"^experiment_report\.attempt-(\d+)(?:-(\
 
 
 def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
-    """Read SQLite's file-change counter and WAL salt/size header without holding open descriptors.
+    """Read SQLite's file-change counter, WAL header, and SHM WAL-index header without open locks.
 
-    Combines `lineage.sqlite3`'s 32-bit change counter (`bytes[24:28]`) with `lineage.sqlite3-wal`'s
-    checkpoint/salt header (`bytes[12:24]`) and byte length so both in-process and external commits
-    invalidate `ExplorationPool`'s RAM cache deterministically across Linux, macOS, and Windows.
+    Combines `lineage.sqlite3`'s `(st_dev, st_ino, st_size, st_mtime_ns)` and 32-bit change counter
+    (`bytes[24:28]`), `lineage.sqlite3-wal`'s checkpoint/salt header (`bytes[12:24]`) and size, and
+    `lineage.sqlite3-shm`'s 96-byte dual `WalIndexHdr` (`iChange` + `mxFrame`) so both in-process,
+    external, and post-checkpoint in-place WAL commits invalidate caches deterministically across
+    Linux, macOS, and Windows.
     """
     try:
         db_stat = database_path.stat()
@@ -209,7 +211,20 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
                     wal_header = wal_stream.read(24)[12:24]
     except OSError:
         pass
+    shm_path = database_path.with_name(f"{database_path.name}-shm")
+    shm_size = 0
+    shm_header = b""
+    if wal_size > 0:
+        try:
+            shm_stat = shm_path.stat()
+            shm_size = shm_stat.st_size
+            if shm_size >= 96:
+                with shm_path.open("rb") as shm_stream:
+                    shm_header = shm_stream.read(96)
+        except OSError:
+            pass
     return (
+        db_stat.st_dev,
         db_stat.st_ino,
         db_stat.st_size,
         db_stat.st_mtime_ns,
@@ -217,6 +232,8 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
         wal_size,
         wal_mtime,
         wal_header,
+        shm_size,
+        shm_header,
     )
 
 

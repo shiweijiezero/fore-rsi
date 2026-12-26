@@ -34,8 +34,10 @@ from forersi.workflow_runtimes.knowledge_store import (
     initialize_empty_knowledge_tree,
     knowledge_template_path,
     rebuild_knowledge_index,
+    resolve_sibling_local_overlay_dir,
     restore_knowledge_files,
     snapshot_knowledge_files,
+    validate_companion_overlay_tree,
     validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -385,6 +387,12 @@ class KnowledgeAgent(BaseAgent):
         try:
             await asyncio.to_thread(rebuild_knowledge_index, target_dir)
             articles = await asyncio.to_thread(validate_knowledge_tree, target_dir)
+            if sibling_overlay := resolve_sibling_local_overlay_dir(target_dir):
+                await asyncio.to_thread(
+                    validate_companion_overlay_tree,
+                    sibling_overlay,
+                    base_package_root=target_dir,
+                )
         except ValueError as error:
             raise ToolError(
                 f"9-section knowledge validation failed in `{target_dir}`: {error}. "
@@ -635,6 +643,13 @@ class KnowledgeWorkflowBase[
                 )
         target_kb = self.resolve_target_knowledge_dir()
         dirs.append(target_kb if target_kb.is_dir() else target_kb.parent)
+        if target_kb.parent.name == KNOWLEDGE_DIR_NAME and target_kb.parent.parent.name not in (
+            "local",
+            "runtime",
+        ):
+            paired_local_root = target_kb.parent.parent / "local"
+            if (target_kb.parent.parent / ".git").exists() or paired_local_root.is_dir():
+                dirs.append(paired_local_root)
         return prune_covered_directories(dirs)
 
     def target_shared_docs(self) -> SharedDocs:

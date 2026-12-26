@@ -19,7 +19,6 @@ import sqlite3
 import threading
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
-from os.path import samestat
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -71,7 +70,119 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
 from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
 from forersi.workflow_runtimes.types import BASELINE_ID
 
-__all__ = ["ExplorationPool"]
+__all__ = [
+    "ExplorationPool",
+    "PoolChangeMonitor",
+]
+
+
+class PoolChangeMonitor:
+    """Self-healing read-only SQLite change monitor combining commit tokens with `PRAGMA data_version`.
+
+    Owned by `SessionPollCache` (one instance per viewed session). Unlike a Python generator that
+    terminates permanently into `StopIteration` on the first unexpected SQLite or filesystem error,
+    every transient fault closes the stale connection, latches `_dirty_retry = True`, and reconnects
+    cleanly on the next `poll()` call.
+
+    Polling & self-healing flow:
+        poll() --> lock `_lock` --> read stateless `database_commit_token(db + -wal + -shm)`
+            +-- DB missing           --> close connection, return True once on disappearance
+            +-- inode changed / none --> reopen read-only SQLite connection
+            +-- query `PRAGMA data_version`
+                +-- token or data_version changed, or `_dirty_retry` latched --> return True
+                +-- unchanged                                                --> return False
+            [any sqlite3.Error / OSError] --> close connection, latch `_dirty_retry`, return False
+    """
+
+    def __init__(self, pool: ExplorationPool) -> None:
+        """Bind a self-healing read-only change monitor to `pool.database_path`."""
+        self._pool = pool
+        self._lock = threading.Lock()
+        self._closed = False
+        self._connection: sqlite3.Connection | None = None
+        self._db_identity: tuple[object, object] | None = None
+        self._last_data_version: int | None = None
+        self._last_commit_token: tuple[object, ...] | None = None
+        self._had_database = False
+        self._dirty_retry = True
+
+    @property
+    def closed(self) -> bool:
+        """Return `True` after `close()` has released this monitor's SQLite handle."""
+        return self._closed
+
+    def mark_dirty(self) -> None:
+        """Force the next `poll()` to report `True` when a downstream snapshot read failed transiently."""
+        with self._lock:
+            if not self._closed:
+                self._dirty_retry = True
+
+    def close(self) -> None:
+        """Close any open read-only SQLite handle thread-safely after in-flight `poll()` completes."""
+        with self._lock:
+            self._closed = True
+            self._close_connection_locked()
+
+    def poll(self) -> bool:
+        """Return `True` when `lineage.sqlite3` committed new changes or awaits retry after a fault."""
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                token = database_commit_token(self._pool.database_path)
+                if token is None:
+                    self._close_connection_locked()
+                    changed = self._had_database or self._dirty_retry
+                    self._had_database = False
+                    self._last_commit_token = None
+                    self._dirty_retry = False
+                    return changed
+
+                identity = (token[0], token[1])
+                if self._connection is None or self._db_identity != identity:
+                    self._close_connection_locked()
+                    uri = f"{self._pool.database_path.resolve().as_uri()}?mode=ro"
+                    self._connection = sqlite3.connect(
+                        uri,
+                        uri=True,
+                        timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
+                        check_same_thread=False,
+                    )
+                    self._db_identity = identity
+                    self._last_data_version = None
+
+                cursor = self._connection.execute("PRAGMA data_version")
+                try:
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+                if row is None:
+                    raise sqlite3.DatabaseError("PRAGMA data_version returned no row")
+                data_version = int(row[0])
+                changed = (
+                    not self._had_database
+                    or self._dirty_retry
+                    or data_version != self._last_data_version
+                    or token != self._last_commit_token
+                )
+                self._had_database = True
+                self._last_data_version = data_version
+                self._last_commit_token = token
+                self._dirty_retry = False
+                return changed
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                self._close_connection_locked()
+                self._dirty_retry = True
+                return False
+
+    def _close_connection_locked(self) -> None:
+        conn = self._connection
+        self._connection = None
+        self._db_identity = None
+        self._last_data_version = None
+        if conn is not None:
+            with suppress(sqlite3.Error, OSError):
+                conn.close()
 
 
 class ExplorationPool:
@@ -261,35 +372,9 @@ class ExplorationPool:
             self._cached_session_progress = progress
             return list(items_tuple), progress
 
-    def changes(self) -> Generator[bool]:
-        """Yield True whenever another connection commits to the SQLite pool, or False if unchanged.
-
-        Polling flow:
-            stat DB file --> open connection --> poll `PRAGMA data_version` while inode matches
-                +-- version changed     --> yield True
-                +-- inode replaced      --> reopen connection against the new session DB
-                +-- DB missing          --> yield True once on disappearance, then False
-                +-- transient lock err  --> close, yield False, and resync on next poll
-        """
-        previous = None
-        while True:
-            try:
-                identity = self.database_path.stat()
-                # Invariant: SQLite `PRAGMA data_version` is connection-local; keep one connection
-                # open across polls and reconnect only if a recreated session replaces the file inode.
-                with self.connection(check_same_thread=False) as database:
-                    previous = None
-                    while samestat(identity, self.database_path.stat()):
-                        version = database.execute("PRAGMA data_version").fetchone()[0]
-                        changed = version != previous
-                        previous = version
-                        yield changed
-            except FileNotFoundError:
-                changed = previous is not None
-                previous = None
-                yield changed
-            except sqlite3.OperationalError:
-                yield False
+    def open_change_monitor(self) -> PoolChangeMonitor:
+        """Create a self-healing read-only `PoolChangeMonitor` tracking commits to `self.database_path`."""
+        return PoolChangeMonitor(self)
 
     def archived_attempt_count(
         self,
@@ -1522,8 +1607,8 @@ class ExplorationPool:
             self.read_only
             and not require_db
             and token is not None
-            and token[1] == 0
-            and token[4] == 0
+            and token[2] == 0
+            and token[5] == 0
         ):
             # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
             self.cached_token = None

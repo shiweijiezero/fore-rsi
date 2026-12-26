@@ -28,6 +28,7 @@ import functools
 import importlib.metadata
 import json
 import re
+import shutil
 import sys
 import sysconfig
 from collections.abc import Iterable, Sequence
@@ -44,6 +45,8 @@ from forersi.workflow_runtimes.knowledge_store import (
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
     copy_knowledge_tree,
+    resolve_sibling_local_overlay_dir,
+    validate_companion_overlay_tree,
     validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.session_location import resolve_enclosing_git_root
@@ -101,7 +104,7 @@ type KnowledgeOutputScope = KnowledgeOrigin | Literal["session"]
 
 @dataclass(frozen=True, slots=True)
 class ResolvedKnowledge:
-    """One validated knowledge package (with optional `<category>` subtopic slice) before snapshotting."""
+    """One validated knowledge package (with optional `<category>` slice and `local/` overlays)."""
 
     slug: str
     name: str
@@ -110,6 +113,7 @@ class ResolvedKnowledge:
     source_directory: Path
     origin: KnowledgeOrigin
     subtopic: str | None = None
+    overlay_directories: tuple[Path, ...] = ()
 
     @property
     def total_count(self) -> int:
@@ -140,6 +144,7 @@ class SnapshottedKnowledge:
     directory: Path
     origin: KnowledgeOrigin
     source_directory: str = ""
+    local_overlay_files: tuple[str, ...] = ()
 
     @property
     def total_count(self) -> int:
@@ -366,6 +371,12 @@ def resolve_knowledge_specs(
             seen_pairs.add((canonical_dir, subtopic))
 
             clean_name = (preferred_name or canonical_dir.name).strip() or canonical_dir.name
+            overlay_dirs = _discover_package_companion_overlays(
+                canonical_dir,
+                package_name=clean_name,
+                origin=origin,
+                roots=roots,
+            )
             if canonical_dir in dir_to_slug:
                 slug = dir_to_slug[canonical_dir]
             else:
@@ -387,6 +398,7 @@ def resolve_knowledge_specs(
                     source_directory=canonical_dir,
                     origin=origin,
                     subtopic=subtopic,
+                    overlay_directories=overlay_dirs,
                 )
             )
     return tuple(resolved_items)
@@ -404,7 +416,8 @@ def discover_available_knowledge(
     seen_dirs: set[Path] = set()
     seen_names: set[str] = set()
 
-    for origin, root in candidate_knowledge_roots(base_cwd):
+    all_roots = candidate_knowledge_roots(base_cwd)
+    for origin, root in all_roots:
         if origin not in allowed_origins:
             continue
         leaf_dirs: list[Path] = []
@@ -416,6 +429,12 @@ def discover_available_knowledge(
                 continue
             try:
                 entry_count, description = _inspect_validated_knowledge_leaf(canonical_dir)
+                overlay_dirs = _discover_package_companion_overlays(
+                    canonical_dir,
+                    package_name=canonical_dir.name,
+                    origin=origin,
+                    roots=all_roots,
+                )
             except (OSError, UnicodeError, ValueError):
                 continue
             seen_dirs.add(canonical_dir)
@@ -439,6 +458,7 @@ def discover_available_knowledge(
                     entry_count=entry_count,
                     source_directory=canonical_dir,
                     origin=origin,
+                    overlay_directories=overlay_dirs,
                 )
             )
     return tuple(discovered)
@@ -587,8 +607,18 @@ def snapshot_session_knowledge(
                 suffix += 1
 
         dest_dir = (root / target_slug).resolve()
+        prior_snap = by_slug.get(target_slug)
+        overlay_relpaths: set[str] = (
+            set(prior_snap.local_overlay_files)
+            if (prior_snap is not None and kb.source_directory.resolve() == dest_dir)
+            else set()
+        )
         if kb.source_directory.resolve() != dest_dir:
             copy_knowledge_tree(kb.source_directory, dest_dir)
+            for overlay_dir in kb.overlay_directories:
+                overlay_relpaths.update(
+                    _copy_companion_overlay_into_snapshot(overlay_dir, dest_dir)
+                )
         snap = SnapshottedKnowledge(
             slug=target_slug,
             name=kb.name,
@@ -597,6 +627,7 @@ def snapshot_session_knowledge(
             directory=dest_dir,
             origin=kb.origin,
             source_directory=src_str,
+            local_overlay_files=tuple(sorted(overlay_relpaths)),
         )
         by_slug[target_slug] = snap
         by_source[src_str] = target_slug
@@ -612,6 +643,11 @@ def snapshot_session_knowledge(
                 "entry_count": item.entry_count,
                 "origin": item.origin,
                 "source_directory": item.source_directory,
+                **(
+                    {"local_overlay_files": list(item.local_overlay_files)}
+                    if item.local_overlay_files
+                    else {}
+                ),
             }
             for item in ordered
         ]
@@ -665,6 +701,20 @@ def load_snapshotted_session_knowledge(
                     with suppress(OSError, UnicodeError, ValueError):
                         entry_n, fallback_desc = _inspect_validated_knowledge_leaf(kb_dir)
                         desc = desc or fallback_desc
+                raw_overlays = entry.get("local_overlay_files")
+                overlay_files = (
+                    tuple(
+                        sorted(
+                            {
+                                str(rel).strip().strip("/")
+                                for rel in raw_overlays
+                                if isinstance(rel, str) and str(rel).strip()
+                            }
+                        )
+                    )
+                    if isinstance(raw_overlays, list)
+                    else ()
+                )
                 seen_slugs.add(slug)
                 loaded.append(
                     SnapshottedKnowledge(
@@ -675,6 +725,7 @@ def load_snapshotted_session_knowledge(
                         directory=kb_dir,
                         origin=origin,
                         source_directory=str(entry.get("source_directory") or "").strip(),
+                        local_overlay_files=overlay_files,
                     )
                 )
 
@@ -849,6 +900,12 @@ def _resolve_single_spec(
 
         parts = normalized_rel.split("/")
         for origin, root in roots:
+            if origin == "local" and len(parts) >= 2:
+                local_pkg_cand = (root / parts[0]).resolve()
+                if local_pkg_cand.is_relative_to(root) and _is_companion_overlay_only_dir(
+                    local_pkg_cand
+                ):
+                    continue
             sub_target = (root / normalized_rel).resolve()
             if sub_target.is_dir() and sub_target.is_relative_to(root):
                 items = _split_package_or_subtopic(sub_target, raw_spec)
@@ -884,6 +941,8 @@ def _resolve_single_spec(
         for root in tier_roots:
             direct = (root / normalized_rel).resolve()
             if direct.is_dir() and direct.is_relative_to(root):
+                if origin == "local" and _is_companion_overlay_only_dir(direct):
+                    continue
                 items = _split_package_or_subtopic(direct, raw_spec)
                 preferred = normalized_rel if len(items) == 1 and items[0][1] is None else None
                 return [(origin, d, preferred, sub) for d, sub in items]
@@ -1033,6 +1092,66 @@ def _inspect_validated_knowledge_leaf(leaf_dir: Path) -> tuple[int, str]:
     if cache_key is not None:
         _BUILTIN_LEAF_SUMMARY_CACHE[cache_key] = summary
     return summary
+
+
+def _is_companion_overlay_only_dir(directory: Path) -> bool:
+    """Return `True` when `local/knowledge/<pkg>` holds companion overlays without `index.md`."""
+    if not directory.is_dir() or directory.is_symlink() or is_knowledge_package_dir(directory):
+        return False
+    with suppress(ValueError, OSError):
+        return len(_collect_leaf_knowledge_dirs(directory, allow_empty=True)) == 0
+    return False
+
+
+def _discover_package_companion_overlays(
+    canonical_dir: Path,
+    *,
+    package_name: str,
+    origin: KnowledgeOrigin,
+    roots: Sequence[tuple[KnowledgeOrigin, Path]],
+) -> tuple[Path, ...]:
+    """Discover and validate `local/knowledge/<pkg>/<cat>/<slug>/` overlays for non-local packages."""
+    if origin in ("local", "user"):
+        return ()
+    candidates: list[Path] = []
+    if sibling_ov := resolve_sibling_local_overlay_dir(canonical_dir):
+        candidates.append(sibling_ov)
+    for tier_origin, tier_root in roots:
+        if tier_origin != "local":
+            continue
+        cand = (tier_root / package_name).resolve()
+        if (
+            cand != canonical_dir
+            and cand not in candidates
+            and _is_companion_overlay_only_dir(cand)
+        ):
+            candidates.append(cand)
+    ordered_valid: list[Path] = []
+    seen: set[Path] = set()
+    for ov_dir in candidates:
+        resolved_ov = ov_dir.resolve()
+        if resolved_ov in seen:
+            continue
+        validate_companion_overlay_tree(resolved_ov, base_package_root=canonical_dir)
+        seen.add(resolved_ov)
+        ordered_valid.append(resolved_ov)
+    return tuple(ordered_valid)
+
+
+def _copy_companion_overlay_into_snapshot(overlay_dir: Path, snapshot_pkg_dir: Path) -> set[str]:
+    """Copy validated `local/knowledge/<pkg>/<cat>/<slug>/*` files into `snapshot_pkg_dir`."""
+    overlay_map = validate_companion_overlay_tree(overlay_dir, base_package_root=snapshot_pkg_dir)
+    copied_relpaths: set[str] = set()
+    for card_key, files in overlay_map.items():
+        card_src_root = (overlay_dir / card_key).resolve()
+        card_dst_root = (snapshot_pkg_dir / card_key).resolve()
+        for src_file in files:
+            rel_inside_card = src_file.relative_to(card_src_root).as_posix()
+            dst_file = (card_dst_root / rel_inside_card).resolve()
+            dst_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file, follow_symlinks=False)
+            copied_relpaths.add(f"{card_key}/{rel_inside_card}")
+    return copied_relpaths
 
 
 def _slugify_name(raw: str) -> str:

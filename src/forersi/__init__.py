@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         resolve_knowledge_specs,
     )
     from forersi.workflow_runtimes.knowledge_store import (
+        CompanionAsset,
         KnowledgeEntry,
         KnowledgeStore,
         KnowledgeTurnDiff,
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
         rebuild_knowledge_index,
         restore_knowledge_files,
         snapshot_knowledge_files,
+        validate_companion_overlay_tree,
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
@@ -116,6 +118,7 @@ LAZY_EXPORTS = {
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
+    "CompanionAsset": "forersi.workflow_runtimes.knowledge_store:CompanionAsset",
     "DeadEndAutopsy": "forersi.workflow_runtimes.turn1_briefing:DeadEndAutopsy",
     "ExpectedToolCalls": "forersi.workflow_runtimes.step_tools:ExpectedToolCalls",
     "ForersiMaintainWorkflow": "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow",
@@ -168,6 +171,7 @@ LAZY_EXPORTS = {
     "resolve_knowledge_specs": "forersi.workflow_runtimes.knowledge:resolve_knowledge_specs",
     "restore_knowledge_files": "forersi.workflow_runtimes.knowledge_store:restore_knowledge_files",
     "snapshot_knowledge_files": "forersi.workflow_runtimes.knowledge_store:snapshot_knowledge_files",
+    "validate_companion_overlay_tree": "forersi.workflow_runtimes.knowledge_store:validate_companion_overlay_tree",
     "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge_store:validate_knowledge_markdown",
     "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge_store:validate_knowledge_tree",
 }
@@ -184,6 +188,7 @@ __all__ = [
     "BaseAgent",
     "BaseCoordinatorAgent",
     "BaseWorkflow",
+    "CompanionAsset",
     "DeadEndAutopsy",
     "ExpectedToolCalls",
     "ForersiMaintainWorkflow",
@@ -236,6 +241,7 @@ __all__ = [
     "resolve_knowledge_specs",
     "restore_knowledge_files",
     "snapshot_knowledge_files",
+    "validate_companion_overlay_tree",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]
