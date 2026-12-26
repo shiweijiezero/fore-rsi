@@ -31,7 +31,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_research_grounding,
 )
 from forersi.workflow_runtimes.knowledge_store import validate_knowledge_tree
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
+from forersi.workflow_runtimes.shared_docs import list_cached_corpus_entries
+from forersi.workflow_runtimes.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_change_ledger import (
@@ -124,7 +129,7 @@ def write_empirical_dossier(
     if clean_triggers:
         lines.append(
             "- Bounded proactive scouting triggers active on this turn (Duty 2): "
-            + ", ".join(f"`{trig}`" for trig in clean_triggers)
+            + "; ".join(clean_triggers)
         )
     if clean_focuses:
         lines.append(
@@ -160,23 +165,38 @@ def write_empirical_dossier(
             candidate = session_dir / rel_shared
             if candidate.is_file():
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
-        for label, cdir in (("Literature cache", lit_dir), ("Repository cache", repos_dir)):
-            entries = (
-                sorted(p.name for p in _safe_iterdir(cdir) if not p.name.startswith("."))
-                if cdir.is_dir()
-                else []
-            )
+        lit_entries, repo_entries = list_cached_corpus_entries(
+            literature_dir=lit_dir,
+            repos_dir=repos_dir,
+        )
+        for label, cdir, valid_entries in (
+            ("Literature cache", lit_dir, lit_entries),
+            ("Repository cache", repos_dir, repo_entries),
+        ):
+            entries = [p.name for p in valid_entries]
             preview = ", ".join(f"`{name}`" for name in entries[:8]) or "empty"
             more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
             lines.append(
                 f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
             )
 
+        wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
+        no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
+
         pool, items = _load_pool_readonly(session_dir)
         if items:
-            total_cand, ext_grounded, fam_count, closed_streak = summarize_research_grounding(items)
+            total_cand, ext_grounded, fam_count, closed_streak = summarize_research_grounding(
+                items,
+                session_external_refs=session_ext_refs,
+                no_external_benchmarks=no_benchmarks,
+                workflow_name=wf_name,
+            )
             landmarks = read_reference_landmarks(session_dir)
-            stagnant_streak = compute_settled_since_primary_advance(items, landmarks=landmarks)
+            stagnant_streak = compute_settled_since_primary_advance(
+                items,
+                landmarks=landmarks,
+                workflow_name=wf_name,
+            )
             active_items = [it for it in items if it.status in ACTIVE_EXPLORATION_STATUSES]
             lines.extend(
                 [
@@ -185,9 +205,15 @@ def write_empirical_dossier(
                     f"- External grounding across `{total_cand}` non-baseline candidate(s): "
                     f"`{ext_grounded}` externally grounded, `{fam_count}` distinct mechanism family/families, "
                     f"trailing closed-door zero-external-ref streak `{closed_streak}`, "
-                    f"settled-since-primary-advance streak `{stagnant_streak}`.",
+                    f"settled-since-primary-advance streak `{stagnant_streak}`"
+                    + (" (`no_external_benchmarks=True` confirmed)." if no_benchmarks else "."),
                 ]
             )
+            if session_ext_refs:
+                lines.append(
+                    "- Session-level external primary references: "
+                    + ", ".join(f"`{ref}`" for ref in session_ext_refs[:8])
+                )
             if active_items:
                 active_bits = [
                     f"`#{it.exploration_id}` `{it.name}` (`{it.status}`"
@@ -359,12 +385,6 @@ def _extract_counterevidence_mentions(record_path: Path) -> list[str]:
                 if len(matches) >= 3:
                     break
     return matches
-
-
-def _safe_iterdir(directory: Path) -> list[Path]:
-    with suppress(OSError):
-        return list(directory.iterdir())
-    return []
 
 
 def _file_size_bytes(path: Path) -> int:
