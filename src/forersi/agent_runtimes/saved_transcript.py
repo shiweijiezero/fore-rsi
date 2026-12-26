@@ -25,6 +25,7 @@ from forersi.agent_runtimes import (
 )
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
 )
 from forersi.agent_runtimes.transcript_heritage import (
@@ -140,6 +141,7 @@ async def mount_saved_member_panes(
     *,
     paused_members: AbstractSet[tuple[str, str]] | None = None,
     member_states: Mapping[tuple[str, str], str] | None = None,
+    member_tool_calls: Mapping[tuple[str, str], int] | None = None,
     default_state: str = "retired",
     role_configs: Mapping[str, AgentConfig] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
@@ -155,10 +157,13 @@ async def mount_saved_member_panes(
     Mount flow:
         scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
-            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
+            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state, tool_calls})`
     """
+    from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+
     skipped = set(skip_members)
-    members = discover_saved_members(session_directory) - skipped
+    discovered = await asyncio.to_thread(discover_saved_members, session_directory)
+    members = discovered - skipped
     if not members:
         return
     ordered = sorted(
@@ -179,11 +184,26 @@ async def mount_saved_member_panes(
             state = "paused"
         else:
             state = default_state
+        explicit_steps = (
+            member_tool_calls.get((workgroup_name, agent_name))
+            if member_tool_calls is not None
+            else None
+        )
+        if explicit_steps is not None:
+            tool_calls = max(0, int(explicit_steps))
+        else:
+            tool_calls = await asyncio.to_thread(
+                count_member_tool_calls,
+                session_directory,
+                workgroup_name,
+                agent_name,
+            )
         tokens = {
             "forersi_group": workgroup_name,
             "forersi_group_order": workgroup_order(workgroup_name),
             "forersi_member": agent_name,
             AGENT_STATE_METADATA_KEY: state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(tool_calls),
         }
         base_key = member_pane_key(workgroup_name, agent_name)
         if inner_session_name:
@@ -236,13 +256,14 @@ def resolve_external_session_member_roster(
     workflow_state: str,
     session_live: bool,
     saved_pairs: AbstractSet[tuple[str, str]] | None = None,
-) -> list[tuple[str, str, str, str, str]]:
-    """Hydrate `(workgroup, agent, state, model_badge, transcript_path)` from `agent_states.json`."""
+) -> list[tuple[str, str, str, str, str, int]]:
+    """Hydrate `(workgroup, agent, state, model_badge, transcript_path, tool_calls)` from `agent_states.json` with transcript fallback."""
     from forersi.agent_runtimes.base_runtime import (
         COMPLETED_WORKFLOW_TOKENS,
         RESUMABLE_PAUSED_WORKFLOW_TOKENS,
         resolve_inactive_member_state,
     )
+    from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
 
     resolved_session_root = session_directory.resolve()
     normalized_wf = workflow_state.strip().lower()
@@ -263,7 +284,10 @@ def resolve_external_session_member_roster(
             parsed_workflow = json.loads(workflow_record_path.read_text(encoding="utf-8"))
             if isinstance(parsed_workflow, Mapping):
                 is_ssh_mirror = bool(str(parsed_workflow.get("remote_ssh_target") or "").strip())
-    member_metadata: dict[tuple[str, str], tuple[str, str, str]] = {}
+    discovered_pairs = (
+        set(saved_pairs) if saved_pairs is not None else discover_saved_members(session_directory)
+    )
+    member_metadata: dict[tuple[str, str], tuple[str, str, str, int]] = {}
     states_path = resolved_session_root / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
     if states_path.is_file():
         try:
@@ -309,6 +333,18 @@ def resolve_external_session_member_roster(
                             transcript_path = ""
                     except OSError:
                         transcript_path = ""
+                raw_tc = entry.get("tool_calls")
+                has_recorded_tc = isinstance(raw_tc, int) and not isinstance(raw_tc, bool)
+                recorded_tc = max(0, int(raw_tc)) if has_recorded_tc else 0
+                if not has_recorded_tc or (
+                    not session_live
+                    and recorded_tc == 0
+                    and (workgroup_name, agent_name) in discovered_pairs
+                ):
+                    recorded_tc = max(
+                        recorded_tc,
+                        count_member_tool_calls(resolved_session_root, workgroup_name, agent_name),
+                    )
                 default_state = (
                     (
                         "ready"
@@ -322,16 +358,14 @@ def resolve_external_session_member_roster(
                     member_state or default_state,
                     model_badge,
                     transcript_path,
+                    recorded_tc,
                 )
 
-    discovered_pairs = (
-        set(saved_pairs) if saved_pairs is not None else discover_saved_members(session_directory)
-    )
     all_pairs = sorted(
         discovered_pairs | set(member_metadata),
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
     )
-    roster: list[tuple[str, str, str, str, str]] = []
+    roster: list[tuple[str, str, str, str, str, int]] = []
     for workgroup_name, agent_name in all_pairs:
         if workgroup_name == "global" and agent_name == "coordinator":
             fallback_state = "ready" if session_live else inactive_fallback_state
@@ -341,11 +375,15 @@ def resolve_external_session_member_roster(
             fallback_state = inactive_fallback_state
         else:
             fallback_state = "sleeping"
-        member_state, model_badge, transcript_path = member_metadata.get(
-            (workgroup_name, agent_name),
-            (fallback_state, "", ""),
+        existing_meta = member_metadata.get((workgroup_name, agent_name))
+        if existing_meta is not None:
+            member_state, model_badge, transcript_path, tool_calls = existing_meta
+        else:
+            member_state, model_badge, transcript_path = (fallback_state, "", "")
+            tool_calls = count_member_tool_calls(resolved_session_root, workgroup_name, agent_name)
+        roster.append(
+            (workgroup_name, agent_name, member_state, model_badge, transcript_path, tool_calls)
         )
-        roster.append((workgroup_name, agent_name, member_state, model_badge, transcript_path))
     return roster
 
 
