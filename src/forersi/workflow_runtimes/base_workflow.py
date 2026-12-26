@@ -1562,9 +1562,14 @@ class BaseWorkflow(ABC):
 
             self.cached_member_usages[member_key] = matched
             self.seed_runtime_model_from_usage(agent, matched.active_prompt_trace)
+            trace = matched.active_prompt_trace
+            if trace is not None and trace.cache_gap_samples:
+                agent.agent_runtime.record_cache_gap_samples(
+                    trace.conversation_key,
+                    trace.cache_gap_samples,
+                )
             observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
             if callable(observe_prompt):
-                trace = matched.active_prompt_trace
                 if trace is not None and (
                     trace.latest_prompt_tokens > 0
                     or trace.compaction_events > 0
@@ -1692,6 +1697,11 @@ class BaseWorkflow(ABC):
             )
             trace = matched.active_prompt_trace if matched is not None else None
             self.seed_runtime_model_from_usage(agent, trace)
+            if trace is not None and trace.cache_gap_samples:
+                agent.agent_runtime.record_cache_gap_samples(
+                    trace.conversation_key,
+                    trace.cache_gap_samples,
+                )
             if (
                 matched is not None
                 and matched.usage.total_tokens > 0

@@ -33,8 +33,13 @@ from forersi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     PromptStartTimeout,
 )
+from forersi.agent_runtimes.cache_lifecycle import (
+    WindowLifecycleDecision,
+    evaluate_window_lifecycle,
+)
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tool_output_folding import fold_oversized_mcp_result
 from forersi.agent_runtimes.turn_attribution import (
     init_turn_senders_ledger,
     record_dispatched_turn_sender,
@@ -69,7 +74,6 @@ from forersi.workflow_runtimes.turn1_briefing import (
     has_pending_turn1_briefing,
     observe_agent_prompt_tokens,
     rotate_agent_conversation,
-    should_rotate_conversation,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
@@ -222,6 +226,7 @@ class BaseAgent:
         self.last_reanchored_compaction_events: int = 0
         self.observed_call_count: int = 0
         self.observed_conversation_key: str = ""
+        self.completed_units_in_window: int = 0
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
         self.last_dispatched_handoff: bool = False
@@ -2522,9 +2527,49 @@ class BaseAgent:
         self.compaction_detected_since_last_step = False
         return was_compacted
 
-    async def rotate_conversation_if_needed(self) -> bool:
+    def note_unit_settled_in_window(self) -> None:
+        """Record that one logical exploration node or work unit settled in the current window."""
+        self.completed_units_in_window += 1
+
+    def evaluate_window_lifecycle_decision(
+        self,
+        *,
+        expected_wait_seconds: float = 0.0,
+        at_node_boundary: bool = False,
+    ) -> WindowLifecycleDecision:
+        """Evaluate vendor-aware and empirically calibrated KV-cache retention vs. lean recycling."""
+        rt = self.agent_runtime
+        if (
+            self.last_observed_prompt_tokens == 0
+            and self.observed_compaction_events == 0
+            and self.observed_call_count == 0
+            and rt.has_saved_conversation()
+        ):
+            self.base_workflow.hydrate_member_prompt_trace(self)
+        return evaluate_window_lifecycle(
+            profile=rt.vendor_cache_profile(),
+            samples=rt.cache_gap_samples(),
+            model=rt.active_model_identifier(),
+            latest_prompt_tokens=self.last_observed_prompt_tokens,
+            compaction_events=self.observed_compaction_events,
+            auto_compact_tokens=rt.effective_auto_compact_tokens(),
+            expected_wait_seconds=expected_wait_seconds,
+            at_node_boundary=at_node_boundary,
+            completed_nodes_in_window=self.completed_units_in_window,
+        )
+
+    async def rotate_conversation_if_needed(
+        self,
+        *,
+        expected_wait_seconds: float = 0.0,
+        at_node_boundary: bool = False,
+    ) -> bool:
         """Rotate to a fresh conversation with an on-disk handoff card when thresholds are met."""
-        return await rotate_agent_conversation(self)
+        return await rotate_agent_conversation(
+            self,
+            expected_wait_seconds=expected_wait_seconds,
+            at_node_boundary=at_node_boundary,
+        )
 
     def can_retire_if_over_quota(self) -> bool:
         """Return whether this agent is idle, non-entry, and over its current scheduler quota."""
@@ -2667,6 +2712,7 @@ class BaseAgent:
         self.last_reanchored_compaction_events = 0
         self.observed_call_count = 0
         self.observed_conversation_key = ""
+        self.completed_units_in_window = 0
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
         self.last_dispatched_handoff = False
@@ -2936,12 +2982,7 @@ class BaseAgent:
             ):
                 with suppress(OSError, ValueError, sqlite3.Error):
                     self.base_workflow.record_member_turn_usage(self)
-                rotation_reason = should_rotate_conversation(
-                    compaction_events=self.observed_compaction_events,
-                    latest_prompt_tokens=self.last_observed_prompt_tokens,
-                    auto_compact_tokens=self.agent_runtime.effective_auto_compact_tokens(),
-                    call_count=self.observed_call_count,
-                )
+                rotation_reason = self.evaluate_window_lifecycle_decision().reason
                 if rotation_reason is not None and not getattr(
                     self, "operator_rotation_requested", False
                 ):
@@ -2983,7 +3024,11 @@ class BaseAgent:
                             f"{heritage_clause} in full before updating task requirements or steering teammates."
                         ),
                     }
-            return result
+            return fold_oversized_mcp_result(
+                result,
+                log_directory=self.agent_runtime.tool_output_spill_directory(),
+                tool_name=tool.__name__,
+            )
 
         return observed
 

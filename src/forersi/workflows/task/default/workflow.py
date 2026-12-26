@@ -46,6 +46,7 @@ from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
@@ -74,7 +75,10 @@ from forersi.workflow_runtimes.session_location import (
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
 )
-from forersi.workflow_runtimes.shared_docs import NETWORK_REACHABILITY_ENV_VAR
+from forersi.workflow_runtimes.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
+    NETWORK_REACHABILITY_ENV_VAR,
+)
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.skills import snapshot_session_skills
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
@@ -391,6 +395,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.can_clear_task_stop = False
         self.experiments.sync_units_from_revision()
         self.sync_exploration_policy_from_revision()
+        await self._ensure_codebase_hotspots_if_ready()
         self.task.start_clock()
         self.save_checkpoint()
         self.request_report_refresh()
@@ -475,6 +480,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.checker_sidecar.close(completed=concluding_completed)
 
         return await self.finalize_run_outcome()
+
+    async def _ensure_codebase_hotspots_if_ready(self) -> None:
+        """Populate `shared/codebase_hotspots.md` on activation/resume when a baseline checkout exists."""
+        if (
+            self.shared_directory / CODEBASE_HOTSPOTS_FILENAME
+        ).is_file() or not self.has_baseline_item():
+            return
+        pool_items = self.exploration_pool.list()
+        source_ws = next(
+            (
+                Path(it.code_workspace_path)
+                for it in reversed(pool_items)
+                if it.status == "mature"
+                and it.code_workspace_path
+                and Path(it.code_workspace_path).is_dir()
+            ),
+            None,
+        )
+        if source_ws is None:
+            with suppress(FileNotFoundError):
+                base_it = self.exploration_pool.get(BASELINE_ID)
+                if base_it.code_workspace_path and Path(base_it.code_workspace_path).is_dir():
+                    source_ws = Path(base_it.code_workspace_path)
+        if source_ws is not None:
+            await asyncio.to_thread(write_codebase_hotspots, source_ws, self.shared_directory)
 
     async def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
         """Settle terminal stop vs resumable pause vs natural completion on exit."""
