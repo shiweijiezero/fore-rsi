@@ -33,15 +33,14 @@ from forersi.ui.tui.coordinator_attach import (
     build_coordinator_attach_command,
     query_outer_pane_views,
 )
-from forersi.ui.tui.tui_runner import inside_forersi_pane
+from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.utils.terminal import (
     PANE_FOCUS_EVENTS,
     PANE_FOCUS_SUBSCRIPTIONS,
-    call_terminal_rpc,
     can_subscribe_terminal_events,
     ensure_terminal_pane,
     list_terminal_panes,
-    run_terminal,
+    remove_terminal_pane,
     subscribe_terminal_events,
 )
 from forersi.workflow_runtimes.session_location import read_session_workflow_record
@@ -180,7 +179,7 @@ class InnerSessionPaneRegistry:
         if not inside_forersi_pane():
             self.reconciled_server_panes = True
             return
-        terminal_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
+        terminal_session = active_terminal_session_name(root_session_directory.name)
         workspace_id = os.environ.get("HERDR_WORKSPACE_ID")
         if not workspace_id:
             self.reconciled_server_panes = True
@@ -198,7 +197,12 @@ class InnerSessionPaneRegistry:
             if stale_name not in active_session_names:
                 stale_state = self.sessions.pop(stale_name)
                 for pane_key, terminal_id in stale_state.pane_terminals.items():
-                    await remove_server_pane(terminal_session, pane_key, terminal_id)
+                    with suppress(OSError, subprocess.CalledProcessError):
+                        await remove_terminal_pane(
+                            terminal_session,
+                            key=pane_key,
+                            terminal_id=terminal_id,
+                        )
 
         viewed_pane_ids, panes_by_key = await query_outer_pane_views(terminal_session)
         console_environment = (
@@ -344,11 +348,7 @@ class InnerSessionPaneRegistry:
                 has_transcript = (workgroup_name, agent_name) in saved_pairs or (
                     bool(transcript_path) and not is_ssh_mirror and Path(transcript_path).is_file()
                 )
-                if (
-                    not has_transcript
-                    and not is_live_coordinator
-                    and not (inner_session.live and member_state == "running")
-                ):
+                if not has_transcript and not is_live_coordinator and member_state == "retired":
                     continue
                 pane_key = (
                     f"forersi.inner.{inner_session.name}."
@@ -451,7 +451,12 @@ class InnerSessionPaneRegistry:
             for stale_key in set(mounted_state.pane_terminals) - active_pane_keys:
                 stale_tid = mounted_state.pane_terminals.pop(stale_key, "")
                 if stale_tid:
-                    await remove_server_pane(terminal_session, stale_key, stale_tid)
+                    with suppress(OSError, subprocess.CalledProcessError):
+                        await remove_terminal_pane(
+                            terminal_session,
+                            key=stale_key,
+                            terminal_id=stale_tid,
+                        )
             if all_mounted:
                 mounted_state.session_signature = combined_signature
 
@@ -481,24 +486,13 @@ class InnerSessionPaneRegistry:
                 inner_name = remainder.split(".forersi.agent/", 1)[0].strip()
             if not inner_name or inner_name in active_session_names:
                 continue
-            await remove_server_pane(terminal_session, managed_key, terminal_id)
+            with suppress(OSError, subprocess.CalledProcessError):
+                await remove_terminal_pane(
+                    terminal_session,
+                    key=managed_key,
+                    terminal_id=terminal_id,
+                )
         return True
-
-
-async def remove_server_pane(terminal_session: str, pane_key: str, terminal_id: str) -> None:
-    """Remove `pane_key` (`terminal_id`) from `terminal_session`, falling back to CLI on RPC miss."""
-    with suppress(OSError, subprocess.CalledProcessError):
-        removed = await call_terminal_rpc(
-            terminal_session,
-            "pane.remove",
-            {"key": pane_key, "terminal_id": terminal_id},
-        )
-        if removed is None:
-            await run_terminal(
-                ["pane", "remove", "--key", pane_key, "--terminal-id", terminal_id],
-                terminal_session,
-                capture_output=True,
-            )
 
 
 def _fast_harnesses_roster_signature(harnesses_directory: Path) -> tuple[object, ...] | None:

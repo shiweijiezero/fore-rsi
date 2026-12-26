@@ -210,10 +210,8 @@ class ProgressChartsView(Static):
         return bool(self.sorted_numeric_keys())
 
     def charts_tab_available(self) -> bool:
-        """Return `True` when `#charts-graph-tab` should be shown on a Kitty-PNG terminal."""
-        if not self.client_kitty_active():
-            return False
-        return self.has_chart_data() or self.progress_app.supports_progress_charts
+        """Return `True` when `#charts-graph-tab` is supported by the workflow and Kitty terminal."""
+        return self.client_kitty_active() and self.progress_app.supports_progress_charts
 
     def inline_charts_available(self) -> bool:
         """Return `True` only when the attached terminal supports inline Kitty PNGs and data exists."""

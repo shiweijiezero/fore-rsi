@@ -12,16 +12,18 @@ single store without workflow-specific special cases.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.run_state import WorkflowState
 
 if TYPE_CHECKING:
@@ -36,10 +38,13 @@ __all__ = [
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
     "read_persisted_session_references",
+    "reclaim_disabled_subworkflow_if_empty",
+    "remove_subworkflow_binding",
     "resolve_enclosing_parent_session_dir",
     "resolve_resumable_subworkflow_name",
     "resolve_session_sibling_root",
     "resolve_subworkflow_target",
+    "subworkflow_has_recorded_history",
     "subworkflows_directory",
     "subworkflows_record_path",
     "summarize_subworkflow_outcome",
@@ -233,6 +238,142 @@ def upsert_subworkflow_binding(
     }
     record_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+
+
+def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
+    """Remove `name` from `<session>/runtime/subworkflows.json`, unlinking the file if empty."""
+    clean_name = name.strip()
+    if not clean_name:
+        return
+    record_file = subworkflows_record_path(session_directory)
+    if not record_file.is_file():
+        return
+    remaining = [
+        item for item in read_subworkflow_bindings(session_directory) if item.name != clean_name
+    ]
+    if not remaining:
+        with suppress(OSError):
+            record_file.unlink(missing_ok=True)
+        return
+    serialized = {
+        "subworkflows": [
+            {
+                "name": item.name,
+                "workflow_name": item.workflow_name,
+                "directory": str(item.directory),
+                "node_id": item.node_id,
+                "state": item.state,
+                "summary": item.summary,
+            }
+            for item in remaining
+        ]
+    }
+    write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+
+
+def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
+    """Return `True` when `subworkflow_directory` owns saved transcripts, spend, or published outputs."""
+    from forersi.agent_runtimes.saved_transcript import discover_saved_members
+    from forersi.agent_runtimes.usage import read_saved_session_usage
+    from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
+    from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+
+    resolved = subworkflow_directory.resolve()
+    if not resolved.is_dir():
+        return False
+    if discover_saved_members(resolved):
+        return True
+    saved_usage = read_saved_session_usage(resolved)
+    if saved_usage is not None and (
+        saved_usage.total.total_tokens > 0
+        or saved_usage.total.turns > 0
+        or saved_usage.total.cost_usd > 0.0
+        or bool(saved_usage.members)
+        or saved_usage.experiment_seconds > 0
+    ):
+        return True
+    with suppress(OSError, ValueError):
+        if WatchdogReports(resolved).list():
+            return True
+    durations_file = (
+        resolved
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "review_durations.jsonl"
+    )
+    with suppress(OSError):
+        if durations_file.is_file() and durations_file.stat().st_size > 0:
+            return True
+    ckpt_file = (
+        resolved
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if ckpt_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            if isinstance(ckpt, Mapping):
+                for counter_key in ("review_number", "verification_number", "curation_turn_number"):
+                    val = ckpt.get(counter_key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        return True
+                for list_key in ("processed_node_ids", "retired_records"):
+                    raw_col = ckpt.get(list_key)
+                    if raw_col:
+                        return True
+    kb_root = resolved / "knowledge"
+    if kb_root.is_dir():
+        with suppress(OSError, UnicodeError, ValueError):
+            if KnowledgeStore(resolved, package_roots=()).list_session():
+                return True
+    db_file = resolved / "explorations" / "lineage.sqlite3"
+    if db_file.is_file():
+        with suppress(OSError, sqlite3.Error, ValueError):
+            if not ExplorationPool(resolved, read_only=True).is_empty():
+                return True
+    return False
+
+
+async def reclaim_disabled_subworkflow_if_empty(
+    parent_session_directory: Path,
+    subworkflow_name: str,
+    *,
+    terminal_session_name: str | None = None,
+) -> bool:
+    """Reclaim an unstarted zero-history sidecar directory, binding, and placeholder panes on disable.
+
+    Preserves `subworkflows/<subworkflow_name>/` as a stopped historical subworkflow whenever any
+    conversation transcript, token usage, Watchdog/Checker report, or knowledge batch exists.
+    """
+    from forersi.workflow_runtimes.session_location import (
+        cleanup_session_agent_working_directories,
+    )
+    from forersi.workflow_runtimes.sidebar_panes import evict_inner_subworkflow_panes
+
+    clean_name = subworkflow_name.strip()
+    if not clean_name:
+        return False
+    sub_root = subworkflows_directory(parent_session_directory)
+    sub_dir = (sub_root / clean_name).resolve()
+    has_history = await asyncio.to_thread(subworkflow_has_recorded_history, sub_dir)
+    if has_history:
+        return False
+    if terminal_session_name:
+        await evict_inner_subworkflow_panes(terminal_session_name, clean_name)
+
+    def _purge_on_disk() -> None:
+        if sub_dir.is_dir():
+            cleanup_session_agent_working_directories(sub_dir)
+            remove_directory_tree(sub_dir, ignore_errors=True)
+        remove_subworkflow_binding(parent_session_directory, clean_name)
+        with suppress(OSError):
+            if sub_root.is_dir() and not any(sub_root.iterdir()):
+                sub_root.rmdir()
+
+    await asyncio.to_thread(_purge_on_disk)
+    return True
 
 
 # ----------------------------------------------------------------------

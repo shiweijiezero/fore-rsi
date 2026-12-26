@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Single-owner member state snapshot assembly, `agent_states.json` publishing, and pane badge sync."""
+"""Single-owner member state snapshot assembly and `runtime/agent_states.json` publishing."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.base_runtime import (
@@ -37,7 +36,6 @@ __all__ = [
     "publish_workflow_agent_states",
     "read_preserved_pause_member_states",
     "resolve_effective_member_state",
-    "sync_workflow_sidebar_panes",
 ]
 
 
@@ -689,94 +687,6 @@ def publish_workflow_agent_states(
         write_private_text(states_file, payload)
         new_st = states_file.stat()
         workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
-
-
-async def sync_workflow_sidebar_panes(
-    workflow: BaseWorkflow,
-    *,
-    include_live_panes: bool = False,
-) -> None:
-    """Synchronize terminal sidebar `forersi_state` badges for live and uninstantiated saved panes."""
-    if include_live_panes:
-        for group in tuple(workflow.workgroups.values()):
-            for agent in tuple(group.agents.values()):
-                if agent.agent_runtime.pane_id is None or workflow.shutting_down:
-                    continue
-                await agent.agent_runtime.publish_agent_state_to_pane(
-                    resolve_effective_member_state(workflow, agent)
-                )
-
-    if not workflow.active_workspace_id or workflow.shutting_down:
-        return
-    if workflow.standby:
-        if workflow.prior_state is not None and workflow.prior_state.value == "completed":
-            from forersi.agent_runtimes.saved_transcript import discover_saved_members
-
-            raw_states = {
-                pair: "retired" for pair in discover_saved_members(workflow.session_directory)
-            }
-            for pair, st in read_preserved_pause_member_states(workflow.runtime_directory).items():
-                if st == "failed":
-                    raw_states[pair] = "failed"
-        else:
-            raw_states = {pair: "paused" for pair in workflow.paused_checkpoint_members()}
-            raw_states.update(read_preserved_pause_member_states(workflow.runtime_directory))
-    else:
-        raw_states = dict(workflow.saved_live_member_states())
-    if not raw_states:
-        return
-
-    from forersi.agent_runtimes.base_runtime import (
-        AGENT_STATE_METADATA_KEY,
-        member_pane_key,
-    )
-
-    desired_by_key: dict[str, str] = {}
-    for (wg_name, ag_name), desired_state in raw_states.items():
-        group = workflow.workgroups.workgroups_by_name.get(wg_name)
-        if group is not None and ag_name in group.agents:
-            continue
-        base_key = member_pane_key(wg_name, ag_name)
-        pane_key = (
-            f"forersi.inner.{workflow.subworkflow_pane_prefix}.{base_key}"
-            if workflow.subworkflow_pane_prefix
-            else base_key
-        )
-        desired_by_key[pane_key] = desired_state
-    if not desired_by_key:
-        return
-
-    from forersi.utils.terminal import list_terminal_panes, report_terminal_metadata
-
-    with suppress(OSError, ValueError, RuntimeError, CalledProcessError):
-        panes = await list_terminal_panes(workflow.terminal_session_name)
-        if not panes:
-            return
-        updates = []
-        for pane in panes:
-            managed_key = pane.get("managed_key")
-            pane_id = pane.get("pane_id")
-            if not isinstance(managed_key, str) or not isinstance(pane_id, str) or not pane_id:
-                continue
-            target_state = desired_by_key.get(managed_key)
-            if not target_state:
-                continue
-            tokens = pane.get("tokens")
-            current_state = (
-                tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
-            )
-            if current_state == target_state:
-                continue
-            updates.append(
-                report_terminal_metadata(
-                    workflow.terminal_session_name,
-                    "pane",
-                    pane_id,
-                    {AGENT_STATE_METADATA_KEY: target_state},
-                )
-            )
-        if updates:
-            await asyncio.gather(*updates, return_exceptions=True)
 
 
 def _project_team_member_listing(

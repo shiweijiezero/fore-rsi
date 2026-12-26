@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 `SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's anomaly-triggered Priority-0 technical architect and return-on-compute circuit breaker for live or saved sessions across algorithms, model training, systems and compiler engineering, and Web or interactive product development. During healthy runs, `Watchdog` sleeps at zero idle tokens, skips writing routine `observe` status essays, and programs its own routine wakeup contract via `WatchdogWakePolicy` (`wake_policy` on `submit_watchdog_audit`) above a non-bypassable host safety floor.
 
-Parent workflows (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`) attach `sidecar-watchdog` automatically under `<session>/subworkflows/sidecar-watchdog/` whenever `Watchdog` quota is allocated. Run `--workflow sidecar-watchdog` standalone with `--reference` to inspect any live or saved session externally in read-only forensic mode.
+Parent workflows (`task-default`, `task-inference`, `rsi-default`, and `forersi-maintain`) initialize `<session>/subworkflows/sidecar-watchdog/` at zero tokens as soon as a task is published with active `Watchdog` quota. `watchdog-1` appears as sleeping in the left sidebar without starting any LLM CLI process until an anomaly or scheduled check-in wakes it. Setting `Watchdog` quota to 0 stops the attached sidecar and reclaims any unused subworkflow directory. Run `--workflow sidecar-watchdog` standalone with `--reference` to inspect any live or saved session externally in read-only forensic mode.
 
 ## Launch and embedding
 

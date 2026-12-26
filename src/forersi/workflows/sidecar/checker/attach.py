@@ -23,7 +23,11 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.subworkflows import subworkflows_directory
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.subworkflows import (
+    reclaim_disabled_subworkflow_if_empty,
+    subworkflows_directory,
+)
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
@@ -224,8 +228,70 @@ class AttachedCheckerSidecar:
     # Sidecar startup, parent sync, cross-family leasing, and telemetry
     # ------------------------------------------------------------------
 
+    async def ensure_ready_if_enabled(
+        self,
+        revision: TaskRevision | None = None,
+    ) -> SidecarCheckerWorkflow | None:
+        """Initialize `<session>/subworkflows/sidecar-checker/` at 0 LLM tokens when `Checker` is enabled.
+
+        Called by `TaskDefaultWorkflow.run_workflow` upon task activation and across task/overlay
+        revision hooks so `sidecar-checker` (`checker-1` sleeping) is immediately visible in the
+        left sidebar without spawning any LLM CLI process until a blind review is requested.
+        """
+        active_rev = revision or self.parent.task.current_task
+        if (
+            active_rev is None
+            or self.closing
+            or self.parent.shutting_down
+            or self.parent.stop_requested.is_set()
+            or self.parent.task.should_stop
+        ):
+            return None
+        submission = build_checker_sidecar_submission(self.parent, active_rev)
+        if not any(
+            alloc.quota != 0
+            for alloc in submission.agent_team.roles.get(CheckerAgent.role_name, ())
+        ):
+            if self.subworkflow is not None or self.runner_task is not None:
+                await self.sync_with_parent(active_rev)
+                await self._stop_and_reclaim_if_disabled(
+                    reason="Checker role disabled on parent session"
+                )
+            return None
+        return await self.ensure_started()
+
+    async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
+        """Stop an idle attached `SidecarCheckerWorkflow` on zero quota and reclaim empty shells."""
+        async with self.start_lock:
+            async with self.pool_condition:
+                if self.busy_checkers or self._unconstructed_spawns > 0:
+                    return
+            sub_wf = self.subworkflow
+            runner_task = self.runner_task
+            if sub_wf is not None:
+                sub_wf.attached_close_event.set()
+                sub_wf.request_operator_stop(reason)
+            if runner_task is not None and not runner_task.done():
+                with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+                    await asyncio.wait_for(runner_task, timeout=10.0)
+                if not runner_task.done():
+                    runner_task.cancel()
+                    await asyncio.gather(runner_task, return_exceptions=True)
+            self.runner_task = None
+            self.subworkflow = None
+            self.synced_revision_number = -1
+            self.synced_checker_allocations = ()
+            self.synced_prompts_dirs = ()
+            await reclaim_disabled_subworkflow_if_empty(
+                self.parent.session_directory,
+                ATTACHED_SIDECAR_NAME,
+                terminal_session_name=(
+                    self.parent.terminal_session_name if self.parent.active_workspace_id else None
+                ),
+            )
+
     async def ensure_started(self) -> SidecarCheckerWorkflow:
-        """Lazily start `<session>/subworkflows/sidecar-checker/` on first verification demand."""
+        """Start or reuse `<session>/subworkflows/sidecar-checker/` at 0 idle LLM tokens."""
         async with self.start_lock:
             revision = self.parent.task.current_task
             if revision is None:
@@ -311,6 +377,20 @@ class AttachedCheckerSidecar:
                         sub_wf.effective_team_roles(new_sub.agent_team.roles),
                         constraints=active_rev.task_submission.constraints,
                     )
+                    if not any(a.quota != 0 for a in next_checker_allocs):
+                        zeroed_checkers = [
+                            a.model_copy(update={"quota": 0})
+                            for a in (
+                                next_checker_allocs or effective.get(CheckerAgent.role_name, ())
+                            )
+                        ]
+                        effective[CheckerAgent.role_name] = zeroed_checkers or [
+                            AgentAllocation(
+                                model=self.parent.config.entry_model or "gpt-5.4",
+                                effort=self.parent.config.entry_effort or "medium",
+                                quota=0,
+                            )
+                        ]
                     async with sub_wf.agent_scheduler.role_quota_update(
                         effective,
                         auto_compact_tokens=new_sub.agent_team.effective_auto_compact_tokens,
@@ -343,6 +423,8 @@ class AttachedCheckerSidecar:
                             next_name = group.allocate_successor_member_name(prior_name)
                             if next_name not in group.saved_member_names:
                                 group.saved_member_names.append(next_name)
+            sub_wf.publish_agent_states()
+            await sync_workflow_sidebar_panes(sub_wf)
 
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""
@@ -519,9 +601,18 @@ class AttachedCheckerSidecar:
 
     async def release_checker(self, checker: CheckerAgent) -> None:
         """Release a leased `CheckerAgent` and wake queued verification callers."""
+        became_idle = False
         async with self.pool_condition:
             self.busy_checkers.discard(checker)
+            became_idle = not self.busy_checkers and self._unconstructed_spawns == 0
             self.pool_condition.notify_all()
+        if (
+            became_idle
+            and not self.closing
+            and self.subworkflow is not None
+            and not any(a.quota != 0 for a in self.synced_checker_allocations)
+        ):
+            await self.ensure_ready_if_enabled()
 
     async def _retire_faulted_checker_seat(
         self,
@@ -742,9 +833,15 @@ def build_checker_sidecar_submission(
 ) -> TaskSubmission:
     """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` strictly within authorized `team_roles`."""
     parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    live_companion_checker = parent.agent_scheduler.companion_allocations.get("Checker", ())
-    source_checker = list(live_companion_checker or effective_roles.get("Checker", ()))
+    effective_roles = parent.effective_revision_team_roles(revision)
+    source_checker = list(effective_roles.get("Checker", ()))
+    had_nonzero_source_checker = any(a.quota != 0 for a in source_checker)
+    required_roles = set(getattr(parent, "required_team_role_names", ()))
+    explicitly_disabled_checker = (
+        bool(source_checker)
+        and not had_nonzero_source_checker
+        and ("Checker" not in required_roles)
+    )
     checker_allocs = [a for a in source_checker if a.quota != 0]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
 
@@ -801,7 +898,7 @@ def build_checker_sidecar_submission(
     )
 
     if not checker_allocs:
-        if eligible_donors:
+        if not explicitly_disabled_checker and eligible_donors:
             primary_family = (
                 author_families[0] if author_families else alloc_family(eligible_donors[0])
             )

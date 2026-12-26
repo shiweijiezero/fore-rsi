@@ -60,7 +60,6 @@ from forersi.workflow_runtimes.member_state_snapshot import (
     publish_workflow_agent_states,
     read_preserved_pause_member_states,
     resolve_effective_member_state,
-    sync_workflow_sidebar_panes,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
@@ -72,6 +71,7 @@ from forersi.workflow_runtimes.shared_docs import (
     SharedVisibilityScope,
     normalize_team_message_newlines,
 )
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.skills import (
     ResolvedSkill,
     SnapshottedSkill,

@@ -62,10 +62,7 @@ from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
     evict_dynamic_workflow_package,
 )
-from forersi.workflow_runtimes.member_state_snapshot import (
-    build_saved_member_state_entry,
-    sync_workflow_sidebar_panes,
-)
+from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -78,6 +75,7 @@ from forersi.workflow_runtimes.session_location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.workflow_runtimes.shared_docs import NETWORK_REACHABILITY_ENV_VAR
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.skills import snapshot_session_skills
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -400,6 +398,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.ensure_worker_pool_capacity()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
+        await self.checker_sidecar.ensure_ready_if_enabled(revision)
         self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
         self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
         for extra_coro in self.extra_subflow_workers(workspace_id, revision):
@@ -1749,7 +1748,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.sync_units_from_revision(previous=previous, current=current)
         self.sync_exploration_policy_from_revision(previous=previous, current=current)
         self.ensure_worker_pool_capacity()
-        await self.checker_sidecar.sync_with_parent(current)
+        await self.checker_sidecar.ensure_ready_if_enabled(current)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
@@ -1774,7 +1773,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
         self.ensure_worker_pool_capacity()
-        await self.checker_sidecar.sync_with_parent(revision)
+        await self.checker_sidecar.ensure_ready_if_enabled(revision)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
@@ -2316,7 +2315,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if updated_quotas:
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
-                await self.checker_sidecar.sync_with_parent(rev)
+                await self.checker_sidecar.ensure_ready_if_enabled(rev)
+            self.notify_knowledge_curation_progress()
+            self.watchdog_wake.set()
             await self.explorers.rotate_over_quota_idle_agents()
             await self.experiments.rotate_over_quota_idle_agents()
             self.experiments.notify_queue()
@@ -2676,7 +2677,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 elastic_slots=team.elastic_slots,
             ):
                 pass
-            await self.checker_sidecar.sync_with_parent(current_rev)
+            await self.checker_sidecar.ensure_ready_if_enabled(current_rev)
+            self.notify_knowledge_curation_progress()
             self.ensure_worker_pool_capacity()
             self.explorers.wake_all()
             self.experiments.notify_queue()

@@ -322,43 +322,6 @@ class ForersiMaintainWorkflow(
         if next_watchdog != list(previous_roles.get("Watchdog", ())):
             self.checkpoint.watchdog_auto_allocation = None
 
-    def sync_knowledge_policy_on_revision(
-        self,
-        previous: TaskRevision | None,
-        current: TaskRevision | None,
-    ) -> None:
-        """Yield `knowledge_curation_interval_override` when a newer revision edits `TaskConstraints`."""
-        rev = current or self.task.current_task
-        if rev is None:
-            return
-        ckpt = self.checkpoint
-        if ckpt.knowledge_curation_interval_override is None:
-            ckpt.exploration_policy_revision = 0
-            return
-        baseline_rev = previous
-        if (
-            baseline_rev is None
-            and ckpt.exploration_policy_revision > 0
-            and rev.revision_number != ckpt.exploration_policy_revision
-        ):
-            baseline_rev = next(
-                (
-                    cand
-                    for cand in self.task.task_revisions
-                    if cand.revision_number == ckpt.exploration_policy_revision
-                ),
-                None,
-            )
-        if (
-            baseline_rev is not None
-            and baseline_rev.task_submission.constraints.knowledge_curation_interval
-            != rev.task_submission.constraints.knowledge_curation_interval
-        ):
-            ckpt.knowledge_curation_interval_override = None
-        ckpt.exploration_policy_revision = (
-            rev.revision_number if ckpt.knowledge_curation_interval_override is not None else 0
-        )
-
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Respect explicit external `Watchdog` `quota: 0` and `knowledge_curation_interval` edits."""
         prior_revision = (
@@ -368,9 +331,7 @@ class ForersiMaintainWorkflow(
             prior_revision.task_submission.agent_team.roles if prior_revision is not None else None,
             revision.task_submission.agent_team.roles,
         )
-        self.sync_knowledge_policy_on_revision(prior_revision, revision)
         await super().on_external_task_revision(revision)
-        self.notify_knowledge_curation_progress()
 
     async def ensure_watchdog_for_major_evolve(self, plan: ScopeAndDesignPlan) -> bool:
         """Auto-enable `Watchdog` (`quota: 1`) when `Maintainer` freezes an `evolve` + `major_structural` plan.
@@ -643,14 +604,18 @@ class ForersiMaintainWorkflow(
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,
         )
+        if role_quotas.get("Watchdog") == 0:
+            self.checkpoint.watchdog_auto_allocation = None
         updated_quotas = await self.apply_watchdog_role_quotas(
             role_quotas,
             required_role_names=(MaintainerAgent.role_name, CheckerAgent.role_name),
         )
         if invalidated or demoted or updated_quotas:
             await asyncio.to_thread(self.save_checkpoint)
-            if demoted:
+            if demoted or updated_quotas:
                 self.notify_knowledge_curation_progress()
+            if updated_quotas:
+                self.watchdog_wake.set()
             self.operator_interrupt.set()
         return {
             "invalidated_node_ids": invalidated,

@@ -79,6 +79,8 @@ __all__ = [
     "format_compact_eta_seconds",
     "infer_paused_session_harnesses",
     "inspect_paused_session_quota_state",
+    "is_controlled_operator_stop_reason",
+    "is_parent_controlled_sidecar_stop_reason",
     "parse_quota_stop_actor_and_model",
     "quota_auto_resume_due_signature",
     "quota_auto_resume_preference",
@@ -119,6 +121,17 @@ AUTH_STOP_KEYWORDS = (
     "sign in",
     "login",
     "unauthorized",
+)
+_PARENT_CONTROLLED_SIDECAR_STOP_REASONS = (
+    "parent session closing",
+    "parent session stopping",
+    "watchdog disabled on parent session",
+    "live knowledge curation interval set to 0",
+    "manual knowledge flush finished while automatic interval is 0",
+    "checker role disabled on parent session",
+    "knowledge role disabled on parent session",
+    "checker quota set to 0 on parent session",
+    "knowledge quota set to 0 on parent session",
 )
 
 
@@ -264,7 +277,10 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
 
 
 def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
-    """Launch `forersi resume --detach` for `session_name` in a windowless background process."""
+    """Launch `forersi resume --detach` for standalone `session_name` in a background process."""
+    resolved_output = output_dir.resolve()
+    if resolved_output.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        return False
     try:
         subprocess.Popen(
             [
@@ -276,7 +292,7 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
                 "--session",
                 session_name,
                 "--output-dir",
-                str(output_dir.resolve()),
+                str(resolved_output),
             ],
             cwd=tempfile.gettempdir(),
             env=detached_recovery_process_env(),
@@ -1072,12 +1088,48 @@ def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
     )
 
 
+def is_parent_controlled_sidecar_stop_reason(stop_reason: str | None) -> bool:
+    """Return whether `stop_reason` records a parent session disabling or closing a companion sidecar."""
+    if not stop_reason:
+        return False
+    lower = " ".join(stop_reason.split()).strip().lower()
+    for prefix in ("paused by user request:", "paused by operator:", "stopped by operator:"):
+        if lower.startswith(prefix):
+            lower = lower.removeprefix(prefix).strip()
+            break
+    return lower.rstrip(".") in _PARENT_CONTROLLED_SIDECAR_STOP_REASONS
+
+
+def is_controlled_operator_stop_reason(stop_reason: str | None) -> bool:
+    """Return whether `stop_reason` is a deliberate operator pause/stop or parent-controlled sidecar stop."""
+    if stop_reason is None:
+        return False
+    lower = " ".join(stop_reason.split()).strip().lower()
+    if not lower:
+        return True
+    if is_parent_controlled_sidecar_stop_reason(lower):
+        return True
+    return lower in (
+        "paused from ui",
+        "stopped from ui",
+        "paused by user",
+        "stopped by user",
+    ) or lower.startswith(
+        (
+            "paused by ",
+            "stopped by user",
+            "paused from ui",
+            "stopped from ui",
+        )
+    )
+
+
 def is_rolling_quota_stop_reason(stop_reason: str | None) -> bool:
     """Return whether `stop_reason` represents an auto-recoverable provider/model quota window."""
     if not stop_reason:
         return False
     lower = " ".join(stop_reason.split()).lower()
-    if "per-harness budget reached" in lower or "paused by user request" in lower:
+    if "per-harness budget reached" in lower or is_controlled_operator_stop_reason(lower):
         return False
     return any(keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS)
 

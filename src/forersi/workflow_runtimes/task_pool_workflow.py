@@ -79,7 +79,6 @@ from forersi.workflow_runtimes.knowledge_store import (
     KnowledgeStore,
     discover_persisted_session_knowledge_roots,
 )
-from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import (
     read_parent_outer_session_dir,
@@ -91,6 +90,7 @@ from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task import (
     Task,
@@ -522,6 +522,23 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Normalize declared role allocations into effective `AgentScheduler` role tables."""
         return {name: list(allocs) for name, allocs in roles.items()}
 
+    def effective_revision_team_roles(
+        self,
+        revision: TaskRevision | None = None,
+    ) -> dict[str, list[AgentAllocation]]:
+        """Return `effective_team_roles` for `revision` with same-revision Watchdog quota overrides applied."""
+        active_rev = revision or self.task.current_task
+        if active_rev is None:
+            return {}
+        roles_map = self.effective_team_roles(active_rev.task_submission.agent_team.roles)
+        override_rev, overrides = self._watchdog_quota_overrides
+        if overrides and override_rev == active_rev.revision_number:
+            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {"Coordinator"}
+            for role_name, target_quota in overrides.items():
+                if role_name in allowed_roles:
+                    self._repair_role_quota(roles_map, role_name, target_quota)
+        return roles_map
+
     async def resolve_standby_harness_targets(
         self,
     ) -> tuple[tuple[CanonicalHarness, str, str], ...]:
@@ -713,10 +730,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         if not updated_quotas:
             return {}
         self._watchdog_quota_overrides = (rev.revision_number, merged_overrides)
-        roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
-        for role_name, target_quota in merged_overrides.items():
-            if role_name in allowed_roles:
-                self._repair_role_quota(roles_map, role_name, target_quota)
+        roles_map = self.effective_revision_team_roles(rev)
         team = rev.task_submission.agent_team
         effective = await self.with_standby_harness_allocations(
             roles_map,

@@ -47,6 +47,8 @@ from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_
 from forersi.workflow_runtimes.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     ROLLING_QUOTA_KEYWORDS,
+    is_controlled_operator_stop_reason,
+    is_parent_controlled_sidecar_stop_reason,
     parse_quota_stop_actor_and_model,
 )
 from forersi.workflow_runtimes.task import TaskBudgets
@@ -325,6 +327,12 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
     if not cleaned or not is_zh or contains_cjk(cleaned):
         return outcome.strip()
     lower = cleaned.lower()
+    if is_parent_controlled_sidecar_stop_reason(cleaned):
+        return "伴随子工作流已随父会话受控停用，检查点已保存。"
+    if lower.startswith(("stopped by user", "stopped from ui")):
+        return "已手动停止会话。"
+    if is_controlled_operator_stop_reason(cleaned):
+        return "已按用户请求暂停，检查点已保存。"
     if "per-harness budget reached" in lower or any(
         keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
     ):
@@ -342,10 +350,6 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
         return "已达到设定的运行时长上限，会话已保存并暂停。"
     if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
         return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
-    if lower.startswith(("paused by user", "paused from ui")):
-        return "已按用户请求暂停，检查点已保存。"
-    if lower.startswith(("stopped by user", "stopped from ui")):
-        return "已手动停止会话。"
     return f"运行暂停：{cleaned}"
 
 

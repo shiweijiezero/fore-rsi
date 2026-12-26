@@ -1407,6 +1407,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         )
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
+            if demoted or updated_quotas:
+                self.notify_knowledge_curation_progress()
+            if updated_quotas:
+                self.watchdog_wake.set()
             self.operator_interrupt.set()
         return {
             "invalidated_node_ids": invalidated,

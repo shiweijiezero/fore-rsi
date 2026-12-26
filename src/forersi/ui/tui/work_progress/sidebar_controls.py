@@ -23,11 +23,12 @@ from forersi.agent_runtimes.usage import (
     format_token_count,
     format_usd,
 )
-from forersi.config import UiLanguage, WorkflowConfig
-from forersi.ui.tui.tui_runner import inside_forersi_pane
+from forersi.config import Config, UiLanguage, WorkflowConfig
+from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import (
     call_terminal_rpc,
+    list_terminal_panes,
     report_terminal_metadata,
     run_terminal,
     terminal_session_snapshot,
@@ -39,7 +40,8 @@ from forersi.workflow_runtimes.quota_recovery import (
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.task_state import TaskBudgets
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .agent_team_graph import (
@@ -70,6 +72,7 @@ from .subworkflow_sessions import (
     NodeInnerSession,
     format_inner_session_catalog_token,
 )
+from .team_snapshot import PAUSED_PANE_STATES, TERMINAL_PANE_STATES
 
 __all__ = [
     "SidebarControlTuple",
@@ -77,13 +80,16 @@ __all__ = [
     "build_coordinator_refresh_modal",
     "consume_sidebar_request_file",
     "effective_session_auto_resume",
+    "find_rotatable_coordinator_member",
     "focus_team_member_pane",
+    "format_sidebar_workflow_status",
     "publish_sidebar_resume_metadata",
     "query_terminal_viewer_active",
     "render_masthead_cost_badge",
     "render_masthead_session_status",
     "render_pause_action_bar",
     "resolve_inner_target_directory",
+    "resolve_viewed_inner_session_name",
     "resume_child_session",
     "resume_root_session",
     "terminate_root_session",
@@ -127,6 +133,76 @@ def resolve_inner_target_directory(
     return None
 
 
+def resolve_viewed_inner_session_name(
+    root_session_directory: Path,
+    viewed_session_directory: Path,
+    root_inner_sessions: Sequence[InnerSessionSummary],
+) -> str:
+    """Map `viewed_session_directory` onto the canonical `forersi_inner_catalog` entry name.
+
+    Returns `''` when viewing `root_session_directory`, matches exact or enclosing `entry.directory`
+    in `root_inner_sessions` (covering nested drill-downs under a managed inner session), and falls
+    back to `viewed_session_directory.name` before the first catalog poll settles.
+    """
+    root_resolved = root_session_directory.resolve()
+    viewed_resolved = viewed_session_directory.resolve()
+    if viewed_resolved == root_resolved:
+        return ""
+    for entry in root_inner_sessions:
+        if entry.directory.resolve() == viewed_resolved:
+            return entry.name
+    for entry in root_inner_sessions:
+        entry_resolved = entry.directory.resolve()
+        if entry_resolved != root_resolved and viewed_resolved.is_relative_to(entry_resolved):
+            return entry.name
+    return viewed_resolved.name
+
+
+def format_sidebar_workflow_status(
+    *,
+    workflow_state: WorkflowState | None,
+    task_stop: TaskStop | None,
+    stopping_mode: str | None,
+    pause_diagnostic: PauseDiagnostic | None,
+) -> str:
+    """Derive the canonical root workflow lifecycle token displayed in the left terminal sidebar."""
+    if stopping_mode == "finish":
+        return "stopping"
+    if workflow_state == WorkflowState.RUNNING and task_stop is None:
+        return "pausing" if stopping_mode == "pause" else "running"
+    if pause_diagnostic is not None:
+        return pause_diagnostic.sidebar_token
+    if workflow_state == WorkflowState.STOPPED:
+        return "paused"
+    if workflow_state == WorkflowState.COMPLETED:
+        return "completed"
+    if workflow_state == WorkflowState.FAILED:
+        return "failed"
+    if workflow_state == WorkflowState.INTERRUPTED:
+        return "interrupted"
+    return ""
+
+
+def find_rotatable_coordinator_member(
+    team_snapshot: AgentTeamSnapshot,
+    *,
+    show_live_progress: bool,
+) -> AgentMemberSnapshot | None:
+    """Return a live idle `Coordinator` member flagged with `rotation_recommended`, if any."""
+    if not show_live_progress:
+        return None
+    for member in team_snapshot.members:
+        if (
+            member.workgroup == "global"
+            and member.role == "Coordinator"
+            and member.rotation_recommended
+            and member.state
+            not in ({"running", "queued"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+        ):
+            return member
+    return None
+
+
 def effective_session_auto_resume(
     root_session_directory: Path,
     root_inner_sessions: Sequence[InnerSessionSummary],
@@ -152,6 +228,23 @@ def effective_session_auto_resume(
 # -------------------------------------------------------------------------
 
 
+async def _resolve_progress_pane_id(herdr_session: str) -> str:
+    """Return `HERDR_PANE_ID`, falling back to `forersi.work-progress` lookup via `pane.list`."""
+    if env_pane := (os.environ.get("HERDR_PANE_ID") or "").strip():
+        return env_pane
+    panes = await list_terminal_panes(herdr_session)
+    for pane in panes or ():
+        pane_id = str(pane.get("pane_id") or "").strip()
+        if not pane_id:
+            continue
+        if pane.get("managed_key") == Config.WORK_PROGRESS_PANE_KEY:
+            return pane_id
+        tokens = pane.get("tokens")
+        if isinstance(tokens, Mapping) and tokens.get("forersi_view") == "progress":
+            return pane_id
+    return ""
+
+
 async def focus_team_member_pane(
     root_session_directory: Path,
     *,
@@ -159,10 +252,19 @@ async def focus_team_member_pane(
     viewed_session_directory: Path,
     workgroup: str,
     agent: str,
+    root_inner_sessions: Sequence[InnerSessionSummary] = (),
 ) -> bool:
     """Focus `(workgroup, agent)`'s live or dormant terminal pane via Herdr RPC when present."""
-    term_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
-    viewed_inner = "" if is_root_view else viewed_session_directory.name
+    term_session = active_terminal_session_name(root_session_directory.name)
+    viewed_inner = (
+        ""
+        if is_root_view
+        else resolve_viewed_inner_session_name(
+            root_session_directory,
+            viewed_session_directory,
+            root_inner_sessions,
+        )
+    )
     snapshot = await terminal_session_snapshot(term_session)
     if not isinstance(snapshot, Mapping):
         return False
@@ -200,10 +302,12 @@ async def focus_team_member_pane(
 
 async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
     """Query `herdr.sock` `session.snapshot` to detect whether an attached client views this pane."""
-    herdr_pane = os.environ.get("HERDR_PANE_ID")
-    if not herdr_pane or not inside_forersi_pane():
+    if not inside_forersi_pane():
         return None
-    herdr_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
+    herdr_session = active_terminal_session_name(root_session_directory.name)
+    herdr_pane = await _resolve_progress_pane_id(herdr_session)
+    if not herdr_pane:
+        return None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
         res = await call_terminal_rpc(herdr_session, "session.snapshot")
         if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
@@ -257,10 +361,13 @@ async def publish_sidebar_resume_metadata(
     )
     if controls == prior_controls:
         return prior_controls
-    herdr_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
-    herdr_pane = os.environ.get("HERDR_PANE_ID")
-    if not herdr_pane or not inside_forersi_pane():
+    if not inside_forersi_pane():
         return prior_controls
+    herdr_session = active_terminal_session_name(root_session_directory.name)
+    herdr_pane = await _resolve_progress_pane_id(herdr_session)
+    if not herdr_pane:
+        return prior_controls
+    resolved_root = str(root_session_directory.resolve())
     try:
         await report_terminal_metadata(
             herdr_session,
@@ -268,8 +375,8 @@ async def publish_sidebar_resume_metadata(
             herdr_pane,
             {
                 "forersi_view": "progress",
-                "forersi_session_dir": str(root_session_directory),
-                "forersi_root_session_dir": str(root_session_directory),
+                "forersi_session_dir": resolved_root,
+                "forersi_root_session_dir": resolved_root,
                 "forersi_viewed_inner_session": viewed_inner,
                 "forersi_inner_catalog": catalog,
                 "forersi_workflow_status": workflow_status,
@@ -293,8 +400,10 @@ async def publish_sidebar_resume_metadata(
 
 
 async def resume_child_session(target_directory: Path) -> bool:
-    """Resume a non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
+    """Resume a standalone non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
     resolved_target = target_directory.resolve()
+    if resolve_enclosing_parent_session_dir(resolved_target) is not None:
+        return False
     child_record = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
     if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
         return False
@@ -395,6 +504,8 @@ async def build_budget_settings_modal(
 ) -> BudgetHarnessModal:
     """Construct `BudgetHarnessModal` for `active_target`, loading off-view session state when needed."""
     resolved_target = active_target.resolve()
+    if (enclosing_parent := resolve_enclosing_parent_session_dir(resolved_target)) is not None:
+        resolved_target = enclosing_parent.resolve()
     if resolved_target == viewed_session_directory.resolve():
         target_usage = viewed_usage_summary
         target_state = viewed_workflow_state
@@ -424,7 +535,7 @@ async def build_budget_settings_modal(
     return BudgetHarnessModal(
         session_directory=resolved_target,
         root_session_directory=root_session_directory,
-        child_session_directories=[s.directory for s in root_inner_sessions],
+        child_session_directories=[s.directory for s in root_inner_sessions if s.actionable],
         fallback_auto_resume=is_managed_target and root_auto_resume,
         output_dir=root_session_directory.parent,
         language=language,

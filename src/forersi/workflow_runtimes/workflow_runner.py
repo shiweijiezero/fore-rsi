@@ -700,6 +700,10 @@ class WorkflowRunner:
             session["context_scope_root"] = scope_root
         if isinstance(binds_repo := record.get("binds_launch_repository_cwd"), bool):
             session["binds_launch_repository_cwd"] = binds_repo
+        if isinstance(supports_charts := record.get("supports_progress_charts"), bool):
+            session["supports_progress_charts"] = supports_charts
+        if isinstance(stopping_mode := record.get("stopping_mode"), str) and stopping_mode:
+            session["stopping_mode"] = stopping_mode
         if isinstance(saved_cache := record.get("cache_dir"), str) and saved_cache:
             session["cache_dir"] = saved_cache
         if is_ssh_mirror:
