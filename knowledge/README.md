@@ -70,7 +70,7 @@ Mount whole packages or `<pkg>/<category>` subtopic slices from the command line
 forersi --session sglang-opt \
   --workflow task-inference \
   --task tasks/inference/sglang-throughput.md \
-  --knowledge inference/kernels \
+  --knowledge inference/kernel-design \
   --knowledge ./project-kb
 ```
 
@@ -79,7 +79,7 @@ Custom workflows declare default packages and lookup directories on their `BaseW
 ```python
 class CustomServingWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-custom-serving"
-    knowledge = ("general", "inference/kernels")
+    knowledge = ("general", "inference/kernel-design")
     knowledge_dirs = (PACKAGE_DIR / "knowledge", *TaskDefaultWorkflow.knowledge_dirs)
 ```
 
@@ -91,7 +91,7 @@ ForeRSI ships four domain-named knowledge packages under `knowledge/`:
 
 | Package | Mounted by default on | Focus |
 | --- | --- | --- |
-| `general` | `task-default`, `task-inference` | Primary-source code and literature verification, fast `< 15 s` capability probes, hypothesis falsification, and evaluation fidelity |
-| `inference` | `task-inference` | LLM and multimodal serving Roofline bounds, attention/MoE/quantization kernels, KV and prefix scheduling, speculative decoding, and multi-GPU collectives |
-| `quantum` | Mount on demand (`--knowledge quantum`) | Quantum circuit synthesis, noise mitigation, tensor-network simulation, and variational optimization bounds |
-| `workflows` | `rsi-default`, `forersi-maintain` | Primary trajectory diagnosis, delta-only workflow evolution, `.workflow-switch` fault rollback, and single-owner runtime refactoring |
+| `general` | `task-default`, `task-inference` | Falsifiable priors and `< 15 s` probes, primary-source and Git triangulation, single-owner deep modules, structured concurrency, leakage-free validation, and plain technical prose |
+| `inference` | `task-inference` | In-process binding-radius hot reload, CUDA Graph bucketing, absorbed MLA and chunked linear attention, MoE and block quantization, KV prefetch, speculative decoding, and PD disaggregation |
+| `quantum` | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation and Clifford extraction, Cartan KAK and Quantum Shannon synthesis, SABRE and commutation-DAG routing, and e-graph plus phase-polynomial `T`-count reduction |
+| `workflows` | `rsi-default`, `forersi-maintain` | Self-contained candidate workflow packaging, `WorkflowOverlay` hook delegation and `< 1 ms` fault rollback, and live overlay versus stop-resume versus clean relaunch boundaries |

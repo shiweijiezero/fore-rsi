@@ -70,7 +70,7 @@ local/knowledge/
 forersi --session sglang-opt \
   --workflow task-inference \
   --task tasks/inference/sglang-throughput_zh.md \
-  --knowledge inference/kernels \
+  --knowledge inference/kernel-design \
   --knowledge ./project-kb
 ```
 
@@ -79,7 +79,7 @@ forersi --session sglang-opt \
 ```python
 class CustomServingWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-custom-serving"
-    knowledge = ("general", "inference/kernels")
+    knowledge = ("general", "inference/kernel-design")
     knowledge_dirs = (PACKAGE_DIR / "knowledge", *TaskDefaultWorkflow.knowledge_dirs)
 ```
 
@@ -91,7 +91,7 @@ ForeRSI 在 `knowledge/` 下按领域主题内置四套知识包：
 
 | 知识包名 | 默认挂载工作流 | 核心内容 |
 | --- | --- | --- |
-| `general` | `task-default`、`task-inference` | 一手源码与文献核查、`< 15 s` 能力探针设计、先验假设证伪与评测公平性 |
-| `inference` | `task-inference` | 大模型与多模态推理 Roofline 边界、注意力/MoE/量化算子、KV 与前缀调度、投机解码及多卡集合通信 |
-| `quantum` | 按需挂载（`--knowledge quantum`） | 量子线路综合、噪声抑制、张量网络模拟与变分优化边界 |
-| `workflows` | `rsi-default`、`forersi-maintain` | 原始运行轨迹根因诊断、增量候选工作流与 `.workflow-switch` 故障回滚、单一归属运行时重构 |
+| `general` | `task-default`、`task-inference` | 可证伪先验与 `< 15 s` 判别探针、多源一手文献与 Git 考古、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证及清晰技术写作 |
+| `inference` | `task-inference` | 进程内绑定半径热替换、静态图分桶与池生命周期、吸收式 MLA 与分块线性注意力、MoE 与块量化、分层 KV 预取、投机解码及分离式预填充解码 |
+| `quantum` | 按需挂载（`--knowledge quantum`） | ZX 演算相位传送与 Clifford 奇偶提取、Cartan KAK 与量子香农酉矩阵综合、SABRE 双向路由与对易 DAG 化简、等价图饱和与相位多项式 `T` 门消减 |
+| `workflows` | `rsi-default`、`forersi-maintain` | 自包含候选工作流目录契约、`WorkflowOverlay` 钩子委托与 `< 1 ms` 故障回滚、在线热切换与停机恢复及干净重开决策边界 |

@@ -211,7 +211,7 @@ Mount whole packages or `<pkg>/<category>` subtopic slices at launch, or append 
 forersi --session serving-opt \
   --workflow task-inference \
   --task my-task.md \
-  --knowledge inference/kernels \
+  --knowledge inference/kernel-design \
   --knowledge ./project-kb \
   --detach
 ```
@@ -233,7 +233,7 @@ State per-group knowledge assignments alongside skills under `## Agent team`:
 ## Agent team
 - Explorer (3 slots):
     - 1 first-principles slot: mount only `general` knowledge package
-    - 1 kernel slot: mount `inference/kernels` and `sm90-serving` knowledge
+    - 1 kernel slot: mount `inference/kernel-design` and `sm90-serving` knowledge
     - 1 full-context synthesis slot: mount all session knowledge packages
 ```
 
