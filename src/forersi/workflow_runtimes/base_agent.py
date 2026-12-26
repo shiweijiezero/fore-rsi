@@ -525,13 +525,17 @@ class BaseAgent:
         return self.active_work_node_ids() or self.temporary_bound_node_ids
 
     @property
-    def reanchor_due(self) -> bool:
-        """Return `True` when a new compaction or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+    def compaction_reanchor_due(self) -> bool:
+        """Return `True` strictly after a real context compaction event on the active conversation."""
         return (
             self.observed_compaction_events > self.last_reanchored_compaction_events
             or self.compaction_detected_since_last_step
-            or has_pending_turn1_briefing(self)
         )
+
+    @property
+    def reanchor_due(self) -> bool:
+        """Return `True` when a real compaction or pending `Turn1Briefing` requires `operator_intent.md` & register re-anchoring."""
+        return self.compaction_reanchor_due or has_pending_turn1_briefing(self)
 
     def persistent_register_path(self) -> Path | None:
         """Return the seat-persistent live working register path for any non-blind role."""
