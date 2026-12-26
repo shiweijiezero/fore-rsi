@@ -91,7 +91,9 @@ from forersi.workflow_runtimes.task_state import (
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     ExplorationCadencePolicy,
+    is_cadence_override_superseded,
     read_reference_landmarks,
+    read_task_cadence_revisions,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
@@ -840,36 +842,78 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ckpt.exploration_policy_revision = 0
             return
 
-        baseline_rev = previous
-        if (
-            baseline_rev is None
-            and ckpt.exploration_policy_revision > 0
-            and rev.revision_number != ckpt.exploration_policy_revision
-        ):
-            baseline_rev = next(
+        policy_rev = int(ckpt.exploration_policy_revision or 0)
+        recorded_rev = (
+            next(
                 (
                     candidate
                     for candidate in self.task.task_revisions
-                    if candidate.revision_number == ckpt.exploration_policy_revision
+                    if candidate.revision_number == policy_rev
                 ),
-                None,
+                previous,
             )
-        if baseline_rev is not None:
-            prev_c = baseline_rev.task_submission.constraints
-            curr_c = rev.task_submission.constraints
-            if prev_c.max_inflight_syntheses != curr_c.max_inflight_syntheses:
-                ckpt.max_inflight_syntheses_override = None
-            if (
-                prev_c.min_non_merge_nodes_between_syntheses
-                != curr_c.min_non_merge_nodes_between_syntheses
-            ):
-                ckpt.min_non_merge_nodes_between_syntheses_override = None
-            if prev_c.impasse_restudy_streak != curr_c.impasse_restudy_streak:
-                ckpt.impasse_restudy_streak_override = None
-            if prev_c.knowledge_curation_interval != curr_c.knowledge_curation_interval:
-                ckpt.knowledge_curation_interval_override = None
-            if prev_c.watchdog_reflection_interval != curr_c.watchdog_reflection_interval:
-                ckpt.watchdog_reflection_interval_override = None
+            if policy_rev > 0
+            else previous
+        )
+        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
+        curr_c = rev.task_submission.constraints
+        explicit_revs = read_task_cadence_revisions(self.session_directory)
+        eff_policy_rev = (
+            policy_rev
+            if policy_rev > 0
+            else (previous.revision_number if previous is not None else 0)
+        )
+        if is_cadence_override_superseded(
+            "max_inflight_syntheses",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.max_inflight_syntheses,
+            recorded_value=recorded_c.max_inflight_syntheses if recorded_c is not None else None,
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.max_inflight_syntheses_override = None
+        if is_cadence_override_superseded(
+            "min_non_merge_nodes_between_syntheses",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.min_non_merge_nodes_between_syntheses,
+            recorded_value=(
+                recorded_c.min_non_merge_nodes_between_syntheses if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.min_non_merge_nodes_between_syntheses_override = None
+        if is_cadence_override_superseded(
+            "impasse_restudy_streak",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.impasse_restudy_streak,
+            recorded_value=recorded_c.impasse_restudy_streak if recorded_c is not None else None,
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.impasse_restudy_streak_override = None
+        if is_cadence_override_superseded(
+            "knowledge_curation_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.knowledge_curation_interval,
+            recorded_value=(
+                recorded_c.knowledge_curation_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.knowledge_curation_interval_override = None
+        if is_cadence_override_superseded(
+            "watchdog_reflection_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.watchdog_reflection_interval,
+            recorded_value=(
+                recorded_c.watchdog_reflection_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.watchdog_reflection_interval_override = None
 
         still_has_override = (
             ckpt.max_inflight_syntheses_override is not None

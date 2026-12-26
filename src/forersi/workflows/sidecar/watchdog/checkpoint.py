@@ -895,7 +895,9 @@ def format_watchdog_self_utilization_telemetry(
     )
     tight_count = sum(1 for s in window if s.horizon_mode == "tight")
     quiet_obs_count = sum(
-        1 for s in window if s.action == "observe" and not s.is_intervention and not s.report_published
+        1
+        for s in window
+        if s.action == "observe" and not s.is_intervention and not s.report_published
     )
     interv_count = sum(1 for s in window if s.is_intervention)
     reports_count = sum(1 for s in window if s.report_published)

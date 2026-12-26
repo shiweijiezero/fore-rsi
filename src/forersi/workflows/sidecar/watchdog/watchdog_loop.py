@@ -139,7 +139,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         dispatched_feedback: str | None = None
         try:
             auditor = await workflow.ensure_lead_member(workspace_id)
-            await maybe_rotate_watchdog_causally(workflow, auditor, target_dir)
+            auditor = await maybe_rotate_watchdog_causally(
+                workflow,
+                auditor,
+                target_dir,
+                workspace_id=workspace_id,
+            )
             dispatched_feedback = workflow.checkpoint.pending_feedback
             if dispatched_feedback:
                 auditor.add_to_inbox(
@@ -231,9 +236,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 inner_dir=inner_target_dir,
             )
             is_owner_reflection_turn = (
-                reflection_interval > 0
-                and rev_num > 0
-                and rev_num % reflection_interval == 0
+                reflection_interval > 0 and rev_num > 0 and rev_num % reflection_interval == 0
             )
             reflection_cycle_number = (
                 rev_num // reflection_interval if is_owner_reflection_turn else 0
@@ -501,7 +504,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
             if decision.next_check_after_seconds is not None:
                 raw_horizon: int | None = (
-                    max(int(decision.next_check_after_seconds), int(active_policy.min_quiet_seconds))
+                    max(
+                        int(decision.next_check_after_seconds), int(active_policy.min_quiet_seconds)
+                    )
                     if decision.horizon_mode != "tight" and active_policy.min_quiet_seconds > 0
                     else int(decision.next_check_after_seconds)
                 )
@@ -563,6 +568,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 wake_reasons=wake_reasons,
             )
             workflow.save_checkpoint()
+            await workflow.rotate_lead_if_needed(auditor, allow_active_worktree_relay=True)
         finally:
             if not decision_applied and not suppress_watermark_rollback:
                 workflow.checkpoint.restore_watermarks(pre_wait_watermarks)
@@ -583,7 +589,9 @@ async def maybe_rotate_watchdog_causally(
     workflow: SidecarWatchdogWorkflow,
     auditor: AuditorAgent,
     target_dir: Path,
-) -> None:
+    *,
+    workspace_id: str | None = None,
+) -> AuditorAgent:
     """Rotate `AuditorAgent` strictly on missed-interception accountability, RSI reset, or context degradation."""
     parent = workflow.attached_parent
     faults: list[DeadEndAutopsy] = []
@@ -656,9 +664,16 @@ async def maybe_rotate_watchdog_causally(
             planned=True,
             briefing=briefing,
         )
-        return
+        return auditor
 
-    await workflow.rotate_lead_if_needed(auditor, allow_active_worktree_relay=True)
+    if await workflow.rotate_lead_if_needed(auditor, allow_active_worktree_relay=True):
+        resolved_ws = (
+            workspace_id
+            if workspace_id is not None
+            else (workflow.active_workspace_id or auditor.agent_runtime.workspace_id or "")
+        )
+        return await workflow.ensure_lead_member(resolved_ws)
+    return auditor
 
 
 async def apply_watchdog_decision(
@@ -701,15 +716,6 @@ async def apply_watchdog_decision(
         report_lines.append(f"- Upstream graduation recorded (`{grad_path}`): {cleaned_graduation}")
 
     applied_policy: dict[str, int] = {}
-    if decision.watchdog_reflection_interval is not None:
-        applied_policy["watchdog_reflection_interval"] = (
-            workflow.apply_local_reflection_interval_override(
-                decision.watchdog_reflection_interval,
-                target_dir=target_dir,
-                inner_dir=inner_dir,
-            )
-        )
-
     if (
         parent is not None
         and any(
@@ -733,6 +739,17 @@ async def apply_watchdog_decision(
         )
         if isinstance(parent_applied, Mapping):
             applied_policy.update(parent_applied)
+    if (
+        decision.watchdog_reflection_interval is not None
+        and "watchdog_reflection_interval" not in applied_policy
+    ):
+        applied_policy["watchdog_reflection_interval"] = (
+            workflow.apply_local_reflection_interval_override(
+                decision.watchdog_reflection_interval,
+                target_dir=target_dir,
+                inner_dir=inner_dir,
+            )
+        )
     if applied_policy:
         applied_meta["exploration_policy"] = applied_policy
         report_lines.append(f"- Exploration cadence policy updated: {applied_policy}")

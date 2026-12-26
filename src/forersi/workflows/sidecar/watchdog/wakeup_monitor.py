@@ -553,7 +553,9 @@ def derive_watchdog_checkin_horizon_seconds(
         active_estimated_seconds=live_estimates,
         fallback_elapsed_seconds=fallback_elapsed_seconds,
     )
-    return max(int(raw_derived), quiet_floor) if raw_derived is not None and raw_derived > 0 else None
+    return (
+        max(int(raw_derived), quiet_floor) if raw_derived is not None and raw_derived > 0 else None
+    )
 
 
 def cap_watchdog_checkin_horizon(

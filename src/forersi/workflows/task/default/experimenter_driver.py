@@ -2916,7 +2916,10 @@ class ExperimentLeaseTable:
             return False
         if self._live_worker_agents.get(worker_index) is agent:
             self._live_worker_agents.pop(worker_index, None)
-        if worker_index < len(self.saved_agent_names) and self.saved_agent_names[worker_index] == prior_short:
+        if (
+            worker_index < len(self.saved_agent_names)
+            and self.saved_agent_names[worker_index] == prior_short
+        ):
             self.saved_agent_names[worker_index] = ""
         for lease in self.active_leases.values():
             if lease.owner == prior_short:

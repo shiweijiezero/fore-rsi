@@ -54,6 +54,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.task import (
+    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     AgentAllocation,
     AgentTeam,
     Task,
@@ -503,6 +504,14 @@ class SupervisorAgent(BaseAgent):
                     "watchdog_reflection_interval",
                 )
                 if field_name not in explicit_c_fields
+                or (
+                    field_name == "watchdog_reflection_interval"
+                    and (
+                        outer_cadence.watchdog_reflection_interval
+                        != DEFAULT_WATCHDOG_REFLECTION_INTERVAL
+                        or outer_cadence.has_overrides
+                    )
+                )
             }
             delegated_constraints = base_sub.constraints.model_copy(
                 update={

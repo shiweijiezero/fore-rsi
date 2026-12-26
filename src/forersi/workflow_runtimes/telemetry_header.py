@@ -1436,7 +1436,9 @@ def _format_brief_node_seconds(seconds: float) -> str:
     if mins >= 60:
         hrs, rem_m = divmod(mins, 60)
         return f"{hrs}h{rem_m:02d}m" if rem_m else f"{hrs}h"
-    return f"{mins}m{secs:02d}s" if mins > 0 and secs > 0 else (f"{mins}m" if mins > 0 else f"{secs}s")
+    return (
+        f"{mins}m{secs:02d}s" if mins > 0 and secs > 0 else (f"{mins}m" if mins > 0 else f"{secs}s")
+    )
 
 
 def _best_node_net_gain_vs_strongest_parent(
@@ -1452,7 +1454,7 @@ def _best_node_net_gain_vs_strongest_parent(
     best_pct: float | None = None
     best_lbl = ""
     adopted = set(item.adopted_conditions)
-    ordered_ms = sorted(pool_ms, key=lambda m: (0 if m.condition in adopted else 1))
+    ordered_ms = sorted(pool_ms, key=lambda m: 0 if m.condition in adopted else 1)
     for m in ordered_ms:
         if m.value is None:
             continue
@@ -1487,8 +1489,7 @@ def _build_node_velocity_and_token_roi_line(
     settled_emp = [
         it
         for it in ordered_items
-        if it.status in ("mature", "retired")
-        and not pool_mod.is_zero_hardware_local_retirement(it)
+        if it.status in ("mature", "retired") and not pool_mod.is_zero_hardware_local_retirement(it)
     ]
     active_items = [
         it
@@ -1572,8 +1573,8 @@ def _build_node_velocity_and_token_roi_line(
         if nu is None or (nu.cost_usd <= 0.0 and nu.total_tokens <= 0):
             continue
         pct, _ = _best_node_net_gain_vs_strongest_parent(it, ctx, frontier)
-        is_positive_or_stone = (
-            it.status == "mature" and (not it.adopted_conditions or (pct is not None and pct > 0.0))
+        is_positive_or_stone = it.status == "mature" and (
+            not it.adopted_conditions or (pct is not None and pct > 0.0)
         )
         if not is_positive_or_stone:
             zero_win_nodes.append((eid, nu.cost_usd, nu.total_tokens))
@@ -1598,7 +1599,11 @@ def _build_node_velocity_and_token_roi_line(
         tok = nu.total_tokens if nu is not None else 0
         usd = nu.cost_usd if nu is not None else 0.0
         has_eval = bool(it.measurements or it.prior_stage_evaluations)
-        if it.status == "exploring" and not has_eval and (dur_val >= drag_floor_s or tok >= 250_000):
+        if (
+            it.status == "exploring"
+            and not has_eval
+            and (dur_val >= drag_floor_s or tok >= 250_000)
+        ):
             inflight_drags.append(
                 f"`#{eid}` (`exploring` {_format_brief_node_seconds(dur_val)}, "
                 f"{format_usd(usd)}/{format_token_count(tok)} tok, 0 shared evals yet)"
@@ -1606,7 +1611,9 @@ def _build_node_velocity_and_token_roi_line(
     if inflight_drags:
         clauses.append(f"in-flight high-burn unqueued watch: {', '.join(inflight_drags[:3])}")
 
-    return f"- Node breakthrough velocity and token/USD ROI: {'; '.join(clauses)}." if clauses else ""
+    return (
+        f"- Node breakthrough velocity and token/USD ROI: {'; '.join(clauses)}." if clauses else ""
+    )
 
 
 def _resolve_inflight_item_eval_mode(ctx: _SessionTelemetryContext, eid: str) -> str:

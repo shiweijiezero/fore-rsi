@@ -60,6 +60,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
+from forersi.workflow_runtimes.task_state import (
+    is_cadence_override_superseded,
+    read_task_cadence_revisions,
+)
 from forersi.workflow_runtimes.telemetry_header import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
@@ -1755,25 +1759,46 @@ class LeadCheckerPoolWorkflow[
                 ckpt.exploration_policy_revision = 0
             return
         policy_rev = int(getattr(ckpt, "exploration_policy_revision", 0) or 0)
-        baseline_rev = previous
-        if baseline_rev is None and policy_rev > 0 and rev.revision_number != policy_rev:
-            baseline_rev = next(
+        recorded_rev = (
+            next(
                 (cand for cand in self.task.task_revisions if cand.revision_number == policy_rev),
-                None,
+                previous,
             )
-        if baseline_rev is not None:
-            if (
-                hasattr(ckpt, "knowledge_curation_interval_override")
-                and baseline_rev.task_submission.constraints.knowledge_curation_interval
-                != rev.task_submission.constraints.knowledge_curation_interval
-            ):
-                ckpt.knowledge_curation_interval_override = None
-            if (
-                hasattr(ckpt, "watchdog_reflection_interval_override")
-                and baseline_rev.task_submission.constraints.watchdog_reflection_interval
-                != rev.task_submission.constraints.watchdog_reflection_interval
-            ):
-                ckpt.watchdog_reflection_interval_override = None
+            if policy_rev > 0
+            else previous
+        )
+        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
+        curr_c = rev.task_submission.constraints
+        explicit_revs = read_task_cadence_revisions(self.session_directory)
+        eff_policy_rev = (
+            policy_rev
+            if policy_rev > 0
+            else (previous.revision_number if previous is not None else 0)
+        )
+        if hasattr(ckpt, "knowledge_curation_interval_override") and is_cadence_override_superseded(
+            "knowledge_curation_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.knowledge_curation_interval,
+            recorded_value=(
+                recorded_c.knowledge_curation_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.knowledge_curation_interval_override = None
+        if hasattr(
+            ckpt, "watchdog_reflection_interval_override"
+        ) and is_cadence_override_superseded(
+            "watchdog_reflection_interval",
+            policy_revision=eff_policy_rev,
+            latest_revision=rev.revision_number,
+            current_value=curr_c.watchdog_reflection_interval,
+            recorded_value=(
+                recorded_c.watchdog_reflection_interval if recorded_c is not None else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ckpt.watchdog_reflection_interval_override = None
         if hasattr(ckpt, "exploration_policy_revision"):
             has_any = (
                 getattr(ckpt, "knowledge_curation_interval_override", None) is not None

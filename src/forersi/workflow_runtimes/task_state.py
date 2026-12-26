@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 TASK_DIR_NAME = "task"
 TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
+TASK_CADENCE_REVISIONS_FILENAME = "cadence_revisions.json"
 SHARED_SUBDIR_NAME = "shared"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
@@ -34,6 +35,20 @@ DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
 DEFAULT_IMPASSE_RESTUDY_STREAK = 3
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 3
 DEFAULT_WATCHDOG_REFLECTION_INTERVAL = 5
+CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
+    "max_inflight_syntheses",
+    "min_non_merge_nodes_between_syntheses",
+    "impasse_restudy_streak",
+    "knowledge_curation_interval",
+    "watchdog_reflection_interval",
+)
+CADENCE_DEFAULT_VALUES: Mapping[str, int] = {
+    "max_inflight_syntheses": DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    "min_non_merge_nodes_between_syntheses": DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    "impasse_restudy_streak": DEFAULT_IMPASSE_RESTUDY_STREAK,
+    "knowledge_curation_interval": DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+    "watchdog_reflection_interval": DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+}
 
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
@@ -57,12 +72,15 @@ LEGACY_RANK_OR_MEDAL_RE = re.compile(
 )
 
 __all__ = [
+    "CADENCE_CONSTRAINT_FIELDS",
+    "CADENCE_DEFAULT_VALUES",
     "DEFAULT_IMPASSE_RESTUDY_STREAK",
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
     "REFERENCE_LANDMARKS_FILENAME",
+    "TASK_CADENCE_REVISIONS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
@@ -75,6 +93,7 @@ __all__ = [
     "TaskBudgets",
     "TaskStop",
     "compute_cost_budget_remaining",
+    "is_cadence_override_superseded",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
     "parse_reference_landmarks",
@@ -85,6 +104,7 @@ __all__ = [
     "read_no_external_benchmarks_confirmed",
     "read_reference_landmarks",
     "read_task_budgets",
+    "read_task_cadence_revisions",
     "read_task_revision_by_number",
     "read_task_stop",
     "record_checker_falsified_landmarks",
@@ -848,6 +868,47 @@ def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] |
     return payload
 
 
+def read_task_cadence_revisions(session_directory: Path) -> dict[str, int]:
+    """Read `{cadence_field: latest_explicit_revision_number}` from `runtime/task/cadence_revisions.json`."""
+    path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / TASK_DIR_NAME
+        / TASK_CADENCE_REVISIONS_FILENAME
+    )
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for field_name in CADENCE_CONSTRAINT_FIELDS:
+        val = raw.get(field_name)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            out[field_name] = int(val)
+    return out
+
+
+def is_cadence_override_superseded(
+    field_name: str,
+    *,
+    policy_revision: int,
+    latest_revision: int,
+    current_value: int,
+    recorded_value: int | None,
+    explicit_cadence_revisions: Mapping[str, int],
+) -> bool:
+    """Return `True` when a newer `TaskRevision` explicitly set or changed `field_name` past `policy_revision`."""
+    if policy_revision <= 0 or latest_revision <= policy_revision:
+        return False
+    if explicit_cadence_revisions.get(field_name, 0) > policy_revision:
+        return True
+    return recorded_value is not None and current_value != recorded_value
+
+
 def resolve_exploration_cadence_policy(
     session_directory: Path,
     *,
@@ -943,28 +1004,78 @@ def resolve_exploration_cadence_policy(
         else 0
     )
     if policy_rev > 0 and latest_num > policy_rev:
+        explicit_revs = read_task_cadence_revisions(resolved_dir)
         recorded_payload = read_task_revision_by_number(resolved_dir, policy_rev)
-        if recorded_payload is not None:
-            declared_at_override = parse_task_exploration_policy(recorded_payload)
-            if declared_now.max_inflight_syntheses != declared_at_override.max_inflight_syntheses:
-                ovr_max = None
-            if (
-                declared_now.min_non_merge_nodes_between_syntheses
-                != declared_at_override.min_non_merge_nodes_between_syntheses
-            ):
-                ovr_gap = None
-            if declared_now.impasse_restudy_streak != declared_at_override.impasse_restudy_streak:
-                ovr_streak = None
-            if (
-                declared_now.knowledge_curation_interval
-                != declared_at_override.knowledge_curation_interval
-            ):
-                ovr_kb = None
-            if (
-                declared_now.watchdog_reflection_interval
-                != declared_at_override.watchdog_reflection_interval
-            ):
-                ovr_wd = None
+        declared_at_override = (
+            parse_task_exploration_policy(recorded_payload)
+            if recorded_payload is not None
+            else None
+        )
+        if is_cadence_override_superseded(
+            "max_inflight_syntheses",
+            policy_revision=policy_rev,
+            latest_revision=latest_num,
+            current_value=declared_now.max_inflight_syntheses,
+            recorded_value=(
+                declared_at_override.max_inflight_syntheses
+                if declared_at_override is not None
+                else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ovr_max = None
+        if is_cadence_override_superseded(
+            "min_non_merge_nodes_between_syntheses",
+            policy_revision=policy_rev,
+            latest_revision=latest_num,
+            current_value=declared_now.min_non_merge_nodes_between_syntheses,
+            recorded_value=(
+                declared_at_override.min_non_merge_nodes_between_syntheses
+                if declared_at_override is not None
+                else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ovr_gap = None
+        if is_cadence_override_superseded(
+            "impasse_restudy_streak",
+            policy_revision=policy_rev,
+            latest_revision=latest_num,
+            current_value=declared_now.impasse_restudy_streak,
+            recorded_value=(
+                declared_at_override.impasse_restudy_streak
+                if declared_at_override is not None
+                else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ovr_streak = None
+        if is_cadence_override_superseded(
+            "knowledge_curation_interval",
+            policy_revision=policy_rev,
+            latest_revision=latest_num,
+            current_value=declared_now.knowledge_curation_interval,
+            recorded_value=(
+                declared_at_override.knowledge_curation_interval
+                if declared_at_override is not None
+                else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ovr_kb = None
+        if is_cadence_override_superseded(
+            "watchdog_reflection_interval",
+            policy_revision=policy_rev,
+            latest_revision=latest_num,
+            current_value=declared_now.watchdog_reflection_interval,
+            recorded_value=(
+                declared_at_override.watchdog_reflection_interval
+                if declared_at_override is not None
+                else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ovr_wd = None
 
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
