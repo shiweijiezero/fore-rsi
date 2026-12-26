@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -88,7 +90,9 @@ QUOTA_RESET_CLOCK_RE = re.compile(
     flags=re.IGNORECASE,
 )
 UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
-QUOTA_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+_MAX_QUOTA_STATE_CACHE_ENTRIES = 128
+_QUOTA_STATE_CACHE_LOCK = threading.RLock()
+QUOTA_STATE_CACHE: OrderedDict[Path, tuple[int, int, dict[str, object]]] = OrderedDict()
 QUOTA_EXHAUSTED_RE = re.compile(
     r"insufficient_quota"
     r"|exceeded your current quota"
@@ -504,19 +508,26 @@ def is_profile_model_exhausted(
 
 
 def read_raw_quota_file(normalized_harness: str) -> dict[str, object]:
-    """Read `quota_state.json` in `<0.05ms` via `(st_mtime_ns, st_size)` cache."""
+    """Read `quota_state.json` in `<0.05ms` via bounded `(st_mtime_ns, st_size)` LRU cache."""
     path = quota_state_path(normalized_harness)
     try:
         file_stat = path.stat()
     except OSError:
-        QUOTA_STATE_CACHE.pop(path, None)
+        with _QUOTA_STATE_CACHE_LOCK:
+            QUOTA_STATE_CACHE.pop(path, None)
         return {}
     signature = (file_stat.st_mtime_ns, file_stat.st_size)
-    if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
-        return cached[2]
+    with _QUOTA_STATE_CACHE_LOCK:
+        if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
+            QUOTA_STATE_CACHE.move_to_end(path)
+            return cached[2]
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
         if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-            QUOTA_STATE_CACHE[path] = (*signature, parsed)
+            with _QUOTA_STATE_CACHE_LOCK:
+                QUOTA_STATE_CACHE[path] = (*signature, parsed)
+                QUOTA_STATE_CACHE.move_to_end(path)
+                while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+                    QUOTA_STATE_CACHE.popitem(last=False)
             return parsed
     return {}
 
@@ -576,7 +587,8 @@ def persist_quota_state(
 ) -> None:
     """Persist `profiles_map` atomically (`0o600`) or unlink `quota_state.json` when empty."""
     path = quota_state_path(normalized_harness)
-    QUOTA_STATE_CACHE.pop(path, None)
+    with _QUOTA_STATE_CACHE_LOCK:
+        QUOTA_STATE_CACHE.pop(path, None)
     with suppress(OSError):
         if not profiles_map:
             path.unlink(missing_ok=True)
@@ -586,7 +598,11 @@ def persist_quota_state(
         }
         write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         file_stat = path.stat()
-        QUOTA_STATE_CACHE[path] = (file_stat.st_mtime_ns, file_stat.st_size, payload)
+        with _QUOTA_STATE_CACHE_LOCK:
+            QUOTA_STATE_CACHE[path] = (file_stat.st_mtime_ns, file_stat.st_size, payload)
+            QUOTA_STATE_CACHE.move_to_end(path)
+            while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+                QUOTA_STATE_CACHE.popitem(last=False)
 
 
 def valid_epoch(value: object, *, after: float = 0.0) -> float | None:

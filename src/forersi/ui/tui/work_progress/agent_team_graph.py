@@ -127,6 +127,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         self.arrows_right: set[tuple[int, int]] = set()
         self.member_regions: dict[Region, AgentMemberSnapshot] = {}
         self.snapshot: AgentTeamSnapshot = AgentTeamSnapshot()
+        self._multi_account_active: bool = False
 
     def show_team(
         self,
@@ -139,6 +140,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Partition pools data-driven into columns, bake cards, route collaboration wires, and flush."""
         old_size = (self.canvas_width, self.canvas_height)
         self.snapshot = snapshot
+        distinct_profiles = {
+            m.account_profile
+            for m in snapshot.members
+            if m.account_profile and m.state not in TERMINAL_PANE_STATES
+        }
+        self._multi_account_active = len(distinct_profiles) >= 2
         self.box_lines = {}
         self.edge_h_cells = {}
         self.edge_v_cells = {}
@@ -608,6 +615,22 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             status_style = ""
         return (color, muted, name_style, status_style)
 
+    def _format_card_member_name(self, member: AgentMemberSnapshot, name_style: str) -> Text:
+        """Render `member.agent` plus a compact `@account` chip when 2+ profiles run concurrently."""
+        label = Text(member.agent, style=name_style, no_wrap=True)
+        if not self._multi_account_active or not member.account_label:
+            return label
+        raw_acct = member.account_label.strip()
+        if raw_acct.startswith("API "):
+            short_acct = raw_acct.removeprefix("API ").strip()[:8]
+        elif "@" in raw_acct:
+            short_acct = raw_acct.split("@", 1)[0].strip()[:9]
+        else:
+            short_acct = raw_acct[:9]
+        if short_acct:
+            label.append(f" @{short_acct}", style="dim")
+        return label
+
     def build_control_column_card(
         self,
         member: AgentMemberSnapshot,
@@ -660,14 +683,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             if (in_aux_pool and (working or is_waiting))
             else ""
         )
+        name_cell = self._format_card_member_name(member, name_style)
         top_line = (
             format_left_right_card_line(
-                left=Text(member.agent, style=name_style, no_wrap=True),
+                left=name_cell,
                 right=Text(item_badge, style=f"bold {role_color}", no_wrap=True),
                 width=width,
             )
             if in_aux_pool
-            else padded_card_line(Text(member.agent, style=name_style, no_wrap=True), width)
+            else padded_card_line(name_cell, width)
         )
         if refresh_due:
             status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
@@ -748,7 +772,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         if review_count > 0 and not working and not is_waiting:
             ex_label = f"{ex_label}  {self.app.tr('{count} reviews').format(count=review_count)}"
         top_line = format_left_right_card_line(
-            left=Text(member.agent, style=name_style, no_wrap=True),
+            left=self._format_card_member_name(member, name_style),
             right=Text(item_badge, style=badge_style, no_wrap=True),
             width=width,
         )
@@ -818,7 +842,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             right_chip.append(item_badge, style=badge_color)
 
         top_line = format_left_right_card_line(
-            left=Text(member.agent, style=name_style, no_wrap=True),
+            left=self._format_card_member_name(member, name_style),
             right=right_chip,
             width=width,
         )

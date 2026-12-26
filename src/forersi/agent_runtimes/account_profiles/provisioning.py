@@ -117,23 +117,50 @@ def is_known_local_claude_profile(profile_path: str | Path, *, home: Path | None
 
 
 def active_account_profile_stamp(
-    harness_key: str, *, home: Path | None = None
+    harness_key: str,
+    *,
+    profile_id: str | None = None,
+    home: Path | None = None,
 ) -> tuple[str, int, int]:
     """Return `(profile_id, generation, stamp_ns)` in `<0.1ms` without raw non-auth mtime noise.
 
-    Reads `active.json` via `(st_mtime_ns, st_size)` caching and tracks the active profile's
-    refresh-invariant credential `fingerprint` so routine OAuth `access_token` renewals and
-    unrelated Desktop `Antigravity.app` state writes never trigger false CLI reconnects.
+    When `profile_id` is explicitly pinned by a session seat lease, tracks only that isolated
+    profile's refresh-invariant credential `fingerprint` so sibling seat switches or global
+    `active.json` updates never trigger false CLI reconnects on unaffected seats.
     """
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
     if home is not None:
         with suppress(OSError):
             if resolved_home.resolve() != resolve_host_home(None).resolve():
-                stamp_ns = _observed_profile_fingerprint_ns(
-                    normalized, "default", 0, home=resolved_home
+                pinned = (
+                    (profile_id.strip() or "default")
+                    if (profile_id is not None and normalized in ISOLATED_PROFILE_HARNESSES)
+                    else "default"
                 )
-                return ("default", 1 if stamp_ns > 0 else 0, stamp_ns)
+                if pinned not in ("default", SIGNED_OUT_PROFILE_ID) and not is_promoted_profile_dir(
+                    isolated_profiles_directory(normalized) / pinned
+                ):
+                    pinned = "default"
+                stamp_ns = _observed_profile_fingerprint_ns(
+                    normalized, pinned, 0, home=resolved_home
+                )
+                return (pinned, 1 if stamp_ns > 0 else 0, stamp_ns)
+
+    if profile_id is not None and normalized in ISOLATED_PROFILE_HARNESSES:
+        clean_pinned = profile_id.strip() or "default"
+        if clean_pinned == SIGNED_OUT_PROFILE_ID:
+            return (SIGNED_OUT_PROFILE_ID, 1, 0)
+        if clean_pinned == "default" or is_promoted_profile_dir(
+            isolated_profiles_directory(normalized) / clean_pinned
+        ):
+            stamp_ns = _observed_profile_fingerprint_ns(
+                normalized,
+                clean_pinned,
+                0,
+                home=resolved_home,
+            )
+            return (clean_pinned, 1 if stamp_ns > 0 else 0, stamp_ns)
 
     marker = harness_profiles_root(normalized) / ACTIVE_MARKER_FILENAME
     try:
