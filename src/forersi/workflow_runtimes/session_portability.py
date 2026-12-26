@@ -1413,6 +1413,37 @@ def rebase_workflow_checkpoint_file(
             payload["pending_cycle_state"] = rebased_cycle
             changed = True
 
+    raw_ro_manifest = payload.get("readonly_integrity_manifest")
+    if isinstance(raw_ro_manifest, dict):
+        rebased_manifest = dict(raw_ro_manifest)
+        manifest_changed = False
+        for list_key in ("declared_roots", "locked_shared_dirs"):
+            raw_list_val = rebased_manifest.get(list_key)
+            if isinstance(raw_list_val, list):
+                rebased_list = [
+                    rebase_session_internal_path(p, session_root) if isinstance(p, str) else p
+                    for p in raw_list_val
+                ]
+                if rebased_list != raw_list_val:
+                    rebased_manifest[list_key] = rebased_list
+                    manifest_changed = True
+        raw_entries = rebased_manifest.get("entries")
+        if isinstance(raw_entries, list):
+            rebased_entries: list[object] = []
+            for entry in raw_entries:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    new_p = rebase_session_internal_path(entry["path"], session_root)
+                    if new_p != entry["path"]:
+                        rebased_entries.append({**entry, "path": new_p})
+                        manifest_changed = True
+                        continue
+                rebased_entries.append(entry)
+            if manifest_changed:
+                rebased_manifest["entries"] = rebased_entries
+        if manifest_changed:
+            payload["readonly_integrity_manifest"] = rebased_manifest
+            changed = True
+
     if relocated_copy:
         raw_interrupted = payload.get("interrupted_runs")
         if isinstance(raw_interrupted, dict):

@@ -19,6 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.deterministic_evaluator import (
+    DeterministicEvalContract,
+    ReadonlyIntegrityManifest,
+)
 from forersi.workflow_runtimes.experiment_report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
@@ -121,6 +125,11 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     suggested_orthogonal_tracks: int = 0
     last_infra_frontier_id: str | None = None
     proactive_infra_ready: bool = False
+    proactive_infra_settled_eval_count: int = 0
+    deterministic_eval_contract: DeterministicEvalContract | None = None
+    readonly_integrity_manifest: ReadonlyIntegrityManifest | None = None
+    deterministic_fault_reason: str | None = None
+    unit_group_resident_topology: dict[str, str] = Field(default_factory=dict)
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)

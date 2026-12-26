@@ -254,7 +254,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报在首屏汇总前沿节点相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 中的合流与重学动态参数、在途候选相对自身最强父节点的预期净增幅，以及待合流的垫脚石节点。
 
-团队根据具体任务的启动与运行耗时结构自主演进 `shared/` 评测管线。当代理快筛显著短于全量评测时，分支先走 `screen` 多轮精修再零改码直通 `full` 转正；当环境启动占大头或快筛接近全量耗时时，则将前段正确性与退化早停检查合入单遍 `full` 管线，按子阶段实时刷盘 `artifacts/` 并对齐里程碑边跑边审。编译检查与亚秒级静态热加载兼容性预检在多单元硬件租约外完成，多组硬件并发时由 `Experimenter` 先吃满并行组再将富余候选共租到已持有的单元流水线上。
+团队根据具体任务的启动与运行耗时结构自主演进 `shared/` 评测管线。`Experimenter` 在 `STUDY_ENVIRONMENT` 阶段登记标准参数化的 `DeterministicEvalContract` 后，运行时会以只读权限和 SHA-256 指纹锁定 `shared/` 评测脚本与参考真值文件。待测批次先在硬件租约外并行完成亚秒级预检，语法或构建报错的坏单当场退回返修。通过预检的整批共租候选自动按驻留拓扑亲和度重排，匹配当前热服务的 `hot_reload` 与 `warm_reuse` 候选优先连测，`cold_start` 候选按相同拓扑聚类接力。单节点一跑完立即零停顿切入下一节点，同时在后台异步结算 `experiment_report.json`。无基建异常、无点对点协助请求且成熟前沿无大跃迁时，`Experimenter` 保持零 Token 休眠；需要多步交互评测的任务则平滑回退由 `Experimenter` 执行。在无跨席位独占常驻服务、评测单元空闲且快筛不超过 60 秒的场景下，`Explorer` 提交 `evaluation_mode="screen"` 会直接在进程内完成只读评测并返回 `ExperimentReport` 对比结果。跑赢的候选仍须完成正式评测并通过跨家族 `Checker` 独立盲审后方可晋升 `mature`。
 
 在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测诊断工具，以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点保留在成熟谱系中，而不会覆盖正式工况的最高分领跑节点。起点菜单 `starting_anchors` 与 `explorations/frontier_brief.md` 会将未并入主干的垫脚石和带可复用资产的已结算节点单列出来，直到被新晋主干合流吸纳。
 

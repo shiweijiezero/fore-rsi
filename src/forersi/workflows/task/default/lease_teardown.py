@@ -130,6 +130,7 @@ async def teardown_experiment_lease(
     """Reap local process tree, execute registered `cleanup_command`, and reconcile hardware units."""
     workflow = table.workflow
     eid = exploration_id.strip()
+    table.waves.mark_aborted(eid)
     lease = table.active_leases.get(eid)
     local_dead = True
     cmd_ok = True

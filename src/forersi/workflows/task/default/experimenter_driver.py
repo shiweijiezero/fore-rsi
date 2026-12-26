@@ -79,6 +79,11 @@ from .checkpoint import (
     EvaluationMode,
     InterruptedRunCheckpoint,
 )
+from .deterministic_waves import (
+    DETERMINISTIC_INLINE_OWNER_PREFIX,
+    DETERMINISTIC_WAVE_OWNER_PREFIX,
+    DeterministicWaveRunner,
+)
 from .experiment_timing import (
     calibrate_experiment_duration_estimate,
     close_queue_wait,
@@ -89,7 +94,10 @@ from .experiment_timing import (
     resolve_tracked_lease_duration_targets,
     restore_checkpoint_leases_and_queue,
 )
-from .lease_teardown import is_pid_alive, teardown_owner_experiment_leases
+from .lease_teardown import (
+    is_pid_alive,
+    teardown_owner_experiment_leases,
+)
 from .state_machine import (
     EXPERIMENTER_STATE_GRAPH,
     ActiveExperimentLease,
@@ -104,6 +112,8 @@ if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow
 
 __all__ = [
+    "DETERMINISTIC_INLINE_OWNER_PREFIX",
+    "DETERMINISTIC_WAVE_OWNER_PREFIX",
     "ExperimentLeaseTable",
 ]
 
@@ -162,6 +172,8 @@ class ExperimentLeaseTable:
         self.last_infra_frontier_id: str | None = None
         self.proactive_infra_ready: bool = False
         self.proactive_infra_turns_on_frontier: int = 0
+        self.proactive_infra_settled_eval_count: int = 0
+        self.waves = DeterministicWaveRunner(self)
         self.saved_agent_names: list[str] = []
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
@@ -305,16 +317,17 @@ class ExperimentLeaseTable:
                             self._live_worker_agents.pop(worker_index, None)
                         agent = None
                         continue
-                    submitted = await agent.request_submission(
-                        study_prompt,
-                        spec.expected_tool_calls(),
-                        retry_prompt=(
-                            f"Your visible analysis is already in context: ensure "
-                            f"`{self.workflow.runbook_path}` is saved on disk and call "
-                            "`complete_environment_study` directly without repeating your prose."
-                        ),
-                        is_step_complete=self.workflow.runbook_path.is_file,
-                    )
+                    async with self.waves.authorized_shared_edit_scope():
+                        submitted = await agent.request_submission(
+                            study_prompt,
+                            spec.expected_tool_calls(),
+                            retry_prompt=(
+                                f"Your visible analysis is already in context: ensure "
+                                f"`{self.workflow.runbook_path}` is saved on disk and call "
+                                "`complete_environment_study` directly without repeating your prose."
+                            ),
+                            is_step_complete=self.workflow.runbook_path.is_file,
+                        )
                     if not submitted and not self.workflow.runbook_path.is_file():
                         raise AgentStepSubmissionError(
                             f"{agent.get_full_name()} did not complete `STUDY_ENVIRONMENT`.",
@@ -322,6 +335,8 @@ class ExperimentLeaseTable:
                             step=str(ExperimenterStep.STUDY_ENVIRONMENT),
                         )
                     self.runbook_ready = self.workflow.runbook_path.is_file()
+                    self.waves.ensure_supervisor()
+                    self.notify_queue()
                     self.workflow.explorers.wake_all()
                     EXPERIMENTER_STATE_GRAPH.validate_transition(
                         state, ExperimenterStep.AWAIT_QUEUE
@@ -389,7 +404,102 @@ class ExperimentLeaseTable:
                         pass
                     self.fifo_queue.popleft()
 
-                has_claimable = self.has_claimable_queued_experiment(worker_index=worker_index)
+                self.waves.ensure_supervisor()
+                if (
+                    self.waves.fault_reason
+                    and worker_index == 0
+                    and self.runbook_ready
+                    and not self.study_in_progress
+                ):
+                    fault_note = self.waves.fault_reason
+                    EXPERIMENTER_STATE_GRAPH.validate_transition(
+                        state, ExperimenterStep.STUDY_ENVIRONMENT
+                    )
+                    self.study_in_progress = True
+                    try:
+                        agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
+                        repair_prompt = self.render_worker_prompt(
+                            agent,
+                            "experimenter/study_framework.j2",
+                            {
+                                "maintenance_mode": "deterministic_fault_repair",
+                                "deterministic_fault_reason": fault_note,
+                                "eval_contract": (
+                                    self.waves.contract.model_dump(mode="json")
+                                    if self.waves.contract is not None
+                                    else None
+                                ),
+                                "free_units": self.free_units(),
+                                "allocations": {
+                                    eid: list(lease.units)
+                                    for eid, lease in self.active_leases.items()
+                                },
+                                "queued_experiments": self._ordered_queued_ids(),
+                            },
+                        )
+                        spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.STUDY_ENVIRONMENT)
+                        if (
+                            self._live_worker_agents.get(worker_index) is not agent
+                            or agent.agent_runtime.closed
+                            or agent.state in (AgentState.RETIRED, AgentState.FAILED)
+                        ):
+                            if self._live_worker_agents.get(worker_index) is agent:
+                                self._live_worker_agents.pop(worker_index, None)
+                            agent = None
+                            continue
+                        async with self.waves.authorized_shared_edit_scope():
+                            submitted_repair = await agent.request_submission(
+                                repair_prompt,
+                                spec.expected_tool_calls(),
+                                retry_prompt=(
+                                    f"Your fault diagnosis is already in context: ensure "
+                                    f"`{self.workflow.runbook_path}` and repaired `shared/` scripts "
+                                    "are saved on disk, then call `complete_environment_study` "
+                                    "(passing updated `evaluation_contract` or `clear_evaluation_contract=True`) "
+                                    "directly without repeating prose."
+                                ),
+                            )
+                        if not submitted_repair:
+                            raise AgentStepSubmissionError(
+                                f"{agent.get_full_name()} did not complete `deterministic_fault_repair`.",
+                                agent=agent,
+                                step="deterministic_fault_repair",
+                            )
+                        if self.waves.fault_reason == fault_note:
+                            # If Experimenter repaired scripts in place without re-passing a new
+                            # contract or clearing it, clear the fault latch and re-seal `shared/`.
+                            if self.waves.contract is not None:
+                                await self.waves.register_contract(self.waves.contract)
+                            else:
+                                self.waves.fault_reason = None
+                                self.workflow.checkpoint.deterministic_fault_reason = None
+                                self.workflow.save_checkpoint()
+                        EXPERIMENTER_STATE_GRAPH.validate_transition(
+                            ExperimenterStep.STUDY_ENVIRONMENT,
+                            ExperimenterStep.AWAIT_QUEUE,
+                        )
+                        self.notify_queue()
+                        agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
+                    except (AgentKickedTurnError, AgentTransientTurnError):
+                        await asyncio.sleep(0.5)
+                    except AgentQuotaExhaustedError as quota_err:
+                        live_ag = (
+                            agent
+                            if (
+                                agent is not None
+                                and self._live_worker_agents.get(worker_index) is agent
+                            )
+                            else None
+                        )
+                        agent = await self.handle_experimenter_quota_failover(live_ag, quota_err)
+                    finally:
+                        self.study_in_progress = False
+                    continue
+
+                has_claimable = self.has_claimable_queued_experiment(
+                    worker_index=worker_index,
+                    llm_only=True,
+                )
                 has_inbox = bool(agent is not None and agent.inbox)
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     if (
@@ -435,11 +545,22 @@ class ExperimentLeaseTable:
                     ):
                         target_frontier_id = proactive_frontier.exploration_id
                         if target_frontier_id != self.last_infra_frontier_id:
+                            prior_frontier_id = self.last_infra_frontier_id
+                            needs_frontier_infra = await asyncio.to_thread(
+                                self._should_wake_proactive_infra_on_frontier,
+                                proactive_frontier,
+                                agent,
+                                prior_frontier_id=prior_frontier_id,
+                            )
                             self.last_infra_frontier_id = target_frontier_id
-                            self.proactive_infra_ready = False
+                            self.proactive_infra_ready = not needs_frontier_infra
                             self.proactive_infra_turns_on_frontier = 0
                             self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
-                            self.workflow.checkpoint.proactive_infra_ready = False
+                            self.workflow.checkpoint.proactive_infra_ready = (
+                                self.proactive_infra_ready
+                            )
+                            if self.proactive_infra_ready:
+                                self.workflow.save_checkpoint()
                     if (
                         proactive_frontier is not None
                         and proactive_frontier.exploration_id is not None
@@ -500,15 +621,16 @@ class ExperimentLeaseTable:
                                     self._live_worker_agents.pop(worker_index, None)
                                 agent = None
                                 continue
-                            submitted_infra = await agent.request_submission(
-                                infra_prompt,
-                                spec.expected_tool_calls(),
-                                retry_prompt=(
-                                    f"Your visible infrastructure analysis is already in context: "
-                                    f"save `{self.workflow.runbook_path}` and call "
-                                    "`complete_environment_study` directly without repeating prose."
-                                ),
-                            )
+                            async with self.waves.authorized_shared_edit_scope():
+                                submitted_infra = await agent.request_submission(
+                                    infra_prompt,
+                                    spec.expected_tool_calls(),
+                                    retry_prompt=(
+                                        f"Your visible infrastructure analysis is already in context: "
+                                        f"save `{self.workflow.runbook_path}` and call "
+                                        "`complete_environment_study` directly without repeating prose."
+                                    ),
+                                )
                             if not submitted_infra and not self._proactive_infra_preempted:
                                 raise AgentStepSubmissionError(
                                     f"{agent.get_full_name()} did not call `complete_environment_study`.",
@@ -537,8 +659,14 @@ class ExperimentLeaseTable:
                                     )
                             self.last_infra_frontier_id = target_frontier_id
                             self.proactive_infra_ready = infra_settled
+                            self.proactive_infra_settled_eval_count = (
+                                self._count_settled_evaluations()
+                            )
                             self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
                             self.workflow.checkpoint.proactive_infra_ready = infra_settled
+                            self.workflow.checkpoint.proactive_infra_settled_eval_count = (
+                                self.proactive_infra_settled_eval_count
+                            )
                             self.workflow.save_checkpoint()
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 ExperimenterStep.STUDY_ENVIRONMENT,
@@ -618,10 +746,11 @@ class ExperimentLeaseTable:
                         },
                     )
                     try:
-                        await agent.run_unstructured_turn(
-                            maint_prompt,
-                            step="host_maintenance",
-                        )
+                        async with self.waves.authorized_shared_edit_scope():
+                            await agent.run_unstructured_turn(
+                                maint_prompt,
+                                step="host_maintenance",
+                            )
                     except (AgentKickedTurnError, AgentTransientTurnError):
                         await asyncio.sleep(0.5)
                     except AgentQuotaExhaustedError as quota_err:
@@ -672,6 +801,7 @@ class ExperimentLeaseTable:
                             self.fifo_queue
                             and self.fifo_queue[0] == BASELINE_ID
                             and self.free_units()
+                            and not self.waves.can_evaluate(BASELINE_ID)
                         ):
                             with suppress(ValueError):
                                 self.claim_units(
@@ -684,7 +814,11 @@ class ExperimentLeaseTable:
                                 agent.claimed_in_turn.add(BASELINE_ID)
                                 self.workflow.save_checkpoint()
 
-                        menu_ids = self._ordered_queued_ids(exclude_deferred=True)
+                        menu_ids = [
+                            qid
+                            for qid in self._ordered_queued_ids(exclude_deferred=True)
+                            if not self.waves.can_evaluate(qid)
+                        ]
                         if direct_id is None and not menu_ids:
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 state, ExperimenterStep.AWAIT_QUEUE
@@ -778,7 +912,7 @@ class ExperimentLeaseTable:
                                 bool(bound_agent.claimed_in_turn)
                                 or bool(bound_agent.tracked_in_turn)
                                 or bool(bound_agent.settled_in_turn)
-                                or not self.has_claimable_queued_experiment()
+                                or not self.has_claimable_queued_experiment(llm_only=True)
                             )
                             return has_progress_or_drained and all(
                                 cid not in self.active_leases
@@ -788,17 +922,18 @@ class ExperimentLeaseTable:
                             )
 
                         try:
-                            submitted_run = await agent.request_submission(
-                                run_prompt,
-                                spec.expected_tool_calls(),
-                                retry_prompt=(
-                                    "Your visible analysis is already in context: ensure every claimed "
-                                    "candidate has called `submit_experiment_report`, `track_experiment`, "
-                                    "`return_queued_experiment`, or `release_interrupted_lease` directly "
-                                    "now without repeating your prose."
-                                ),
-                                is_step_complete=_run_turn_all_claims_handled,
-                            )
+                            async with self.waves.authorized_shared_edit_scope():
+                                submitted_run = await agent.request_submission(
+                                    run_prompt,
+                                    spec.expected_tool_calls(),
+                                    retry_prompt=(
+                                        "Your visible analysis is already in context: ensure every claimed "
+                                        "candidate has called `submit_experiment_report`, `track_experiment`, "
+                                        "`return_queued_experiment`, or `release_interrupted_lease` directly "
+                                        "now without repeating your prose."
+                                    ),
+                                    is_step_complete=_run_turn_all_claims_handled,
+                                )
                             if not submitted_run and not _run_turn_all_claims_handled():
                                 raise AgentStepSubmissionError(
                                     f"{agent.get_full_name()} did not settle or track claimed runs in `RUN_EXPERIMENT`.",
@@ -812,7 +947,7 @@ class ExperimentLeaseTable:
                     finally:
                         self._workers_in_run_step.discard(worker_index)
                         if (
-                            self.count_claimable_queued_experiments()
+                            self.count_claimable_queued_experiments(llm_only=True)
                             > len(self._workers_in_run_step)
                             or self._has_idle_proactive_infra_window()
                         ):
@@ -857,7 +992,10 @@ class ExperimentLeaseTable:
                     now = time.monotonic()
                     due_ids = [eid for eid in live_owned_ids if self.is_lease_due(eid, now=now)]
                     if not due_ids:
-                        if self.has_claimable_queued_experiment(worker_index=worker_index):
+                        if self.has_claimable_queued_experiment(
+                            worker_index=worker_index,
+                            llm_only=True,
+                        ):
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 state, ExperimenterStep.RUN_EXPERIMENT
                             )
@@ -879,7 +1017,11 @@ class ExperimentLeaseTable:
                         for eid, lease in self.active_leases.items()
                         if lease.owner and lease.owner != agent.agent_name
                     ]
-                    queued_menu_ids = self._ordered_queued_ids(exclude_deferred=True)
+                    queued_menu_ids = [
+                        qid
+                        for qid in self._ordered_queued_ids(exclude_deferred=True)
+                        if not self.waves.can_evaluate(qid)
+                    ]
                     rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(
                         owner=agent.agent_name
                     )
@@ -934,17 +1076,18 @@ class ExperimentLeaseTable:
                         )
 
                     try:
-                        submitted_check = await agent.request_submission(
-                            check_prompt,
-                            spec.expected_tool_calls(),
-                            retry_prompt=(
-                                "Your visible analysis is already in context: call "
-                                "`submit_experiment_report`, `track_experiment`, "
-                                "`return_queued_experiment`, or `release_interrupted_lease` for "
-                                "every due and newly claimed run directly now without repeating prose."
-                            ),
-                            is_step_complete=_check_turn_all_due_and_claimed_handled,
-                        )
+                        async with self.waves.authorized_shared_edit_scope():
+                            submitted_check = await agent.request_submission(
+                                check_prompt,
+                                spec.expected_tool_calls(),
+                                retry_prompt=(
+                                    "Your visible analysis is already in context: call "
+                                    "`submit_experiment_report`, `track_experiment`, "
+                                    "`return_queued_experiment`, or `release_interrupted_lease` for "
+                                    "every due and newly claimed run directly now without repeating prose."
+                                ),
+                                is_step_complete=_check_turn_all_due_and_claimed_handled,
+                            )
                         if not submitted_check and not _check_turn_all_due_and_claimed_handled():
                             raise AgentStepSubmissionError(
                                 f"{agent.get_full_name()} did not settle or re-track due runs in `CHECK_EXPERIMENTS`.",
@@ -1076,6 +1219,8 @@ class ExperimentLeaseTable:
 
         matched: list[str] = []
         for eid, lease in self.active_leases.items():
+            if not lease.interrupted and self.waves.is_deterministic_owner(lease.owner):
+                continue
             is_direct_owner = bool(slot_owner and lease.owner == slot_owner)
             is_adopted_orphan = worker_index == 0 and (
                 not lease.owner or lease.owner not in known_slot_owners
@@ -1083,6 +1228,113 @@ class ExperimentLeaseTable:
             if is_direct_owner or is_adopted_orphan:
                 matched.append(eid)
         return matched
+
+    def _count_settled_evaluations(self, pool_items: Sequence[ExplorationItem] | None = None) -> int:
+        """Count non-rejected, non-imported nodes carrying settled empirical measurements."""
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        return sum(
+            1
+            for it in items
+            if it.exploration_id
+            and it.reused_from is None
+            and it.status != "rejected"
+            and (bool(it.measurements) or bool(it.prior_stage_evaluations))
+        )
+
+    def _should_wake_proactive_infra_on_frontier(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+        *,
+        prior_frontier_id: str | None,
+    ) -> bool:
+        """Return `True` only when concrete gaps, a `>= 10%` frontier leap, or funnel/cold-start pathologies exist."""
+        items = self.workflow.exploration_pool.list()
+        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        if self.audit_frontier_infra_gaps(
+            frontier_item,
+            agent,
+            pool_items=items,
+            _diag=diag,
+        ):
+            return True
+        if prior_frontier_id is None and self.waves.contract is None:
+            return True
+
+        # Check funnel ratio (`t_screen / t_full >= 0.55`) and startup overhead (`>= 45%`).
+        screen_sec, has_screen = calibrate_experiment_duration_estimate(items, "screen")
+        full_sec, has_full = calibrate_experiment_duration_estimate(items, "full")
+        if has_screen and has_full and full_sec >= 30 and (screen_sec / float(full_sec)) >= 0.55:
+            return True
+
+        total_load = 0.0
+        total_span = 0.0
+        timed_runs = 0
+        for it in items:
+            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                continue
+            for load_s, eval_s in (
+                *(
+                    (st.startup_load_seconds, st.active_eval_seconds)
+                    for st in it.prior_stage_evaluations
+                ),
+                (it.startup_load_seconds, it.active_eval_seconds),
+            ):
+                if load_s is not None and eval_s is not None and (load_s + eval_s) > 0.0:
+                    total_load += float(load_s)
+                    total_span += float(load_s) + float(eval_s)
+                    timed_runs += 1
+        if (
+            timed_runs >= 2
+            and (total_span / timed_runs) >= 20.0
+            and (total_load / total_span) >= 0.45
+        ):
+            return True
+
+        # Major mature trunk leap (`>= 10%`) when diagnostic files exist or full runs are non-trivial (`>= 60s`).
+        if prior_frontier_id and prior_frontier_id != frontier_item.exploration_id:
+            has_diag_or_heavy = diag.latest_diag_rel is not None or (has_full and full_sec >= 60)
+            if has_diag_or_heavy:
+                prior_item = next(
+                    (it for it in items if it.exploration_id == prior_frontier_id),
+                    None,
+                )
+                if prior_item is not None and self._max_relative_valid_gain_pct(
+                    frontier_item,
+                    prior_item,
+                ) >= 10.0:
+                    return True
+        return False
+
+    @staticmethod
+    def _max_relative_valid_gain_pct(
+        current_item: ExplorationItem,
+        prior_item: ExplorationItem,
+    ) -> float:
+        """Compute maximum relative percentage improvement across shared canonical `valid` metrics."""
+        prior_by_key = {
+            (m.condition, m.metric, m.unit): float(m.value)
+            for m in prior_item.measurements
+            if m.status == "valid" and m.value is not None
+        }
+        best_pct = 0.0
+        for row in current_item.measurements:
+            if row.status != "valid" or row.value is None:
+                continue
+            ref = prior_by_key.get((row.condition, row.metric, row.unit))
+            if ref is None or abs(ref) <= 1e-12:
+                continue
+            cur = float(row.value)
+            gain = (
+                ((cur - ref) / abs(ref)) * 100.0
+                if row.direction == "higher"
+                else ((ref - cur) / abs(ref)) * 100.0
+            )
+            if gain > best_pct:
+                best_pct = gain
+        return best_pct
 
     def free_units(self) -> list[str]:
         """Return currently unleased unit IDs in deterministic configuration order."""
@@ -1122,12 +1374,14 @@ class ExperimentLeaseTable:
         current = time.monotonic() if now is None else now
         return lease.due_at_monotonic <= current
 
-    def _queued_unit_requirements(self) -> dict[str, int]:
+    def _queued_unit_requirements(self, *, llm_only: bool = False) -> dict[str, int]:
         """Read each non-deferred queued item's unit demand once per scheduling decision."""
         total_units = max(1, len(self.resource_units))
         requirements: dict[str, int] = {}
         for eid in dict.fromkeys(self.fifo_queue):
             if eid in self.deferred_until_queue_change:
+                continue
+            if llm_only and self.waves.can_evaluate(eid):
                 continue
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
@@ -1135,7 +1389,7 @@ class ExperimentLeaseTable:
                     requirements[eid] = max(1, min(int(item.required_units or 1), total_units))
         return requirements
 
-    def count_claimable_queued_experiments(self) -> int:
+    def count_claimable_queued_experiments(self, *, llm_only: bool = False) -> int:
         """Compute the maximum number of queued candidates disjoint workers can claim concurrently.
 
         Purpose:
@@ -1154,16 +1408,21 @@ class ExperimentLeaseTable:
         if remaining_free <= 0:
             return 0
         claimable = 0
-        for needed in sorted(self._queued_unit_requirements().values()):
+        for needed in sorted(self._queued_unit_requirements(llm_only=llm_only).values()):
             if needed > remaining_free:
                 break
             remaining_free -= needed
             claimable += 1
         return claimable
 
-    def has_claimable_queued_experiment(self, *, worker_index: int | None = None) -> bool:
+    def has_claimable_queued_experiment(
+        self,
+        *,
+        worker_index: int | None = None,
+        llm_only: bool = False,
+    ) -> bool:
         """Return `True` when disjointly claimable queued items exceed peer workers in `RUN_EXPERIMENT`."""
-        claimable = self.count_claimable_queued_experiments()
+        claimable = self.count_claimable_queued_experiments(llm_only=llm_only)
         if worker_index is None:
             return claimable > 0
         other_runners = len(self._workers_in_run_step - {worker_index})
@@ -1177,13 +1436,21 @@ class ExperimentLeaseTable:
             or self.has_claimable_queued_experiment()
         ):
             return False
-        if not self.proactive_infra_ready:
+        if self.waves.fault_reason is not None:
             return True
+        if not self.proactive_infra_ready:
+            return self.resolve_proactive_infra_frontier_item() is not None
         frontier = self.resolve_proactive_infra_frontier_item()
-        return bool(
-            frontier is not None
-            and frontier.exploration_id is not None
-            and frontier.exploration_id != self.last_infra_frontier_id
+        if (
+            frontier is None
+            or frontier.exploration_id is None
+            or frontier.exploration_id == self.last_infra_frontier_id
+        ):
+            return False
+        return self._should_wake_proactive_infra_on_frontier(
+            frontier,
+            None,
+            prior_frontier_id=self.last_infra_frontier_id,
         )
 
     def recommended_batch_claim_limit(
@@ -1203,7 +1470,7 @@ class ExperimentLeaseTable:
         max_exp = self.workflow.authorized_experimenter_slots()
         total_units = max(1, len(self.resource_units))
         desired_workers = min(max(1, max_exp), total_units)
-        requirements = self._queued_unit_requirements()
+        requirements = self._queued_unit_requirements(llm_only=True)
         claimable_q = len(requirements)
         # A peer may have claimed the leading target since the menu was rendered.
         # Reserve capacity for the first still-queued target in the caller's order.
@@ -2001,6 +2268,7 @@ class ExperimentLeaseTable:
         workspace_id = self.workflow.active_pool_workspace_id
         if workspace_id is None or self.workflow.should_stop_execution():
             return
+        self.waves.ensure_supervisor()
         for worker_idx in range(max(0, int(max_workers))):
             existing = self._worker_tasks.get(worker_idx)
             if existing is None or existing.done():
@@ -2009,7 +2277,8 @@ class ExperimentLeaseTable:
                 )
 
     def clear_worker_tasks(self) -> None:
-        """Clear tracked `run_experimenter_worker` handles when `run_workflow` tears down."""
+        """Clear tracked `run_experimenter_worker` and deterministic wave handles on teardown."""
+        self.waves.stop_tasks()
         self._worker_tasks.clear()
         self._live_worker_agents.clear()
         self._pending_handoff_by_worker.clear()
@@ -2025,16 +2294,20 @@ class ExperimentLeaseTable:
         self.notify_queue()
 
     def restore_from_checkpoint(self) -> None:
-        """Reconstruct `fifo_queue`, `active_leases`, `resource_units`, and `runbook_ready` on resume."""
+        """Reconstruct `fifo_queue`, `active_leases`, deterministic contracts, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
         self.last_infra_frontier_id = self.workflow.checkpoint.last_infra_frontier_id
         self.proactive_infra_ready = bool(
             self.last_infra_frontier_id and self.workflow.checkpoint.proactive_infra_ready
         )
+        self.proactive_infra_settled_eval_count = int(
+            self.workflow.checkpoint.proactive_infra_settled_eval_count or 0
+        )
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
         self.sync_units_from_revision()
         restore_checkpoint_leases_and_queue(self)
+        self.waves.restore_from_checkpoint()
 
     @staticmethod
     def _configured_units_for_revision(revision: TaskRevision | None) -> dict[str, str]:
@@ -2092,6 +2365,8 @@ class ExperimentLeaseTable:
                 self.fifo_queue.appendleft(eid)
             else:
                 self.fifo_queue.append(eid)
+            self.waves.note_arrival(eid)
+        self.waves.ensure_supervisor()
         self.workflow.publish_agent_states()
         self.notify_queue()
         infra_agent = self._proactive_infra_agent

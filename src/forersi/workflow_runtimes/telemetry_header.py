@@ -1234,8 +1234,24 @@ def _summarize_evaluation_queue_backlog(
     now = time.time() if now_epoch is None else now_epoch
     cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
     exploring_n = sum(1 for it in ctx.items if it.status == "exploring")
+    standby_lease_ids = {
+        str(row.get("item_id") or "").strip()
+        for row in ctx.hardware_leases
+        if bool(row.get("co_lease_standby")) and str(row.get("item_id") or "").strip()
+    }
     experimenting_ids = [
-        it.exploration_id for it in ctx.items if it.exploration_id and it.status == "experimenting"
+        it.exploration_id
+        for it in ctx.items
+        if it.exploration_id
+        and it.status == "experimenting"
+        and it.exploration_id not in standby_lease_ids
+    ]
+    standby_wave_ids = [
+        it.exploration_id
+        for it in ctx.items
+        if it.exploration_id
+        and it.status == "experimenting"
+        and it.exploration_id in standby_lease_ids
     ]
     queued_by_id = {
         it.exploration_id: it
@@ -1330,7 +1346,20 @@ def _summarize_evaluation_queue_backlog(
         "idle_gap_seconds": idle_gap_s,
         "estimated_drain_seconds": est_drain_s,
     }
-    if not queue_rows and not experimenting_ids and total_units <= 0:
+    has_det_telemetry = bool(
+        isinstance(ctx.checkpoint_data, Mapping)
+        and (
+            str(ctx.checkpoint_data.get("deterministic_fault_reason") or "").strip()
+            or isinstance(ctx.checkpoint_data.get("deterministic_eval_contract"), Mapping)
+        )
+    )
+    if (
+        not queue_rows
+        and not experimenting_ids
+        and not standby_wave_ids
+        and total_units <= 0
+        and not has_det_telemetry
+    ):
         return stats, ""
 
     superseded = pool_mod.map_superseded_parents(ctx.items) if queue_rows else {}
@@ -1350,12 +1379,22 @@ def _summarize_evaluation_queue_backlog(
         if experimenting_ids
         else "0 running"
     )
+    if standby_wave_ids:
+        run_txt += (
+            f", {len(standby_wave_ids)} co-leased in wave standby "
+            f"({', '.join(f'`#{e}`' for e in standby_wave_ids)})"
+        )
     unit_txt = (
         f"{free_units}/{total_units} hardware unit(s) free"
         if total_units > 0
         else "hardware units unconfigured"
     )
     extras: list[str] = []
+    if isinstance(ctx.checkpoint_data, Mapping):
+        if fault_txt := str(ctx.checkpoint_data.get("deterministic_fault_reason") or "").strip():
+            extras.append(f"0-token deterministic evaluator escalated for repair ({fault_txt})")
+        elif isinstance(ctx.checkpoint_data.get("deterministic_eval_contract"), Mapping):
+            extras.append("0-token deterministic affinity-wave contract active")
     if fit_non_def and free_units > 0:
         gap_lbl = f" for {idle_gap_s}s" if idle_gap_s > 0 else ""
         extras.append(
