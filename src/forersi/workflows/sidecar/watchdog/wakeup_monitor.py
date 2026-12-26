@@ -292,7 +292,11 @@ async def wait_for_watchdog_anomaly(
             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
         ):
             ckpt.seen_baseline_settled = True
-            reasons.append("baseline_settled")
+            parent_cold_start_baseline = bool(
+                getattr(getattr(parent, "checkpoint", None), "cold_start_baseline", True)
+            )
+            if inner_dir is None or parent_cold_start_baseline:
+                reasons.append("baseline_settled")
 
         # Stage: Target pool settlements and anomaly streaks.
         if items:
@@ -419,7 +423,20 @@ async def wait_for_watchdog_anomaly(
         has_active_pool_items = any(
             it.status in ("exploring", "queued_for_experiment", "experimenting") for it in items
         )
-        if ckpt.next_check_at_epoch is None:
+        outer_dormant_with_guarded_inner = bool(
+            inner_dir is not None
+            and inner_has_own_watchdog
+            and not has_active_pool_items
+            and not any(
+                p.state in ("running", "queued")
+                and (p.role or "").lower() != "coordinator"
+                and not p.member.endswith("/coordinator")
+                for p in pulses
+            )
+        )
+        if outer_dormant_with_guarded_inner:
+            ckpt.next_check_at_epoch = None
+        elif ckpt.next_check_at_epoch is None:
             derived_horizon = cap_watchdog_checkin_horizon(
                 workflow,
                 target_dir,
@@ -447,7 +464,8 @@ async def wait_for_watchdog_anomaly(
                 ckpt.next_check_after_seconds = MAX_WATCHDOG_CHECKIN_SECONDS
                 ckpt.next_check_at_epoch = max_due
         if (
-            ckpt.next_check_at_epoch is not None
+            not outer_dormant_with_guarded_inner
+            and ckpt.next_check_at_epoch is not None
             and now_wall >= ckpt.next_check_at_epoch
             and (not in_quiet_window or ckpt.horizon_mode == "tight")
         ):

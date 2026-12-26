@@ -90,10 +90,7 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.working_register import (
-    append_working_register_reminder,
-    should_replenish_full_principles,
-)
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
 from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 from forersi.workflow_runtimes.workspace_reclamation import (
@@ -809,7 +806,8 @@ class ExplorerPoolDriver:
             },
             exploration_id=slot.active_item_id,
         )
-        compaction_reanchor_due = agent.reanchor_due
+        register_reanchor_due = agent.reanchor_due
+        compaction_reanchor_due = agent.compaction_reanchor_due
         reanchor_paths = [
             operator_intent_file_path(self.workflow.session_directory),
             *(
@@ -819,21 +817,6 @@ class ExplorerPoolDriver:
             ),
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
-        stagnant_now = compute_settled_since_primary_advance(
-            pool_items_all,
-            landmarks=read_reference_landmarks(self.workflow.session_directory),
-        )
-        is_cycle_origin = slot.state == ExplorerStep.SELECT_DIRECTION
-        inflection_due = bool(slot.feedback) or (
-            slot.state == ExplorerStep.STUDY_PRIMARY
-            and slot.study_mode in ("refresh_reference_ceiling", "restudy_impasse")
-        )
-        replenish_due = should_replenish_full_principles(
-            turn_index=(len(pool_items_all) + 1) if is_cycle_origin else 1,
-            compacted=compaction_reanchor_due,
-            stage_inflection=inflection_due,
-            stagnant_streak=stagnant_now if is_cycle_origin else 0,
-        )
         ctx: dict[str, Any] = {
             "record_draft_path": record_draft,
             "spec_draft_path": spec_draft,
@@ -843,8 +826,6 @@ class ExplorerPoolDriver:
             **agent.seat_prompt_knowledge_context(self.workflow.knowledge_store),
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
-            "replenish_full_principles": replenish_due,
-            "principle_reanchor_due": replenish_due,
             "principle_reanchor_paths": reanchor_paths,
         }
 
@@ -893,6 +874,10 @@ class ExplorerPoolDriver:
                     cdir / continuation_snapshot.exploration_record_path
                 )
             policy_now = self.workflow.effective_exploration_policy()
+            stagnant_now = compute_settled_since_primary_advance(
+                pool_items_all,
+                landmarks=read_reference_landmarks(self.workflow.session_directory),
+            )
             ctx.update(
                 {
                     "starting_anchors": _select_starting_anchor_entries(
@@ -1048,7 +1033,7 @@ class ExplorerPoolDriver:
             )
         if slot.feedback:
             slot_rows.append(f"- Active step feedback: {slot.feedback}")
-        return merged, slot_rows, active_ws, compaction_reanchor_due
+        return merged, slot_rows, active_ws, register_reanchor_due
 
     def render_slot_step_prompt(
         self,

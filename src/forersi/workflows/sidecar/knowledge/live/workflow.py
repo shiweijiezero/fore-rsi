@@ -98,7 +98,7 @@ class SidecarKnowledgeLiveWorkflow(
                 nid for nid in settled_ids if nid not in set(self.checkpoint.processed_node_ids)
             ]
             interval = resolve_exploration_cadence_policy(
-                self.session_directory
+                target_dir if target_dir.is_dir() else self.session_directory
             ).knowledge_curation_interval
             if interval > 0 and unprocessed and (len(unprocessed) >= interval or not target_live):
                 await self.curate_settled_batch(workspace_id, unprocessed)
@@ -112,7 +112,7 @@ class SidecarKnowledgeLiveWorkflow(
         workspace_id: str,
         batch_node_ids: Sequence[str],
     ) -> KnowledgeTurnOutcome:
-        """Build `0..N` dossier for `batch_node_ids`, run `knowledge-1` + `Checker`, and advance watermark."""
+        """Build `0..N` dossier for `batch_node_ids`, run `knowledge-1` + `sidecar-checker`, and advance watermark on approval."""
         clean_batch = [nid.strip() for nid in batch_node_ids if nid.strip()]
         target_session = self.resolve_target_session_dir()
         target_kb_dir = self.resolve_target_knowledge_dir()
@@ -148,11 +148,12 @@ class SidecarKnowledgeLiveWorkflow(
                 f"- Dossier on disk: `{dossier_path}`",
             ),
         )
-        seen = set(self.checkpoint.processed_node_ids)
-        for nid in clean_batch:
-            if nid not in seen:
-                self.checkpoint.processed_node_ids.append(nid)
-                seen.add(nid)
-        self.save_checkpoint()
+        if outcome.approved:
+            seen = set(self.checkpoint.processed_node_ids)
+            for nid in clean_batch:
+                if nid not in seen:
+                    self.checkpoint.processed_node_ids.append(nid)
+                    seen.add(nid)
+            self.save_checkpoint()
         await self.rotate_lead_if_needed(agent)
         return outcome

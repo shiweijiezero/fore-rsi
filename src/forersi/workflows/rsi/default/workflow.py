@@ -88,6 +88,7 @@ from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
+    DEFAULT_OUTER_WAKE_EVENTS,
     MIN_OUTER_WAKE_EVENTS,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
@@ -424,7 +425,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
 
     def default_outer_wave_events(self, inner_dir: Path | None = None) -> int:
-        """Compute default wave wakeup size (`max(active_explorer_slots, 3)`) from inner session slots."""
+        """Compute default macro wave wakeup size (`max(active_explorer_slots, 6)`) from inner session slots."""
         target_dir = inner_dir
         if target_dir is None and self.checkpoint.active_inner_session:
             with suppress(OSError, ValueError):
@@ -467,7 +468,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                                     quota = alloc.get("quota")
                                     if isinstance(quota, int) and not isinstance(quota, bool):
                                         explorer_slots += max(0, quota)
-        return max(MIN_OUTER_WAKE_EVENTS, explorer_slots)
+        return max(DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, explorer_slots)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -749,6 +750,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 recorded_c.knowledge_curation_interval if recorded_c is not None else None
             ),
             explicit_cadence_revisions=explicit_revs,
+            has_recorded_revision=recorded_c is not None,
         ):
             ckpt.knowledge_curation_interval_override = None
         if is_cadence_override_superseded(
