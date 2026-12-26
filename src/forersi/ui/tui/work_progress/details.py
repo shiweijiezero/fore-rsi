@@ -66,7 +66,6 @@ if TYPE_CHECKING:
 __all__ = [
     "SESSION_TABS",
     "ProgressDetails",
-    "companion_asset_key",
 ]
 
 SESSION_TABS = ("overview-tab", "cost-tab", "shared-tab", "knowledge-tab")
@@ -208,6 +207,12 @@ class ProgressDetails(Vertical):
     def toggle_section(self, section_key: str, *, default: bool = True) -> None:
         """Flip the expanded/collapsed state of `section_key`."""
         self.section_states[section_key] = not self.section_states.get(section_key, default)
+
+    def discard_entry_companion_keys(self, entry_key: str) -> None:
+        """Clear expanded companion-file disclosure keys belonging to `entry_key`."""
+        prefix = f"{entry_key}::asset::"
+        for key in [k for k in self.expanded_knowledge_asset_keys if k.startswith(prefix)]:
+            self.expanded_knowledge_asset_keys.discard(key)
 
     def scroll_active_home(self) -> None:
         """Reset scroll position of the currently active tab pane without animation."""
@@ -475,7 +480,7 @@ class ProgressDetails(Vertical):
                             else (asset.mtime_ns, asset.size_bytes),
                         )
                         for asset in entry.companion_assets
-                        for asset_key in (companion_asset_key(key, asset.relative_path),)
+                        for asset_key in (_companion_asset_key(key, asset.relative_path),)
                     ),
                 )
                 for entry in self.app.knowledge_entries
@@ -751,7 +756,7 @@ class ProgressDetails(Vertical):
                         )
                     )
                     for asset in companion_assets:
-                        asset_key = companion_asset_key(entry_key, asset.relative_path)
+                        asset_key = _companion_asset_key(entry_key, asset.relative_path)
                         asset_expanded = asset_key in self.expanded_knowledge_asset_keys
                         origin_lbl, stats_lbl = self.companion_asset_meta_badge(asset)
                         expanded_blocks.append(
@@ -866,11 +871,15 @@ class ProgressDetails(Vertical):
         if asset.line_count is None:
             stats_label = self.app.tr("binary ({size})").format(size=size_str)
         elif asset.line_count == 1:
-            stats_label = self.app.tr("1 line ({size})").format(size=size_str)
+            stats_label = (
+                self.app.tr("1 line ({size})").format(size=size_str).replace("1 ", "1\u00a0", 1)
+            )
         else:
-            stats_label = self.app.tr("{count} lines ({size})").format(
-                count=asset.line_count,
-                size=size_str,
+            prefix = f"{asset.line_count} "
+            stats_label = (
+                self.app.tr("{count} lines ({size})")
+                .format(count=asset.line_count, size=size_str)
+                .replace(prefix, f"{asset.line_count}\u00a0", 1)
             )
         return (origin_label, stats_label)
 
@@ -1375,7 +1384,7 @@ class ProgressDetails(Vertical):
             changed, _ = await self.cache_markdown_file(entry.path, entry_root)
             updated = updated or changed
             for asset in entry.companion_assets:
-                asset_key = companion_asset_key(entry_key, asset.relative_path)
+                asset_key = _companion_asset_key(entry_key, asset.relative_path)
                 if asset_key not in self.expanded_knowledge_asset_keys:
                     continue
                 asset_changed, _ = await self.cache_markdown_file(
@@ -1433,18 +1442,18 @@ def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -
     return entry.audience
 
 
-def companion_asset_key(entry_key: str, relative_path: str) -> str:
+def _companion_asset_key(entry_key: str, relative_path: str) -> str:
     """Build a collision-free disclosure key for one companion file under `entry_key`."""
     return f"{entry_key}::asset::{relative_path}"
 
 
 def _format_companion_byte_size(size_bytes: int) -> str:
-    """Format byte size concisely (`780 B`, `1.4 KB`, `1.2 MB`)."""
+    """Format byte size concisely with non-breaking unit spaces (`780\u00a0B`, `1.4\u00a0KB`)."""
     if size_bytes < 1024:
-        return f"{size_bytes} B"
+        return f"{size_bytes}\u00a0B"
     if size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    return f"{size_bytes / (1024 * 1024):.1f} MB"
+        return f"{size_bytes / 1024:.1f}\u00a0KB"
+    return f"{size_bytes / (1024 * 1024):.1f}\u00a0MB"
 
 
 def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:

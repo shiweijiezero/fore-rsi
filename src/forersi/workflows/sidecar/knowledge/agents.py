@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.knowledge import (
     resolve_knowledge_output_target,
 )
 from forersi.workflow_runtimes.knowledge_store import (
+    INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeTurnDiff,
     diff_knowledge_snapshots,
@@ -333,6 +334,7 @@ class KnowledgeAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.active_target_knowledge_dir: Path | None = None
+        self.active_paired_overlay_dir: Path | None = None
         self.pending_turn_submission: KnowledgeTurnSubmission | None = None
         tools = [
             register_agent_tool(self.submit_knowledge_turn),
@@ -384,15 +386,22 @@ class KnowledgeAgent(BaseAgent):
         target_dir = (
             self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir()
         )
+        paired_overlay = (
+            self.active_paired_overlay_dir
+            if self.active_target_knowledge_dir is not None
+            else resolve_sibling_local_overlay_dir(target_dir)
+        )
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
         try:
             await asyncio.to_thread(rebuild_knowledge_index, target_dir)
             articles = await asyncio.to_thread(validate_knowledge_tree, target_dir)
-            if sibling_overlay := resolve_sibling_local_overlay_dir(target_dir):
+            if paired_overlay is not None and (
+                paired_overlay.exists() or paired_overlay.is_symlink()
+            ):
                 await asyncio.to_thread(
                     validate_companion_overlay_tree,
-                    sibling_overlay,
+                    paired_overlay,
                     base_package_root=target_dir,
                 )
         except ValueError as error:
@@ -771,7 +780,32 @@ class KnowledgeWorkflowBase[
         target_dir = self.resolve_target_knowledge_dir()
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
-        paired_overlay_dir = resolve_sibling_local_overlay_path(target_dir)
+        cand_overlay_dir = resolve_sibling_local_overlay_path(target_dir)
+        if (
+            cand_overlay_dir is not None
+            and not cand_overlay_dir.is_symlink()
+            and cand_overlay_dir.is_dir()
+            and (cand_overlay_dir / INDEX_FILENAME).exists()
+        ):
+            paired_overlay_dir: Path | None = None
+        else:
+            paired_overlay_dir = cand_overlay_dir
+
+        paired_local_root: Path | None = None
+        created_local_root = False
+        if paired_overlay_dir is not None and (anchor := locate_public_knowledge_anchor(target_dir)):
+            base_dir, _ = anchor
+            cand_local_root = base_dir / "local"
+            if (
+                (base_dir / ".git").exists()
+                or (base_dir / "pyproject.toml").is_file()
+                or cand_local_root.is_dir()
+            ):
+                paired_local_root = cand_local_root
+                if not cand_local_root.exists() and not cand_local_root.is_symlink():
+                    await asyncio.to_thread(cand_local_root.mkdir, 0o755, True, True)
+                    created_local_root = True
+
         agent.refresh_system_prompt()
         agent.sync_accessible_directories()
         before_files = await asyncio.to_thread(
@@ -841,6 +875,7 @@ class KnowledgeWorkflowBase[
         )
 
         agent.active_target_knowledge_dir = target_dir
+        agent.active_paired_overlay_dir = paired_overlay_dir
         agent.pending_turn_submission = None
         committed_cleanly = False
         try:
@@ -984,6 +1019,7 @@ class KnowledgeWorkflowBase[
             )
         finally:
             agent.active_target_knowledge_dir = None
+            agent.active_paired_overlay_dir = None
             if not committed_cleanly:
                 with suppress(OSError):
                     await asyncio.to_thread(
@@ -992,6 +1028,15 @@ class KnowledgeWorkflowBase[
                         before_files,
                         overlay_root=paired_overlay_dir,
                     )
+            if created_local_root and paired_local_root is not None:
+                for empty_cand in (paired_local_root / KNOWLEDGE_DIR_NAME, paired_local_root):
+                    with suppress(OSError):
+                        if (
+                            not empty_cand.is_symlink()
+                            and empty_cand.is_dir()
+                            and not any(empty_cand.iterdir())
+                        ):
+                            await asyncio.to_thread(empty_cand.rmdir)
 
     def _refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views after an approved knowledge turn."""

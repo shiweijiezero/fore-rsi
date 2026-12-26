@@ -474,16 +474,27 @@ class SupervisorAgent(BaseAgent):
         ]
         if extra_outer_kbs:
             from forersi.workflow_runtimes.knowledge import (
-                resolve_knowledge_specs,
+                ResolvedKnowledge,
+                is_knowledge_package_dir,
                 snapshot_session_knowledge,
             )
 
             with suppress(OSError, ValueError):
-                resolved_outer_kbs = resolve_knowledge_specs(
-                    [kb.directory for kb in extra_outer_kbs]
-                )
-                if resolved_outer_kbs:
-                    snapshot_session_knowledge(inner_dir, resolved_outer_kbs, additive=True)
+                forwarded_outer_kbs = [
+                    ResolvedKnowledge(
+                        slug=kb.slug,
+                        name=kb.name,
+                        description=kb.description,
+                        entry_count=kb.entry_count,
+                        source_directory=kb.directory,
+                        origin=kb.origin,
+                        local_overlay_files=kb.local_overlay_files,
+                    )
+                    for kb in extra_outer_kbs
+                    if is_knowledge_package_dir(kb.directory)
+                ]
+                if forwarded_outer_kbs:
+                    snapshot_session_knowledge(inner_dir, forwarded_outer_kbs, additive=True)
 
         outer_cadence = self.workflow.effective_exploration_policy()
         inner_rev_path: str | None = None

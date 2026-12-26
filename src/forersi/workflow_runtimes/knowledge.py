@@ -374,16 +374,27 @@ def resolve_knowledge_specs(
             seen_pairs.add((canonical_dir, subtopic))
 
             snap_name, snap_origin, snap_overlays = read_snapshot_package_provenance(canonical_dir)
-            if snap_origin in ("explicit", "local", "project", "user", "builtin"):
+            is_existing_snapshot = snap_origin in (
+                "explicit",
+                "local",
+                "project",
+                "user",
+                "builtin",
+            )
+            if is_existing_snapshot:
+                assert snap_origin is not None
                 origin = snap_origin
             clean_name = (
                 preferred_name or snap_name or canonical_dir.name
             ).strip() or canonical_dir.name
-            overlay_dirs = _discover_package_companion_overlays(
-                canonical_dir,
-                package_name=clean_name,
-                origin=origin,
-                roots=roots,
+            overlay_dirs = (
+                ()
+                if is_existing_snapshot
+                else _discover_package_companion_overlays(
+                    canonical_dir,
+                    origin=origin,
+                    roots=roots,
+                )
             )
             if canonical_dir in dir_to_slug:
                 slug = dir_to_slug[canonical_dir]
@@ -440,7 +451,6 @@ def discover_available_knowledge(
                 entry_count, description = _inspect_validated_knowledge_leaf(canonical_dir)
                 overlay_dirs = _discover_package_companion_overlays(
                     canonical_dir,
-                    package_name=canonical_dir.name,
                     origin=origin,
                     roots=all_roots,
                 )
@@ -1124,31 +1134,26 @@ def _is_companion_overlay_only_dir(directory: Path) -> bool:
 def _discover_package_companion_overlays(
     canonical_dir: Path,
     *,
-    package_name: str,
     origin: KnowledgeOrigin,
     roots: Sequence[tuple[KnowledgeOrigin, Path]],
 ) -> tuple[Path, ...]:
     """Discover and validate `local/knowledge/[<group>/]<pkg>/<cat>/<slug>/` overlays."""
-    if origin in ("local", "user"):
+    if origin not in ("project", "builtin"):
         return ()
+    anchor = locate_public_knowledge_anchor(canonical_dir)
+    if anchor is None:
+        return ()
+    _, rel_parts = anchor
     candidates: list[Path] = []
     if sibling_ov := resolve_sibling_local_overlay_dir(canonical_dir):
         candidates.append(sibling_ov)
-    anchor = locate_public_knowledge_anchor(canonical_dir)
-    rel_parts = anchor[1] if anchor is not None else None
     for tier_origin, tier_root in roots:
         if tier_origin != "local":
             continue
-        tier_candidates: list[Path] = []
-        if rel_parts is not None:
-            tier_candidates.append((tier_root / Path(*rel_parts)).resolve())
-        tier_candidates.append((tier_root / package_name).resolve())
-        for cand in tier_candidates:
-            if (
-                cand != canonical_dir
-                and cand not in candidates
-                and _is_companion_overlay_only_dir(cand)
-            ):
+        raw_cand = tier_root / Path(*rel_parts)
+        if not raw_cand.is_symlink() and _is_companion_overlay_only_dir(raw_cand):
+            cand = raw_cand.resolve()
+            if cand != canonical_dir and cand not in candidates:
                 candidates.append(cand)
     ordered_valid: list[Path] = []
     seen: set[Path] = set()

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
 import threading
@@ -64,8 +65,6 @@ __all__ = [
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
     "extract_lead_summary",
-    "infer_knowledge_package_name",
-    "infer_knowledge_tree_visibility",
     "initialize_empty_knowledge_tree",
     "knowledge_template_path",
     "locate_public_knowledge_anchor",
@@ -197,8 +196,6 @@ class KnowledgeEntry:
     source: Literal["session", "builtin"]
     package_name: str = ""
     package_origin: KnowledgePackageOrigin = "builtin"
-    overlay_assets_directory: Path | None = None
-    local_overlay_relpaths: frozenset[str] = frozenset()
     companion_assets: tuple[CompanionAsset, ...] = ()
 
     @property
@@ -304,7 +301,7 @@ class KnowledgeStore:
         rows: list[tuple[str, int, int]] = list(self.session_signature())
         seen_manifests: set[Path] = set()
         for root in self.package_roots:
-            pkg = infer_knowledge_package_name(root)
+            pkg = root.expanduser().resolve().name
             rows.extend(_tree_signature(root, prefix=f"pkg:{pkg}"))
             manifest_file = root.parent / "manifest.json"
             if manifest_file not in seen_manifests:
@@ -641,7 +638,7 @@ def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] |
     return None
 
 
-def infer_knowledge_tree_visibility(
+def _infer_knowledge_tree_visibility(
     root: Path,
     *,
     source: Literal["session", "builtin"] = "builtin",
@@ -684,19 +681,14 @@ def infer_knowledge_tree_visibility(
 
 
 def resolve_sibling_local_overlay_path(package_root: Path) -> Path | None:
-    """Return `<base>/local/knowledge/[<group>/]<pkg>` for a writable public package (existing or not)."""
+    """Return `<base>/local/knowledge/[<group>/]<pkg>` candidate path for a writable public package."""
     anchor = locate_public_knowledge_anchor(package_root)
     if anchor is None:
         return None
     base_dir, rel_parts = anchor
     if base_dir.name == "forersi" and base_dir.parent.name == "share":
         return None
-    candidate = base_dir / "local" / KNOWLEDGE_DIR_NAME / Path(*rel_parts)
-    with suppress(OSError):
-        if candidate.is_symlink() or (candidate / INDEX_FILENAME).exists():
-            return None
-        return candidate.resolve(strict=False)
-    return None
+    return base_dir / "local" / KNOWLEDGE_DIR_NAME / Path(*rel_parts)
 
 
 def resolve_sibling_local_overlay_dir(package_root: Path) -> Path | None:
@@ -705,7 +697,11 @@ def resolve_sibling_local_overlay_dir(package_root: Path) -> Path | None:
     if candidate is None:
         return None
     with suppress(OSError):
-        if candidate.is_dir() and not candidate.is_symlink():
+        if (
+            candidate.is_dir()
+            and not candidate.is_symlink()
+            and not (candidate / INDEX_FILENAME).exists()
+        ):
             return candidate.resolve()
     return None
 
@@ -824,7 +820,7 @@ def validate_knowledge_tree(
         else (None, None, frozenset())
     )
     effective_visibility = (
-        infer_knowledge_tree_visibility(resolved_root, source=source)
+        _infer_knowledge_tree_visibility(resolved_root, source=source)
         if visibility == "auto"
         else visibility
     )
@@ -837,11 +833,7 @@ def validate_knowledge_tree(
             else ("local" if effective_visibility == "private" else "builtin")
         )
     )
-    pkg_name = (
-        (manifest_name or infer_knowledge_package_name(resolved_root))
-        if source == "builtin"
-        else ""
-    )
+    pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
     raw_index = _HTML_COMMENT_RE.sub("", index_path.read_text(encoding="utf-8").lstrip("\ufeff"))
     top_heading: str | None = None
     current_category_title: str | None = None
@@ -923,7 +915,6 @@ def validate_knowledge_tree(
                 source=source,
                 package_name=pkg_name,
                 package_origin=pkg_origin,
-                local_overlay_relpaths=card_overlay_rels,
                 companion_assets=_collect_companion_assets(
                     article_path=resolved_article_path,
                     source=source,
@@ -1013,8 +1004,9 @@ def snapshot_knowledge_files(
                 continue
             snapshot[candidate.relative_to(resolved).as_posix()] = candidate.read_bytes()
     if overlay_root is not None:
-        resolved_ov = overlay_root.expanduser().resolve(strict=False)
-        if resolved_ov.is_dir() and not resolved_ov.is_symlink():
+        ov_candidate = Path(os.path.abspath(overlay_root.expanduser()))
+        if ov_candidate.is_dir() and not ov_candidate.is_symlink():
+            resolved_ov = ov_candidate.resolve()
             for candidate in _iter_tree_paths(resolved_ov):
                 rel_parts = candidate.relative_to(resolved_ov).parts
                 if (
@@ -1029,27 +1021,32 @@ def snapshot_knowledge_files(
 
 
 def _restore_single_tree_files(
-    resolved: Path,
+    target_root: Path,
     snapshot: Mapping[str, bytes],
     *,
     prune_empty_ancestors_to: Path | None = None,
 ) -> None:
+    if target_root.is_symlink():
+        target_root.unlink(missing_ok=True)
     if not snapshot:
-        if resolved.is_dir() and not resolved.is_symlink():
-            remove_directory_tree(resolved)
+        if target_root.is_file():
+            target_root.unlink(missing_ok=True)
+        elif target_root.is_dir():
+            remove_directory_tree(target_root)
         if prune_empty_ancestors_to is not None:
-            cur = resolved.parent
-            stop = prune_empty_ancestors_to.resolve(strict=False)
+            cur = target_root.parent
+            stop = Path(os.path.abspath(prune_empty_ancestors_to.expanduser()))
             while cur != stop and cur.is_relative_to(stop):
                 with suppress(OSError):
-                    if cur.is_dir() and not any(cur.iterdir()):
+                    if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
                         cur.rmdir()
                         cur = cur.parent
                         continue
                 break
         return
 
-    resolved.mkdir(mode=0o755, parents=True, exist_ok=True)
+    target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    resolved = target_root.resolve()
     for existing in reversed(_iter_tree_paths(resolved)):
         if existing == resolved:
             continue
@@ -1085,21 +1082,21 @@ def restore_knowledge_files(
     base_snap = {
         k: v for k, v in snapshot.items() if not k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
     }
-    _restore_single_tree_files(root.expanduser().resolve(), base_snap)
+    _restore_single_tree_files(Path(os.path.abspath(root.expanduser())), base_snap)
     if overlay_root is not None:
         overlay_snap = {
             k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
             for k, v in snapshot.items()
             if k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
         }
-        resolved_ov = overlay_root.expanduser().resolve(strict=False)
+        ov_path = Path(os.path.abspath(overlay_root.expanduser()))
         stop_root: Path | None = None
-        for parent in resolved_ov.parents:
+        for parent in ov_path.parents:
             if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local":
                 stop_root = parent.parent
                 break
         _restore_single_tree_files(
-            resolved_ov,
+            ov_path,
             overlay_snap,
             prune_empty_ancestors_to=stop_root,
         )
@@ -1332,12 +1329,6 @@ def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple
     if resolved.parent.name == "subworkflows":
         return discover_persisted_session_knowledge_roots(resolved.parent.parent)
     return ()
-
-
-def infer_knowledge_package_name(root: Path) -> str:
-    """Infer display package name (`general`, `inference`, `workflows`, etc.) for `root`."""
-    resolved = root.expanduser().resolve()
-    return resolved.name
 
 
 # ------------------------------------------------------------------
@@ -1793,11 +1784,7 @@ def _read_indexed_entries(
         if source == "builtin"
         else (None, None, frozenset())
     )
-    pkg_name = (
-        (manifest_name or infer_knowledge_package_name(resolved_root))
-        if source == "builtin"
-        else ""
-    )
+    pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
     if source == "session":
         pkg_origin: KnowledgePackageOrigin = "session"
         live_sibling_overlay: Path | None = None
@@ -1805,7 +1792,7 @@ def _read_indexed_entries(
         pkg_origin = manifest_origin
         live_sibling_overlay = None
     else:
-        vis = infer_knowledge_tree_visibility(resolved_root, source="builtin")
+        vis = _infer_knowledge_tree_visibility(resolved_root, source="builtin")
         pkg_origin = "local" if vis == "private" else "builtin"
         live_sibling_overlay = (
             resolve_sibling_local_overlay_dir(resolved_root) if vis == "public" else None
@@ -1857,8 +1844,6 @@ def _read_indexed_entries(
                 source=source,
                 package_name=pkg_name,
                 package_origin=pkg_origin,
-                overlay_assets_directory=overlay_assets_dir,
-                local_overlay_relpaths=card_overlay_rels,
                 companion_assets=_collect_companion_assets(
                     article_path=target_path,
                     source=source,

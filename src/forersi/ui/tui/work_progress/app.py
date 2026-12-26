@@ -1507,17 +1507,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Handle mouse click or arrow-key selection emitted by `ExplorationGraph`."""
         await self.select_node(event.item)
 
-    def _discard_entry_companion_keys(self, entry_key: str) -> None:
-        prefix = f"{entry_key}::asset::"
-        stale = [k for k in self.details.expanded_knowledge_asset_keys if k.startswith(prefix)]
-        for key in stale:
-            self.details.expanded_knowledge_asset_keys.discard(key)
-
     async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
         """Expand or collapse one knowledge article inside `ProgressDetails`."""
         if entry_key in self.details.expanded_knowledge_keys:
             self.details.expanded_knowledge_keys.remove(entry_key)
-            self._discard_entry_companion_keys(entry_key)
+            self.details.discard_entry_companion_keys(entry_key)
             self.details.show_selection()
             return
         self.details.expanded_knowledge_keys.add(entry_key)
@@ -1530,7 +1524,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         before_y = self.details.query_one("#knowledge-pane", VerticalScroll).scroll_y
         self.details.expanded_knowledge_keys.discard(entry_key)
-        self._discard_entry_companion_keys(entry_key)
+        self.details.discard_entry_companion_keys(entry_key)
         self.details.show_selection()
         self.details.scroll_knowledge_anchor_if_above(
             f"app.toggle_knowledge_entry({entry_key!r})",
