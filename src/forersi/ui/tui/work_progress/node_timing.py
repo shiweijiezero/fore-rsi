@@ -75,6 +75,7 @@ __all__ = [
     "format_card_total_status_parts",
     "is_active_lease_standby",
     "is_co_lease_standby_node",
+    "minute_display_bucket",
     "reserved_card_status_template",
     "resolve_node_phase_timings",
 ]
@@ -88,6 +89,8 @@ class ActiveLeaseTiming:
     started_at_elapsed: float | None = None
     started_at_epoch: float | None = None
     estimated_seconds: int | None = None
+    live_target_seconds: int | None = None
+    execution_mode: str | None = None
     units: tuple[str, ...] = ()
     pid: int | None = None
     pid_running: bool = False
@@ -124,12 +127,16 @@ class NodePhaseTimings:
         return (
             self.active_phase,
             self.co_lease_standby,
-            _minute_display_bucket(self.exploring_seconds),
-            _minute_display_bucket(self.queued_seconds),
-            _minute_display_bucket(self.experiment_seconds),
-            _minute_display_bucket(self.review_seconds),
-            _minute_display_bucket(self.total_seconds),
-            self.estimated_experiment_seconds,
+            minute_display_bucket(self.exploring_seconds),
+            minute_display_bucket(self.queued_seconds),
+            minute_display_bucket(self.experiment_seconds),
+            minute_display_bucket(self.review_seconds),
+            minute_display_bucket(self.total_seconds),
+            (
+                minute_display_bucket(self.estimated_experiment_seconds)
+                if self.estimated_experiment_seconds is not None
+                else None
+            ),
             self.has_exploring_history,
             self.has_queued_history,
             self.has_experiment_history,
@@ -167,10 +174,29 @@ class SessionPhaseTimingContext:
     recorded_queued_by_node: Mapping[str, float] = field(default_factory=dict)
     active_leases_by_node: Mapping[str, ActiveLeaseTiming] = field(default_factory=dict)
 
-    def lease_status_signature(self) -> tuple[tuple[str, bool | None, bool], ...]:
-        """Return clock-free active lease standby and hardware-execution flags for UI invalidation."""
+    def lease_status_signature(
+        self,
+    ) -> tuple[tuple[str, bool | None, bool, str | None, int | None], ...]:
+        """Return clock-free active lease standby, mode, and minute-bucketed estimate flags."""
         return tuple(
-            (node_id, lease.co_lease_standby, lease.is_executing_on_hardware)
+            (
+                node_id,
+                lease.co_lease_standby,
+                lease.is_executing_on_hardware,
+                lease.execution_mode,
+                (
+                    minute_display_bucket(eff_est)
+                    if (
+                        eff_est := (
+                            lease.live_target_seconds
+                            if lease.live_target_seconds is not None
+                            else lease.estimated_seconds
+                        )
+                    )
+                    is not None
+                    else None
+                ),
+            )
             for node_id, lease in sorted(self.active_leases_by_node.items())
         )
 
@@ -460,11 +486,14 @@ def extract_active_leases_from_snapshots(
                 isinstance(c, str) and bool(c.strip()) for c in raw_cmds
             )
             raw_standby = entry.get("co_lease_standby")
+            raw_exec_mode = str(entry.get("execution_mode") or "").strip() or None
             ckpt_leases[eid] = ActiveLeaseTiming(
                 owner=str(entry.get("owner") or "").strip(),
                 started_at_elapsed=_optional_nonneg_float(entry.get("started_at_elapsed")),
                 started_at_epoch=_optional_pos_float(entry.get("started_at_epoch")),
                 estimated_seconds=_optional_pos_int(entry.get("estimated_seconds")),
+                live_target_seconds=_optional_pos_int(entry.get("live_target_seconds")),
+                execution_mode=raw_exec_mode,
                 units=_clean_unit_tuple(entry.get("units")),
                 pid=_optional_pos_int(entry.get("pid")),
                 pid_running=False,
@@ -499,6 +528,8 @@ def extract_active_leases_from_snapshots(
             s_el = _optional_nonneg_float(entry.get("started_at_elapsed"))
             s_ep = _optional_pos_float(entry.get("started_at_epoch"))
             est = _optional_pos_int(entry.get("estimated_seconds"))
+            live_tgt = _optional_pos_int(entry.get("live_target_seconds"))
+            exec_mode = str(entry.get("execution_mode") or "").strip() or None
             units = _clean_unit_tuple(entry.get("units"))
             pid = _optional_pos_int(entry.get("pid"))
             pid_running = bool(entry.get("pid_running"))
@@ -529,6 +560,18 @@ def extract_active_leases_from_snapshots(
                 ),
                 estimated_seconds=(
                     est if est is not None else (prev.estimated_seconds if prev else None)
+                ),
+                live_target_seconds=(
+                    live_tgt
+                    if live_tgt is not None
+                    else (
+                        prev.live_target_seconds
+                        if (prev is not None and "live_target_seconds" not in entry)
+                        else None
+                    )
+                ),
+                execution_mode=(
+                    exec_mode if exec_mode is not None else (prev.execution_mode if prev else None)
                 ),
                 units=units or (prev.units if prev is not None else ()),
                 pid=pid if pid is not None else (prev.pid if prev is not None else None),
@@ -904,11 +947,19 @@ def resolve_node_phase_timings(
     else:
         exploring_float = 0.0
 
-    # 2. Experiment phase seconds & calibrated pre-run estimate
-    estimated_exp = (
-        lease_info.estimated_seconds
-        if (lease_info is not None and lease_info.estimated_seconds is not None)
-        else item.estimated_seconds
+    # 2. Experiment phase seconds & display-only anti-inversion estimate
+    raw_round_estimate = (
+        lease_info.live_target_seconds
+        if (lease_info is not None and lease_info.live_target_seconds is not None)
+        else (
+            lease_info.estimated_seconds
+            if (lease_info is not None and lease_info.estimated_seconds is not None)
+            else (
+                item.estimated_seconds
+                if item.estimated_seconds is not None
+                else item.expected_duration_seconds
+            )
+        )
     )
 
     if item.status == "experimenting" and not co_lease_standby:
@@ -966,6 +1017,15 @@ def resolve_node_phase_timings(
             )
             live_run = max(0.0, live_active_seconds - fallback_start)
         experiment_float = prior_completed_exp + live_run
+        if raw_round_estimate is not None:
+            effective_round_est = _resolve_live_round_display_estimate(
+                int(raw_round_estimate),
+                live_run,
+                show_live_progress=show_live_progress,
+            )
+            estimated_exp: int | None = max(0, round(prior_completed_exp)) + effective_round_est
+        else:
+            estimated_exp = None
     else:
         experiment_float = _completed_experiment_round_seconds(
             item,
@@ -973,6 +1033,19 @@ def resolve_node_phase_timings(
             closed_meas=closed_meas,
             exclude_open_live_round=False,
         )
+        if raw_round_estimate is not None and item.status in (
+            "queued_for_experiment",
+            "experimenting",
+        ):
+            prior_completed_exp = _completed_experiment_round_seconds(
+                item,
+                closed_exp=closed_exp,
+                closed_meas=closed_meas,
+                exclude_open_live_round=True,
+            )
+            estimated_exp = max(0, round(prior_completed_exp)) + int(raw_round_estimate)
+        else:
+            estimated_exp = raw_round_estimate
 
     # 3. Queued phase seconds (including co-leased standby waiting behind an active sibling)
     derived_queued = _derive_historical_queued_seconds(
@@ -1348,7 +1421,31 @@ def _derive_historical_queued_seconds(
     return total_q
 
 
-def _minute_display_bucket(seconds: int) -> int:
+def _resolve_live_round_display_estimate(
+    base_estimate_seconds: int,
+    live_run_seconds: float,
+    *,
+    show_live_progress: bool,
+) -> int:
+    """Compute a proportional anti-inversion display ceiling without inflating sub-minute runs at t=0.
+
+    Keeps sub-minute fast-screen and `hot_reload` estimates (`<= 30s`) intact until elapsed time
+    genuinely reaches `90%` of `base_estimate_seconds`, then extends smoothly by `15%` (bounded to
+    `[5s, 60s]`) so neither sub-minute `<1m` badges nor multi-minute `15m (est. 16m)` labels invert.
+    """
+    base = max(1, int(base_estimate_seconds))
+    live_round_s = max(0, round(live_run_seconds))
+    if not show_live_progress or live_run_seconds <= 0.0:
+        return max(base, live_round_s)
+    lead_window = min(15.0, float(base) * 0.1)
+    if live_run_seconds >= max(1.0, float(base) - lead_window):
+        headroom = min(60, max(5, round(float(base) * 0.15)))
+        return max(base, live_round_s + headroom)
+    return max(base, live_round_s)
+
+
+def minute_display_bucket(seconds: int) -> int:
+    """Return the integer minute bucket matching `format_minute_duration` (`0` for `<1m`)."""
     total = max(0, int(seconds))
     return 0 if total < 60 else (total + 30) // 60
 

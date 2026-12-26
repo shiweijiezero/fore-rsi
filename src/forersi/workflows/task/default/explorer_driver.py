@@ -42,7 +42,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
-from forersi.workflow_runtimes.metric_comparisons import format_recorded_measurement_comparisons
+from forersi.workflow_runtimes.metric_comparisons import (
+    format_node_expectation_reconciliation,
+    format_recorded_measurement_comparisons,
+)
 from forersi.workflow_runtimes.pool_handoff import (
     collect_recent_dead_end_autopsies,
 )
@@ -957,6 +960,7 @@ class ExplorerPoolDriver:
             )
             report_md_candidate = item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME
             recorded_measurement_lines: list[str] = []
+            expectation_reconciliation_lines: list[str] = []
             if slot.state == ExplorerStep.CONCLUDE_EXPLORATION and item.measurements:
                 items_by_id = {
                     it.exploration_id: it for it in pool_items_all if it.exploration_id is not None
@@ -973,6 +977,11 @@ class ExplorerPoolDriver:
                     read_reference_landmarks(self.workflow.session_directory),
                 )
                 recorded_measurement_lines = [*m_rows, *align_notes]
+                expectation_reconciliation_lines = format_node_expectation_reconciliation(
+                    item,
+                    items_by_id,
+                    baselines_by_key,
+                )
             ctx.update(
                 {
                     "exploration_item": item,
@@ -983,6 +992,7 @@ class ExplorerPoolDriver:
                         report_md_candidate if report_md_candidate.is_file() else None
                     ),
                     "recorded_measurement_lines": recorded_measurement_lines,
+                    "expectation_reconciliation_lines": expectation_reconciliation_lines,
                     "eval_turnaround_summary": summarize_evaluation_turnaround_telemetry(
                         pool_items_all
                     ),

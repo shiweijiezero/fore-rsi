@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from forersi.workflow_runtimes.experiment_report import ExecutionMode
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
@@ -321,6 +322,7 @@ class ActiveExperimentLease:
     owner: str
     units: tuple[str, ...]
     evaluation_mode: EvaluationMode = "full"
+    execution_mode: ExecutionMode | None = None
     pid: int | None = None
     note: str = ""
     cleanup_command: str = ""
@@ -333,6 +335,7 @@ class ActiveExperimentLease:
     started_at_elapsed: float | None = None
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
+    live_target_seconds: int | None = None
     shared_pipeline: bool = False
     co_lease_standby: bool = False
     promoted_standby_seconds: float = 0.0

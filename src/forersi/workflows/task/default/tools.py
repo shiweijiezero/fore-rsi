@@ -24,6 +24,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExecutionMode,
     ExperimentMetricResult,
     ExperimentReportSubmission,
     MetricTarget,
@@ -70,8 +71,8 @@ from forersi.workflow_runtimes.workspace_reclamation import (
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 from .experiment_timing import (
-    calibrate_experiment_duration_estimate,
     has_overlapping_active_runner,
+    resolve_tracked_lease_duration_targets,
     settle_lease_standby_wait,
 )
 from .lease_teardown import (
@@ -712,6 +713,7 @@ class ExplorerAgent(BaseAgent):
         parent_exploration_ids: list[str] | None = None,
         code_workspace_path: str | None = None,
         required_units: int = 1,
+        expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         primary_parent_id: str | None = None,
         orthogonal_parallel_tracks: int | None = None,
@@ -760,12 +762,18 @@ class ExplorerAgent(BaseAgent):
                 is_baseline=is_baseline,
                 enforce_inventory_bound=(not is_baseline),
             )
+            normalized_expected_dur = (
+                int(expected_duration_seconds)
+                if (expected_duration_seconds is not None and int(expected_duration_seconds) > 0)
+                else None
+            )
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
                 parent_exploration_ids=parents,
                 code_workspace_path=code_workspace_path,
                 required_units=normalized_units,
+                expected_duration_seconds=normalized_expected_dur,
                 target_metrics=target_metrics or [],
                 mechanism_family=clean_family,
                 external_refs=clean_refs,
@@ -819,6 +827,7 @@ class ExplorerAgent(BaseAgent):
                 code_workspace_path=str(ws_path),
                 experiment_spec=spec_md,
                 required_units=sub.required_units,
+                expected_duration_seconds=sub.expected_duration_seconds,
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
                 external_refs=sub.external_refs,
@@ -871,6 +880,7 @@ class ExplorerAgent(BaseAgent):
                 parent_exploration_ids=parents,
                 provisioned_from_parent_id=chosen_parent,
                 required_units=sub.required_units,
+                expected_duration_seconds=sub.expected_duration_seconds,
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
                 external_refs=sub.external_refs,
@@ -972,6 +982,7 @@ class ExplorerAgent(BaseAgent):
         has_experiment: bool = True,
         required_units: int = 1,
         evaluation_mode: EvaluationMode = "full",
+        expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         parent_notes: dict[str, str] | None = None,
         supersede_queued_ids: list[str] | None = None,
@@ -1013,6 +1024,8 @@ class ExplorerAgent(BaseAgent):
             enforce_inventory_bound=bool(has_experiment and self.workflow.has_team_experimenter()),
         )
         updates: dict[str, Any] = {"required_units": normalized_units}
+        if expected_duration_seconds is not None and int(expected_duration_seconds) > 0:
+            updates["expected_duration_seconds"] = int(expected_duration_seconds)
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
         if mechanism_family is not None:
@@ -1173,6 +1186,7 @@ class ExplorerAgent(BaseAgent):
         publish: bool = False,
         queue_full_directly: bool = False,
         required_units: int | None = None,
+        expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
@@ -1236,6 +1250,8 @@ class ExplorerAgent(BaseAgent):
                 is_baseline=False,
                 enforce_inventory_bound=True,
             )
+            if expected_duration_seconds is not None and int(expected_duration_seconds) > 0:
+                pre_updates["expected_duration_seconds"] = int(expected_duration_seconds)
             if target_metrics is not None:
                 pre_updates["target_metrics"] = target_metrics
             if spec_md:
@@ -1669,7 +1685,9 @@ class ExperimenterAgent(BaseAgent):
                     extra_flags += f", last_cleanup_status={lease.last_cleanup_status!r}"
                 lines.append(
                     f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
-                    f"mode=`{lease.evaluation_mode}`, pid={lease.pid}{extra_flags}, "
+                    f"mode=`{lease.evaluation_mode}`"
+                    f"{f', execution_mode=`{lease.execution_mode}`' if lease.execution_mode else ''}, "
+                    f"pid={lease.pid}{extra_flags}, "
                     f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
                     f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
                 )
@@ -1759,12 +1777,15 @@ class ExperimenterAgent(BaseAgent):
         exploration_id: str | None = None,
         exploration_ids: list[str] | None = None,
         resource_ids: list[str] | None = None,
+        execution_mode: ExecutionMode | None = None,
         reason: str = "",
     ) -> dict[str, object]:
         """Claim one or more queued nodes without ending the turn.
 
         Omit `resource_ids` or pass `[]` to share work fairly with idle peers.
         Explicit IDs select units for the batch, including units you already hold.
+        Pass `execution_mode` (`'hot_reload'`, `'warm_reuse'`, or `'cold_start'`) when known so
+        live duration estimates immediately calibrate startup-load vs active-eval components.
         """
         calls = self.active_step_calls
         if calls is None or calls.expected.step not in (
@@ -1809,6 +1830,15 @@ class ExperimenterAgent(BaseAgent):
         for target_eid in targets:
             existing_lease = experiments.active_leases.get(target_eid)
             if existing_lease is not None and existing_lease.owner == self.agent_name:
+                if execution_mode is not None and existing_lease.execution_mode != execution_mode:
+                    experiments.claim_units(
+                        target_eid,
+                        owner=self.agent_name,
+                        resource_ids=resource_ids,
+                        note=reason.strip(),
+                        experimenter_model=self.agent_runtime.agent_config.model,
+                        execution_mode=execution_mode,
+                    )
                 if automatic:
                     self.claimed_in_turn.add(existing_lease.item_id)
                     leases.append(existing_lease)
@@ -1828,6 +1858,7 @@ class ExperimenterAgent(BaseAgent):
                     resource_ids=resource_ids,
                     note=reason.strip(),
                     experimenter_model=self.agent_runtime.agent_config.model,
+                    execution_mode=execution_mode,
                 )
             except ValueError as error:
                 err_msg = str(error)
@@ -1847,6 +1878,7 @@ class ExperimenterAgent(BaseAgent):
                 "claimed_ids": [lease.item_id for lease in leases],
                 "leased_units": list(leases[0].units),
                 "leases": {lease.item_id: list(lease.units) for lease in leases},
+                "estimated_seconds": {lease.item_id: lease.estimated_seconds for lease in leases},
             }
             if already_claimed_by_peer:
                 payload["already_claimed_by_peer"] = already_claimed_by_peer
@@ -1920,14 +1952,16 @@ class ExperimenterAgent(BaseAgent):
         exploration_id: str,
         state: Literal["running", "waiting_for_capacity"] = "running",
         experiment_commands: list[str] | None = None,
+        execution_mode: ExecutionMode | None = None,
         estimated_seconds: int | None = None,
+        remaining_seconds: int | None = None,
         note: str = "",
         pid: int | None = None,
         cleanup_command: str = "",
         required_units: int | None = None,
         check_after_seconds: float | None = None,
     ) -> dict[str, object]:
-        """Track a detached background run (with optional remote/cloud `cleanup_command`) or defer awaiting capacity."""
+        """Track a detached background run (with optional `execution_mode`, `remaining_seconds`, or remote `cleanup_command`) or defer awaiting capacity."""
         self.require_tool_submission("track_experiment", allow_multiple=True)
         eid = exploration_id.strip()
         if state == "waiting_for_capacity":
@@ -2003,6 +2037,7 @@ class ExperimenterAgent(BaseAgent):
                     resource_ids=None,
                     note=note.strip(),
                     experimenter_model=self.agent_runtime.agent_config.model,
+                    execution_mode=execution_mode,
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
@@ -2011,9 +2046,13 @@ class ExperimenterAgent(BaseAgent):
             lease,
         ):
             settle_lease_standby_wait(self.workflow.experiments, lease)
+        prev_exec_mode = lease.execution_mode
         lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()
+        if execution_mode is not None and lease.execution_mode != execution_mode:
+            lease.execution_mode = execution_mode
+            live_pool_updates["execution_mode"] = execution_mode
         if cleanup_command.strip():
             lease.cleanup_command = cleanup_command.strip()
         lease.interrupted = False
@@ -2023,15 +2062,19 @@ class ExperimenterAgent(BaseAgent):
             if cleaned_cmds:
                 lease.experiment_commands = tuple(cleaned_cmds)
                 live_pool_updates["experiment_commands"] = cleaned_cmds
-        if estimated_seconds is not None and int(estimated_seconds) > 0:
-            calibrated, has_mode_history = calibrate_experiment_duration_estimate(
-                self.workflow.exploration_pool.list(),
-                lease.evaluation_mode,
-            )
-            chosen_estimate = calibrated if has_mode_history else int(estimated_seconds)
-            if lease.estimated_seconds != chosen_estimate:
-                lease.estimated_seconds = chosen_estimate
-                live_pool_updates["estimated_seconds"] = chosen_estimate
+        baseline_estimate, live_target = resolve_tracked_lease_duration_targets(
+            self.workflow.exploration_pool.list(),
+            lease=lease,
+            explorer_expected_seconds=item.expected_duration_seconds,
+            execution_mode=execution_mode,
+            previous_execution_mode=prev_exec_mode,
+            explicit_estimated_seconds=estimated_seconds,
+            remaining_seconds=remaining_seconds,
+        )
+        if lease.estimated_seconds != baseline_estimate:
+            lease.estimated_seconds = baseline_estimate
+            live_pool_updates["estimated_seconds"] = baseline_estimate
+        lease.live_target_seconds = live_target
         if live_pool_updates:
             self.workflow.exploration_pool.update(eid, live_pool_updates)
         lease.check_after_seconds = max(1.0, float(check_after_seconds or 10.0))
@@ -2043,6 +2086,9 @@ class ExperimenterAgent(BaseAgent):
             "exploration_id": eid,
             "state": "running",
             "leased_units": list(lease.units),
+            "execution_mode": lease.execution_mode,
+            "estimated_seconds": lease.estimated_seconds,
+            "live_target_seconds": lease.live_target_seconds,
             "cleanup_command": lease.cleanup_command,
         }
 

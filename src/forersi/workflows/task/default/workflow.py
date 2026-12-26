@@ -1136,6 +1136,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "pid_running": bool(lease.pid is not None and is_pid_alive(lease.pid)),
                 "interrupted": bool(lease.interrupted),
                 "evaluation_mode": lease.evaluation_mode,
+                "execution_mode": lease.execution_mode,
                 "started_at_epoch": (
                     round(lease.started_at_epoch, 3)
                     if lease.started_at_epoch is not None and lease.started_at_epoch > 0.0
@@ -1147,6 +1148,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     else None
                 ),
                 "estimated_seconds": lease.estimated_seconds,
+                "live_target_seconds": lease.live_target_seconds,
                 "experiment_commands": list(lease.experiment_commands),
                 "shared_pipeline": bool(lease.shared_pipeline),
                 "co_lease_standby": bool(lease.co_lease_standby),

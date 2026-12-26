@@ -754,10 +754,19 @@ def commit_reference_adoption(
                 code_workspace_path=str(dest_ws),
                 experiment_spec=adopted_exp_spec,
                 experiment_commands=adopted_exp_commands,
+                expected_duration_seconds=(
+                    None
+                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                    else src_item.expected_duration_seconds
+                ),
                 estimated_seconds=None,
                 experiment_duration_seconds=None,
                 experiment_unit_seconds=None,
-                execution_mode=None if clear_source_evaluation else src_item.execution_mode,
+                execution_mode=(
+                    None
+                    if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                    else src_item.execution_mode
+                ),
                 startup_load_seconds=None,
                 active_eval_seconds=None,
                 active_work_seconds=None,
@@ -798,7 +807,11 @@ def commit_reference_adoption(
                     exploration_id=assigned_id,
                     experiment_commands=adopted_exp_commands,
                     estimated_seconds=None,
-                    execution_mode=None if clear_source_evaluation else src_item.execution_mode,
+                    execution_mode=(
+                        None
+                        if (clear_source_evaluation or node.new_id == BASELINE_ID)
+                        else src_item.execution_mode
+                    ),
                     experiment_summary=adopted_exp_summary or "Adopted from reference session",
                     resources_released=True,
                     measurements=adopted_measurements,
