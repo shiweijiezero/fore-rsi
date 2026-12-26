@@ -42,6 +42,7 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
+from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -484,20 +485,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         return await self.finalize_run_outcome()
 
-    async def _ensure_codebase_hotspots_if_ready(self) -> None:
-        """Populate `shared/codebase_hotspots.md` on activation/resume when a baseline checkout exists."""
-        if (
-            self.shared_directory / CODEBASE_HOTSPOTS_FILENAME
-        ).is_file() or not self.has_baseline_item():
-            return
+    def refresh_codebase_hotspots(self) -> Path | None:
+        """Refresh `shared/codebase_hotspots.md` from the top-ranked `mature` frontier checkout (or `#0`)."""
         pool_items = self.exploration_pool.list()
+        ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
         source_ws = next(
             (
                 Path(it.code_workspace_path)
-                for it in reversed(pool_items)
-                if it.status == "mature"
-                and it.code_workspace_path
-                and Path(it.code_workspace_path).is_dir()
+                for it in ranked_mature
+                if it.code_workspace_path and Path(it.code_workspace_path).is_dir()
             ),
             None,
         )
@@ -506,8 +502,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 base_it = self.exploration_pool.get(BASELINE_ID)
                 if base_it.code_workspace_path and Path(base_it.code_workspace_path).is_dir():
                     source_ws = Path(base_it.code_workspace_path)
-        if source_ws is not None:
-            await asyncio.to_thread(write_codebase_hotspots, source_ws, self.shared_directory)
+        if source_ws is None:
+            return None
+        return write_codebase_hotspots(source_ws, self.shared_directory)
+
+    async def _ensure_codebase_hotspots_if_ready(self) -> None:
+        """Populate `shared/codebase_hotspots.md` on activation/resume when a baseline checkout exists."""
+        if (
+            self.shared_directory / CODEBASE_HOTSPOTS_FILENAME
+        ).is_file() or not self.has_baseline_item():
+            return
+        await asyncio.to_thread(self.refresh_codebase_hotspots)
 
     async def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
         """Settle terminal stop vs resumable pause vs natural completion on exit."""
@@ -2415,6 +2420,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
         if demoted:
+            await asyncio.to_thread(self.refresh_codebase_hotspots)
             self.notify_knowledge_curation_progress()
         return {
             "invalidated": invalidated,

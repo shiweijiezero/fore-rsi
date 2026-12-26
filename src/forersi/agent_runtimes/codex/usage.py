@@ -334,6 +334,12 @@ def collect_single_codex_member(
             else:
                 parent_seen_events.update(snap.seen_events)
             accumulator.merge_model_usage(snap.by_model, snap.model_order)
+            accumulator.record_root_prompt_trace(
+                replace(
+                    snap.prompt_trace,
+                    conversation_key=f"codex:{rollout.name.removesuffix('.zst')}",
+                )
+            )
             if snap.current_model:
                 parent_model = snap.current_model
             if (

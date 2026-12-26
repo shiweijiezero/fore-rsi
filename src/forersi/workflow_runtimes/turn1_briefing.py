@@ -35,7 +35,6 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.cache_lifecycle import evaluate_window_lifecycle
 from forersi.agent_runtimes.usage_store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.workflows.principles import read_core_principles_text
@@ -512,24 +511,7 @@ def check_boundary_rotation_due(
     )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
         return None
-    eval_fn = getattr(agent, "evaluate_window_lifecycle_decision", None)
-    if callable(eval_fn):
-        decision = eval_fn(
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-        )
-        return decision.reason if decision.should_recycle else None
-    if (
-        agent.last_observed_prompt_tokens == 0
-        and agent.observed_compaction_events == 0
-        and agent.observed_call_count == 0
-        and rt.has_saved_conversation()
-    ):
-        agent.base_workflow.hydrate_member_prompt_trace(agent)
-    decision = evaluate_window_lifecycle(
-        latest_prompt_tokens=agent.last_observed_prompt_tokens,
-        compaction_events=agent.observed_compaction_events,
-        auto_compact_tokens=rt.effective_auto_compact_tokens(),
+    decision = agent.evaluate_window_lifecycle_decision(
         expected_wait_seconds=expected_wait_seconds,
         at_node_boundary=at_node_boundary,
     )

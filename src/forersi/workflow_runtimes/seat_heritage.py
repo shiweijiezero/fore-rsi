@@ -256,19 +256,33 @@ def _persist_seat_heritage(
 
     all_generations = list(rotation_generations)
     if runtime_live_files:
-        live_owner_label = source_label if source_label != current_label else current_label
-        cur_idx = next(
-            (idx for idx, (lbl, _) in enumerate(all_generations) if lbl == live_owner_label),
-            None,
+        already_covered = {p.resolve() for _, g_files in all_generations for p in g_files}
+        uncovered_live = tuple(
+            p for p in runtime_live_files if p.resolve() not in already_covered
         )
-        if cur_idx is not None:
-            lbl, existing_files = all_generations[cur_idx]
-            all_generations[cur_idx] = (
-                lbl,
-                tuple(resolve_heritage_transcript_paths((*existing_files, *runtime_live_files))),
+        if uncovered_live:
+            live_owner_label = source_label if source_label != current_label else current_label
+            shift_prefix = f"{live_owner_label}#shift-"
+            existing_shift_nums = [
+                int(suffix)
+                for lbl, _ in all_generations
+                if lbl.startswith(shift_prefix)
+                and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+            ]
+            if existing_shift_nums:
+                live_owner_label = f"{shift_prefix}{max(existing_shift_nums) + 1}"
+            cur_idx = next(
+                (idx for idx, (lbl, _) in enumerate(all_generations) if lbl == live_owner_label),
+                None,
             )
-        else:
-            all_generations.append((live_owner_label, runtime_live_files))
+            if cur_idx is not None:
+                lbl, existing_files = all_generations[cur_idx]
+                all_generations[cur_idx] = (
+                    lbl,
+                    tuple(resolve_heritage_transcript_paths((*existing_files, *uncovered_live))),
+                )
+            else:
+                all_generations.append((live_owner_label, uncovered_live))
 
     lineage_file = lineage_heritage_path(session_dir, wg_name, agent_short)
     live_file = live_heritage_path(session_dir, wg_name, agent_short)
@@ -277,6 +291,21 @@ def _persist_seat_heritage(
     target_gens = (
         rotation_generations if (write_rotation_files and not write_live_file) else all_generations
     )
+    # When an in-place seat advances from 1 shift (`<wg>/<agent>`) to 2+ shifts (`<wg>/<agent>#shift-1`),
+    # upgrade the legacy unnumbered shift-1 slot in place so shift 1 is never duplicated.
+    for gen_label, _ in target_gens:
+        base_member, sep, shift_num = gen_label.partition("#shift-")
+        if sep and shift_num == "1" and base_member in prior_gen_blocks:
+            old_block = prior_gen_blocks.pop(base_member, "")
+            if old_block:
+                prior_gen_blocks.setdefault(gen_label, old_block)
+            if base_member in prior_gen_order:
+                idx_old = prior_gen_order.index(base_member)
+                if gen_label in prior_gen_order:
+                    prior_gen_order.pop(idx_old)
+                else:
+                    prior_gen_order[idx_old] = gen_label
+
     for gen_label, gen_files in target_gens:
         rendered_gen = _render_generation_heritage_block(
             gen_label,
@@ -284,7 +313,7 @@ def _persist_seat_heritage(
             is_human_chat_role=is_human_chat_role,
         )
         if rendered_gen:
-            if gen_label not in prior_gen_blocks:
+            if gen_label not in prior_gen_order:
                 prior_gen_order.append(gen_label)
             prior_gen_blocks[gen_label] = rendered_gen
 

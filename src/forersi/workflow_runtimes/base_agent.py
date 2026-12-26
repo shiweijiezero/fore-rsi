@@ -290,6 +290,7 @@ class BaseAgent:
             workflow.member_tool_call_counts.get(self.get_full_name(), 0),
         )
         self.agent_runtime.skill_directories = self.mounted_skill_directories()
+        self.agent_runtime.bind_cache_sample_pool(workflow.endpoint_cache_sample_pool)
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,
@@ -2555,6 +2556,7 @@ class BaseAgent:
     ) -> WindowLifecycleDecision:
         """Evaluate vendor-aware and empirically calibrated KV-cache retention vs. lean recycling."""
         rt = self.agent_runtime
+        self.base_workflow.ensure_endpoint_cache_samples_hydrated()
         if (
             self.last_observed_prompt_tokens == 0
             and self.observed_compaction_events == 0
@@ -2958,6 +2960,26 @@ class BaseAgent:
                 calls.outcome = "not_submitted"
         return calls.outcome
 
+    def _build_interactive_compaction_reanchor_payload(self) -> str:
+        """Assemble uncapped 4D re-anchor context (`operator_intent.md`, heritage, register) for interactive `Coordinator`."""
+        intent_session_dir = self.resolve_operator_intent_session_dir()
+        _, current_digest, _, full_intent_text = read_operator_intent_snapshot(intent_session_dir)
+        intent_block = ""
+        if current_digest:
+            intent_block, _ = format_operator_intent_context_block(intent_session_dir)
+            self.last_dispatched_operator_intent_digest = current_digest
+            self.last_dispatched_operator_intent_blocks = read_operator_intent_block_signatures(
+                full_intent_text
+            )
+            self._commit_delivered_operator_intent()
+        compaction_note = build_agent_compaction_note(self).strip()
+        reg_text = ""
+        reg_path = self.persistent_register_path()
+        if reg_path is not None and reg_path.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                reg_text = reg_path.read_text(encoding="utf-8", errors="replace").strip()
+        return "\n\n".join(part for part in (intent_block, compaction_note, reg_text) if part)
+
     def observe_tool_submission(self, tool: AgentTool) -> AgentTool:
         """Wrap `tool` to record accepted submissions and `ToolError` rejections per step attempt."""
         from mcp.server.mcpserver.exceptions import ToolError
@@ -3004,19 +3026,39 @@ class BaseAgent:
                     step=step_tool_calls.expected.step,
                     attempt=step_tool_calls.attempt_number,
                 )
+            folded_result = fold_oversized_mcp_result(
+                result,
+                log_directory=self.agent_runtime.tool_output_spill_directory(),
+                tool_name=tool.__name__,
+            )
             if (
                 self.agent_runtime.operator_chat_owned
-                and isinstance(result, dict)
+                and isinstance(folded_result, dict)
                 and tool.__name__ != "rotate_coordinator_session"
             ):
                 with suppress(OSError, ValueError, sqlite3.Error):
                     self.base_workflow.record_member_turn_usage(self)
+                if (
+                    self.consume_compaction_notice()
+                    or self.observed_compaction_events > self.last_reanchored_compaction_events
+                ):
+                    self.last_reanchored_compaction_events = self.observed_compaction_events
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        await asyncio.to_thread(refresh_seat_live_heritage, self)
+                    reanchor_payload = await asyncio.to_thread(
+                        self._build_interactive_compaction_reanchor_payload
+                    )
+                    if reanchor_payload:
+                        folded_result = {
+                            **folded_result,
+                            "context_reanchor_notice": reanchor_payload,
+                        }
                 rotation_reason = self.evaluate_window_lifecycle_decision().reason
                 if rotation_reason is not None and not getattr(
                     self, "operator_rotation_requested", False
                 ):
-                    result = {
-                        **result,
+                    folded_result = {
+                        **folded_result,
                         "context_rotation_notice": (
                             f"Heads-up ({rotation_reason}): your Coordinator conversation has "
                             "gone through multiple context compactions. After answering the "
@@ -3026,37 +3068,7 @@ class BaseAgent:
                             "live ledgers), and call `rotate_coordinator_session` once they agree."
                         ),
                     }
-                elif (
-                    self.compaction_detected_since_last_step
-                    or self.observed_compaction_events > self.last_reanchored_compaction_events
-                ):
-                    heritage_path: Path | None = None
-                    with suppress(OSError, sqlite3.Error, ValueError):
-                        heritage_path = await asyncio.to_thread(refresh_seat_live_heritage, self)
-                    reg_path = self.persistent_register_path()
-                    extra_refs = "".join(
-                        f", `{p}`"
-                        for p in (heritage_path, reg_path)
-                        if p is not None and p.is_file()
-                    )
-                    heritage_clause = (
-                        f" (including your 100% uncapped noise-stripped user-assistant dialogue heritage from turn 1 at `{heritage_path}`)"
-                        if heritage_path is not None and heritage_path.is_file()
-                        else ""
-                    )
-                    result = {
-                        **result,
-                        "context_reanchor_notice": (
-                            "Your earlier context just compacted, so please re-read "
-                            f"`shared/operator_intent.md`{extra_refs}"
-                            f"{heritage_clause} in full before updating task requirements or steering teammates."
-                        ),
-                    }
-            return fold_oversized_mcp_result(
-                result,
-                log_directory=self.agent_runtime.tool_output_spill_directory(),
-                tool_name=tool.__name__,
-            )
+            return folded_result
 
         return observed
 

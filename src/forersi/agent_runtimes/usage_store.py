@@ -350,6 +350,9 @@ class MemberUsage:
     usage: TokenUsage
     by_model: dict[str, TokenUsage] = field(default_factory=dict)
     active_prompt_trace: PromptTokenTrace | None = field(default=None, compare=False, repr=False)
+    root_prompt_traces: tuple[PromptTokenTrace, ...] = field(
+        default=(), compare=False, repr=False
+    )
 
     def to_dict(self) -> dict[str, object]:
         """Serialize member usage for `runtime/usage.json`."""
@@ -398,6 +401,12 @@ class MemberAccumulator:
         self.harness = harness
         self.by_model: dict[str, TokenUsage] = defaultdict(TokenUsage)
         self.model_order: list[str] = []
+        self.root_prompt_traces: list[PromptTokenTrace] = []
+
+    def record_root_prompt_trace(self, trace: PromptTokenTrace) -> None:
+        """Record a root/parent conversation's `PromptTokenTrace` for session-wide cache calibration."""
+        if trace.cache_gap_samples:
+            self.root_prompt_traces.append(trace)
 
     def merge_model_usage(
         self,
@@ -431,6 +440,7 @@ class MemberAccumulator:
             usage=total,
             by_model=dict(self.by_model),
             active_prompt_trace=active_prompt_trace,
+            root_prompt_traces=tuple(self.root_prompt_traces),
         )
 
 
@@ -714,6 +724,7 @@ class PromptTracker:
             cache_read_ratio=round(ratio, 4),
             prompt_tokens=cacheable_prefix,
             sample_seq=sample_seq,
+            observed_at_epoch=round(cur_ts, 3),
         )
 
     def commit_active(self) -> None:

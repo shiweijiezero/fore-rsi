@@ -51,12 +51,16 @@ type CacheRetentionMechanism = Literal[
 __all__ = [
     "CacheGapSample",
     "CacheRetentionMechanism",
+    "EndpointCacheSamplePool",
     "VendorCacheProfile",
     "WindowLifecycleDecision",
     "calibrate_effective_cache_horizon",
     "evaluate_window_lifecycle",
+    "normalize_cache_endpoint_key",
     "resolve_vendor_cache_profile",
 ]
+
+_MAX_ENDPOINT_CACHE_SAMPLES = 64
 
 _DEFAULT_LEAN_WAKE_PROMPT_TOKENS = 16_000
 _MIN_CALIBRATED_PROMPT_TOKENS = 2_048
@@ -130,6 +134,113 @@ class CacheGapSample:
     cache_read_ratio: float
     prompt_tokens: int
     sample_seq: int = 0
+    observed_at_epoch: float = 0.0
+
+
+def normalize_cache_endpoint_key(
+    harness: str,
+    vendor_family: str,
+    model: str | None,
+) -> tuple[str, str, str]:
+    """Build a canonical `(harness, vendor_family, model_slug)` key shared across seats on one endpoint."""
+    raw_h = harness.strip().lower().removeprefix("ephemeral:")
+    if raw_h == "antigravity":
+        norm_h = "agy"
+    elif raw_h == "claude_code":
+        norm_h = "claude"
+    else:
+        norm_h = raw_h or "default"
+    norm_vendor = vendor_family.strip().lower() or "default"
+    raw_m = (model or "").strip().lower()
+    if raw_m.startswith("<") and raw_m.endswith(">"):
+        raw_m = ""
+    bare_m = raw_m.rsplit("/", 1)[-1] if "/" in raw_m else raw_m
+    return (norm_h, norm_vendor, bare_m)
+
+
+class EndpointCacheSamplePool:
+    """Session-wide ring buffer sharing empirical `CacheGapSample` curves across seats and rotations.
+
+    Keyed by `(canonical_harness, vendor_family, normalized_model)` so generational seat handoffs
+    (`explorer-1 -> explorer-1-2`), concurrent sibling seats hitting the same cluster or API tier,
+    attached sidecars, and `forersi resume` share chronological `(idle_gap_seconds, cache_read_ratio)`
+    evidence instead of resetting to nominal cache horizons on every rotation.
+    """
+
+    def __init__(self, *, max_samples_per_endpoint: int = _MAX_ENDPOINT_CACHE_SAMPLES) -> None:
+        """Initialize an empty per-endpoint sample store."""
+        self._max_samples = max(8, int(max_samples_per_endpoint))
+        self._by_endpoint: dict[tuple[str, str, str], dict[tuple[str, int], CacheGapSample]] = {}
+        self._unsequenced_counter = 0
+
+    def record_samples(
+        self,
+        *,
+        harness: str,
+        vendor_family: str,
+        model: str | None,
+        conversation_key: str,
+        samples: Sequence[CacheGapSample],
+    ) -> None:
+        """Merge `samples` into the endpoint's chronological ring buffer with `(conversation, seq)` dedup."""
+        if not samples:
+            return
+        ep_key = normalize_cache_endpoint_key(harness, vendor_family, model)
+        bucket = self._by_endpoint.setdefault(ep_key, {})
+        conv = conversation_key.strip() or "default"
+        for sample in samples:
+            if sample.sample_seq > 0:
+                seq_key = sample.sample_seq
+            else:
+                self._unsequenced_counter -= 1
+                seq_key = self._unsequenced_counter
+            bucket[(conv, seq_key)] = sample
+        if len(bucket) > 1:
+            ordered_items = sorted(
+                bucket.items(),
+                key=lambda pair: (
+                    pair[1].observed_at_epoch > 0.0,
+                    pair[1].observed_at_epoch,
+                    pair[0][0],
+                    pair[1].sample_seq,
+                ),
+            )
+            if len(ordered_items) > self._max_samples:
+                ordered_items = ordered_items[-self._max_samples :]
+            self._by_endpoint[ep_key] = dict(ordered_items)
+
+    def get_samples(
+        self,
+        *,
+        harness: str,
+        vendor_family: str,
+        model: str | None,
+    ) -> tuple[CacheGapSample, ...]:
+        """Return chronological `CacheGapSample` observations recorded for `(harness, vendor_family, model)`."""
+        ep_key = normalize_cache_endpoint_key(harness, vendor_family, model)
+        bucket = self._by_endpoint.get(ep_key)
+        if bucket:
+            return tuple(bucket.values())
+        if ep_key[2]:
+            wildcard = self._by_endpoint.get((ep_key[0], ep_key[1], ""))
+            if wildcard:
+                return tuple(wildcard.values())
+        else:
+            merged: list[tuple[tuple[str, int], CacheGapSample]] = []
+            for (h_key, v_key, _), cand_bucket in self._by_endpoint.items():
+                if h_key == ep_key[0] and v_key == ep_key[1]:
+                    merged.extend(cand_bucket.items())
+            if merged:
+                merged.sort(
+                    key=lambda pair: (
+                        pair[1].observed_at_epoch > 0.0,
+                        pair[1].observed_at_epoch,
+                        pair[0][0],
+                        pair[1].sample_seq,
+                    )
+                )
+                return tuple(item[1] for item in merged[-self._max_samples :])
+        return ()
 
 
 @dataclass(frozen=True, slots=True)

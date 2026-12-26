@@ -234,6 +234,9 @@ def collect_single_claude_member(
                 strict_io=True,
             )
             acc.merge_model_usage(snap.by_model, snap.model_order)
+            acc.record_root_prompt_trace(
+                replace(snap.prompt_trace, conversation_key=f"claude:{tpath.stem}")
+            )
             if active_filename and tpath.name == active_filename:
                 active_prompt_trace = replace(
                     snap.prompt_trace,

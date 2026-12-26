@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from abc import ABC, abstractmethod
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
@@ -45,6 +45,7 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.cache_lifecycle import (
     CacheGapSample,
+    EndpointCacheSamplePool,
     VendorCacheProfile,
     calibrate_effective_cache_horizon,
     resolve_vendor_cache_profile,
@@ -92,7 +93,6 @@ AGENT_TOOL_CALLS_METADATA_KEY = "forersi_tool_calls"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
-_MAX_OBSERVED_CACHE_GAP_SAMPLES = 64
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -316,12 +316,12 @@ class AgentRuntime(ABC):
         self.config_restart_pending = False
         self.profile_reload_pending = False
         self.pending_missing_session_briefing_reason: str | None = None
-        self._observed_cache_gap_by_key: OrderedDict[tuple[str, int], CacheGapSample] = (
-            OrderedDict()
-        )
-        self._unsequenced_cache_sample_counter = 0
-        self._cache_samples_model_key: str | None = None
+        self._cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
         self._headless_keepalive_task: asyncio.Task[None] | None = None
+
+    def bind_cache_sample_pool(self, pool: EndpointCacheSamplePool) -> None:
+        """Bind this runtime to the shared session-wide `EndpointCacheSamplePool`."""
+        self._cache_sample_pool = pool
 
     def consume_missing_session_briefing_reason(self) -> str | None:
         """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
@@ -1697,37 +1697,41 @@ class AgentRuntime(ABC):
         self,
         conversation_key: str,
         samples: Sequence[CacheGapSample],
+        *,
+        model_override: str | None = None,
     ) -> None:
-        """Record monotonically sequenced `(idle_gap_seconds, cache_read_ratio)` observations."""
+        """Record `(idle_gap_seconds, cache_read_ratio)` observations into the shared endpoint pool."""
         if not samples:
             return
-        cur_model = (self.active_model_identifier() or "").strip().lower() or None
-        if cur_model != self._cache_samples_model_key:
-            self._observed_cache_gap_by_key.clear()
-            self._unsequenced_cache_sample_counter = 0
-            self._cache_samples_model_key = cur_model
-        conv = conversation_key.strip() or "default"
-        for sample in samples:
-            if sample.sample_seq > 0:
-                seq_key = sample.sample_seq
-            else:
-                self._unsequenced_cache_sample_counter -= 1
-                seq_key = self._unsequenced_cache_sample_counter
-            sample_key = (conv, seq_key)
-            self._observed_cache_gap_by_key[sample_key] = sample
-            self._observed_cache_gap_by_key.move_to_end(sample_key)
-        while len(self._observed_cache_gap_by_key) > _MAX_OBSERVED_CACHE_GAP_SAMPLES:
-            self._observed_cache_gap_by_key.popitem(last=False)
+        profile = self.vendor_cache_profile()
+        eff_model = (model_override or "").strip() or self.active_model_identifier()
+        self._cache_sample_pool.record_samples(
+            harness=self.harness_name,
+            vendor_family=profile.vendor_family,
+            model=eff_model,
+            conversation_key=conversation_key,
+            samples=samples,
+        )
 
     def cache_gap_samples(self) -> tuple[CacheGapSample, ...]:
-        """Return recent empirical `(idle_gap_seconds, cache_read_ratio)` samples on this backend."""
-        return tuple(self._observed_cache_gap_by_key.values())
+        """Return empirical `(idle_gap_seconds, cache_read_ratio)` samples shared on this endpoint."""
+        profile = self.vendor_cache_profile()
+        return self._cache_sample_pool.get_samples(
+            harness=self.harness_name,
+            vendor_family=profile.vendor_family,
+            model=self.active_model_identifier(),
+        )
 
     def _calibrated_cache_horizon_seconds(self) -> float:
         """Return the empirically calibrated KV-cache retention horizon (`seconds`) on this backend."""
+        profile = self.vendor_cache_profile()
         return calibrate_effective_cache_horizon(
-            self.vendor_cache_profile(),
-            tuple(self._observed_cache_gap_by_key.values()),
+            profile,
+            self._cache_sample_pool.get_samples(
+                harness=self.harness_name,
+                vendor_family=profile.vendor_family,
+                model=self.active_model_identifier(),
+            ),
         ).effective_horizon_seconds
 
     def tool_output_spill_directory(self) -> Path:

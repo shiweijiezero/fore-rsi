@@ -26,7 +26,6 @@ from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.prompt_renderer import format_human_catalog_summary, merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import ModelSettings, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -1741,28 +1740,7 @@ class ExplorerPoolDriver:
                 self.workflow.refresh_baseline_profile_calibration()
 
             promoted_item = self.workflow.exploration_pool.get(eid)
-            has_other_metric_champion = any(
-                it.exploration_id not in (BASELINE_ID, eid)
-                and it.status == "mature"
-                and bool(it.adopted_conditions)
-                for it in self.workflow.exploration_pool.list()
-            )
-            should_refresh_hotspots = (
-                is_base
-                or bool(verdict.adopted_conditions)
-                or not has_other_metric_champion
-                or not (self.workflow.shared_directory / "codebase_hotspots.md").is_file()
-            )
-            if (
-                should_refresh_hotspots
-                and promoted_item.code_workspace_path
-                and Path(promoted_item.code_workspace_path).is_dir()
-            ):
-                await asyncio.to_thread(
-                    write_codebase_hotspots,
-                    Path(promoted_item.code_workspace_path),
-                    self.workflow.shared_directory,
-                )
+            await asyncio.to_thread(self.workflow.refresh_codebase_hotspots)
             is_closeout_candidate = bool(
                 check.stop_confirmation is not None or (is_finish and not is_base)
             )
@@ -2073,12 +2051,7 @@ class ExplorerPoolDriver:
         self.workflow.checkpoint.baseline_settled = True
         self.workflow.refresh_baseline_profile_calibration()
         promoted_item = self.workflow.exploration_pool.get(BASELINE_ID)
-        if promoted_item.code_workspace_path and Path(promoted_item.code_workspace_path).is_dir():
-            await asyncio.to_thread(
-                write_codebase_hotspots,
-                Path(promoted_item.code_workspace_path),
-                self.workflow.shared_directory,
-            )
+        await asyncio.to_thread(self.workflow.refresh_codebase_hotspots)
         await self.workflow.promotion_hooks.schedule_or_await(
             promoted_item,
             prior_status=prior_status,
