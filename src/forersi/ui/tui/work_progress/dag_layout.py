@@ -58,6 +58,7 @@ __all__ = [
     "WATCHDOG_GUTTER_WIDTH",
     "CardMetricRow",
     "GraphNode",
+    "ProvisionalNode",
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
@@ -79,7 +80,25 @@ __all__ = [
     "wrap_card_title",
 ]
 
-type GraphNode = ExplorationItem | Path
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalNode:
+    """Read-only view projection of an authoring seat working in a pre-node direction/study step."""
+
+    workgroup: str
+    agent: str
+    role: str
+    step: str
+    state: str = "running"
+    turn_started_at_seconds: float | None = None
+    model: str | None = None
+    effort: str | None = None
+    specialty: str | None = None
+    active_subagents: int = 0
+    max_subagents: int | None = None
+
+
+type GraphNode = ExplorationItem | ProvisionalNode | Path
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
@@ -501,9 +520,11 @@ def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int
 
 
 def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:
-    """Return whether two `GraphNode` values identify the same exploration ID or report `Path`."""
+    """Return whether two `GraphNode` values identify the same node, provisional seat, or report."""
     if isinstance(left, ExplorationItem) and isinstance(right, ExplorationItem):
         return left.exploration_id == right.exploration_id
+    if isinstance(left, ProvisionalNode) and isinstance(right, ProvisionalNode):
+        return (left.workgroup, left.agent) == (right.workgroup, right.agent)
     return left == right
 
 
@@ -834,10 +855,7 @@ def _pack_title_unit_spans(
         if e0 - s0 >= 2 and cell_width(_join_title_units(units[s1:e1])) < 4:
             cand_line1 = _join_title_units(units[s0 : e0 - 1])
             cand_line2 = _join_title_units(units[e0 - 1 : e1])
-            if (
-                cell_width(cand_line2) <= inner_width
-                and cell_width(cand_line1) >= inner_width - 4
-            ):
+            if cell_width(cand_line2) <= inner_width and cell_width(cand_line1) >= inner_width - 4:
                 spans = [(s0, e0 - 1), (e0 - 1, e1)]
     return spans
 
@@ -1361,10 +1379,15 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
         )
 
     prefix_cells = (cell_width(card.id_prefix) + 1) if card.id_prefix else 0
-    resolved_titles = card.title_lines or wrap_card_title(
-        card.title,
-        max(8, card.width - 4 - prefix_cells),
-    )
+    if card.title_lines:
+        resolved_titles: Sequence[str] = card.title_lines
+    elif card.title.strip():
+        resolved_titles = wrap_card_title(
+            card.title,
+            max(8, card.width - 4 - prefix_cells),
+        )
+    else:
+        resolved_titles = ()
     title_rows = [
         format_title_row(card, line_text, show_prefix=(idx == 0))
         for idx, line_text in enumerate(resolved_titles)

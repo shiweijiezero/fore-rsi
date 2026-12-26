@@ -783,6 +783,9 @@ class ExplorerPoolDriver:
                     ),
                     prose_fix_used=slot.prose_fix_used,
                     dormant=not is_spawned,
+                    no_viable_direction_parked=(
+                        slot.no_viable_direction_parked and slot.active_item_id is None
+                    ),
                     latest_working_mode_reflection=slot.latest_working_mode_reflection,
                 )
             )

@@ -28,6 +28,7 @@ from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
@@ -370,8 +371,16 @@ class SupervisorAgent(BaseAgent):
         )
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
-        return (self.active_candidate_id,) if self.active_candidate_id else ()
+        """Expose the active unsettled candidate workflow ID for `agent_states.json` and per-node usage."""
+        cid = self.active_candidate_id
+        if not cid:
+            return ()
+        with suppress(FileNotFoundError, OSError, sqlite3.Error, ValueError):
+            item = self.workflow.exploration_pool.get(cid)
+            if item.status not in ACTIVE_EXPLORATION_STATUSES or item.branch_stop_reason:
+                self.active_candidate_id = None
+                return ()
+        return (cid,)
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while waiting at zero tokens on a live running inner session or blind review."""
@@ -877,7 +886,7 @@ class SupervisorAgent(BaseAgent):
             )
         if cid == BASELINE_ID:
             self.workflow.checkpoint.cold_start_baseline = not is_seeded_base
-        self.active_candidate_id = cid
+        self.active_candidate_id = cid if created.status in ACTIVE_EXPLORATION_STATUSES else None
         self.workflow.save_checkpoint()
         rec_path = (
             self.workflow.exploration_pool.item_directory(cid, created.name)

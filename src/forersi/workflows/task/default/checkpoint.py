@@ -70,6 +70,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     suggested_direction: str | None = None
     prose_fix_used: bool = False
     dormant: bool = False
+    no_viable_direction_parked: bool = False
     latest_working_mode_reflection: str = ""
 
 

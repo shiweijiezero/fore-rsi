@@ -566,6 +566,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     inner_dir=inner_dir,
                     inner_snap=inner_snap,
                 ):
+                    _clear_settled_or_baseline_active_candidate(workflow, supervisor)
                     workflow.checkpoint.supervisor_review_number = next_review_num
                     workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
                     workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
@@ -718,6 +719,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 workflow.checkpoint.observing_candidate_id = None
 
         if decision.action == "observe":
+            _clear_settled_or_baseline_active_candidate(workflow, supervisor)
             if active_hyp is not None:
                 last_reviewed_overlay_settled = await asyncio.to_thread(
                     count_settled_nodes_for_workflow_source,
@@ -1179,6 +1181,23 @@ def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | Non
         "workspaces_directory": str((inner_dir / "workspaces").resolve()),
         "explorations_directory": str((inner_dir / EXPLORATIONS_DIR_NAME).resolve()),
     }
+
+
+def _clear_settled_or_baseline_active_candidate(
+    workflow: RsiDefaultWorkflow,
+    supervisor: SupervisorAgent,
+) -> None:
+    """Clear `supervisor.active_candidate_id` before `SLEEP_MONITOR_INNER` when `#0` or settled."""
+    cid = supervisor.active_candidate_id
+    if not cid:
+        return
+    if cid == BASELINE_ID:
+        supervisor.active_candidate_id = None
+        return
+    with suppress(FileNotFoundError, OSError, sqlite3.Error, ValueError):
+        item = workflow.exploration_pool.get(cid)
+        if item.status not in ACTIVE_EXPLORATION_STATUSES or item.branch_stop_reason:
+            supervisor.active_candidate_id = None
 
 
 def can_complete_single_step_observation(

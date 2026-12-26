@@ -23,6 +23,7 @@ live sessions and historical `lineage.sqlite3` databases:
 
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -31,6 +32,7 @@ from typing import Literal
 
 from rich.text import Text
 
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.workflow_runtimes.activity_log import (
     ACTIVITY_LOG_FILENAME,
@@ -41,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_minute_duration,
     merge_closed_active_work_interval,
 )
+from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import (
     ActiveClockWindow,
@@ -56,6 +59,11 @@ type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewin
 
 _EXPLORING_ACTIVITY_KINDS: frozenset[str] = frozenset({"working", "supervising", "execution"})
 _REVIEW_ACTIVITY_KINDS: frozenset[str] = frozenset({"reviewing", "verification"})
+_PRENODE_CONTIGUITY_MAX_GAP_SECONDS = 12.0
+_PRENODE_NON_SELF_LOOP_STEPS: frozenset[str] = frozenset(
+    {"diagnose_inner", "scope_and_design", "evolve_or_observe", "settle_turn"}
+)
+_PRENODE_CYCLE_TERMINAL_STEPS: frozenset[str] = frozenset({"evolve_or_observe", "settle_turn"})
 
 _ACTIVE_PHASE_STYLES: dict[ActiveNodePhase, str] = {
     "exploring": f"bold {COLOR_BLUE}",
@@ -67,6 +75,7 @@ _ACTIVE_PHASE_STYLES: dict[ActiveNodePhase, str] = {
 __all__ = [
     "ActiveLeaseTiming",
     "ActiveNodePhase",
+    "LiveActiveClock",
     "NodePhaseTimings",
     "PhaseTimingPollCache",
     "SessionPhaseTimingContext",
@@ -76,8 +85,10 @@ __all__ = [
     "is_active_lease_standby",
     "is_co_lease_standby_node",
     "minute_display_bucket",
+    "provisional_timing_signature",
     "reserved_card_status_template",
     "resolve_node_phase_timings",
+    "resolve_provisional_elapsed_seconds",
 ]
 
 
@@ -145,6 +156,16 @@ class NodePhaseTimings:
 
 
 @dataclass(frozen=True, slots=True)
+class _PrenodeCycleSpan:
+    """Closed pre-node active-clock duration and end anchor for one in-flight authoring cycle."""
+
+    accumulated_seconds: float
+    last_end_seconds: float
+    last_step: str
+    last_agent: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class SessionPhaseTimingContext:
     """Immutable off-thread index of session activity intervals, queue waits, and active leases."""
 
@@ -173,6 +194,9 @@ class SessionPhaseTimingContext:
     )
     recorded_queued_by_node: Mapping[str, float] = field(default_factory=dict)
     active_leases_by_node: Mapping[str, ActiveLeaseTiming] = field(default_factory=dict)
+    closed_prenode_by_seat: Mapping[tuple[str, str, int], _PrenodeCycleSpan] = field(
+        default_factory=dict
+    )
 
     def lease_status_signature(
         self,
@@ -201,6 +225,73 @@ class SessionPhaseTimingContext:
         )
 
 
+@dataclass(slots=True)
+class LiveActiveClock:
+    """Monotonic 1-second active session clock interpolator freezing cleanly when paused."""
+
+    _anchor_base: float | None = None
+    _anchor_mono: float = 0.0
+    _high_water: float | None = None
+    last_tick_second: int = -1
+
+    def reset_live_watermark(self) -> None:
+        """Clear live interpolation high-water mark once a session pauses or finishes."""
+        self._high_water = None
+        self.last_tick_second = -1
+
+    def resolve(
+        self,
+        *,
+        show_live_progress: bool,
+        workflow_state: WorkflowState | None,
+        context: SessionPhaseTimingContext,
+        fallback_active_seconds: float | None,
+        has_running_member_turns: bool,
+        now_epoch: float | None = None,
+    ) -> float | None:
+        """Return monotonic active seconds while running, or static saved elapsed when paused."""
+        if not show_live_progress:
+            return (
+                context.saved_elapsed
+                if context.saved_elapsed is not None
+                else fallback_active_seconds
+            )
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        candidate: float | None = None
+        if workflow_state == WorkflowState.RUNNING and context.elapsed_anchor is not None:
+            saved_elapsed, wall_end = context.elapsed_anchor
+            candidate = saved_elapsed + max(0.0, current_epoch - wall_end)
+        else:
+            raw_base = (
+                context.saved_elapsed
+                if context.saved_elapsed is not None
+                else fallback_active_seconds
+            )
+            if raw_base is not None:
+                base_active = float(raw_base)
+                now_mono = time.monotonic()
+                if self._anchor_base != base_active:
+                    self._anchor_base = base_active
+                    self._anchor_mono = now_mono
+                has_live_work = bool(
+                    context.live_turn_starts_by_node
+                    or context.active_leases_by_node
+                    or context.queued_starts_by_node
+                    or has_running_member_turns
+                )
+                candidate = (
+                    base_active + max(0.0, now_mono - self._anchor_mono)
+                    if has_live_work
+                    else base_active
+                )
+        if candidate is None:
+            return None
+        if self._high_water is not None and candidate < self._high_water:
+            return self._high_water
+        self._high_water = candidate
+        return candidate
+
+
 class PhaseTimingPollCache:
     """Incremental mtime-guarded builder for `SessionPhaseTimingContext` inside `SessionPollCache`."""
 
@@ -222,6 +313,7 @@ class PhaseTimingPollCache:
         self._closed_measuring: dict[str, tuple[tuple[float, float], ...]] = {}
         self._closed_review: dict[str, tuple[tuple[float, float], ...]] = {}
         self._multi_review: dict[str, float] = {}
+        self._closed_prenode: dict[tuple[str, str, int], _PrenodeCycleSpan] = {}
         self._combined_sig: object = None
         self._cached_context = SessionPhaseTimingContext()
 
@@ -252,9 +344,21 @@ class PhaseTimingPollCache:
         if combined == self._combined_sig:
             return self._cached_context
 
-        if act_sig != self._activity_sig:
-            self._rebuild_activity_index(sub_bindings)
-            self._activity_sig = act_sig
+        saved_elapsed: float | None = None
+        active_windows: tuple[ActiveClockWindow, ...] = ()
+        elapsed_anchor: tuple[float, float] | None = None
+        if elapsed_sig is not None:
+            saved_elapsed, active_windows = read_task_active_windows(self.session_directory)
+            if saved_elapsed is not None and active_windows:
+                last_win = active_windows[-1]
+                if last_win.wall_end > 0.0:
+                    elapsed_anchor = (float(saved_elapsed), float(last_win.wall_end))
+
+        pause_boundaries = tuple(win.end_elapsed for win in active_windows[:-1])
+        act_with_pauses_sig = (act_sig, pause_boundaries)
+        if act_with_pauses_sig != self._activity_sig:
+            self._rebuild_activity_index(sub_bindings, pause_boundaries=pause_boundaries)
+            self._activity_sig = act_with_pauses_sig
 
         states = (
             raw_agent_states
@@ -266,16 +370,6 @@ class PhaseTimingPollCache:
             if raw_checkpoint is not None
             else (read_json_file_dict(self.checkpoint_path) if ckpt_sig is not None else None)
         )
-
-        saved_elapsed: float | None = None
-        active_windows: tuple[ActiveClockWindow, ...] = ()
-        elapsed_anchor: tuple[float, float] | None = None
-        if elapsed_sig is not None:
-            saved_elapsed, active_windows = read_task_active_windows(self.session_directory)
-            if saved_elapsed is not None and active_windows:
-                last_win = active_windows[-1]
-                if last_win.wall_end > 0.0:
-                    elapsed_anchor = (float(saved_elapsed), float(last_win.wall_end))
 
         live_turns: dict[str, list[tuple[ActiveNodePhase, float]]] = defaultdict(list)
         sole_measuring: set[str] = set()
@@ -402,10 +496,16 @@ class PhaseTimingPollCache:
             queued_starts_by_node=queued_starts,
             recorded_queued_by_node=recorded_queued,
             active_leases_by_node=active_leases,
+            closed_prenode_by_seat=self._closed_prenode,
         )
         return self._cached_context
 
-    def _rebuild_activity_index(self, sub_bindings: Sequence[object]) -> None:
+    def _rebuild_activity_index(
+        self,
+        sub_bindings: Sequence[object],
+        *,
+        pause_boundaries: Sequence[float] = (),
+    ) -> None:
         """Index `runtime/activity.jsonl` (and sidecar ledgers) into merged per-node 1D intervals."""
         records = list(read_activity_records(self.session_directory))
         for binding in sub_bindings:
@@ -424,10 +524,36 @@ class PhaseTimingPollCache:
         meas_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
         rev_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
         rev_multi_credit: dict[str, float] = defaultdict(float)
+        prenode_spans: dict[tuple[str, str, int], _PrenodeCycleSpan] = {}
 
         for rec in records:
-            if not rec.node_ids or rec.end_seconds <= rec.start_seconds:
+            if rec.end_seconds <= rec.start_seconds:
                 continue
+            seat_key = _canonical_prenode_seat_key(rec.workgroup, rec.agent)
+            if not rec.node_ids:
+                if rec.kind in _EXPLORING_ACTIVITY_KINDS:
+                    span_dur = rec.end_seconds - rec.start_seconds
+                    step_low = rec.step.strip().lower()
+                    agent_low = rec.agent.strip().lower()
+                    prior_span = prenode_spans.get(seat_key)
+                    if prior_span is not None and _continues_same_prenode_cycle(
+                        prior_span,
+                        next_step=step_low,
+                        next_agent=agent_low,
+                        next_start_seconds=rec.start_seconds,
+                        pause_boundaries=pause_boundaries,
+                    ):
+                        acc_dur = prior_span.accumulated_seconds + span_dur
+                    else:
+                        acc_dur = span_dur
+                    prenode_spans[seat_key] = _PrenodeCycleSpan(
+                        accumulated_seconds=acc_dur,
+                        last_end_seconds=rec.end_seconds,
+                        last_step=step_low,
+                        last_agent=agent_low,
+                    )
+                continue
+            prenode_spans.pop(seat_key, None)
             kind = rec.kind
             role_low = rec.role.lower()
             span = rec.end_seconds - rec.start_seconds
@@ -464,6 +590,9 @@ class PhaseTimingPollCache:
         self._closed_measuring = {k: tuple(v) for k, v in meas_intervals.items()}
         self._closed_review = {k: tuple(v) for k, v in rev_intervals.items()}
         self._multi_review = dict(rev_multi_credit)
+        self._closed_prenode = {
+            k: v for k, v in prenode_spans.items() if v.accumulated_seconds > 0.0
+        }
 
 
 def extract_active_leases_from_snapshots(
@@ -883,9 +1012,15 @@ def resolve_node_phase_timings(
             active_phase = "queued"
         elif status == "experimenting":
             active_phase = "experimenting"
-        elif status == "pending_confirmation" or subphase == "blind_check":
+        elif subphase == "reviewing":
             active_phase = "reviewing"
-        elif status in ("exploring", "approved") and subphase != "waiting":
+        elif status == "pending_confirmation":
+            active_phase = (
+                "reviewing"
+                if any(ph == "reviewing" for ph, _ in context.live_turn_starts_by_node.get(eid, ()))
+                else None
+            )
+        elif status in ("exploring", "approved") and subphase is None:
             active_phase = "exploring"
 
     closed_exp = list(context.closed_exploring_by_node.get(eid, ()))
@@ -1159,7 +1294,7 @@ def resolve_node_phase_timings(
     has_rev_hist = (
         active_phase == "reviewing"
         or status == "pending_confirmation"
-        or subphase == "blind_check"
+        or subphase in ("reviewing", "queued_for_review")
         or rev_s > 0
     )
 
@@ -1444,10 +1579,99 @@ def _resolve_live_round_display_estimate(
     return max(base, live_round_s)
 
 
+def resolve_provisional_elapsed_seconds(
+    turn_started_at_seconds: float | None,
+    *,
+    workgroup: str,
+    agent: str,
+    step: str = "",
+    show_live_progress: bool,
+    live_active_seconds: float | None,
+    context: SessionPhaseTimingContext,
+) -> tuple[int, bool]:
+    """Resolve `(elapsed_seconds, has_elapsed)` for the current pre-node cycle on the active clock."""
+    seat_key = _canonical_prenode_seat_key(workgroup, agent)
+    prior_span = context.closed_prenode_by_seat.get(seat_key)
+    closed_prior = 0.0
+    if prior_span is not None:
+        step_low = step.strip().lower()
+        if turn_started_at_seconds is None:
+            within_pause_anchor = (
+                live_active_seconds is None
+                or (live_active_seconds - prior_span.last_end_seconds)
+                <= _PRENODE_CONTIGUITY_MAX_GAP_SECONDS
+            )
+            not_post_terminal = (
+                prior_span.last_step not in _PRENODE_CYCLE_TERMINAL_STEPS
+                or not step_low
+                or step_low == prior_span.last_step
+            )
+            if within_pause_anchor and not_post_terminal:
+                closed_prior = prior_span.accumulated_seconds
+        else:
+            pause_boundaries = tuple(win.end_elapsed for win in context.active_windows[:-1])
+            if _continues_same_prenode_cycle(
+                prior_span,
+                next_step=step_low,
+                next_agent=agent.strip().lower(),
+                next_start_seconds=turn_started_at_seconds,
+                pause_boundaries=pause_boundaries,
+            ):
+                closed_prior = prior_span.accumulated_seconds
+    live_span = 0.0
+    if turn_started_at_seconds is not None and live_active_seconds is not None:
+        live_span = max(0.0, live_active_seconds - turn_started_at_seconds)
+    total_s = max(0, round(closed_prior + live_span))
+    has_elapsed = (show_live_progress and turn_started_at_seconds is not None) or total_s > 0
+    return (total_s, has_elapsed)
+
+
+def provisional_timing_signature(
+    elapsed_seconds: int,
+    *,
+    has_elapsed: bool,
+) -> tuple[bool, int]:
+    """Return the minute-bucketed display signature for a provisional card's elapsed timer."""
+    return (has_elapsed, minute_display_bucket(elapsed_seconds) if has_elapsed else -1)
+
+
 def minute_display_bucket(seconds: int) -> int:
     """Return the integer minute bucket matching `format_minute_duration` (`0` for `<1m`)."""
     total = max(0, int(seconds))
     return 0 if total < 60 else (total + 30) // 60
+
+
+def _canonical_prenode_seat_key(workgroup: str, agent: str) -> tuple[str, str, int]:
+    """Normalize `(workgroup, agent)` across `-2`/`-3` seat rotations into one canonical seat key."""
+    prefix, seat_num, _ = parse_member_seat_and_generation(agent)
+    if seat_num > 0:
+        return (workgroup.strip(), prefix.strip().lower(), seat_num)
+    return (workgroup.strip(), agent.strip().lower(), 0)
+
+
+def _continues_same_prenode_cycle(
+    prior_span: _PrenodeCycleSpan,
+    *,
+    next_step: str,
+    next_agent: str,
+    next_start_seconds: float,
+    pause_boundaries: Sequence[float] = (),
+) -> bool:
+    """Return `True` only when `(next_step, next_start_seconds)` continues `prior_span`'s cycle."""
+    if next_start_seconds - prior_span.last_end_seconds > _PRENODE_CONTIGUITY_MAX_GAP_SECONDS:
+        return False
+    prev_step = prior_span.last_step
+    if not prev_step or not next_step:
+        return True
+    if prev_step == next_step:
+        if prev_step not in _PRENODE_NON_SELF_LOOP_STEPS:
+            return True
+        if prior_span.last_agent and next_agent and prior_span.last_agent != next_agent:
+            return True
+        return any(
+            abs(boundary - prior_span.last_end_seconds) <= 2.0 for boundary in pause_boundaries
+        )
+    return prev_step not in _PRENODE_CYCLE_TERMINAL_STEPS
 
 
 def _clean_unit_tuple(raw: object) -> tuple[str, ...]:

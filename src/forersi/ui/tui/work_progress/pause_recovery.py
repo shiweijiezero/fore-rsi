@@ -12,7 +12,7 @@ import shutil
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     inspect_paused_session_quota_state,
     is_controlled_operator_stop_reason,
     read_saved_paused_at_epoch,
+    set_quota_auto_resume_enabled,
 )
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.task import HarnessBudget, Task
@@ -78,6 +79,7 @@ __all__ = [
     "PauseDetailContext",
     "PauseDetailModal",
     "build_pause_bar_spec",
+    "build_pause_detail_modal",
     "compute_exhausted_budget_axes",
     "copy_to_clipboard_nonblocking",
     "diagnose_session_pause",
@@ -87,8 +89,10 @@ __all__ = [
     "load_pause_detail_context",
     "render_overview_pause_card",
     "resolve_pause_alert_targets",
+    "resolve_pause_detail_target",
     "resolve_sidebar_budget_attention",
     "sync_task_store_usage",
+    "toggle_pause_alert_autoresume",
 ]
 
 
@@ -720,6 +724,88 @@ def compute_exhausted_budget_axes(
 # -------------------------------------------------------------------------
 # On-demand `workflow.log` excerpt reader and `PauseDetailModal` inspector
 # -------------------------------------------------------------------------
+
+
+def resolve_pause_detail_target(
+    resolution: PauseAlertResolution,
+    *,
+    viewed_directory: Path,
+    viewed_diagnostic: PauseDiagnostic | None,
+    viewed_auto_resume: bool,
+) -> PauseAlertTarget | None:
+    """Resolve the best available `PauseAlertTarget` for on-demand diagnostic inspection."""
+    if resolution.active_bar_target is not None:
+        return resolution.active_bar_target
+    if resolution.global_alert_target is not None:
+        return resolution.global_alert_target
+    if viewed_diagnostic is not None:
+        return PauseAlertTarget(
+            viewed_directory,
+            viewed_diagnostic,
+            is_delegated=False,
+            auto_resume_enabled=viewed_auto_resume,
+        )
+    return None
+
+
+async def build_pause_detail_modal(
+    target: PauseAlertTarget,
+    *,
+    language: UiLanguage,
+    actionable: bool,
+) -> PauseDetailModal:
+    """Load `PauseDetailContext` off-thread and build `PauseDetailModal` for `target`."""
+    spec = build_pause_bar_spec(target, language=language)
+    primary_lbl = (
+        spec.primary_label
+        if (target.diagnostic.kind in ACTIONABLE_PAUSE_KINDS and actionable)
+        else None
+    )
+    context = await asyncio.to_thread(load_pause_detail_context, target)
+    return PauseDetailModal(
+        context,
+        primary_label=primary_lbl,
+        language=language,
+    )
+
+
+async def toggle_pause_alert_autoresume(
+    resolution: PauseAlertResolution,
+    *,
+    viewed_directory: Path,
+    viewed_auto_resume: bool,
+) -> tuple[Path, bool, PauseAlertResolution]:
+    """Toggle `auto_resume_on_quota_reset` off-thread and return `(target_dir, enabled, alerts)`."""
+    target = resolution.active_bar_target
+    target_directory = (
+        target.session_directory.resolve() if target is not None else viewed_directory.resolve()
+    )
+    current_enabled = target.auto_resume_enabled if target is not None else viewed_auto_resume
+    new_enabled = not current_enabled
+    await asyncio.to_thread(set_quota_auto_resume_enabled, target_directory, new_enabled)
+    if target is None:
+        return (target_directory, new_enabled, resolution)
+    updated_target = replace(target, auto_resume_enabled=new_enabled)
+    updated_resolution = PauseAlertResolution(
+        active_bar_target=updated_target,
+        global_alert_target=(
+            updated_target
+            if (
+                resolution.global_alert_target is not None
+                and resolution.global_alert_target.session_directory.resolve() == target_directory
+            )
+            else resolution.global_alert_target
+        ),
+        child_target=(
+            updated_target
+            if (
+                resolution.child_target is not None
+                and resolution.child_target.session_directory.resolve() == target_directory
+            )
+            else resolution.child_target
+        ),
+    )
+    return (target_directory, new_enabled, updated_resolution)
 
 
 def load_pause_detail_context(target: PauseAlertTarget) -> PauseDetailContext:
