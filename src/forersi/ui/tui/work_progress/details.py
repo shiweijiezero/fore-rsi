@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.knowledge_store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
+from .dag_layout import ProvisionalNode
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -52,7 +53,9 @@ from .node_tabs import (
     clean_inline_record_markdown,
     render_experiments_view,
     render_proposal_view,
+    render_provisional_proposal_view,
 )
+from .node_timing import provisional_timing_signature
 from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
 
 if TYPE_CHECKING:
@@ -273,7 +276,9 @@ class ProgressDetails(Vertical):
         """Update visible tabs and active tab selection to match `self.app.selected`."""
         selected = self.app.selected
         is_watchdog = isinstance(selected, Path)
+        is_provisional = isinstance(selected, ProvisionalNode)
         has_item = isinstance(selected, ExplorationItem)
+        has_proposal = has_item or is_provisional
         has_shared = bool(self.app.shared_entries)
         has_knowledge = bool(self.app.knowledge_entries)
 
@@ -281,7 +286,7 @@ class ProgressDetails(Vertical):
         self.query_one("#cost-tab", Tab).display = True
         self.query_one("#shared-tab", Tab).display = has_shared
         self.query_one("#knowledge-tab", Tab).display = has_knowledge
-        self.query_one("#proposal-tab", Tab).display = has_item
+        self.query_one("#proposal-tab", Tab).display = has_proposal
         self.query_one("#experiment", Tab).display = has_item
         self.query_one("#watchdog-tab", Tab).display = is_watchdog
 
@@ -289,6 +294,9 @@ class ProgressDetails(Vertical):
             if is_watchdog:
                 self.pinned_session_tab = False
                 self.tab = "watchdog-tab"
+            elif is_provisional:
+                self.pinned_session_tab = False
+                self.tab = "proposal-tab"
             elif has_item:
                 self.pinned_session_tab = False
                 self.tab = self.node_tab
@@ -301,9 +309,9 @@ class ProgressDetails(Vertical):
             or (self.tab == "knowledge-tab" and has_knowledge)
         ):
             pass
-        elif (not is_watchdog and not has_item) or (
+        elif (not is_watchdog and not has_proposal) or (
             self.pinned_session_tab
-            and (bool(self.app.task_goal) or self.app.has_task_report or not has_item)
+            and (bool(self.app.task_goal) or self.app.has_task_report or not has_proposal)
         ):
             if (
                 self.tab not in ("overview-tab", "cost-tab")
@@ -313,6 +321,8 @@ class ProgressDetails(Vertical):
                 self.tab = "overview-tab"
         elif is_watchdog:
             self.tab = "watchdog-tab"
+        elif is_provisional:
+            self.tab = "proposal-tab"
         else:
             self.tab = self.node_tab
 
@@ -322,11 +332,11 @@ class ProgressDetails(Vertical):
                 tabs.active = self.tab
 
     def on_resize(self, event: events.Resize) -> None:
-        """Reflow responsive `Overview` and `Experiments` tables only when the pane width changes."""
+        """Reflow responsive `Overview`, `Proposal`, and `Experiments` views when pane width changes."""
         if event.size.width <= 0 or event.size.width == self.last_resize_width:
             return
         self.last_resize_width = event.size.width
-        if self.is_mounted and self.tab in ("overview-tab", "experiment"):
+        if self.is_mounted and self.tab in ("overview-tab", "proposal-tab", "experiment"):
             self.show_selection()
 
     def available_content_width(self) -> int:
@@ -525,6 +535,43 @@ class ProgressDetails(Vertical):
             else:
                 review_body = Text(f"  {self.app.tr('Loading report…')}", style="dim")
             self.update_pane_if_changed(pane_id, body_id, sig, Group(header, Text(""), review_body))
+            return
+
+        # Mode 2b: Provisional pre-node authoring seat selected from `ExplorationGraph`.
+        if isinstance(selected, ProvisionalNode):
+            elapsed_s, has_elapsed = self.app.resolve_provisional_timing(selected)
+            member_usage = next(
+                (
+                    m
+                    for m in self.app.usage_summary.members
+                    if m.agent == selected.agent
+                    and (not selected.workgroup or m.workgroup == selected.workgroup)
+                ),
+                None,
+            )
+            sig = (
+                session_scope,
+                lang,
+                self.size.width,
+                selected,
+                self.app.show_live_progress,
+                self.app.is_completed_session,
+                provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed),
+                member_usage.usage if member_usage is not None else None,
+                section_sig,
+            )
+            if self.pane_signatures.get(pane_id) != sig:
+                self.update_pane_if_changed(
+                    pane_id,
+                    body_id,
+                    sig,
+                    render_provisional_proposal_view(
+                        self,
+                        selected,
+                        elapsed_seconds=elapsed_s,
+                        has_elapsed=has_elapsed,
+                    ),
+                )
             return
 
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).

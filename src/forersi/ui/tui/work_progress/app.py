@@ -29,6 +29,10 @@ from textual.timer import Timer
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.usage import SessionUsageSummary
+from forersi.agent_runtimes.usage_store import (
+    parse_member_seat_and_generation,
+    split_member_reference,
+)
 from forersi.config import (
     UiLanguage,
     WorkflowConfig,
@@ -78,6 +82,7 @@ from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     ExplorationGraph,
     GraphNode,
+    ProvisionalNode,
     nodes_equal,
 )
 from .i18n import (
@@ -86,6 +91,7 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
+    LiveItemSubphase,
     PauseDiagnostic,
     translate,
 )
@@ -95,7 +101,9 @@ from .node_timing import (
     SessionPhaseTimingContext,
     is_co_lease_standby_node,
     minute_display_bucket,
+    provisional_timing_signature,
     resolve_node_phase_timings,
+    resolve_provisional_elapsed_seconds,
 )
 from .pause_recovery import (
     ACTIONABLE_PAUSE_KINDS,
@@ -140,6 +148,12 @@ from .subworkflow_sessions import (
     NodeInnerSession,
     file_stat_signature,
 )
+from .team_snapshot import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+    effective_member_state,
+    member_number_key,
+)
 from .work_progress_runner import enclosing_viewer_pane_alive
 from .work_progress_runtime import (
     progress_runtime_stamp_path,
@@ -152,6 +166,9 @@ __all__ = [
 ]
 
 MAX_SELECTION_REFRESH_DEFER_SECONDS = 10.0
+_PASSIVE_MEMBER_STEPS: frozenset[str] = frozenset(
+    {"await_experiment", "blind_check", "sleep_monitor_inner", "await_queue"}
+)
 
 GRAPH_MODE_TO_TAB_ID: dict[str, str] = {
     "exploration": "exploration-graph-tab",
@@ -251,7 +268,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._pool_version = 0
         self._last_dag_render_sig: object = None
         self._last_team_render_sig: object = None
-        self._last_tab_labels_sig: tuple[UiLanguage, bool] | None = None
+        self._last_tab_labels_sig: tuple[UiLanguage, bool, bool, bool] | None = None
         self.last_data_signature: object = None
         self.reset_viewed_session_state()
 
@@ -381,6 +398,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and is_co_lease_standby_node(item, self.phase_timing_context)
         ):
             return "queued_for_experiment"
+        if (
+            item.status == "exploring"
+            and not self.is_completed_session
+            and item.exploration_id
+            and not item.branch_stop_reason
+            and item.exploration_id in self.team_snapshot.queued_experiment_ids
+        ):
+            return "queued_for_experiment"
         return item.status
 
     def inactive_exploration_label(
@@ -399,47 +424,152 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return self.tr("Stopped")
         return None if self.show_live_progress else self.tr("Paused")
 
-    def live_exploring_subphase(
+    def live_item_subphase(
         self,
         item: ExplorationItem | None,
-    ) -> Literal["blind_check", "waiting"] | None:
-        """Project live `AgentTeamSnapshot` review/wait sub-phases onto `"exploring"` pool nodes."""
+        status: DisplayStatus | None = None,
+    ) -> LiveItemSubphase | None:
+        """Project explicit live or paused-on-credentials sub-phases onto pool nodes."""
         if (
             item is None
             or not item.exploration_id
-            or item.status != "exploring"
-            or not self.show_live_progress
             or item.branch_stop_reason
+            or self.is_completed_session
+            or (self.task_stop is not None and not self.task_stop.is_budget_limit)
         ):
             return None
+        resolved_status = self.display_status(item) if status is None else status
         eid = item.exploration_id
-        for member in self.team_snapshot.members:
-            if eid not in member.item_ids:
-                continue
-            if member.slot_stage == "blind_check" or member.step == "blind_check":
-                return "blind_check"
-            if member.state == "waiting":
-                return "waiting"
-            if member.state in ("running", "queued"):
+        live = self.show_live_progress
+
+        if resolved_status == "pending_confirmation":
+            checker_members = [
+                m
+                for m in self.team_snapshot.members
+                if m.workgroup == "checkers" or m.role == "Checker"
+            ]
+            if live:
+                has_live_review_turn = any(
+                    ph == "reviewing"
+                    for ph, _ in self.phase_timing_context.live_turn_starts_by_node.get(eid, ())
+                )
+                if has_live_review_turn or any(
+                    m.state == "running" and eid in m.item_ids for m in checker_members
+                ):
+                    return "reviewing"
+            if checker_members and not any(m.state == "running" for m in checker_members):
+                bound_chk = [m for m in checker_members if eid in m.item_ids]
+                alert_pool = (
+                    bound_chk
+                    if bound_chk
+                    else (
+                        checker_members
+                        if not any(
+                            m.item_ids
+                            for m in checker_members
+                            if m.state in ("quota_exhausted", "auth_required")
+                        )
+                        else []
+                    )
+                )
+                if any(m.state == "quota_exhausted" for m in alert_pool):
+                    return "awaiting_quota"
+                if any(m.state == "auth_required" for m in alert_pool):
+                    return "awaiting_auth"
+            return "queued_for_review" if live else None
+
+        bound_members = [m for m in self.team_snapshot.members if eid in m.item_ids]
+        if resolved_status == "experimenting":
+            lease = self.phase_timing_context.active_leases_by_node.get(eid)
+            if lease is not None and lease.pid_running:
                 return None
-        if eid in self.team_snapshot.pending_conclusion_ids:
-            return "waiting"
+            exp_members = [
+                m
+                for m in bound_members
+                if m.workgroup == "experimenters" or m.role == "Experimenter"
+            ]
+            if exp_members and not any(m.state == "running" for m in exp_members):
+                if any(m.state == "quota_exhausted" for m in exp_members):
+                    return "awaiting_quota"
+                if any(m.state == "auth_required" for m in exp_members):
+                    return "awaiting_auth"
+            return None
+
+        if resolved_status not in ("exploring", "approved"):
+            return None
+
+        if live:
+            if any(
+                (m.workgroup == "checkers" or m.role == "Checker") and m.state == "running"
+                for m in bound_members
+            ):
+                return "reviewing"
+            if any(m.slot_stage == "blind_check" or m.step == "blind_check" for m in bound_members):
+                return "queued_for_review"
+        authoring_members = [
+            m
+            for m in bound_members
+            if m.workgroup not in ("experimenters", "checkers")
+            and m.role not in ("Experimenter", "Checker")
+        ]
+        if not authoring_members and not item.reused_from and item.explorer_name:
+            wg_hint, bare_author = split_member_reference(item.explorer_name)
+            expected_wg = item.workgroup_name or wg_hint or ""
+            authoring_members = [
+                m
+                for m in self.team_snapshot.members
+                if m.agent == bare_author
+                and (not expected_wg or m.workgroup == expected_wg)
+                and not m.item_ids
+                and m.state not in TERMINAL_PANE_STATES
+            ]
+        if live and any(
+            m.state == "running" and (m.step or "") not in _PASSIVE_MEMBER_STEPS
+            for m in authoring_members
+        ):
+            return None
+        if any(m.state == "quota_exhausted" for m in authoring_members):
+            return "awaiting_quota"
+        if any(m.state == "auth_required" for m in authoring_members):
+            return "awaiting_auth"
+        if not live:
+            return None
+        if (
+            _item_has_current_round_evaluation(item)
+            or eid in self.team_snapshot.pending_conclusion_ids
+        ):
+            return "awaiting_conclusion"
+        if any(m.state in ("waiting", "sleeping", "queued") for m in authoring_members):
+            return "awaiting_slot"
         return None
 
     def exploration_status_label(
         self,
         status: DisplayStatus,
         item: ExplorationItem | None = None,
+        *,
+        subphase: LiveItemSubphase | None = None,
     ) -> str:
-        """Label the saved phase and qualify it when an item or session is inactive."""
-        subphase = self.live_exploring_subphase(item) if status == "exploring" else None
+        """Label the saved phase and qualify explicit waiting targets without vague bare `Waiting`."""
+        resolved_subphase = (
+            self.live_item_subphase(item, status)
+            if (subphase is None and item is not None)
+            else subphase
+        )
         inactive = self.inactive_exploration_label(status, item)
-        if subphase == "blind_check" or (status == "pending_confirmation" and not inactive):
-            phase = self.tr("Reviewing")
-        elif subphase == "waiting":
-            phase = self.tr("Waiting")
-        else:
-            phase = self.status_phase_label(status)
+        if resolved_subphase is not None and (
+            not inactive or resolved_subphase in ("awaiting_quota", "awaiting_auth")
+        ):
+            subphase_keys: dict[LiveItemSubphase, str] = {
+                "reviewing": "Reviewing",
+                "queued_for_review": "Queued for review",
+                "awaiting_conclusion": "Awaiting conclusion",
+                "awaiting_quota": "Awaiting quota",
+                "awaiting_auth": "Sign in required",
+                "awaiting_slot": "Awaiting slot",
+            }
+            return self.tr(subphase_keys[resolved_subphase])
+        phase = self.status_phase_label(status)
         if inactive:
             return self.tr("{phase} ({state})").format(phase=phase, state=inactive)
         return phase
@@ -478,6 +608,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     self.phase_timing_context.live_turn_starts_by_node
                     or self.phase_timing_context.active_leases_by_node
                     or self.phase_timing_context.queued_starts_by_node
+                    or any(
+                        m.state == "running" and m.turn_started_at_seconds is not None
+                        for m in self.team_snapshot.members
+                    )
                 )
                 candidate = (
                     base_active + max(0.0, now_mono - self._live_clock_anchor_mono)
@@ -504,9 +638,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return NodePhaseTimings()
         resolved_status = self.display_status(item) if status is None else status
         resolved_subphase = (
-            (self.live_exploring_subphase(item) if resolved_status == "exploring" else None)
-            if subphase is None
-            else subphase
+            self.live_item_subphase(item, resolved_status) if subphase is None else subphase
         )
         current_epoch = time.time() if now_epoch is None else now_epoch
         return resolve_node_phase_timings(
@@ -518,6 +650,152 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             live_active_seconds=self.live_active_seconds(now_epoch=current_epoch),
             now_epoch=current_epoch,
             context=self.phase_timing_context,
+        )
+
+    def resolve_provisional_nodes(self) -> tuple[ProvisionalNode, ...]:
+        """Project in-flight pre-node authoring seats from `team_snapshot` without touching SQLite."""
+        if self.is_completed_session:
+            return ()
+        authored_order = {wg: idx for idx, wg in enumerate(self.team_snapshot.authored_workgroups)}
+        if not authored_order:
+            return ()
+
+        unsettled_agents: set[tuple[str, str]] = set()
+        unsettled_seats: set[tuple[str, str, int]] = set()
+        for item in self.items:
+            if (
+                item.exploration_id is None
+                or item.reused_from
+                or item.branch_stop_reason
+                or item.status in ("mature", "retired", "rejected")
+            ):
+                continue
+            wg_hint, bare_author = split_member_reference(item.explorer_name)
+            item_wg = item.workgroup_name or wg_hint or ""
+            if bare_author:
+                unsettled_agents.add((item_wg, bare_author))
+                unsettled_agents.add(("", bare_author))
+                prefix, seat_num, _ = parse_member_seat_and_generation(bare_author)
+                if seat_num > 0:
+                    unsettled_seats.add((item_wg, prefix.lower(), seat_num))
+                    unsettled_seats.add(("", prefix.lower(), seat_num))
+
+        live = self.show_live_progress
+        candidates: list[tuple[tuple[int, tuple[int, int, str]], ProvisionalNode]] = []
+        for member in self.team_snapshot.members:
+            wg_rank = authored_order.get(member.workgroup)
+            if wg_rank is None or member.item_ids:
+                continue
+            if (member.workgroup, member.agent) in unsettled_agents or (
+                "",
+                member.agent,
+            ) in unsettled_agents:
+                continue
+            m_prefix, m_seat, _ = parse_member_seat_and_generation(member.agent)
+            if m_seat > 0 and (
+                (member.workgroup, m_prefix.lower(), m_seat) in unsettled_seats
+                or ("", m_prefix.lower(), m_seat) in unsettled_seats
+            ):
+                continue
+
+            eff_state = effective_member_state(member.state, live=live, completed=False)
+            raw_step = (member.step or member.slot_stage or "").strip()
+            if raw_step in _PASSIVE_MEMBER_STEPS:
+                continue
+            def _default_prenode_step(wg: str) -> str:
+                if wg == "supervisors":
+                    return "bootstrap_baseline" if not self.items else "diagnose_inner"
+                if wg == "maintainers":
+                    return "scope_and_design"
+                return "prepare_baseline" if not self.items else "select_direction"
+
+            if live:
+                if eff_state in ("running", "queued", "auth_required", "quota_exhausted"):
+                    resolved_step = raw_step or _default_prenode_step(member.workgroup)
+                else:
+                    continue
+            elif eff_state in ("auth_required", "quota_exhausted"):
+                resolved_step = raw_step or _default_prenode_step(member.workgroup)
+            elif eff_state in PAUSED_PANE_STATES and raw_step:
+                resolved_step = raw_step
+            else:
+                continue
+
+            candidates.append(
+                (
+                    (wg_rank, member_number_key(member.agent)),
+                    ProvisionalNode(
+                        workgroup=member.workgroup,
+                        agent=member.agent,
+                        role=member.role,
+                        step=resolved_step,
+                        state=member.state,
+                        turn_started_at_seconds=member.turn_started_at_seconds,
+                        model=member.model,
+                        effort=member.effort,
+                        specialty=member.specialty,
+                        active_subagents=member.active_subagents,
+                        max_subagents=member.max_subagents,
+                    ),
+                )
+            )
+        candidates.sort(key=lambda pair: pair[0])
+        return tuple(node for _, node in candidates)
+
+    def resolve_provisional_timing(
+        self,
+        node: ProvisionalNode,
+        *,
+        now_epoch: float | None = None,
+    ) -> tuple[int, bool]:
+        """Resolve `(elapsed_seconds, has_elapsed)` for `node` on the pause-excluded active clock."""
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        return resolve_provisional_elapsed_seconds(
+            node.turn_started_at_seconds,
+            workgroup=node.workgroup,
+            agent=node.agent,
+            step=node.step,
+            show_live_progress=self.show_live_progress,
+            live_active_seconds=self.live_active_seconds(now_epoch=current_epoch),
+            context=self.phase_timing_context,
+        )
+
+    async def focus_active_item_terminal(self, item: ExplorationItem) -> bool:
+        """Focus the live terminal pane working on an active `ExplorationItem`, if present."""
+        if (
+            item.exploration_id is None
+            or item.reused_from
+            or item.branch_stop_reason
+            or not self.show_live_progress
+        ):
+            return False
+        status = self.display_status(item)
+        if status not in ACTIVE_STATUSES and status != "queued_for_experiment":
+            return False
+        eid = item.exploration_id
+        best_target: tuple[int, str, str] | None = None
+        for member in self.team_snapshot.members:
+            if eid not in member.item_ids or member.state in TERMINAL_PANE_STATES:
+                continue
+            rank = 0 if member.state in ("running", "queued") else 1
+            cand = (rank, member.workgroup, member.agent)
+            if best_target is None or cand[0] < best_target[0]:
+                best_target = cand
+        if best_target is not None:
+            target_wg, target_agent = best_target[1], best_target[2]
+        else:
+            wg_hint, bare_author = split_member_reference(item.explorer_name)
+            if not bare_author:
+                return False
+            target_wg = item.workgroup_name or wg_hint or "explorers"
+            target_agent = bare_author
+        return await focus_team_member_pane(
+            self.root_session_directory,
+            is_root_view=self.is_root_view,
+            viewed_session_directory=self.session_directory,
+            workgroup=target_wg,
+            agent=target_agent,
+            root_inner_sessions=self.root_inner_sessions,
         )
 
     def active_nodes_timing_signature(
@@ -540,11 +818,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if eid is None or item.status in ("mature", "retired", "rejected"):
                 continue
             status = self.display_status(item)
-            subphase = (
-                self.live_exploring_subphase(item)
-                if (self.show_live_progress and status == "exploring")
-                else None
-            )
+            subphase = self.live_item_subphase(item, status)
             timings = self.resolve_item_phase_timings(
                 item,
                 status=status,
@@ -566,6 +840,35 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                             if timings.estimated_experiment_seconds is not None
                             else None
                         ),
+                    )
+                )
+        for pnode in self.resolve_provisional_nodes():
+            if include_minutes:
+                el_s, has_el = self.resolve_provisional_timing(pnode, now_epoch=current_epoch)
+                entries.append(
+                    (
+                        "provisional",
+                        pnode.workgroup,
+                        pnode.agent,
+                        pnode.step,
+                        pnode.state,
+                        provisional_timing_signature(el_s, has_elapsed=has_el),
+                    )
+                )
+            else:
+                entries.append(
+                    (
+                        "provisional",
+                        pnode.workgroup,
+                        pnode.agent,
+                        pnode.role,
+                        pnode.step,
+                        pnode.state,
+                        pnode.model,
+                        pnode.effort,
+                        pnode.active_subagents,
+                        pnode.max_subagents,
+                        pnode.turn_started_at_seconds is not None,
                     )
                 )
         return tuple(entries)
@@ -748,7 +1051,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Schedule a strongly referenced one-shot `refresh_items` wake after `delay` seconds."""
         if self._deferred_refresh_timer is not None:
             self._deferred_refresh_timer.stop()
-        self._deferred_refresh_timer = self.set_timer(delay, self.refresh_items)
+        self._deferred_refresh_timer = self.set_timer(max(0.01, delay), self.refresh_items)
 
     def mark_graph_tabs_ready(self) -> None:
         """Enable user click tracking on `#graph-tabs` once Textual's initial mount settles."""
@@ -1147,7 +1450,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.show_live_progress:
             self._last_live_tick_second = live_second
 
-        if changed or (self.selected is None and (self.items or self.report_paths)):
+        if changed or (
+            self.selected is None
+            and (self.items or self.resolve_provisional_nodes() or self.report_paths)
+        ):
             if self.viewer_active or not self.initial_redraw_done:
                 self._pending_hidden_redraw = False
                 self.redraw()
@@ -1171,11 +1477,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 or (
                     live_second_ticked
                     and self.details.tab in ("proposal-tab", "experiment")
-                    and isinstance(self.selected, ExplorationItem)
-                    and self.resolve_item_phase_timings(
-                        self.selected, now_epoch=now_epoch
-                    ).active_phase
-                    is not None
+                    and (
+                        isinstance(self.selected, ProvisionalNode)
+                        or (
+                            isinstance(self.selected, ExplorationItem)
+                            and self.resolve_item_phase_timings(
+                                self.selected, now_epoch=now_epoch
+                            ).active_phase
+                            is not None
+                        )
+                    )
                 )
             ):
                 self.details.show_selection()
@@ -1201,19 +1512,49 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def redraw(self, selection: GraphNode | None = None, *, node_clicked: bool = False) -> None:
         """Re-render the single-row top bar, active upper graph/chart view, and lower detail tabs."""
         self.initial_redraw_done = True
-        self.show_session_status()
         visible = list(self.items)
+        provisional = list(self.resolve_provisional_nodes())
         if selection is None:
             selection = self.selected
-        if not (isinstance(selection, Path) and selection in self.report_paths):
+        if isinstance(selection, Path) and selection in self.report_paths:
+            pass
+        elif isinstance(selection, ProvisionalNode):
+            matched_prov = next((p for p in provisional if nodes_equal(p, selection)), None)
+            if matched_prov is not None:
+                selection = matched_prov
+            else:
+                sel_prefix, sel_seat, _ = parse_member_seat_and_generation(selection.agent)
+                selection = next(
+                    (
+                        it
+                        for it in reversed(visible)
+                        if it.exploration_id is not None
+                        and not it.reused_from
+                        and not it.branch_stop_reason
+                        and it.status not in ("mature", "retired", "rejected")
+                        and _item_matches_provisional_seat(
+                            it,
+                            workgroup=selection.workgroup,
+                            agent=selection.agent,
+                            prefix=sel_prefix.lower(),
+                            seat=sel_seat,
+                        )
+                    ),
+                    None,
+                )
+        else:
             old_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
             selection = next((item for item in visible if item.exploration_id == old_id), None)
-            if selection is None:
-                selection = (
-                    visible[0]
-                    if visible
+        if selection is None:
+            selection = (
+                visible[0]
+                if visible
+                else (
+                    provisional[0]
+                    if provisional
                     else (self.report_paths[-1] if self.report_paths else None)
                 )
+            )
         if not nodes_equal(selection, self.selected):
             self.details.reset_node_state()
         self.selected = selection
@@ -1222,7 +1563,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             selection=selection,
             allow_auto_fallback=not self.user_selected_graph_tab,
         )
-        self.sync_tab_labels()
+        self.show_session_status()
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
         if (
@@ -1240,7 +1581,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         allow_auto_fallback: bool,
     ) -> None:
         """Sync `#graph-tabs`, render the active upper widget, and toggle `#empty` visibility."""
-        has_graph_nodes = bool(self.items or self.report_paths)
+        provisional = self.resolve_provisional_nodes()
+        has_graph_nodes = bool(self.items or provisional or self.report_paths)
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
@@ -1299,7 +1641,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             )
             if dag_sig != self._last_dag_render_sig:
                 self._last_dag_render_sig = dag_sig
-                self.graph.show_items(self.items, selection, self.report_paths)
+                self.graph.show_items(
+                    self.items,
+                    selection,
+                    self.report_paths,
+                    provisional_nodes=provisional,
+                )
             else:
                 if not nodes_equal(selection, self.graph.selected):
                     self.graph.update_selection(selection)
@@ -1546,6 +1893,25 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.active_graph_mode = "exploration"
             self.redraw(target, node_clicked=True)
         self.details.node_tab = target_tab
+        await self.select_node(target)
+
+    async def action_jump_to_provisional(self, workgroup: str, agent: str) -> None:
+        """Select `(workgroup, agent)`'s provisional card on `ExplorationGraph` and open `Proposal`."""
+        target = next(
+            (
+                p
+                for p in self.resolve_provisional_nodes()
+                if p.workgroup == workgroup and p.agent == agent
+            ),
+            None,
+        )
+        if target is None:
+            await self.action_activate_team_member(workgroup, agent)
+            return
+        if self.active_graph_mode != "exploration":
+            self.user_selected_graph_tab = True
+            self.active_graph_mode = "exploration"
+            self.redraw(target, node_clicked=True)
         await self.select_node(target)
 
     async def action_open_detail_tab(self, tab_id: str) -> None:
@@ -2037,13 +2403,46 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         self.update_cost_badge()
 
+    def _available_masthead_cost_columns(self) -> int | None:
+        """Compute exact remaining `#masthead` character columns available to `#session-cost`."""
+        total_w = self.size.width
+        if total_w <= 0:
+            return None
+        masthead_pad = 4
+        with suppress(NoMatches, WrongType):
+            mh = self.query_one("#masthead", Horizontal)
+            masthead_pad = mh.styles.padding.left + mh.styles.padding.right
+        inner_w = max(10, total_w - masthead_pad)
+        tabs_cells = 0
+        for tab_id in ("exploration-graph-tab", "team-graph-tab", "charts-graph-tab"):
+            with suppress(NoMatches, WrongType):
+                tab_widget = self.query_one(f"#{tab_id}", Tab)
+                if tab_widget.display and not tab_widget.has_class("-hidden"):
+                    tab_pad = tab_widget.styles.padding.left + tab_widget.styles.padding.right
+                    tabs_cells += Text(str(tab_widget.label), no_wrap=True).cell_len + tab_pad
+        status_reserve = 0
+        with suppress(NoMatches, WrongType):
+            st_widget = self.query_one("#session-status", Static)
+            st_plain = (
+                st_widget.content.plain
+                if isinstance(st_widget.content, Text)
+                else str(st_widget.content)
+            ).strip()
+            if st_plain:
+                st_pad = st_widget.styles.padding.left + st_widget.styles.padding.right
+                full_status = Text(st_plain, no_wrap=True).cell_len + st_pad
+                status_reserve = min(full_status, 10) if total_w < 72 else full_status
+        return max(8, inner_w - tabs_cells - status_reserve - 1)
+
     def update_cost_badge(self) -> None:
         """Render a clean, minimal clickable `#session-cost` pill in `#masthead`."""
+        self.sync_tab_labels()
         render_masthead_cost_badge(
             self.query_one("#session-cost", Static),
             usage_summary=self.usage_summary,
             task_budgets=self.task_budgets,
             language=self.language,
+            available_columns=self._available_masthead_cost_columns(),
         )
 
     # -------------------------------------------------------------------------
@@ -2077,17 +2476,43 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self._schedule_refresh(0.0)
 
     def sync_tab_labels(self) -> None:
-        """Synchronize tab labels for `self.language` only when language or graph mode label changes."""
-        is_oversight_only = bool(not self.items and self.report_paths)
-        label_sig = (self.language, is_oversight_only)
+        """Synchronize tab labels for `self.language` and narrow masthead widths."""
+        is_oversight_only = bool(
+            not self.items and not self.resolve_provisional_nodes() and self.report_paths
+        )
+        term_w = self.size.width
+        charts_shown = bool(
+            hasattr(self, "charts_tab")
+            and self.charts_tab.display
+            and not self.charts_tab.has_class("-hidden")
+        )
+        compact_upper = 0 < term_w < 68
+        tight_pad = 0 < term_w < 64
+        ultra_narrow_three = 0 < term_w < 56 and charts_shown
+        label_sig = (self.language, is_oversight_only, compact_upper, ultra_narrow_three)
+        with suppress(NoMatches, WrongType):
+            self.query_one("#masthead", Horizontal).styles.padding = (0, 1 if tight_pad else 2)
+            for upper_tid in ("exploration-graph-tab", "team-graph-tab", "charts-graph-tab"):
+                self.query_one(f"#{upper_tid}", Tab).styles.padding = (0, 1 if tight_pad else 2)
         if label_sig == self._last_tab_labels_sig:
             return
         self._last_tab_labels_sig = label_sig
-        graph_label = "Oversight steps" if is_oversight_only else "Exploration graph"
+        if compact_upper and self.language != "zh":
+            graph_label = "Steps" if is_oversight_only else "Graph"
+            team_label = "Team"
+            charts_label = "Charts"
+        elif ultra_narrow_three and self.language == "zh":
+            graph_label = "巡检" if is_oversight_only else "探索"
+            team_label = "Agent team"
+            charts_label = "曲线"
+        else:
+            graph_label = "Oversight steps" if is_oversight_only else "Exploration graph"
+            team_label = "Agent team"
+            charts_label = "Progress charts"
         for tab_id, label in (
             ("exploration-graph-tab", graph_label),
-            ("team-graph-tab", "Agent team"),
-            ("charts-graph-tab", "Progress charts"),
+            ("team-graph-tab", team_label),
+            ("charts-graph-tab", charts_label),
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
             ("shared-tab", "Message space"),
@@ -2138,8 +2563,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.call_later(self.refresh_items)
 
     def on_resize(self) -> None:
-        """Re-evaluate 1-row vs 2-row `#pause-bar` stacking when terminal dimensions change."""
+        """Re-fit compact `#masthead` tabs/cost pill and `#pause-bar` stacking on terminal resize."""
         with suppress(NoMatches, WrongType):
+            self.update_cost_badge()
             if self.query_one("#pause-bar", Horizontal).display:
                 self.update_pause_action_bar()
 
@@ -2384,3 +2810,31 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             event.prevent_default()
             event.stop()
+
+
+def _item_has_current_round_evaluation(item: ExplorationItem) -> bool:
+    """Return `True` when `item` holds settled current-round evaluation outputs awaiting conclusion."""
+    return bool(item.experiment_result or item.measurements or item.measured_at_seconds is not None)
+
+
+def _item_matches_provisional_seat(
+    item: ExplorationItem,
+    *,
+    workgroup: str,
+    agent: str,
+    prefix: str,
+    seat: int,
+) -> bool:
+    """Return `True` when `item` was authored by `(workgroup, agent)` or its rotated seat number."""
+    wg_hint, bare_author = split_member_reference(item.explorer_name)
+    if not bare_author:
+        return False
+    item_wg = item.workgroup_name or wg_hint or ""
+    if item_wg and workgroup and item_wg != workgroup:
+        return False
+    if bare_author == agent:
+        return True
+    if seat > 0:
+        cand_prefix, cand_seat, _ = parse_member_seat_and_generation(bare_author)
+        return cand_prefix.lower() == prefix and cand_seat == seat
+    return False

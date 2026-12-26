@@ -424,7 +424,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             q_str = ", ".join(str(tok) for tok in queued_tokens[:2])
             if len(queued_tokens) > 2:
                 q_str += "…"
-            cell.append(f"  {self.app.tr('Queued')} {q_str}", style=COLOR_AMBER)
+            q_label_key = (
+                "Queued for review"
+                if workgroup == "checkers"
+                else ("Queued for experiment" if workgroup == "experimenters" else "Queued")
+            )
+            cell.append(f"  {self.app.tr(q_label_key)} {q_str}", style=COLOR_AMBER)
         if workgroup == "experimenters":
             res_snap = getattr(self.app, "resource_telemetry", None) or read_resource_telemetry(
                 self.app.session_directory,
@@ -929,11 +934,14 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 "study_primary": study_label,
                 "study_environment": study_label,
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
+                "bootstrap_baseline": self.app.tr("Preparing #0 baseline…"),
                 "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
                 "adopt_reference": self.app.tr("Reviewing reference adoption…"),
                 "select_direction": self.app.tr("Selecting direction…"),
+                "scope_and_design": self.app.tr("Scoping design…"),
                 "exploration": implement_label,
                 "implement_and_probe": implement_label,
+                "implement_slice_and_verify": implement_label,
                 "run_experiment": (
                     self.app.tr("Running {item}…").format(item=item_tag)
                     if item_tag
@@ -945,10 +953,16 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if item_tag
                     else self.app.tr("Analyzing results…")
                 ),
+                "settle_turn": (
+                    self.app.tr("Concluding {item}…").format(item=item_tag)
+                    if item_tag
+                    else self.app.tr("Analyzing results…")
+                ),
                 "check_publication": blind_check_label,
-                "check_knowledge": blind_check_label,
+                "check_knowledge": self.app.tr("Reviewing knowledge cards…"),
                 "blind_check": blind_check_label,
                 "curate_batch": self.app.tr("Curating knowledge…"),
+                "curate_knowledge": self.app.tr("Curating knowledge…"),
                 "distill_reference": self.app.tr("Distilling reference knowledge…"),
                 "survey_and_screen": self.app.tr("Surveying primary sources…"),
                 "author_knowledge": self.app.tr("Authoring knowledge cards…"),
@@ -957,7 +971,24 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if item_tag
                     else self.app.tr("Auditing workflow…")
                 ),
+                "rsi_checker_pass1": (
+                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
+                    if item_tag
+                    else self.app.tr("Auditing workflow…")
+                ),
+                "rsi_checker_pass2": (
+                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
+                    if item_tag
+                    else self.app.tr("Auditing workflow…")
+                ),
                 "review_workflow": self.app.tr("Cross-branch review…"),
+                "watchdog_review": self.app.tr("Cross-branch review…"),
+                "diagnose_inner": self.app.tr("Diagnosing inner run…"),
+                "evolve_or_observe": (
+                    self.app.tr("Supervising {item}…").format(item=item_tag)
+                    if item_tag
+                    else self.app.tr("Evolving workflow…")
+                ),
                 "supervise_workflow": (
                     self.app.tr("Supervising {item}…").format(item=item_tag)
                     if item_tag
@@ -986,13 +1017,37 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 )
             return self.app.tr("Sign in required")
 
+        if eff_state == "quota_exhausted":
+            return self.app.tr("Awaiting quota")
+
         if eff_state not in PAUSED_PANE_STATES:
             if member.slot_stage == "await_experiment" and item_tag:
                 if member.item_id in queued_ids:
-                    return self.app.tr("Queued {item}").format(item=item_tag)
+                    return self.app.tr("{item} queued for experiment").format(item=item_tag)
+                bound_item = (
+                    self.app.items_by_id.get(member.item_id) if member.item_id is not None else None
+                )
+                if member.item_id in self.snapshot.pending_conclusion_ids or (
+                    bound_item is not None
+                    and bound_item.status == "exploring"
+                    and (
+                        bool(bound_item.experiment_result)
+                        or bool(bound_item.measurements)
+                        or bound_item.measured_at_seconds is not None
+                    )
+                ):
+                    return self.app.tr("{item} awaiting conclusion").format(item=item_tag)
                 return self.app.tr("Waiting on {item} experiment").format(item=item_tag)
-            if member.slot_stage == "blind_check" and item_tag:
-                return self.app.tr("Waiting on {item} review").format(item=item_tag)
+            if (member.slot_stage == "blind_check" or member.step == "blind_check") and item_tag:
+                checker_active = member.item_id is not None and any(
+                    (m.workgroup == "checkers" or m.role == "Checker")
+                    and m.state == "running"
+                    and member.item_id in m.item_ids
+                    for m in self.snapshot.members
+                )
+                if checker_active:
+                    return self.app.tr("Waiting on {item} review").format(item=item_tag)
+                return self.app.tr("{item} queued for review").format(item=item_tag)
             if (
                 member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters"
             ) and item_tag:
@@ -1001,13 +1056,40 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 if item_tag:
                     return self.app.tr("Monitoring {item}").format(item=item_tag)
                 return self.app.tr("Monitoring inner run")
+            if eff_state in ("waiting", "queued"):
+                if item_tag:
+                    bound_item = (
+                        self.app.items_by_id.get(member.item_id)
+                        if member.item_id is not None
+                        else None
+                    )
+                    if member.item_id in self.snapshot.pending_conclusion_ids or (
+                        bound_item is not None
+                        and bound_item.status == "exploring"
+                        and (
+                            bool(bound_item.experiment_result)
+                            or bool(bound_item.measurements)
+                            or bound_item.measured_at_seconds is not None
+                        )
+                    ):
+                        return self.app.tr("{item} awaiting conclusion").format(item=item_tag)
+                    return self.app.tr("{item} awaiting slot").format(item=item_tag)
+                if member.workgroup == "experimenters":
+                    return self.app.tr("Awaiting experiment queue")
+                if member.workgroup == "checkers":
+                    return self.app.tr("Awaiting review queue")
+                if member.workgroup == "watchdogs":
+                    return self.app.tr("Oversight standby")
+                if member.workgroup == "knowledge":
+                    return self.app.tr("Awaiting curation batch")
+                return self.app.tr("Awaiting slot")
 
         state_labels = {
             "ready": "Ready",
-            "queued": "Queued",
+            "queued": "Awaiting slot",
             "auth_required": "Sign in required",
-            "quota_exhausted": "Quota exhausted",
-            "waiting": "Waiting",
+            "quota_exhausted": "Awaiting quota",
+            "waiting": "Awaiting slot",
             "sleeping": "Idle",
             "paused": "Paused",
             "retired": "Retired",
