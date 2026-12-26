@@ -453,10 +453,7 @@ class ExperimentLeaseTable:
                             agent = await self.ensure_worker_agent(
                                 worker_index, workspace_id, agent
                             )
-                            if (
-                                self.has_claimable_queued_experiment(worker_index=worker_index)
-                                or bool(agent.inbox)
-                            ):
+                            if self.has_claimable_queued_experiment() or bool(agent.inbox):
                                 continue
                             agent.completed_infra_ready = None
                             self._proactive_infra_agent = agent
@@ -812,8 +809,10 @@ class ExperimentLeaseTable:
                             self._requeue_unreported_runs_for_owner(agent.agent_name)
                     finally:
                         self._workers_in_run_step.discard(worker_index)
-                        if self.count_claimable_queued_experiments() > len(
-                            self._workers_in_run_step
+                        if (
+                            self.count_claimable_queued_experiments()
+                            > len(self._workers_in_run_step)
+                            or self._has_idle_proactive_infra_window()
                         ):
                             self.notify_queue()
                 else:
@@ -1135,19 +1134,55 @@ class ExperimentLeaseTable:
         return requirements
 
     def count_claimable_queued_experiments(self) -> int:
-        """Count distinct non-deferred `queued_for_experiment` items fitting within `free_units()`."""
-        free_count = len(self.free_units())
-        if not free_count:
+        """Compute the maximum number of queued candidates disjoint workers can claim concurrently.
+
+        Purpose:
+            Solve maximum-cardinality 1D unit packing over `self.free_units()` by greedily
+            accumulating sorted ascending candidate unit demands (`needed <= remaining_free`),
+            capping parallel `Experimenter` wakeups to true disjoint hardware capacity.
+        Callers:
+            `has_claimable_queued_experiment` and `run_experimenter_worker` (`RUN_EXPERIMENT` exit).
+        Outputs & side effects:
+            Pure read-only `int >= 0`; zero mutations.
+        Failure & rollback invariants:
+            Skips missing or non-queued pool items via `_queued_unit_requirements()`; returns `0`
+            whenever `free_units()` is empty or cannot fit the smallest queued candidate.
+        """
+        remaining_free = len(self.free_units())
+        if remaining_free <= 0:
             return 0
-        return sum(needed <= free_count for needed in self._queued_unit_requirements().values())
+        claimable = 0
+        for needed in sorted(self._queued_unit_requirements().values()):
+            if needed > remaining_free:
+                break
+            remaining_free -= needed
+            claimable += 1
+        return claimable
 
     def has_claimable_queued_experiment(self, *, worker_index: int | None = None) -> bool:
-        """Return `True` when queued items fitting in `free_units()` exceed peer workers claiming."""
+        """Return `True` when disjointly claimable queued items exceed peer workers in `RUN_EXPERIMENT`."""
         claimable = self.count_claimable_queued_experiments()
         if worker_index is None:
             return claimable > 0
         other_runners = len(self._workers_in_run_step - {worker_index})
         return claimable > other_runners
+
+    def _has_idle_proactive_infra_window(self) -> bool:
+        """Return `True` when spare `free_units()` can run `proactive_frontier_infra` after queue drain."""
+        if (
+            self.study_in_progress
+            or not self.free_units()
+            or self.has_claimable_queued_experiment()
+        ):
+            return False
+        if not self.proactive_infra_ready:
+            return True
+        frontier = self.resolve_proactive_infra_frontier_item()
+        return bool(
+            frontier is not None
+            and frontier.exploration_id is not None
+            and frontier.exploration_id != self.last_infra_frontier_id
+        )
 
     def recommended_batch_claim_limit(
         self,
@@ -2252,6 +2287,8 @@ class ExperimentLeaseTable:
             estimated_seconds=calibrated_estimate,
         )
         self.workflow.publish_agent_states()
+        if self._has_idle_proactive_infra_window():
+            self.notify_queue()
         return lease
 
     def finish_hardware_run_and_release_units(
