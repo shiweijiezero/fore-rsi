@@ -18,6 +18,7 @@ from forersi.agent_runtimes.usage_store import (
     decode_member_entry,
     infer_role_name,
     lookup_cached_member,
+    parse_usage_timestamp_seconds,
     stat_sig,
     store_cached_member,
     update_incremental_jsonl_ledger,
@@ -258,4 +259,7 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
         output_tokens=int_field(usage, "output"),
         provider_cost_usd=raw_cost,
         prompt_tokens=input_tokens + cache_read + cache_write,
+        timestamp_seconds=parse_usage_timestamp_seconds(
+            parsed.get("timestamp") or msg.get("timestamp")
+        ),
     )

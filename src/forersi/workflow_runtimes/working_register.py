@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     collect_workspace_code_footprint,
 )
 from forersi.workflow_runtimes.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
 )
@@ -486,17 +487,17 @@ def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
 
 
 def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
-    """Render the complete active `shared/operator_intent.md` block for key-moment injection."""
+    """Render active `shared/operator_intent.md` in full for Turn-1, rotation, and compaction anchors."""
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
     if not full_text:
         return "", ""
     rev_c = f"revision={revision}, " if revision > 0 else ""
+    header = (
+        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)"
+    )
     active_lines = read_active_operator_intent_lines(intent_path.parent, raw_text=full_text)
     body = "\n".join(active_lines).strip() if active_lines else full_text
-    return (
-        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)\n\n{body}",
-        digest,
-    )
+    return f"{header}\n\n{body}", digest
 
 
 def format_operator_intent_delta_block(
@@ -504,7 +505,7 @@ def format_operator_intent_delta_block(
     *,
     delivered_blocks: Sequence[str],
 ) -> tuple[str, str, tuple[str, ...]]:
-    """Render only newly added or modified `## [...]` blocks for mid-session uncompacted updates."""
+    """Render newly added or modified `## [...]` blocks from `shared/operator_intent.md` in full."""
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
     if not full_text:
         return "", "", ()
@@ -517,11 +518,10 @@ def format_operator_intent_delta_block(
     if not deltas:
         return "", digest, current_sigs
     rev_c = f"revision={revision}, " if revision > 0 else ""
-    return (
-        f"{OPERATOR_INTENT_DELTA_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)\n\n{'\n\n'.join(deltas).strip()}",
-        digest,
-        current_sigs,
+    header = (
+        f"{OPERATOR_INTENT_DELTA_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)"
     )
+    return f"{header}\n\n" + "\n\n".join(deltas).strip(), digest, current_sigs
 
 
 def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
@@ -939,6 +939,10 @@ def collect_pool_register_state(
             f"- {target_prefix} `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
             f"{fp['total_lines']} total lines{d_txt} | Largest files: {top_txt}"
         )
+    if (hotspots_file := session_dir / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME).is_file():
+        footprint_lines.append(
+            f"- Codebase hotspot symbol map (`Lstart-Lend` spans): `{hotspots_file.resolve()}`"
+        )
     if (
         arch_root := session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
     ).is_dir() and (arch_refs := sorted(p.name for p in arch_root.iterdir() if p.is_dir())):
@@ -1119,8 +1123,15 @@ def _build_compact_working_register_pointer(
     compaction_events: int,
     dynamic_sections: Sequence[tuple[str, Sequence[str]]],
 ) -> str:
-    """Build a 2-4 line disk-pointer tail for uncompacted ordinary intermediate steps."""
+    """Build a compact disk-pointer tail for uncompacted ordinary intermediate steps."""
     resolved = session_directory.expanduser().resolve()
+    target_session = (
+        resolved.parents[1]
+        if not (resolved / SHARED_DIR_NAME).is_dir()
+        and resolved.parent.name == "subworkflows"
+        and (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
+        else resolved
+    )
     reg_file = working_register_path(resolved, active_member)
     focus_bits = [
         f"session=`{resolved.name}`",
@@ -1132,10 +1143,15 @@ def _build_compact_working_register_pointer(
     lines = [
         WORKING_REGISTER_HEADING,
         "- Live focus: " + " | ".join(focus_bits),
-        *build_operator_intent_pointer_lines(resolved),
+        *build_operator_intent_pointer_lines(target_session),
     ]
-    for _, sec_rows in dynamic_sections[:1]:
-        lines.extend([r.rstrip() for r in sec_rows if r and r.strip()][:2])
+    hotspots_candidate = target_session / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME
+    if hotspots_candidate.is_file():
+        lines.append(f"- Hotspot symbol spans (`Lstart-Lend`): `{hotspots_candidate.resolve()}`")
+    for _, sec_rows in dynamic_sections:
+        clean_rows = [r.rstrip() for r in sec_rows if r and r.strip()]
+        if clean_rows:
+            lines.append(clean_rows[0])
     return "\n".join(lines)
 
 
@@ -1156,7 +1172,7 @@ def append_working_register_reminder(
     default_topics: Sequence[PrincipleTopic] = (),
     items: Sequence[ExplorationItem] | None = None,
 ) -> str:
-    """Persist `runtime/registers/<seat>.md` on disk and append full or compact pointer tail."""
+    """Persist `runtime/registers/<seat>.md` on disk and append full re-anchor or compact pointer tail."""
     if WORKING_REGISTER_HEADING in prompt:
         return prompt
     register_md, reanchor_paths = build_and_persist_working_register(
@@ -1174,17 +1190,16 @@ def append_working_register_reminder(
         default_topics=default_topics,
         items=items,
     )
-    tail_body = (
-        register_md
-        if (compaction_reanchor_due or any(s and s.strip() for s in latest_steers))
-        else _build_compact_working_register_pointer(
+    if compaction_reanchor_due or any(s and s.strip() for s in latest_steers):
+        tail_body = register_md
+    else:
+        tail_body = _build_compact_working_register_pointer(
             session_directory,
             active_step=active_step,
             active_member=active_member,
             compaction_events=compaction_events,
             dynamic_sections=dynamic_sections,
         )
-    )
     reminder = format_working_register_reminder(
         tail_body,
         reanchor_paths=reanchor_paths,

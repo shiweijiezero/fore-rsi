@@ -25,6 +25,7 @@ from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     lookup_cached_member,
     merge_codex_rollout_files,
+    parse_usage_timestamp_seconds,
     read_binding_text_strict,
     stat_sig,
     store_cached_member,
@@ -533,6 +534,7 @@ def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object])
         cache_write_tokens=delta_cache_write,
         output_tokens=delta_output,
         prompt_tokens=call_prompt_tokens,
+        timestamp_seconds=parse_usage_timestamp_seconds(parsed.get("timestamp")),
     )
 
 

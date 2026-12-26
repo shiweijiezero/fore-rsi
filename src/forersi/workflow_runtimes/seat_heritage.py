@@ -60,6 +60,7 @@ __all__ = [
     "BRIEFINGS_DIR_NAME",
     "LIVE_HERITAGE_DIR_NAME",
     "SeatHeritageBundle",
+    "build_seat_heritage_handoff_lines",
     "lineage_heritage_path",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
@@ -536,3 +537,101 @@ def _atomic_write_markdown(target: Path, content: str) -> bool:
         replace_path(tmp_path, target)
         return True
     return False
+
+
+_FINAL_SHIFT_ENTRY_RE = re.compile(
+    r"(?m)^(?:Settled step \d+:|Turn \d+ \(User\):|Latest user message still awaiting a prose reply before handoff:)"
+)
+
+
+def build_seat_heritage_handoff_lines(bundle: SeatHeritageBundle) -> tuple[str, ...]:
+    """Render uncapped Turn-1 handoff lines for on-disk 4D seat heritage archives.
+
+    Inlines the immediate predecessor's complete final settled exchange or step conclusion without
+    byte or line truncation while pointing to the uncapped `shift_heritage.md`,
+    `lineage_heritage.md` (with per-generation `Lstart-Lend` spans), and seat working register.
+    """
+    rows: list[str] = []
+    if bundle.shift_file is not None and bundle.shift_file.is_file():
+        shift_lines, shift_bytes, final_entry = _extract_final_shift_entry(bundle.shift_file)
+        rows.append(
+            f"- Dimension 1 (Immediate Predecessor 100% Lossless Shift Archive on disk, "
+            f"{shift_lines} lines, {shift_bytes:,} bytes; inspect earlier turns via `rg` or "
+            f"`read_file` line ranges as needed): `{bundle.shift_file}`"
+        )
+        if final_entry:
+            indented_entry = "\n".join(
+                f"    {line}" if line.strip() else "" for line in final_entry.splitlines()
+            )
+            rows.append(
+                "  * Predecessor final settled conclusion / visible exchange (100% uncapped):\n"
+                f"{indented_entry}"
+            )
+
+    if bundle.lineage_file is not None and bundle.lineage_file.is_file():
+        lin_lines, lin_bytes, gen_spans = _inspect_lineage_generation_spans(bundle.lineage_file)
+        span_clause = f"; generation spans: {', '.join(gen_spans)}" if gen_spans else ""
+        rows.append(
+            f"- Dimension 2 (Cumulative Multi-Generation Lineage Archive across "
+            f"{max(1, bundle.generation_count)} shift(s), {lin_lines} lines, {lin_bytes:,} bytes"
+            f"{span_clause}): `{bundle.lineage_file}`"
+        )
+
+    if bundle.register_file is not None and bundle.register_file.is_file():
+        rows.append(
+            f"- Dimension 3 (Seat-Persistent Live Working Register on disk): `{bundle.register_file}`"
+        )
+
+    return tuple(rows)
+
+
+def _extract_final_shift_entry(shift_file: Path) -> tuple[int, int, str]:
+    """Return `(line_count, byte_size, uncapped_final_entry)` from `shift_file`."""
+    try:
+        raw_bytes = shift_file.read_bytes()
+    except OSError:
+        return 0, 0, ""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    turn_matches = list(re.finditer(r"(?m)^(?:Settled step \d+:|Turn \d+ \(User\):)", text))
+    if turn_matches:
+        return len(lines), len(raw_bytes), text[turn_matches[-1].start() :].strip()
+    fallback_matches = list(_FINAL_SHIFT_ENTRY_RE.finditer(text))
+    if fallback_matches:
+        return len(lines), len(raw_bytes), text[fallback_matches[-1].start() :].strip()
+    section_parts = re.split(r"(?m)^##\s+[^\n]+\n?", text)
+    if len(section_parts) >= 2 and section_parts[-1].strip():
+        return len(lines), len(raw_bytes), section_parts[-1].strip()
+    body_lines = [
+        ln.rstrip()
+        for ln in lines
+        if ln.strip()
+        and not ln.lstrip().startswith(("#", "<!--", "- Seat:", "- Source transcripts"))
+    ]
+    return len(lines), len(raw_bytes), "\n".join(body_lines).strip()
+
+
+def _inspect_lineage_generation_spans(lineage_file: Path) -> tuple[int, int, list[str]]:
+    """Return `(line_count, byte_size, ['gen@Lstart-Lend', ...])` from `lineage_file`."""
+    try:
+        raw_bytes = lineage_file.read_bytes()
+    except OSError:
+        return 0, 0, []
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    starts: dict[str, int] = {}
+    spans: list[tuple[str, int, int]] = []
+    for lineno, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        if stripped.startswith("<!-- FORERSI_GEN_START:") and stripped.endswith("-->"):
+            gen = stripped.removeprefix("<!-- FORERSI_GEN_START:").removesuffix("-->").strip()
+            if gen:
+                starts[gen] = lineno
+        elif stripped.startswith("<!-- FORERSI_GEN_END:") and stripped.endswith("-->"):
+            gen = stripped.removeprefix("<!-- FORERSI_GEN_END:").removesuffix("-->").strip()
+            if gen and gen in starts:
+                spans.append((gen, starts.pop(gen), lineno))
+    shown = spans[-6:]
+    formatted = [f"`{gen.rsplit('/', 1)[-1]}` `L{s}-L{e}`" for gen, s, e in shown]
+    if len(spans) > len(shown):
+        formatted.insert(0, f"+{len(spans) - len(shown)} earlier")
+    return len(lines), len(raw_bytes), formatted
