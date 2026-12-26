@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.seat_heritage import (
     refresh_seat_live_heritage,
 )
 from forersi.workflow_runtimes.step_tools import (
+    MAX_PROGRESS_CONTINUATION_GRANTS,
     ExpectedToolCalls,
     InboxMessage,
     StepModelT,
@@ -221,6 +222,7 @@ class BaseAgent:
         self.observed_compaction_events: int = 0
         self.last_reanchored_compaction_events: int = 0
         self.observed_call_count: int = 0
+        self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
@@ -463,13 +465,24 @@ class BaseAgent:
 
     def seat_prompt_knowledge_context(self, base_store: "KnowledgeStore") -> dict[str, Any]:
         """Build per-seat `knowledge_store`, `mounted_knowledge`, and `mounted_knowledge_slices` variables."""
+        from forersi.workflow_runtimes.knowledge_store import list_knowledge_companion_files
+
         slices = self.mounted_knowledge_slices()
         mounted_kbs = self.mounted_knowledge()
         scoped_store = self.seat_knowledge_store(base_store)
-        out: dict[str, Any] = {
-            "knowledge_store": scoped_store,
-            "mounted_knowledge": mounted_kbs,
-            "mounted_knowledge_slices": tuple(
+        slice_entries: list[dict[str, Any]] = []
+        for kb, sub, focus_dir in slices:
+            comp_files = list_knowledge_companion_files(kb.directory, category=sub)
+            kb_root_resolved = kb.directory.resolve()
+            rel_comp_files = tuple(
+                (
+                    comp_file.resolve().relative_to(kb_root_resolved).as_posix()
+                    if comp_file.resolve().is_relative_to(kb_root_resolved)
+                    else comp_file.resolve().as_posix()
+                )
+                for comp_file in comp_files[:12]
+            )
+            slice_entries.append(
                 {
                     "slug": kb.slug,
                     "name": kb.name,
@@ -478,9 +491,14 @@ class BaseAgent:
                     "directory": kb.directory,
                     "focus_directory": focus_dir,
                     "index_path": kb.index_path,
+                    "companion_files": rel_comp_files,
+                    "companion_total": len(comp_files),
                 }
-                for kb, sub, focus_dir in slices
-            ),
+            )
+        out: dict[str, Any] = {
+            "knowledge_store": scoped_store,
+            "mounted_knowledge": mounted_kbs,
+            "mounted_knowledge_slices": tuple(slice_entries),
         }
         requested = (
             self.agent_runtime.agent_config.knowledge
@@ -870,6 +888,11 @@ class BaseAgent:
 
                     transient_failures = 0
                     sent_this_attempt = False
+                    with suppress(OSError, ValueError, sqlite3.Error):
+                        self.base_workflow.record_member_turn_usage(
+                            self,
+                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                        )
                     status = self.tool_submission_status(max_attempts=effective_limit)
                     self.log_step_attempt(
                         expected,
@@ -897,7 +920,7 @@ class BaseAgent:
                         )
                     ):
                         local_self_heals += 1
-                        effective_limit = 1
+                        effective_limit = limit
                         self.step_tool_calls = None
                         status = "not_submitted"
                         prompt_accepted = False
@@ -1097,7 +1120,7 @@ class BaseAgent:
                         overflow_recoveries,
                         missing_session_recoveries,
                         local_self_heals + 1,
-                        1,
+                        effective_limit,
                         False,
                         False,
                         initial_prompt,
@@ -1364,6 +1387,8 @@ class BaseAgent:
             self.agent_runtime.reset_step_completion()
         if expected_tool_calls is not None:
             attempt_number = 1
+            idle_attempts = 1
+            continuation_grants = 0
             preserved_tools: set[str] = set()
             if (
                 previous_step_tool_calls is not None
@@ -1371,15 +1396,24 @@ class BaseAgent:
             ):
                 if previous_step_tool_calls.outcome == "not_submitted":
                     attempt_number = previous_step_tool_calls.attempt_number + 1
+                    idle_attempts = previous_step_tool_calls.idle_attempts + 1
+                    continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
                 elif previous_step_tool_calls.outcome == "interrupted":
                     attempt_number = previous_step_tool_calls.attempt_number
+                    idle_attempts = previous_step_tool_calls.idle_attempts
+                    continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
             self.step_tool_calls = StepToolCalls(
                 expected_tool_calls,
                 attempt_number,
                 completion_check=completion_check,
                 successful_tools=preserved_tools,
+                idle_attempts=idle_attempts,
+                continuation_grants=continuation_grants,
+                attempt_baseline_calls=self.observed_call_count,
+                attempt_baseline_conversation=self.observed_conversation_key,
+                attempt_baseline_tools=len(preserved_tools),
             )
         elif (
             mode == "queue"
@@ -2666,6 +2700,7 @@ class BaseAgent:
         self.observed_compaction_events = 0
         self.last_reanchored_compaction_events = 0
         self.observed_call_count = 0
+        self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
@@ -2868,7 +2903,14 @@ class BaseAgent:
         return pending
 
     def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
-        """Evaluate and latch the tool-submission outcome after a native turn settles."""
+        """Evaluate and latch the tool-submission outcome after a native turn settles.
+
+        Resets `calls.idle_attempts` (up to `MAX_PROGRESS_CONTINUATION_GRANTS`) whenever an
+        attempt executed real multi-call native tool work without MCP tool errors before settling
+        on plain-language analysis, so a background-task wakeup summary receives a normal
+        `build_step_retry_prompt` continuation nudge while consecutive zero-tool loops still hit
+        `exceed_limit_try` deterministically.
+        """
         calls = self.step_tool_calls
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
@@ -2877,10 +2919,33 @@ class BaseAgent:
                 calls.completion_check is not None and calls.completion_check()
             ):
                 calls.outcome = "submitted"
-            elif calls.attempt_number >= max_attempts:
-                calls.outcome = "exceed_limit_try"
             else:
-                calls.outcome = "not_submitted"
+                same_or_fresh_conv = (
+                    not calls.attempt_baseline_conversation
+                    or not self.observed_conversation_key
+                    or self.observed_conversation_key == calls.attempt_baseline_conversation
+                )
+                baseline_calls = calls.attempt_baseline_calls if same_or_fresh_conv else 0
+                call_delta = max(0, self.observed_call_count - baseline_calls)
+                made_tool_progress = (
+                    max_attempts >= 2
+                    and not calls.tool_errors
+                    and (
+                        call_delta >= 2
+                        or len(calls.successful_tools) > calls.attempt_baseline_tools
+                    )
+                )
+                if (
+                    made_tool_progress
+                    and calls.continuation_grants < MAX_PROGRESS_CONTINUATION_GRANTS
+                ):
+                    calls.continuation_grants += 1
+                    calls.idle_attempts = 0
+                    calls.outcome = "not_submitted"
+                elif calls.idle_attempts >= max_attempts:
+                    calls.outcome = "exceed_limit_try"
+                else:
+                    calls.outcome = "not_submitted"
         return calls.outcome
 
     def observe_tool_submission(self, tool: AgentTool) -> AgentTool:
@@ -3012,13 +3077,14 @@ class BaseAgent:
         submitted = ", ".join(sorted(calls.successful_tools)) or "none"
         errors = "; ".join(f"{name}: {msg}" for name, msg in calls.tool_errors) or "none"
         logger.warning(
-            "{agent} step {step} {status} (attempt {attempt}/{limit}, expected={expected}, "
+            "{agent} step {step} {status} (attempt {attempt}, idle {idle}/{limit}, expected={expected}, "
             "submitted={submitted}, attempt_elapsed={attempt_elapsed:.1f}s, total_elapsed={total_elapsed:.1f}s, "
             "tool_errors={errors})",
             agent=self.get_full_name(),
             step=expected.step,
             status=status,
             attempt=calls.attempt_number,
+            idle=calls.idle_attempts,
             limit=limit,
             expected=", ".join(sorted(expected.tools)),
             submitted=submitted,

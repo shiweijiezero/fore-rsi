@@ -139,10 +139,18 @@ class SidecarKnowledgeSurveyWorkflow(
         agent.sync_accessible_directories()
         compacted_now = agent.reanchor_due
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
-        if feedback:
-            agent.add_to_inbox(feedback, sender="coordinator", coalesce_key="operator_steering")
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
+        extra_ctx = self.extra_prompt_context()
         standards = [str(p) for p in resolve_principle_paths(("eval", "ui_copy", "code_style"))]
+        reanchor_paths = [
+            *(
+                [str(extra_ctx["local_operator_intent_path"])]
+                if extra_ctx.get("local_operator_intent_path") is not None
+                else []
+            ),
+            str(extra_ctx["operator_intent_path"]),
+            *standards,
+        ]
         rendered_body = self.render_role_prompt(
             "knowledge/survey_and_screen.j2",
             {
@@ -155,7 +163,7 @@ class SidecarKnowledgeSurveyWorkflow(
                 "compaction_reanchor_due": compacted_now,
                 "replenish_full_principles": not self.checkpoint.screening_completed,
                 "principle_paths": standards,
-                "principle_reanchor_paths": standards,
+                "principle_reanchor_paths": reanchor_paths,
                 "tool": "complete_survey_screening",
             },
         )
@@ -181,11 +189,11 @@ class SidecarKnowledgeSurveyWorkflow(
             append_working_register_reminder,
             merge_prompts([user_hdr, rendered_body]),
             self.session_directory,
+            target_session_directory=self.resolve_target_session_dir(),
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             active_member=agent.get_full_name(),
             compaction_events=agent.observed_compaction_events,
             compaction_reanchor_due=compacted_now,
-            latest_steers=[feedback] if feedback else (),
             dynamic_sections=(("Multi-Source Survey & Credibility Screening", screening_lines),),
             default_topics=("eval", "ui_copy", "code_style"),
         )
@@ -205,9 +213,11 @@ class SidecarKnowledgeSurveyWorkflow(
                 step=SurveyStep.SURVEY_AND_SCREEN.value,
             )
         sc = agent.pending_screening
-        self.checkpoint.screening_completed = True
-        self.checkpoint.screened_topics = list(sc.topics)
-        self.checkpoint.cached_repos = list(sc.cached_repos)
-        self.checkpoint.cached_literature = list(sc.cached_literature)
-        self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
-        self.save_checkpoint()
+        async with self._steering_lock:
+            self.consume_pending_feedback_blocks(feedback)
+            self.checkpoint.screening_completed = True
+            self.checkpoint.screened_topics = list(sc.topics)
+            self.checkpoint.cached_repos = list(sc.cached_repos)
+            self.checkpoint.cached_literature = list(sc.cached_literature)
+            self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
+            self.save_checkpoint()
