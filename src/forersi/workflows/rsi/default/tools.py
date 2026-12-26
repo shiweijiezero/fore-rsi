@@ -273,8 +273,9 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
         *,
+        flush_knowledge_curation: bool = False,
         workflow: RsiDefaultWorkflow,
-    ) -> dict[str, int]:
+    ) -> dict[str, object]:
         """Submit or revise the outer Workflow-layer evolution task (`constraints.cost_budget`/`token_budget`/`time_budget` govern the combined outer + managed inner total)."""
         result = await submit_lead_checker_task(
             task_submission,
@@ -283,7 +284,13 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
         )
         workflow.sync_outer_operator_intent_to_inner()
-        return result
+        if flush_knowledge_curation:
+            workflow.request_knowledge_curation_flush(
+                reason="Coordinator requested live knowledge curation flush."
+            )
+        else:
+            workflow.notify_knowledge_curation_progress()
+        return {**result, "knowledge_curation_flushed": bool(flush_knowledge_curation)}
 
     async def steer_supervisor(
         self,

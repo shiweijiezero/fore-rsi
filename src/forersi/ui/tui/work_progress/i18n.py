@@ -812,7 +812,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditor": "稽核",
     "Verifier": "核验",
     "Designer": "设计",
-    "Knowledge": "知识",
     "Watchdog": "巡检",
     "Checker": "审查",
     "Experimenter": "实验",

@@ -240,7 +240,8 @@ class TaskConstraints(BaseModel):
         description=(
             "Number of newly settled empirical exploration nodes between background "
             "`sidecar-knowledge-live` curation waves into `<session>/knowledge/` "
-            "(defaults to `3`; set to `0` to disable live curation until explicit flush or closeout)."
+            "(defaults to `3`; set to `0` to disable automatic live and default closeout curation "
+            "at zero background overhead, responding only to explicit manual flushes)."
         ),
     )
 

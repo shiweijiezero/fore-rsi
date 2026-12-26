@@ -91,7 +91,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
 在关键阶段切换、锁范围变化和异常恢复分支前加简短英文 `# Stage:` 注释，点明单看语法看不出来的先后依赖与历史物理约束；不逐行复述语法，不写与已删旧代码的对比或评审对话记录。
 
-## 工作流 `.j2` 提示词与内置知识库
+## 工作流 `.j2` 提示词与内置知识
 
 工作流 `.j2` 模板和随包分发的 `knowledge/` 都是可执行的工作流源码：
 

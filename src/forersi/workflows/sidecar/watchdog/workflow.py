@@ -278,9 +278,7 @@ class SidecarWatchdogWorkflow(
                 extract_recent_operator_intent_lines(operator_intent_file_path(target_dir))
             )
             if target_lines:
-                sections.insert(
-                    0, ("Monitored Target Session Directives", tuple(target_lines))
-                )
+                sections.insert(0, ("Monitored Target Session Directives", tuple(target_lines)))
         return tuple(sections)
 
     def target_shared_docs(self) -> SharedDocs:

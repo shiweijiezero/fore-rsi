@@ -243,12 +243,17 @@ class SidecarCheckerWorkflow(
         return super().extra_role_tools(agent)
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Grant read access to `<session>`, `<target_session>`, and external checkouts."""
-        target_dirs = collect_target_accessible_directories(
-            self.resolve_target_session_dir(),
-            pool=self.effective_target_pool(),
+        """Grant read access to `<session>`, attached parent roots, `<target_session>`, and checkouts."""
+        dirs: list[Path] = [*super().workflow_accessible_directories()]
+        if self.attached_parent is not None:
+            dirs.extend(self.attached_parent.workflow_accessible_directories())
+        dirs.extend(
+            collect_target_accessible_directories(
+                self.resolve_target_session_dir(),
+                pool=self.effective_target_pool(),
+            )
         )
-        return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
+        return prune_covered_directories(dirs)
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the target session."""

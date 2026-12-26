@@ -65,9 +65,7 @@ __all__ = [
 type Quota = int | Literal["unlimited"]
 type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
-type AllocationProfileTuple = (
-    tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[str, ...]]
-)
+type AllocationProfileTuple = tuple[str, tuple[str, ...], tuple[str, ...]]
 
 
 class AgentAllocation(BaseModel):
@@ -413,12 +411,10 @@ class AgentScheduler:
                     slot_max_subagents = agent_config.max_subagents
                 else:
                     slot_max_subagents = AgentConfig.DEFAULT_MAX_SUBAGENTS
-                chosen_specialty, chosen_skills, chosen_knowledge = (
-                    self._select_allocation_profile(
-                        slot_key,
-                        agent_config=agent_config,
-                        preferred_profile=preferred_profile,
-                    )
+                chosen_specialty, chosen_skills, chosen_knowledge = self._select_allocation_profile(
+                    slot_key,
+                    agent_config=agent_config,
+                    preferred_profile=preferred_profile,
                 )
                 config = replace(
                     agent_config or workflow.default_agent_config,
@@ -686,9 +682,7 @@ class AgentScheduler:
                             f"available session skills: {sorted(self.available_session_skill_names)}."
                         )
                 clean_kbs = tuple(
-                    dict.fromkeys(
-                        kb.strip() for kb in allocation.knowledge if kb and kb.strip()
-                    )
+                    dict.fromkeys(kb.strip() for kb in allocation.knowledge if kb and kb.strip())
                 )
                 if clean_kbs:
                     available_kbs_lower = {
@@ -1141,11 +1135,10 @@ class AgentScheduler:
                 cfg = member.agent_runtime.agent_config
                 active_counts[member.specialty, cfg.skills, cfg.knowledge] += 1
         if preferred_profile is not None:
-            pref_kbs = tuple(preferred_profile[2]) if len(preferred_profile) >= 3 else ()
             pref_sig = (
                 preferred_profile[0].strip(),
                 tuple(preferred_profile[1]),
-                pref_kbs,
+                tuple(preferred_profile[2]),
             )
             total_for_pref: Quota = 0
             saw_pref = False

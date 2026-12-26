@@ -456,10 +456,14 @@ class LeadCheckerPoolWorkflow[
         active_donors = [
             alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0
         ]
+        avoid_opus = "rsi" in (self.workflow_name or "").lower()
+        eligible_donors = [
+            a for a in active_donors if not (avoid_opus and "opus" in (a.model or "").lower())
+        ] or active_donors
         if not checker_allocations and lead_allocations:
             lead_fam = alloc_family(lead_allocations[0])
             chosen = next(
-                (a for a in active_donors if alloc_family(a) != lead_fam),
+                (a for a in eligible_donors if alloc_family(a) != lead_fam),
                 lead_allocations[0],
             )
             normalized[checker_role] = [
@@ -467,6 +471,36 @@ class LeadCheckerPoolWorkflow[
                     update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
                 )
             ]
+        elif (
+            checker_role != lead_role
+            and checker_allocations
+            and lead_allocations
+            and len({alloc_family(a) for a in lead_allocations}) == 1
+            and {alloc_family(a) for a in checker_allocations}
+            <= {alloc_family(lead_allocations[0])}
+        ):
+            lead_fam = alloc_family(lead_allocations[0])
+            cross_donor = next(
+                (a for a in eligible_donors if alloc_family(a) != lead_fam),
+                None,
+            )
+            if cross_donor is not None:
+                preserved_quota = (
+                    "unlimited"
+                    if any(a.quota == "unlimited" for a in checker_allocations)
+                    else max(1, sum(int(a.quota) for a in checker_allocations))
+                )
+                normalized[checker_role] = [
+                    cross_donor.model_copy(
+                        update={
+                            "quota": preserved_quota,
+                            "specialty": "",
+                            "skills": (),
+                            "knowledge": (),
+                        }
+                    ),
+                    *[a.model_copy(update={"quota": 0}) for a in checker_allocations],
+                ]
         elif not lead_allocations and checker_allocations:
             checker_fam = alloc_family(checker_allocations[0])
             chosen = next(
@@ -1270,7 +1304,7 @@ class LeadCheckerPoolWorkflow[
         )
         self._preferred_role_settings[role_name] = (
             prior_settings,
-            (agent.specialty, cfg.skills),
+            (agent.specialty, cfg.skills, cfg.knowledge),
         )
         workgroup = agent.workgroup
         successor_name = await retire_agent_onto_successor_seat(

@@ -407,7 +407,9 @@ def build_zero_prose_telemetry_header(
         snap_txt += f", snapshotted session skills in `{ctx.session_skills_dir}` ({', '.join(f'`{s}`' for s in ctx.session_skill_slugs)})"
     if include_spend and ctx.session_knowledge_dir and ctx.session_knowledge_slugs:
         snap_txt += f", snapshotted knowledge packages in `{ctx.session_knowledge_dir}` ({', '.join(f'`{k}`' for k in ctx.session_knowledge_slugs)})"
-    if include_spend and (ctx.session_knowledge_articles_count or ctx.available_knowledge_articles_count):
+    if include_spend and (
+        ctx.session_knowledge_articles_count or ctx.available_knowledge_articles_count
+    ):
         snap_txt += (
             f", local knowledge cards on disk: {ctx.session_knowledge_articles_count} in `<session>/knowledge/` "
             f"({ctx.available_knowledge_articles_count} total across mounted packages)"
@@ -597,9 +599,7 @@ def build_global_situation_snapshot(
             usage=workflow.cached_usage_summary,
             active_seconds=workflow.task.elapsed_seconds,
         )
-        builtin_kb_roots = tuple(
-            workflow.effective_knowledge_roots() or workflow.knowledge_dirs
-        )
+        builtin_kb_roots = tuple(workflow.effective_knowledge_roots() or workflow.knowledge_dirs)
 
     counts: dict[str, int] = {}
     retired: list[str] = []
@@ -1900,8 +1900,7 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
             clauses.append("role knowledge mounts: " + "; ".join(kb_parts))
         else:
             clauses.append(
-                "snapshotted knowledge: "
-                + ", ".join(f"`{k}`" for k in ctx.session_knowledge_slugs)
+                "snapshotted knowledge: " + ", ".join(f"`{k}`" for k in ctx.session_knowledge_slugs)
             )
 
     if artifacts:
@@ -2277,13 +2276,9 @@ def _build_inspected_nodes_lines(
             f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{node_sk_txt}{adopted_txt}): "
             f"{f'{dur_s:.1f}s' if dur_s is not None else '0.0s'} active work{spend_txt}."
         )
-        if (
-            include_spend
-            and eid != BASELINE_ID
-            and (
-                g_line := _build_node_genuine_grounding_line(
-                    ctx, item, owner_member=owner, bound_pulse=bp
-                )
+        if eid != BASELINE_ID and (
+            g_line := _build_node_genuine_grounding_line(
+                ctx, item, owner_member=owner, bound_pulse=bp
             )
         ):
             out.append(g_line)

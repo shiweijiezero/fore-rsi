@@ -315,9 +315,7 @@ def _is_knowledge_tree_root(directory: Path, *, rel_base: Path) -> bool:
         return False
     if (directory / INDEX_FILENAME).is_file():
         return True
-    return directory.name == KNOWLEDGE_DIR_NAME and (
-        directory.parent / "workflow.py"
-    ).is_file()
+    return directory.name == KNOWLEDGE_DIR_NAME and (directory.parent / "workflow.py").is_file()
 
 
 def discover_knowledge_roots(

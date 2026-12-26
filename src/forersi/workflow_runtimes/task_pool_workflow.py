@@ -191,7 +191,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     """Shared `Task` + `ExplorationPool` workflow lifecycle, standby/resume control, and reporting.
 
     Lifecycle owned by `TaskPoolWorkflow`:
-        `__init__` --> bind `Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeBase`, & report dirty triggers
+        `__init__` --> bind `Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeStore`, & report dirty triggers
         `start_coordinator_or_standby`
             +-- `self.standby` --> dormant `Coordinator` + `mount_saved_member_panes`
             +-- active launch  --> focused entry `Coordinator`

@@ -159,9 +159,7 @@ def write_task_report(
         if baseline_index is not None and 0 <= baseline_index < len(items)
         else ""
     )
-    resolved_kb = (
-        knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
-    )
+    resolved_kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     if write_brief:
         write_frontier_brief(
             pool,
@@ -225,9 +223,7 @@ def write_task_report(
             budgets=eff_budget.budgets,
             combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
-        knowledge_entries = format_knowledge_report_entries(
-            directory, list(resolved_kb.list_all())
-        )
+        knowledge_entries = format_knowledge_report_entries(directory, list(resolved_kb.list_all()))
         watchdog_paths = WatchdogReports(directory).list()
         latest_watchdog = (
             {

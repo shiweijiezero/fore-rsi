@@ -89,15 +89,15 @@ VALID_KNOWLEDGE_NOTE_BODY = (
     "```\n\n"
     "## Experimental Setup\n"
     "Evaluated on c16 fp16 kernel benchmark (`eval_kernel.py`) against the unmodified 100.0 tok/s "
-    "unfused baseline on local test unit gpu0.\n\n"
+    "unfused baseline on local test unit gpu0 [1].\n\n"
     "## Results and Boundaries\n"
-    "Reaches 168.0 tok/s on c16; register pressure rises above tile size 128 and reduces occupancy.\n\n"
+    "Reaches 168.0 tok/s on c16 [1]; register pressure rises above tile size 128 and reduces occupancy.\n\n"
     "## Pitfalls and Troubleshooting\n"
     "Missing `__syncthreads()` before shared-memory epilogue reads races warp 0 against tail warps.\n\n"
     "## Related Work\n"
     "Complements CUTLASS EpilogueVisitorTree fusion patterns for dense GEMM epilogues.\n\n"
     "## References\n"
-    "- Session node #1 raw benchmark artifacts (`artifacts/eval.json`).\n"
+    "- [1] Session node #1 raw benchmark artifacts (`artifacts/eval.json`).\n"
 )
 
 
@@ -871,8 +871,8 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     assert (archive_dir / "one_off_scratch_dump.py").is_file()
     assert (archive_dir / "target_profile.md").is_file()
     assert (archive_dir / "experiment_runbook.md").is_file()
-    assert not (next_wf.shared_directory / "target_profile.md").exists()
-    assert not (next_wf.shared_directory / "experiment_runbook.md").exists()
+    assert (next_wf.shared_directory / "target_profile.md").is_file()
+    assert (next_wf.shared_directory / "experiment_runbook.md").is_file()
     assert (next_wf.shared_directory / "eval_probe.py").is_file()
     assert not (next_wf.shared_directory / "messages").exists()
     assert not (next_wf.shared_directory / "explorers.md").exists()
@@ -906,22 +906,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     ) == ["0"]
     root0 = direct_wf.exploration_pool.get("0")
     assert (Path(root0.code_workspace_path or "") / "reclaimed_mature.py").is_file()
-
-    # Enclosing parent session auto-binds into nested `SidecarKnowledgeLiveWorkflow`.
-    nested_kb_dir = next_wf.session_directory / "subworkflows" / "sidecar-knowledge-live"
-    write_private_text(
-        next_wf.session_directory / "runtime" / "workflow.json",
-        json.dumps(
-            {"session_name": "next-s2", "workflow_name": "task-inference", "state": "running"}
-        )
-        + "\n",
-    )
-    kb_wf = forersi.SidecarKnowledgeLiveWorkflow(
-        WorkflowConfig(workflow_name="sidecar-knowledge-live"),
-        nested_kb_dir,
-    )
-    assert len(kb_wf.reference_sessions) == 1
-    assert kb_wf.reference_sessions[0].directory == next_wf.session_directory.resolve()
 
 
 @pytest.mark.asyncio

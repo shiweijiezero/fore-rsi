@@ -505,6 +505,7 @@ def _verify_loaded_workflow(
         workflow_cls, package_dir, workflow_obj=workflow_obj
     )
     graph_summaries: list[StateGraphSummary] = []
+    roles_with_explicit_graphs: set[str] = set()
     for graph in raw_graphs:
         matched_role, matched_tools = match_role_for_graph(graph, role_schemas)
         if (
@@ -513,20 +514,33 @@ def _verify_loaded_workflow(
             continue
         if matched_tools is not None:
             violations.extend(verify_state_graph(graph, matched_tools, prompt_env=prompt_env))
+        roles_with_explicit_graphs.add(matched_role)
         graph_summaries.append(summarize_state_graph(graph, matched_role, workflow_name))
 
-    prefix_tool_map: dict[str, Mapping[str, Mapping[str, Any]]] = {}
-    for r_name, pfxs in role_prefixes.items():
-        for pfx in pfxs:
-            prefix_tool_map[pfx] = role_schemas.get(r_name, {})
-    tpl_checked, br_checked, ast_v, ast_a = verify_workflow_templates_ast(
-        workflow_name,
-        prompts_dirs,
-        prefix_tool_map,
-        uses_resident_coordinator=uses_resident_coord,
-    )
-    violations.extend(ast_v)
-    advisories.extend(ast_a)
+    for role_name, inst in role_instances.items():
+        if role_name == "Coordinator" or role_name in roles_with_explicit_graphs:
+            continue
+        r_schemas = own_role_schemas.get(role_name, {})
+        cont_kind, _, _ = infer_role_continuity_policy(
+            workflow_obj=workflow_obj,
+            package_dir=package_dir,
+            role_name=role_name,
+            agent_instance=inst,
+            role_tools=set(r_schemas),
+        )
+        pfxs = role_prefixes.get(role_name, (role_name.lower(),))
+        synthesized_gate_graph = summarize_companion_turn_gates(
+            lead_cls=type(inst),
+            role_name=role_name,
+            sidecar_name=workflow_name,
+            only_sidecar_dirs=prompts_dirs,
+            prefixes=pfxs,
+            continuity_kind=cont_kind,
+            is_companion=False,
+            registered_step_tools=tuple(inst.registered_step_models.values()),
+        )
+        if synthesized_gate_graph is not None:
+            graph_summaries.append(synthesized_gate_graph)
 
     companion_specs, comp_v, comp_a = _mount_companion_sidecars(
         workflow_obj=workflow_obj,
@@ -544,6 +558,37 @@ def _verify_loaded_workflow(
     companion_pkg_dirs = {
         c.sidecar_name: c.package_dir for c in companion_specs if c.package_dir is not None
     }
+    own_prefixes = {pfx for pfxs in role_prefixes.values() for pfx in pfxs}
+    companion_only_prefixes = {
+        pfx for c in companion_specs for pfx in c.prompt_prefixes if pfx not in own_prefixes
+    }
+
+    prefix_tool_map: dict[str, Mapping[str, Mapping[str, Any]]] = {}
+    for r_name, pfxs in role_prefixes.items():
+        for pfx in pfxs:
+            prefix_tool_map[pfx] = role_schemas.get(r_name, {})
+    for comp in companion_specs:
+        for pfx in comp.prompt_prefixes:
+            prefix_tool_map.setdefault(pfx, role_schemas.get(comp.role_name, {}))
+    primary_include_prefixes: frozenset[str] | None = None
+    if companion_only_prefixes:
+        discovered_primary_prefixes = {
+            j2_path.relative_to(root).parts[0]
+            for root in prompts_dirs
+            for j2_path in root.rglob("*.j2")
+            if len(j2_path.relative_to(root).parts) > 1
+        }
+        primary_include_prefixes = frozenset(discovered_primary_prefixes - companion_only_prefixes)
+    tpl_checked, br_checked, ast_v, ast_a = verify_workflow_templates_ast(
+        workflow_name,
+        prompts_dirs,
+        prefix_tool_map,
+        include_prefixes=primary_include_prefixes,
+        uses_resident_coordinator=uses_resident_coord,
+    )
+    violations.extend(ast_v)
+    advisories.extend(ast_a)
+
     for comp in companion_specs:
         tpl_checked += comp.templates_checked
         br_checked += comp.branches_checked
@@ -1001,10 +1046,9 @@ def _mount_companion_sidecars(
                 pfxs = tuple(dict.fromkeys((sc_role_name.lower(), cls_pfx)))
                 tpl_c, br_c, ast_v, ast_a = verify_workflow_templates_ast(
                     sidecar_name,
-                    only_dirs,
+                    combined_dirs,
                     {p: schemas for p in pfxs},
                     include_prefixes=frozenset(pfxs),
-                    extra_search_dirs=prompts_dirs,
                     uses_resident_coordinator=False,
                 )
                 violations.extend(ast_v)
@@ -1041,6 +1085,8 @@ def _mount_companion_sidecars(
                         only_sidecar_dirs=only_dirs,
                         prefixes=pfxs,
                         continuity_kind=cont_kind,
+                        is_companion=True,
+                        registered_step_tools=tuple(inst.registered_step_models.values()),
                     )
                 sc_bindings = extract_prompt_call_site_bindings(
                     workflow_obj=sidecar_obj,

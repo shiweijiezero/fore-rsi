@@ -109,13 +109,13 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 ## 团队分工
 - Explorer（共 4 槽位，开启弹性并发槽位）：
     - 1 名通用槽位 codex (gpt-5.4, medium)：挂载会话全部技能
-    - 1 名第一性原理槽位 claude (claude-opus-4-6, medium)：仅挂载
+    - 1 名第一性原理槽位 agy (gemini-4-carbon, medium)：仅挂载
       `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
     - 2 名专项槽位 codex (gpt-5.4, medium)：分别聚焦 `kernel-and-attention`
       与 `scheduler-and-ipc`，挂载对应子系统技能
 - Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
   `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
-- Checker：1 名 claude (claude-opus-4-6, medium)
+- Checker：1 名 agy (gemini-4-carbon, medium)
 - Watchdog：1 名 codex (gpt-5.4-mini, low)
 
 ## 评测命令

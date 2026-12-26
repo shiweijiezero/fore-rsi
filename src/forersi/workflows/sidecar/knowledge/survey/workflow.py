@@ -87,7 +87,6 @@ class SidecarKnowledgeSurveyWorkflow(
     lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "survey"
-    default_target_is_reference_session = False
     session_concluded_reason = "Multi-source knowledge survey completed."
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -134,13 +133,13 @@ class SidecarKnowledgeSurveyWorkflow(
         target_kb_dir: Path,
     ) -> None:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
+        agent.refresh_system_prompt()
+        agent.sync_accessible_directories()
         compacted_now = agent.reanchor_due
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
         if feedback:
             agent.add_to_inbox(feedback, sender="coordinator", coalesce_key="operator_steering")
-        standards = [
-            str(p) for p in resolve_principle_paths(("eval", "ui_copy", "code_style"))
-        ]
+        standards = [str(p) for p in resolve_principle_paths(("eval", "ui_copy", "code_style"))]
         rendered_body = self.render_role_prompt(
             "knowledge/survey_and_screen.j2",
             {

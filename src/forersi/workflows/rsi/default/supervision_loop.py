@@ -725,6 +725,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 if workflow.checkpoint.observing_candidate_id == cid:
                     workflow.checkpoint.observing_candidate_id = None
+                workflow.notify_knowledge_curation_progress()
             supervisor.active_candidate_id = None
             next_s = (
                 RsiStep.DIAGNOSE_INNER
@@ -772,6 +773,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     checker_model=checker.agent_runtime.agent_config.model,
                 )
             supervisor.active_candidate_id = None
+            workflow.notify_knowledge_curation_progress()
             await asyncio.to_thread(workflow.write_upstream_graduation_handoff)
             is_rsi_closeout = bool(
                 verdict.confirmed_stop_condition
@@ -779,6 +781,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 or decision.action == "finish"
             )
             if is_rsi_closeout:
+                await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
                 stop_cond_txt = (
                     verdict.confirmed_stop_condition or decision.confirmed_stop_condition
                 )
@@ -837,6 +840,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 checker_model=checker.agent_runtime.agent_config.model,
             )
             supervisor.active_candidate_id = None
+            workflow.notify_knowledge_curation_progress()
             await supervisor.kick_and_respawn(
                 KickDirective(
                     reason=f"RSI Checker Option-A rejection on #{cid}: {verdict.reason[:180]}",
@@ -1049,9 +1053,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     for skill_path in skill_paths:
         cli_tokens.extend(["--skill", skill_path])
     extra_outer_kbs = [
-        kb
-        for kb in workflow.session_knowledge
-        if kb.slug != "workflows" and kb.name != "workflows"
+        kb for kb in workflow.session_knowledge if kb.slug != "workflows" and kb.name != "workflows"
     ]
     kb_paths = [str(kb.directory) for kb in extra_outer_kbs]
     for kb_path in kb_paths:

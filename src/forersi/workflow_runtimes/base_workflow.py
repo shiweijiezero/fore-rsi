@@ -298,9 +298,7 @@ class BaseWorkflow(ABC):
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         self.session_skills_root: Path = session_skills_root(self.session_directory)
         self.session_skills: tuple[SnapshottedSkill, ...] = ()
-        self.session_knowledge_root: Path = session_knowledge_snapshots_root(
-            self.session_directory
-        )
+        self.session_knowledge_root: Path = session_knowledge_snapshots_root(self.session_directory)
         self.session_knowledge: tuple[SnapshottedKnowledge, ...] = ()
         self.custom_knowledge_dirs: tuple[Path, ...] = ()
         self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
@@ -448,8 +446,7 @@ class BaseWorkflow(ABC):
                 )
             )
         default_builtin_dirs = {
-            resolve_builtin_knowledge_dir(item.name).resolve()
-            for item in declared_specs_resolved
+            resolve_builtin_knowledge_dir(item.name).resolve() for item in declared_specs_resolved
         } | {item.source_directory.resolve() for item in declared_specs_resolved}
 
         custom_dirs: list[Path] = []

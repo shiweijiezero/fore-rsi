@@ -733,6 +733,7 @@ async def execute_maintenance_decision(
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        workflow.notify_knowledge_curation_progress()
         return False, ("candidate_retired_continue",)
 
     if decision.action == "promote_candidate":
@@ -882,8 +883,10 @@ async def execute_maintenance_decision(
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        workflow.notify_knowledge_curation_progress()
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
         if stop_cond or decision.finalize_session:
+            await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
             approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
                 candidate_id=decision.candidate_id,
                 stop_condition=stop_cond,
@@ -934,6 +937,7 @@ async def execute_maintenance_decision(
     finish_cid = (
         target_candidate.exploration_id if target_candidate is not None else decision.candidate_id
     )
+    await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
     approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
         candidate_id=finish_cid,
         stop_condition=stop_cond,

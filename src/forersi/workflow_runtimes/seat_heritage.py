@@ -467,7 +467,10 @@ def _collect_pool_lineage_context(
                             )
                 if item.status == "retired" and (item.branch_stop_reason or item.analysis_summary):
                     why = " ".join((item.branch_stop_reason or item.analysis_summary or "").split())
-                    if why and (eid, " ".join(item.name.split()).lower()) not in seen_falsified_keys:
+                    if (
+                        why
+                        and (eid, " ".join(item.name.split()).lower()) not in seen_falsified_keys
+                    ):
                         seen_falsified_keys.add((eid, " ".join(item.name.split()).lower()))
                         falsified_lines.append(f"- `#{eid}` ({item.name}): {why[:320]}")
     return node_lines, falsified_lines

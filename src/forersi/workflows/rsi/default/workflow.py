@@ -73,6 +73,7 @@ from forersi.workflow_runtimes.task_state import (
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_DIR, PROMPTS_DIR
@@ -108,7 +109,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         SupervisorAgent.role_name: SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
-    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
+    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog", "Knowledge"})
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
         {SupervisorAgent.role_name}
     )
@@ -139,13 +140,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_urgent_reasons: set[str] = set()
         self.watchdog_accountability_queue: list[tuple[str, str]] = []
+        self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry and teardown
     # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive `RSI_STATE_GRAPH` concurrently with optional attached `sidecar-watchdog`."""
+        """Drive `RSI_STATE_GRAPH` concurrently with attached `Watchdog` and `Knowledge` sidecars."""
         self.lead_subflow_concluded = False
         if (
             self.resume
@@ -156,18 +158,24 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         ):
             await self.resume_paused_managed_inner_sessions()
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
+        knowledge_task = asyncio.create_task(self.knowledge_live_sidecar.run())
         try:
             self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
         finally:
             active_exc = sys.exc_info()[1]
+            concluding_completed = self.is_concluding_as_completed()
             if active_exc is not None and not (
-                isinstance(active_exc, asyncio.CancelledError) and self.is_concluding_as_completed()
+                isinstance(active_exc, asyncio.CancelledError) and concluding_completed
             ):
                 self.pausing_on_shutdown = True
-            if not watchdog_task.done():
-                watchdog_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await watchdog_task
+            await self.knowledge_live_sidecar.close(
+                completed=self.lead_subflow_concluded or concluding_completed
+            )
+            for bg_task in (watchdog_task, knowledge_task):
+                if not bg_task.done():
+                    bg_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bg_task
 
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""
@@ -1414,10 +1422,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
     ) -> dict[str, int]:
-        """Forward outer `Watchdog` cadence updates atomically to the active managed inner `Task`."""
-        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
-        if not active_ref:
-            return {}
+        """Apply Watchdog live-knowledge cadence locally and forward inner-task cadence updates."""
         applied: dict[str, int] = {}
         if max_inflight_syntheses is not None:
             applied["max_inflight_syntheses"] = max(0, int(max_inflight_syntheses))
@@ -1428,22 +1433,47 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if impasse_restudy_streak is not None:
             applied["impasse_restudy_streak"] = max(1, int(impasse_restudy_streak))
         if knowledge_curation_interval is not None:
-            applied["knowledge_curation_interval"] = max(0, int(knowledge_curation_interval))
+            clean_kb = max(0, int(knowledge_curation_interval))
+            applied["knowledge_curation_interval"] = clean_kb
+            self.checkpoint.knowledge_curation_interval_override = clean_kb
+            rev = self.task.current_task
+            self.checkpoint.exploration_policy_revision = (
+                rev.revision_number if rev is not None else 1
+            )
+            self.save_checkpoint()
+            self.notify_knowledge_curation_progress()
         if not applied:
             return {}
-        output_root = self.session_directory.parent.resolve()
-        with suppress(OSError, ValueError, RuntimeError):
-            _, _, inner_dir = resolve_monitored_session_target(output_root, active_ref)
-            resolved_inner = inner_dir.resolve()
-            if resolved_inner != self.session_directory.resolve() and resolved_inner.is_dir():
-                inner_task = Task(resolved_inner, auto_start_clock=False)
-                inner_task.update_runtime_preferences(
-                    max_inflight_syntheses=applied.get("max_inflight_syntheses"),
-                    min_non_merge_nodes_between_syntheses=applied.get(
-                        "min_non_merge_nodes_between_syntheses"
-                    ),
-                    impasse_restudy_streak=applied.get("impasse_restudy_streak"),
-                    knowledge_curation_interval=applied.get("knowledge_curation_interval"),
-                )
-                return applied
-        return {}
+        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        if active_ref:
+            output_root = self.session_directory.parent.resolve()
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, active_ref)
+                resolved_inner = inner_dir.resolve()
+                if resolved_inner != self.session_directory.resolve() and resolved_inner.is_dir():
+                    inner_task = Task(resolved_inner, auto_start_clock=False)
+                    inner_task.update_runtime_preferences(
+                        max_inflight_syntheses=applied.get("max_inflight_syntheses"),
+                        min_non_merge_nodes_between_syntheses=applied.get(
+                            "min_non_merge_nodes_between_syntheses"
+                        ),
+                        impasse_restudy_streak=applied.get("impasse_restudy_streak"),
+                        knowledge_curation_interval=applied.get("knowledge_curation_interval"),
+                    )
+                    return applied
+        return (
+            {"knowledge_curation_interval": applied["knowledge_curation_interval"]}
+            if "knowledge_curation_interval" in applied
+            else {}
+        )
+
+    def notify_knowledge_curation_progress(self) -> None:
+        """Wake `AttachedKnowledgeLiveSidecar` when outer workflow candidates settle."""
+        if not self.shutting_down:
+            self.knowledge_live_sidecar.notify_progress()
+
+    def request_knowledge_curation_flush(self, *, reason: str = "") -> None:
+        """Request an immediate outer `AttachedKnowledgeLiveSidecar` curation pass."""
+        _ = reason
+        if not self.shutting_down:
+            self.knowledge_live_sidecar.request_flush()

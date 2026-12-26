@@ -203,9 +203,7 @@ def write_frontier_brief(
         for item in resolved_items
         if item.status in ("retired", "rejected") and item.exploration_id is not None
     ]
-    resolved_kb = (
-        knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
-    )
+    resolved_kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
         mature_items=mature_items,
@@ -1226,9 +1224,7 @@ def render_mechanism_and_corpus_lines(
         return []
 
     out: list[str] = [
-        "## 机制家族与代码体量"
-        if is_zh
-        else "## Mechanism Families & Code Footprint",
+        "## 机制家族与代码体量" if is_zh else "## Mechanism Families & Code Footprint",
         "",
     ]
     if fp_line:
@@ -1383,8 +1379,12 @@ def render_knowledge_index_lines(
             for p in knowledge_store.active_package_index_paths()
         )
         if is_zh:
-            out.append(f"- [挂载知识包] 共 {len(mounted_entries)} 条（{cat_summary}），索引：{idx_paths}")
+            out.append(
+                f"- [挂载知识包] 共 {len(mounted_entries)} 条（{cat_summary}），索引：{idx_paths}"
+            )
         else:
-            out.append(f"- [mounted knowledge] {len(mounted_entries)} entries ({cat_summary}), index: {idx_paths}")
+            out.append(
+                f"- [mounted knowledge] {len(mounted_entries)} entries ({cat_summary}), index: {idx_paths}"
+            )
     out.append("")
     return out

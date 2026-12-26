@@ -17,15 +17,35 @@ State the workload, scale, data distribution, hardware or software prerequisites
 
 ## Principles and Analysis
 
-Derive the causal mechanism, mathematical equations with every variable and shape defined, and time/memory/communication complexity trade-offs.
+Open with a two-to-four-sentence mental model before introducing equations, define every mathematical symbol and tensor shape in surrounding prose on first appearance, and cite numbered sources inline such as [1] where specific theorems, baseline figures, or upstream code mechanisms are used.
 
 ## Method and Implementation
 
-State module integration boundaries and hard correctness invariants. Embed compact single-snippet mechanisms (`<= 60-80` lines including a `< 15 s` self-check probe) directly below; for full multi-module code, kernels (Python, CUDA, Triton, Rust, C++, Bash), diagnostic scripts, or test vectors, place runnable files inside `./<slug>/` (supporting nested subdirectories), outline the core public interface skeleton here, and link `./<slug>/<file>` and `./<slug>/verify_probe.py`.
+State module integration boundaries and hard correctness invariants. Embed compact single-snippet mechanisms of up to 80 lines (including a runnable self-check probe under 15 seconds) directly below. Place multi-module code, operator kernels, diagnostic scripts, or test vectors inside `./<slug>/` with Apache-2.0 SPDX headers on public source files, and link `./<slug>/verify_probe.py` here.
 
 ```python
+def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:
+    if tile_size <= 0:
+        raise ValueError("tile_size must be positive")
+    running = 0.0
+    out: list[float] = []
+    for start in range(0, len(values), tile_size):
+        for item in values[start : start + tile_size]:
+            running += item
+            out.append(running)
+    return out
+
+
 def verify_invariants() -> None:
-    assert True
+    sample = [1.5, -0.5, 2.25, 0.75, -1.0]
+    assert tiled_prefix_sum(sample, tile_size=2) == [1.5, 1.0, 3.25, 4.0, 3.0]
+    assert tiled_prefix_sum([], tile_size=4) == []
+    try:
+        tiled_prefix_sum(sample, tile_size=0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError on non-positive tile_size")
 
 
 if __name__ == "__main__":
@@ -34,20 +54,21 @@ if __name__ == "__main__":
 
 ## Experimental Setup
 
-Record the task objective, dataset or load profile, problem scale, software/hardware environment, and strong comparison baseline without chronological node run logs.
+Record the task objective, dataset or load profile, problem scale, software/hardware environment, and strong comparison baseline [1, 2] without chronological node run logs.
 
 ## Results and Boundaries
 
-Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures), overhead costs, and regime crossover bounds.
+Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1]), overhead costs, and regime crossover bounds.
 
 ## Pitfalls and Troubleshooting
 
-Document subtle engineering failure modes, boundary guards, and physical disproof causes of falsified sibling variants.
+Document subtle engineering failure modes [2], boundary guards, and physical disproof causes of falsified sibling variants.
 
 ## Related Work
 
-Compare external competing approaches and link complementary or mutually exclusive sibling cards inside the same package via `../<category>/<slug>.md`.
+Compare external competing approaches [1, 2] and link complementary or mutually exclusive sibling cards inside the same package via `../<category>/<slug>.md`.
 
 ## References
 
-Cite exact upstream source file paths and symbols, commit hashes, paper sections/equations/tables, or official manuals.
+- [1] Author Names, "Paper or Specification Title," Venue Year, Section 3.2, Equation 4, [arXiv:2401.00001](https://arxiv.org/abs/2401.00001).
+- [2] Upstream Implementation (`compute_step` in `src/module.py`), [org/repo@abc1234 (src/module.py)](https://github.com/org/repo/blob/abc1234/src/module.py).

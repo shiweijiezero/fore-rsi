@@ -21,7 +21,7 @@ ForeRSI checks five locations in priority order when resolving `--knowledge`, wo
 4. User-level private packages under `~/.config/forersi/knowledge/<pkg>/` (or `%APPDATA%\forersi\knowledge` on Windows)
 5. Packaged built-in knowledge packages bundled with ForeRSI under `knowledge/<pkg>/` (installed into `share/forersi/knowledge/`)
 
-When authoring persistent packages through `sidecar-knowledge-distill` or `sidecar-knowledge-survey`, your task prompt chooses the target scope across explicit paths, `local/knowledge/<pkg>/`, `knowledge/<pkg>/`, `~/.config/forersi/knowledge/<pkg>/`, or `<session>/knowledge/`.
+When authoring persistent packages through `sidecar-knowledge-distill` or `sidecar-knowledge-survey`, `Coordinator` passes the target scope explicitly via `submit_task(output_dir=...)` across explicit paths, `local/knowledge/<pkg>/`, `knowledge/<pkg>/`, `~/.config/forersi/knowledge/<pkg>/`, or `<session>/knowledge/`.
 
 ## Flat nine-section Markdown layout
 
@@ -53,12 +53,12 @@ Every article begins with `# Propositional Title` on line 1, followed by a one-t
 | 6 | `## Results and Boundaries` | `## 效果与边界` | Measured net gains alongside explicit degradation or breakdown boundaries |
 | 7 | `## Pitfalls and Troubleshooting` | `## 常见坑与排查` | Silent failure modes, diagnostic signals, and concrete fixes |
 | 8 | `## Related Work` | `## 相关工作与知识关联` | External alternatives plus live relative links (`../<category>/<slug>.md`) across the package |
-| 9 | `## References` | `## 参考资料` | Primary repositories, commits, papers, issues, or session evidence |
+| 9 | `## References` | `## 参考资料` | Hyphenated `- [1] ...` numbered list with full provenance and clickable `https://...` links (`[arXiv:XXXX.XXXXX](https://arxiv.org/abs/...)`, `[org/repo@commit (path)](https://github.com/...)`, or official docs), paired with natural `[1]` inline citations in body prose |
 
 Organize Section 4 by implementation scale so articles stay readable while keeping code 100% reproducible:
 
 - Compact single-snippet mechanisms (core logic and `< 15 s` probe runnable within roughly 60 to 80 lines) sit directly inside Section 4 of `<category>/<slug>.md`.
-- Complete multi-module implementations, custom operators or kernels (Python, CUDA, Triton, Rust, C++, Bash), reusable diagnostic scripts, and test-vector sets live inside the sibling `<category>/<slug>/` directory. Section 4 then focuses on architectural boundaries, the core public interface skeleton, and hard invariants while linking to `./<slug>/<file>` and `./<slug>/verify_probe.py`, allowing explorers to import modules or run `python3 <knowledge_dir>/<category>/<slug>/verify_probe.py` directly without scraping code blocks out of Markdown.
+- Complete multi-module implementations, custom operators or kernels (Python, CUDA, Triton, Rust, C++, Bash), reusable diagnostic scripts, and test-vector sets (up to 2 MiB per file so `--ssh` session mirrors sync every asset intact, with Apache-2.0 SPDX headers on public package source files) live inside the sibling `<category>/<slug>/` directory. Section 4 then focuses on architectural boundaries, the core public interface skeleton, and hard invariants while linking to `./<slug>/<file>` and `./<slug>/verify_probe.py`, allowing explorers to import modules or run `python3 <knowledge_dir>/<category>/<slug>/verify_probe.py` directly without scraping code blocks out of Markdown.
 
 `validate_knowledge_tree` verifies the entire tree in under 3 ms: all nine sections must be non-empty, prose must avoid double-asterisk bold markup and inline backtick walls, every `../<category>/<slug>.md` and `./<slug>/...` relative link must resolve to a real file on disk, and every companion directory must pair with an existing `<slug>.md` article.
 

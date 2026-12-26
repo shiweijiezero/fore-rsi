@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import asyncio
-import re
+import json
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
@@ -52,10 +53,10 @@ from forersi.workflow_runtimes.subworkflows import (
     read_persisted_session_references,
     resolve_enclosing_parent_session_dir,
 )
+from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
-    TaskSubmissionInput,
     operator_intent_file_path,
     record_operator_intent,
     resume_pool_workflow,
@@ -78,15 +79,6 @@ if TYPE_CHECKING:
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
 KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
 _MAX_BLIND_REWORK_ROUNDS = 1
-_EXPLICIT_PATH_DIRECTIVE_RE = re.compile(
-    r"(?:output[ _-]?(?:dir|directory|path|target)|target[ _-]?knowledge[ _-]?(?:dir|path)|"
-    r"write[ _-]?to|save[ _-]?to|输出(?:目录|路径)|目标(?:知识)?(?:目录|路径))\s*[:=]\s*`?([^\s`'\";,]+)`?",
-    re.IGNORECASE,
-)
-_EXPLICIT_TIER_PATH_RE = re.compile(
-    r"(?:^|[\s`'\"=])((?:~|\.|/[A-Za-z0-9_.-]+)?(?:/[A-Za-z0-9_.-]+)*/"
-    r"(?:local/knowledge|\.config/forersi/knowledge|knowledge)/[a-z0-9][a-z0-9_-]*)/?(?:$|[\s`'\",;)])"
-)
 
 __all__ = [
     "KNOWLEDGE_OUTPUT_ENV_VAR",
@@ -94,12 +86,27 @@ __all__ = [
     "KnowledgeAgent",
     "KnowledgeCheckpointBase",
     "KnowledgeCoordinatorAgent",
+    "KnowledgeTaskSubmission",
     "KnowledgeTurnOutcome",
     "KnowledgeTurnSubmission",
     "KnowledgeWorkflowBase",
     "SurveyKnowledgeAgent",
     "SurveyScreeningSubmission",
 ]
+
+
+class KnowledgeTaskSubmission(TaskSubmission):
+    """Structured task declaration for `sidecar-knowledge-{live,distill,survey}` with optional `output_dir`."""
+
+    output_dir: str | None = Field(
+        default=None,
+        description=(
+            "Optional 5-tier target knowledge package directory or scope specification "
+            "(`local/knowledge/<pkg>`, `knowledge/<pkg>`, `~/.config/forersi/knowledge/<pkg>`, "
+            "`local:<pkg>`, `project:<pkg>`, `user:<pkg>`, `/abs/path/to/pkg`, or `'session'`). "
+            "Defaults to `<session>/knowledge/` when omitted."
+        ),
+    )
 
 
 class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
@@ -202,16 +209,33 @@ class KnowledgeCoordinatorAgent(BaseCoordinatorAgent):
 
     async def submit_task(
         self,
-        task_submission: TaskSubmissionInput = None,
+        task_submission: Annotated[
+            KnowledgeTaskSubmission | None,
+            Field(
+                description=(
+                    "Inline `KnowledgeTaskSubmission` payload (omit or leave null when passing `submission_file`)."
+                )
+            ),
+        ] = None,
         submission_file: SubmissionFileInput = None,
-        output_target: str | None = None,
+        output_dir: str | None = None,
         output_scope: KnowledgeOutputScope | None = None,
         *,
         workflow: KnowledgeWorkflowBase[Any, Any],
     ) -> dict[str, object]:
-        """Publish or update the knowledge task declaration and optional 5-tier `output_target`."""
-        if output_target is not None or output_scope is not None:
-            raw_spec = (output_target or "").strip()
+        """Publish or update the knowledge task declaration and explicit 5-tier `output_dir`."""
+        parsed_submission, file_output_dir = _extract_knowledge_task_submission(
+            task_submission,
+            submission_file,
+            session_directory=workflow.session_directory,
+        )
+        effective_output_dir = output_dir if output_dir is not None else file_output_dir
+        env_output_dir = (
+            parsed_submission.environment_variables.get(KNOWLEDGE_OUTPUT_ENV_VAR) or ""
+        ).strip()
+        resolved_out: Path | None = None
+        if effective_output_dir is not None or output_scope is not None or env_output_dir:
+            raw_spec = (effective_output_dir or env_output_dir or "").strip()
             if output_scope == "session" and not raw_spec:
                 target_spec: str | None = "session"
             elif (
@@ -231,14 +255,17 @@ class KnowledgeCoordinatorAgent(BaseCoordinatorAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
-            workflow.checkpoint.output_target_dir = str(resolved_out)
-            workflow.save_checkpoint()
         result = await submit_lead_checker_task(
-            task_submission,
-            submission_file,
+            parsed_submission,
+            None,
             workflow=workflow,
             role_guidance="Allocate `Knowledge` quota >= 1 (blind verification reuses `Checker`).",
         )
+        target_session = workflow.resolve_target_session_dir()
+        workflow.checkpoint.target_session = str(target_session)
+        if resolved_out is not None:
+            workflow.checkpoint.output_target_dir = str(resolved_out)
+        workflow.save_checkpoint()
         return {
             **result,
             "target_knowledge_dir": str(workflow.resolve_target_knowledge_dir()),
@@ -350,7 +377,9 @@ class KnowledgeAgent(BaseAgent):
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
 
-        target_dir = self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir()
+        target_dir = (
+            self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir()
+        )
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
         try:
@@ -425,9 +454,7 @@ class SurveyKnowledgeAgent(KnowledgeAgent):
         ):
             for raw_path in raw_list:
                 if not Path(raw_path).expanduser().exists():
-                    raise ToolError(
-                        f"`{field_label}` entry `{raw_path}` does not exist on disk."
-                    )
+                    raise ToolError(f"`{field_label}` entry `{raw_path}` does not exist on disk.")
 
         self.pending_screening = screening
         return {
@@ -468,7 +495,6 @@ class KnowledgeWorkflowBase[
     owns_exploration_pool: ClassVar[bool] = False
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker"})
     knowledge_review_mode: ClassVar[KnowledgeReviewMode] = "live"
-    default_target_is_reference_session: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -525,7 +551,7 @@ class KnowledgeWorkflowBase[
         return Path.cwd().resolve()
 
     def resolve_target_session_dir(self) -> Path:
-        """Resolve attached parent, `--reference` session, enclosing parent, or own session."""
+        """Resolve attached parent, `--reference` session, enclosing parent, or own session without mutating state."""
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
         enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
@@ -535,20 +561,16 @@ class KnowledgeWorkflowBase[
             _, _, resolved = resolve_monitored_session_target(
                 sibling_root, str(self.reference_sessions[0].directory)
             )
-            self.checkpoint.target_session = str(resolved)
             return resolved
         if enclosing is not None and not persisted_refs:
-            self.checkpoint.target_session = str(enclosing)
             return enclosing
         raw_target = (self.checkpoint.target_session or "").strip()
         if raw_target:
             _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
             if candidate.is_dir() or not persisted_refs:
-                self.checkpoint.target_session = str(candidate)
                 return candidate
         if persisted_refs:
             _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
-            self.checkpoint.target_session = str(resolved)
             return resolved
         return self.session_directory.resolve()
 
@@ -572,37 +594,26 @@ class KnowledgeWorkflowBase[
         return (target,) if target.is_dir() else ()
 
     def resolve_target_knowledge_dir(self) -> Path:
-        """Resolve the 5-tier target knowledge directory for in-place authoring and revision."""
+        """Resolve the 5-tier target knowledge directory purely read-only without mutating checkpoint state."""
         if self.attached_parent is not None:
             return self.attached_parent.knowledge_store.directory.resolve()
-        if (saved_out := (self.checkpoint.output_target_dir or "").strip()):
+        if saved_out := (self.checkpoint.output_target_dir or "").strip():
             return Path(saved_out).expanduser().resolve()
 
         rev = self.task.current_task
-        if rev is not None:
-            sub = rev.task_submission
-            env_out = (sub.environment_variables.get(KNOWLEDGE_OUTPUT_ENV_VAR) or "").strip()
-            if env_out:
-                _, resolved = resolve_knowledge_output_target(
-                    env_out,
-                    working_directory=self.repository_root_or_cwd(),
-                    session_directory=self.session_directory,
-                )
-                self.checkpoint.output_target_dir = str(resolved)
-                return resolved
-            inferred = _infer_output_target_from_texts(
-                (sub.goal, *sub.task_comments),
+        env_out = (
+            (rev.task_submission.environment_variables.get(KNOWLEDGE_OUTPUT_ENV_VAR) or "").strip()
+            if rev is not None
+            else ""
+        ) or os.environ.get(KNOWLEDGE_OUTPUT_ENV_VAR, "").strip()
+        if env_out:
+            _, resolved = resolve_knowledge_output_target(
+                env_out,
+                working_directory=self.repository_root_or_cwd(),
                 session_directory=self.session_directory,
-                cwd=self.repository_root_or_cwd(),
             )
-            if inferred is not None:
-                self.checkpoint.output_target_dir = str(inferred)
-                return inferred
+            return resolved
 
-        if self.default_target_is_reference_session:
-            target_session = self.resolve_target_session_dir()
-            if target_session != self.session_directory.resolve():
-                return (target_session / KNOWLEDGE_DIR_NAME).resolve()
         return (self.session_directory / KNOWLEDGE_DIR_NAME).resolve()
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
@@ -645,7 +656,8 @@ class KnowledgeWorkflowBase[
         target_session = self.resolve_target_session_dir()
         target_kb = self.resolve_target_knowledge_dir()
         standards = [
-            str(p) for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
+            str(p)
+            for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
         ]
         return {
             "session_directory": self.session_directory,
@@ -740,6 +752,8 @@ class KnowledgeWorkflowBase[
         target_dir = self.resolve_target_knowledge_dir()
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
+        agent.refresh_system_prompt()
+        agent.sync_accessible_directories()
         before_files = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
 
         turn_num = self.checkpoint.curation_turn_number + 1
@@ -752,7 +766,8 @@ class KnowledgeWorkflowBase[
                 coalesce_key="operator_steering",
             )
         standards = [
-            str(p) for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
+            str(p)
+            for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
         ]
         merged_ctx = {
             **prompt_context,
@@ -865,8 +880,10 @@ class KnowledgeWorkflowBase[
                     "Repair or remove the flagged sections/cards directly in place inside "
                     f"`{target_dir}` (verifying primary `artifacts/` or `cache/` sources, `<15s` "
                     "runnable Section-4 code per `code_quality.md`, mental-model-first prose with "
-                    "at most 1-2 inline backtick landmarks per sentence per `ui_and_copy.md`, and "
-                    "valid relative links), then call `submit_knowledge_turn` at the end of this turn."
+                    "at most 1-2 inline backtick landmarks per sentence and natural `[1]` inline "
+                    "citations mapped to `- [1] ...` clickable `https://...` references in Section 9 "
+                    "per `ui_and_copy.md`, and valid relative links), then call "
+                    "`submit_knowledge_turn` at the end of this turn."
                 )
                 agent.pending_turn_submission = None
                 rework_ok = await agent.request_submission(
@@ -954,34 +971,42 @@ class KnowledgeWorkflowBase[
         self.save_checkpoint()
 
 
-def _infer_output_target_from_texts(
-    texts: Sequence[str],
+def _extract_knowledge_task_submission(
+    task_submission: KnowledgeTaskSubmission | TaskSubmission | Mapping[str, Any] | None,
+    submission_file: str | None,
     *,
     session_directory: Path,
-    cwd: Path,
-) -> Path | None:
-    """Detect explicit 5-tier knowledge output path directives in `--task` goal or comments."""
-    for raw_text in texts:
-        if not raw_text:
-            continue
-        if match := _EXPLICIT_PATH_DIRECTIVE_RE.search(raw_text):
-            token = match.group(1).strip().rstrip(".,;)")
-            if token:
-                with suppress(ValueError):
-                    _, resolved = resolve_knowledge_output_target(
-                        token,
-                        working_directory=cwd,
-                        session_directory=session_directory,
-                    )
-                    return resolved
-        if tier_match := _EXPLICIT_TIER_PATH_RE.search(raw_text):
-            tier_path = tier_match.group(1).strip()
-            if tier_path:
-                with suppress(ValueError):
-                    _, resolved = resolve_knowledge_output_target(
-                        tier_path,
-                        working_directory=cwd,
-                        session_directory=session_directory,
-                    )
-                    return resolved
-    return None
+) -> tuple[TaskSubmission, str | None]:
+    """Validate `KnowledgeTaskSubmission` from inline args or `submission_file` at the tool boundary."""
+    if task_submission is not None and submission_file is not None:
+        raise ToolError("Pass either `task_submission` or `submission_file`, not both.")
+    if task_submission is None and not submission_file:
+        raise ToolError("Provide `task_submission` or `submission_file` to `submit_task`.")
+
+    parsed: KnowledgeTaskSubmission
+    if submission_file:
+        raw_path = Path(submission_file.strip()).expanduser()
+        target_path = (
+            raw_path.resolve()
+            if raw_path.is_absolute()
+            else (session_directory.resolve() / raw_path).resolve()
+        )
+        if not target_path.is_file():
+            raise ToolError(f"`submission_file` does not exist on disk: `{target_path}`.")
+        try:
+            payload = json.loads(target_path.read_text(encoding="utf-8"))
+            parsed = KnowledgeTaskSubmission.model_validate(payload)
+        except (OSError, UnicodeError, json.JSONDecodeError, ValidationError) as error:
+            raise ToolError(f"Invalid `submission_file` `{target_path}`: {error}") from error
+    elif isinstance(task_submission, KnowledgeTaskSubmission):
+        parsed = task_submission
+    elif isinstance(task_submission, TaskSubmission):
+        parsed = KnowledgeTaskSubmission.model_validate(task_submission.model_dump())
+    else:
+        try:
+            parsed = KnowledgeTaskSubmission.model_validate(task_submission)
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+
+    base_submission = TaskSubmission.model_validate(parsed.model_dump(exclude={"output_dir"}))
+    return base_submission, parsed.output_dir

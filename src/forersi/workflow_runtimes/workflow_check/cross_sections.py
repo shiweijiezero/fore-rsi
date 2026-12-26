@@ -201,7 +201,7 @@ def render_call_site_cross_sections(
     step_meta: dict[str, tuple[str, tuple[str, ...]]] = {}
     for g in state_graphs:
         for st in g.steps:
-            if st.template:
+            if st.template and not st.template.endswith("/system.j2"):
                 step_meta[st.template] = (st.state, st.exit_tools)
 
     for role_name, agent in role_instances.items():
@@ -238,6 +238,20 @@ def render_call_site_cross_sections(
             "coordinator/verify_closeout.j2",
         )
     )
+    own_prefixes = {pfx for pfxs in role_prefixes.values() for pfx in pfxs}
+    companion_only_prefixes = {
+        pfx for c in companion_specs for pfx in c.prompt_prefixes if pfx not in own_prefixes
+    }
+    primary_include_prefixes: frozenset[str] | None = None
+    if companion_only_prefixes:
+        discovered_primary_prefixes = {
+            (j2_path.relative_to(root).parts[0] if len(j2_path.relative_to(root).parts) > 1 else "")
+            for root in prompts_dirs
+            if Path(root).is_dir()
+            for j2_path in Path(root).rglob("*.j2")
+        }
+        primary_include_prefixes = frozenset(discovered_primary_prefixes - companion_only_prefixes)
+
     sec, v_w, a_w = _render_template_roots(
         workflow_obj=workflow_obj,
         scope_name=workflow_name,
@@ -248,7 +262,7 @@ def render_call_site_cross_sections(
         role_prefixes=role_prefixes,
         bindings=call_site_bindings,
         step_meta=step_meta,
-        include_prefixes=None,
+        include_prefixes=primary_include_prefixes,
         skip_templates=skip_coord,
     )
     sections.extend(sec)
@@ -261,16 +275,13 @@ def render_call_site_cross_sections(
         c_steps: dict[str, tuple[str, tuple[str, ...]]] = {}
         if comp.graph_summary is not None:
             for st in comp.graph_summary.steps:
-                if st.template:
+                if st.template and not st.template.endswith("/system.j2"):
                     c_steps[st.template] = (st.state, st.exit_tools)
-        only_dirs = tuple(
-            Path(p).resolve() for p in comp.sidecar_obj.prompts_dirs if Path(p).is_dir()
-        )
         c_sec, c_v, c_a = _render_template_roots(
             workflow_obj=comp.sidecar_obj,
             scope_name=f"{workflow_name}[{comp.sidecar_name}]",
             task_path=task_path,
-            roots=only_dirs,
+            roots=comp.prompts_dirs,
             search_dirs=comp.prompts_dirs,
             role_schemas=c_schemas,
             role_prefixes=c_prefixes,

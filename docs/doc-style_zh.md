@@ -135,6 +135,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 - `<details>` 顶格放置：折叠标签与 `<summary>` 标题放在第 0 列且不在围栏代码块内，内部 Markdown 内容上下各留一行空行。
 - 字距与数值：中文使用全角标点；中文与半角英文、数字及行内反引号之间留 1 个半角空格（如“缓存 5 分钟”“64 MB”、使用 `forersi` 命令），全角标点旁与 `%` 前不加空格；句内并列词用顿号与“和”；数值减少写百分比（如“延迟降低 35%”）。
 - 许可证头与双语同步：`docs/*.md` 顶部保留 4 行 Apache-2.0 SPDX HTML 注释头。根目录指南、`docs/` 与示例任务成对维护 `*.md` 与 `*_zh.md` 文件，并在顶部保留语言切换链接。
+- 知识卡片参考资料与正文标引：9 小节 `knowledge/` 知识卡片的第 9 节（`## 参考资料`）统一使用带连字符的编号列表项 `- [1] ...`、`- [2] ...`，不要写成行首 `[1]: https://...`（会被 CommonMark 解析为隐藏链接定义而在渲染画面中消失）。每条公开资料写明完整出处并附上可点击的 `https://...` Markdown 链接（论文附 `[arXiv:XXXX.XXXXX](https://arxiv.org/abs/XXXX.XXXXX)` 或 `[DOI](https://doi.org/...)`，开源代码写清文件路径、核心符号与提交号并附 `[org/repo@commit (path/to/file.py)](https://github.com/org/repo/blob/commit/path/to/file.py)`，官方文档附章节链接；仅无公开网址的纯内部代码仓写明仓库名、commit、相对路径与符号，不留无链接的裸 `arXiv:...` 代码框或本机临时 `cache/` 路径），并在正文中用到具体公式定理、基线数字、上游源码机制或翻车案例处按需自然标出 `[1]` 或 `[1, 2]`。
 
 ## 提交前检查
 

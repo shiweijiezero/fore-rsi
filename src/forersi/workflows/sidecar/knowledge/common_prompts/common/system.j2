@@ -14,5 +14,5 @@ Run commands non-interactively without pop-up questionnaire tools. Read `<= 800`
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions attached on disk:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/agents/`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
 {% endfor %}{% endif %}

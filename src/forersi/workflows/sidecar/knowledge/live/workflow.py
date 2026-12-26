@@ -52,7 +52,6 @@ class SidecarKnowledgeLiveWorkflow(
     lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "live"
-    default_target_is_reference_session = True
     session_concluded_reason = "Live knowledge curation concluded."
 
     def __init__(
@@ -81,7 +80,11 @@ class SidecarKnowledgeLiveWorkflow(
 
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        while not self.shutting_down and not self.stop_requested.is_set() and not self.task.should_stop:
+        while (
+            not self.shutting_down
+            and not self.stop_requested.is_set()
+            and not self.task.should_stop
+        ):
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
             settled_ids: list[str] = []
@@ -94,11 +97,10 @@ class SidecarKnowledgeLiveWorkflow(
             unprocessed = [
                 nid for nid in settled_ids if nid not in set(self.checkpoint.processed_node_ids)
             ]
-            interval = max(
-                1,
-                resolve_exploration_cadence_policy(target_dir).knowledge_curation_interval,
-            )
-            if unprocessed and (len(unprocessed) >= interval or not target_live):
+            interval = resolve_exploration_cadence_policy(
+                self.session_directory
+            ).knowledge_curation_interval
+            if interval > 0 and unprocessed and (len(unprocessed) >= interval or not target_live):
                 await self.curate_settled_batch(workspace_id, unprocessed)
                 continue
             if not target_live:

@@ -909,7 +909,12 @@ def _extract_knowledge_article_path(
     tail: str,
 ) -> str | None:
     """Normalize a genuine `<category>/<slug>.md` or `<pkg>/<category>/<slug>.md` read path."""
-    if prefix.lower() in _KNOWLEDGE_SKIP_PREFIXES or seg1 in ("prompts", "live", "distill", "survey"):
+    if prefix.lower() in _KNOWLEDGE_SKIP_PREFIXES or seg1 in (
+        "prompts",
+        "live",
+        "distill",
+        "survey",
+    ):
         return None
     clean_tail = tail.split("/", 1)[0].strip(".") if tail else ""
     if seg2.endswith(".md"):

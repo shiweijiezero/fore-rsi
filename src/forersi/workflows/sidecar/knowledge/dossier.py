@@ -11,7 +11,11 @@ from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.saved_transcript import (
+    discover_saved_members,
+    list_saved_member_transcript_files,
+    workgroup_order,
+)
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -118,12 +122,12 @@ def write_empirical_dossier(
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
         for label, cdir in (("Literature cache", lit_dir), ("Repository cache", repos_dir)):
             if cdir.is_dir():
-                entries = sorted(
-                    p.name for p in _safe_iterdir(cdir) if not p.name.startswith(".")
-                )
+                entries = sorted(p.name for p in _safe_iterdir(cdir) if not p.name.startswith("."))
                 preview = ", ".join(f"`{name}`" for name in entries[:8]) or "empty"
                 more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
-                lines.append(f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})")
+                lines.append(
+                    f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
+                )
 
         lines.extend(["", "### All-Role `0..N` Full-Lifecycle Transcripts & Oversight Logs"])
         transcript_rows = _collect_all_role_transcripts(session_dir)
@@ -172,28 +176,24 @@ def _collect_all_role_transcripts(session_dir: Path) -> list[str]:
 
     rows: list[str] = []
     for scope_label, root_dir in roots:
-        agents_dir = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agents"
-        if not agents_dir.is_dir():
-            continue
-        for wg_dir in sorted(_safe_iterdir(agents_dir), key=lambda p: p.name):
-            if not wg_dir.is_dir() or wg_dir.name.startswith("."):
+        members = sorted(
+            discover_saved_members(root_dir),
+            key=lambda pair: (int(workgroup_order(pair[0])), pair[0], pair[1]),
+        )
+        for wg_name, ag_name in members:
+            files = list_saved_member_transcript_files(root_dir, wg_name, ag_name)
+            if not files:
                 continue
-            for ag_dir in sorted(_safe_iterdir(wg_dir), key=lambda p: p.name):
-                if not ag_dir.is_dir() or ag_dir.name.startswith("."):
-                    continue
-                files = list_saved_member_transcript_files(root_dir, wg_dir.name, ag_dir.name)
-                if not files:
-                    continue
-                total_kb = sum(_file_size_bytes(f) for f in files) / 1024.0
-                latest = files[-1].resolve()
-                first = files[0].resolve()
-                span = (
-                    f"`{first}` .. `{latest}` ({len(files)} transcript file(s), {total_kb:.1f} KB)"
-                    if len(files) > 1
-                    else f"`{latest}` (1 transcript file, {total_kb:.1f} KB)"
-                )
-                prefix = "" if scope_label == "session" else f"[{scope_label}] "
-                rows.append(f"- {prefix}`{wg_dir.name}/{ag_dir.name}` (`0..N` trajectory): {span}")
+            total_kb = sum(_file_size_bytes(f) for f in files) / 1024.0
+            latest = files[-1].resolve()
+            first = files[0].resolve()
+            span = (
+                f"`{first}` .. `{latest}` ({len(files)} transcript file(s), {total_kb:.1f} KB)"
+                if len(files) > 1
+                else f"`{latest}` (1 transcript file, {total_kb:.1f} KB)"
+            )
+            prefix = "" if scope_label == "session" else f"[{scope_label}] "
+            rows.append(f"- {prefix}`{wg_name}/{ag_name}` (`0..N` trajectory): {span}")
     return rows
 
 
@@ -237,11 +237,12 @@ def _format_node_dossier_block(
             out.append("- Recorded measurements: " + "; ".join(m_bits))
     if item.reusable_contributions:
         out.append(
-            "- Verified reusable contributions: "
-            + "; ".join(item.reusable_contributions[:4])
+            "- Verified reusable contributions: " + "; ".join(item.reusable_contributions[:4])
         )
     if item.branch_stop_reason:
-        out.append(f"- Settlement / retirement reason: {' '.join(item.branch_stop_reason.split())[:240]}")
+        out.append(
+            f"- Settlement / retirement reason: {' '.join(item.branch_stop_reason.split())[:240]}"
+        )
     if item.external_refs:
         out.append(
             "- Cited external references: "
@@ -264,7 +265,9 @@ def _format_node_dossier_block(
         )
     rec_path = item_dir / item.exploration_record_path
     if rec_path.is_file():
-        out.append(f"- Author `record.md` (untrusted narrative to cross-check): `{rec_path.resolve()}`")
+        out.append(
+            f"- Author `record.md` (untrusted narrative to cross-check): `{rec_path.resolve()}`"
+        )
         counter_lines = _extract_counterevidence_mentions(rec_path)
         if counter_lines:
             out.append(
@@ -280,7 +283,11 @@ def _extract_counterevidence_mentions(record_path: Path) -> list[str]:
     with suppress(OSError, UnicodeError):
         for raw_line in record_path.read_text(encoding="utf-8", errors="replace").splitlines():
             cleaned = " ".join(raw_line.strip().split())
-            if cleaned and not cleaned.startswith("#") and _KNOWLEDGE_COUNTEREVIDENCE_RE.search(cleaned):
+            if (
+                cleaned
+                and not cleaned.startswith("#")
+                and _KNOWLEDGE_COUNTEREVIDENCE_RE.search(cleaned)
+            ):
                 matches.append(cleaned[:180])
                 if len(matches) >= 3:
                     break

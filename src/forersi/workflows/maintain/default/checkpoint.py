@@ -48,3 +48,5 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     readonly_prototype_path: str | None = None
     slice_relay_count: int = 0
     watchdog_auto_allocation: AgentAllocation | None = None
+    exploration_policy_revision: int = 0
+    knowledge_curation_interval_override: int | None = None

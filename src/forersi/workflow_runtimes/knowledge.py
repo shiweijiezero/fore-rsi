@@ -5,9 +5,8 @@
 
 Supports public and private flat 9-section knowledge packages across five priority tiers alongside
 each session's writable `<session>/knowledge/` directory:
-- Any directory containing `index.md` (without legacy nested `knowledge/index.md` or
-  `meta-knowledge/index.md`) is treated as a leaf knowledge package and verified via
-  `validate_knowledge_tree(..., source="builtin")`.
+- Any directory containing a flat root `index.md` + `<category>/<slug>.md` articles is treated
+  as a leaf knowledge package and verified via `validate_knowledge_tree(..., source="builtin")`.
 - Passing `<pkg>/<category>` mounts the `<pkg>` package snapshot once (preserving cross-category
   `../<other>/<slug>.md` links on disk) while recording `subtopic="<category>"` so specific seats
   focus directly on their assigned subtopic slice.
@@ -473,7 +472,10 @@ def resolve_knowledge_output_target(
                 "Provide a target knowledge package or path (e.g. `local/knowledge/<pkg>`, "
                 "`knowledge/<pkg>`, `~/.config/forersi/knowledge/<pkg>`, or `/path/to/pkg`)."
             )
-        return ("session", (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve())
+        return (
+            "session",
+            (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve(),
+        )
 
     if session_directory is not None:
         sess_kb = (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve()
@@ -850,10 +852,7 @@ def _resolve_single_spec(
             sub_target = (root / normalized_rel).resolve()
             if sub_target.is_dir() and sub_target.is_relative_to(root):
                 items = _split_package_or_subtopic(sub_target, raw_spec)
-                return [
-                    (origin, d, d.name if len(items) == 1 else None, sub)
-                    for d, sub in items
-                ]
+                return [(origin, d, d.name if len(items) == 1 else None, sub) for d, sub in items]
             # If `<pkg>` exists in this higher-priority tier (`root / parts[0]`) as a valid package,
             # report a missing subtopic rather than silently falling through to a lower tier.
             if len(parts) == 2:
@@ -906,7 +905,9 @@ def _resolve_single_spec(
         if len(nested_matches) == 1:
             _, chosen = nested_matches[0]
             items = _split_package_or_subtopic(chosen, raw_spec)
-            preferred = normalized_rel if len(items) == 1 and chosen.name == normalized_rel else None
+            preferred = (
+                normalized_rel if len(items) == 1 and chosen.name == normalized_rel else None
+            )
             return [(origin, d, preferred, sub) for d, sub in items]
 
     root_paths = {r for _, r in roots}

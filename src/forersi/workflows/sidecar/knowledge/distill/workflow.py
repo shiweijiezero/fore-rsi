@@ -43,7 +43,6 @@ class SidecarKnowledgeDistillWorkflow(
     lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "distill"
-    default_target_is_reference_session = False
     session_concluded_reason = "Reference knowledge distillation completed."
 
     def __init__(
@@ -72,9 +71,7 @@ class SidecarKnowledgeDistillWorkflow(
             mode_label="distill",
         )
         ref_kb_dirs = [
-            (rdir / "knowledge").resolve()
-            for rdir in ref_dirs
-            if (rdir / "knowledge").is_dir()
+            (rdir / "knowledge").resolve() for rdir in ref_dirs if (rdir / "knowledge").is_dir()
         ]
         agent = await self.ensure_lead_member(workspace_id)
         await self.execute_knowledge_turn_with_review(

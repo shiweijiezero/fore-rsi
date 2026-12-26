@@ -38,7 +38,8 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.knowledge_store import (
     KnowledgeEntry,
     KnowledgeStore,
-    discover_persisted_session_knowledge_roots,
+    discover_effective_session_knowledge_roots,
+    resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
@@ -218,7 +219,11 @@ class SessionPollCache:
         self.watchdog_reports = WatchdogReports(
             resolve_watchdog_reports_directory(self.session_directory)
         )
-        self.knowledge_store = KnowledgeStore(self.session_directory)
+        self.knowledge_store = KnowledgeStore(
+            self.session_directory,
+            directory=resolve_session_knowledge_directory(self.session_directory),
+            package_roots=discover_effective_session_knowledge_roots(self.session_directory),
+        )
         self.shared_docs = SharedDocs(self.session_directory)
         self.items: list[ExplorationItem] = []
         self.session_progress = SessionProgress()
@@ -300,7 +305,13 @@ class SessionPollCache:
         task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
         has_task_report = self.task_report_path.is_file()
-        self.knowledge_store.package_roots = discover_persisted_session_knowledge_roots(
+        resolved_kb_dir = resolve_session_knowledge_directory(self.session_directory, raw_ckpt)
+        if resolved_kb_dir != self.knowledge_store.directory:
+            self.knowledge_store = KnowledgeStore(
+                self.session_directory,
+                directory=resolved_kb_dir,
+            )
+        self.knowledge_store.package_roots = discover_effective_session_knowledge_roots(
             self.session_directory
         )
         knowledge_entries = tuple(self.knowledge_store.list_all())

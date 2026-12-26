@@ -660,9 +660,7 @@ def bind_directory_workflow_assets(
 
     kb_dir = (package_dir / KNOWLEDGE_DIR_NAME).resolve()
     if kb_dir.is_dir():
-        inherited_kb = tuple(
-            Path(p).resolve() for p in getattr(workflow_cls, "knowledge_dirs", ())
-        )
+        inherited_kb = tuple(Path(p).resolve() for p in getattr(workflow_cls, "knowledge_dirs", ()))
         if kb_dir not in inherited_kb:
             workflow_cls.knowledge_dirs = (kb_dir, *inherited_kb)
 

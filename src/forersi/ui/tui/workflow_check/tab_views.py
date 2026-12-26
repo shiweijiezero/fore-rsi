@@ -743,7 +743,7 @@ def build_sections_renderables(
                 )
             else:
                 heading_text = (
-                    f"任务书、引用脚本与知识库 ({doc_count})"
+                    f"任务书、引用脚本与知识 ({doc_count})"
                     if zh
                     else f"Task, Shared & Knowledge Files ({doc_count})"
                 )

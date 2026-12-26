@@ -482,6 +482,7 @@ class CheckerAgent(BaseAgent):
             await self._prepare_fresh_blind_conversation()
             primary_eid = specs[0].exploration_id if len(specs) == 1 else None
             self.refresh_system_prompt(exploration_id=primary_eid)
+            self.sync_accessible_directories()
             request = _PublicationReviewRequest(
                 specs={s.exploration_id: s for s in specs},
                 conclusion_validator=validate_conclusion_fn,
@@ -541,6 +542,7 @@ class CheckerAgent(BaseAgent):
             )
             await self._prepare_fresh_blind_conversation()
             self.refresh_system_prompt()
+            self.sync_accessible_directories()
             request = _ReferenceReviewRequest()
             self._active_reference_request = request
             try:
@@ -593,6 +595,7 @@ class CheckerAgent(BaseAgent):
             )
             await self._prepare_fresh_blind_conversation()
             self.refresh_system_prompt()
+            self.sync_accessible_directories()
             request = _KnowledgeReviewRequest(spec=spec)
             self._active_knowledge_request = request
             try:

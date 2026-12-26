@@ -109,16 +109,8 @@ __all__ = [
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
 AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
-    "upstream_graduation.md",
     REFERENCE_LANDMARKS_FILENAME,
     MATURE_PROMOTION_HOOK_FILENAME,
-)
-PRIOR_SESSION_PROSE_SHARED_DOCS: frozenset[str] = frozenset(
-    {
-        "operator_intent.md",
-        "target_profile.md",
-        "experiment_runbook.md",
-    }
 )
 WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
     {
@@ -829,6 +821,14 @@ def commit_reference_adoption(
         workflow=workflow,
         exclude_dir=plan.nodes[0].reference.directory,
     )
+    root_adopted = pool.get(BASELINE_ID)
+    if root_adopted.status == "mature":
+        _seed_adopted_baseline_shared_stubs(
+            workflow,
+            reference=plan.nodes[0].reference,
+            source_id=plan.nodes[0].source_id,
+            adopted_root=root_adopted,
+        )
 
     logger.info(
         "Adopted {} node(s) ({}) from reference session '{}'.",
@@ -1057,7 +1057,7 @@ def copy_extra_knowledge_shared_docs(
     workflow: TaskDefaultWorkflow,
     exclude_dir: Path | None = None,
 ) -> None:
-    """Archive `<reference>/shared/` trees from additional `knowledge_sessions` without overwriting active study docs."""
+    """Archive `<reference>/shared/` trees from additional `knowledge_sessions` read-only."""
     for ref in knowledge_sessions:
         if ref.directory != exclude_dir:
             copy_reference_shared_docs(
@@ -1065,13 +1065,77 @@ def copy_extra_knowledge_shared_docs(
                 workflow.shared_directory,
                 dest_session_dir=workflow.session_directory,
                 reference_name=ref.name,
-                include_study_docs=False,
             )
 
 
+def _seed_adopted_baseline_shared_stubs(
+    workflow: TaskDefaultWorkflow,
+    *,
+    reference: ReferenceSession,
+    source_id: str,
+    adopted_root: ExplorationItem,
+) -> None:
+    """Create minimal active `shared/{target_profile,experiment_runbook}.md` stubs for settled `#0` adoption."""
+    shared_dir = workflow.shared_directory.resolve()
+    shared_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    ref_label = reference.name.strip() or reference.directory.resolve().name or "reference"
+    archive_root = (
+        workflow.session_directory.resolve() / "runtime" / "reference_shared_archive" / ref_label
+    ).resolve()
+    root_item_dir = workflow.exploration_pool.item_directory(BASELINE_ID, adopted_root.name)
+    root_ws = adopted_root.code_workspace_path or str(
+        workflow.workspaces_directory.resolve() / root_item_dir.name
+    )
+
+    profile_path = shared_dir / "target_profile.md"
+    if not profile_path.exists():
+        archived_profile = archive_root / "target_profile.md"
+        archive_line = (
+            f"- Archived prior profile (read-only reference, verify before trusting): `{archived_profile}`\n"
+            if archived_profile.is_file()
+            else f"- Prior reference archive directory (read-only): `{archive_root}`\n"
+        )
+        write_private_text(
+            profile_path,
+            "# Target Profile (Adopted Baseline `#0`)\n\n"
+            f"- Seeded baseline `#0` (`{adopted_root.name}`) from `{reference.name} #{source_id}`.\n"
+            f"- Active `#0` checkout: `{root_ws}` | `#0` artifacts: `{root_item_dir / 'artifacts'}`\n"
+            f"{archive_line}"
+            "- Refresh active bottleneck shares and ceiling bounds in place against `#0` on current hardware.\n",
+        )
+
+    runbook_path = shared_dir / "experiment_runbook.md"
+    if not runbook_path.exists():
+        archived_runbook = archive_root / "experiment_runbook.md"
+        archive_line = (
+            f"- Archived prior runbook (read-only reference, verify local paths & devices): `{archived_runbook}`\n"
+            if archived_runbook.is_file()
+            else f"- Prior reference archive directory (read-only): `{archive_root}`\n"
+        )
+        cmds_line = (
+            f"- Adopted `#0` evaluation command(s): `{'; '.join(adopted_root.experiment_commands)}`\n"
+            if adopted_root.experiment_commands
+            else ""
+        )
+        write_private_text(
+            runbook_path,
+            "# Experiment Runbook (Adopted Baseline `#0`)\n\n"
+            f"- Seeded baseline `#0` (`{adopted_root.name}`) from `{reference.name} #{source_id}`.\n"
+            f"{cmds_line}"
+            f"{archive_line}"
+            "- Verify active device topology, warm-reuse hooks, and `$ARTIFACTS_DIR` commands in place before running `#1+`.\n",
+        )
+
+
 def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
-    """Archive `<reference>/shared/` read-only into `<session>/runtime/reference_shared_archive/<ref>/`."""
+    """Archive `<reference>/shared/` read-only (`0o555` dirs, `0o444`/`0o555` files) under `archive_root`."""
     archived_count = 0
+    touched_dirs: set[Path] = set()
+    if archive_root.exists():
+        for existing_dir in (archive_root, *(p for p in archive_root.rglob("*") if p.is_dir())):
+            with suppress(OSError):
+                existing_dir.chmod(0o755)
+    archive_root.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     for candidate in sorted(src_root.rglob("*")):
         if candidate.is_symlink() or not candidate.is_file():
             continue
@@ -1087,13 +1151,22 @@ def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
         with suppress(OSError):
             if resolved.stat().st_size > MAX_COPIED_ARTIFACT_BYTES:
                 continue
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            cur_dir = target.parent
+            while cur_dir == archive_root or cur_dir.is_relative_to(archive_root):
+                touched_dirs.add(cur_dir)
+                if cur_dir == archive_root:
+                    break
+                cur_dir = cur_dir.parent
             if target.exists():
-                target.chmod(0o600)
+                target.chmod(0o644)
             shutil.copy2(resolved, target)
             is_exec = bool(resolved.stat().st_mode & 0o111)
-            target.chmod(0o500 if is_exec else 0o400)
+            target.chmod(0o555 if is_exec else 0o444)
             archived_count += 1
+    for directory in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+        with suppress(OSError):
+            directory.chmod(0o555)
     return archived_count
 
 
@@ -1103,9 +1176,8 @@ def copy_reference_shared_docs(
     *,
     dest_session_dir: Path | None = None,
     reference_name: str | None = None,
-    include_study_docs: bool = False,
 ) -> int:
-    """Archive `<reference>/shared/` read-only and import authoritative docs, hooks, and their transitive closure."""
+    """Archive `<reference>/shared/` read-only and import only landmarks, hooks, and referenced scripts/configs."""
     src_docs = SharedDocs(reference_dir)
     dest_root = dest_shared_dir.resolve()
     ref_session_str = str(reference_dir.resolve())
@@ -1148,12 +1220,11 @@ def copy_reference_shared_docs(
             continue
         if rel.name.lower() in WORKGROUP_CHAT_SHARED_FILENAMES:
             continue
-        if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+        suffix_lower = resolved.suffix.lower()
+        if suffix_lower not in TEXT_EXTENSIONS or suffix_lower in (".md", ".markdown"):
             continue
 
         rel_posix = rel.as_posix()
-        if rel_posix in PRIOR_SESSION_PROSE_SHARED_DOCS and not include_study_docs:
-            continue
         is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
         if not is_authoritative_doc and PER_ITEM_WRAPPER_RE.search(resolved.stem):
             continue

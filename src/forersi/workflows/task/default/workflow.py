@@ -206,9 +206,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
-    companion_role_names: ClassVar[frozenset[str]] = frozenset(
-        {"Checker", "Watchdog", "Knowledge"}
-    )
+    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog", "Knowledge"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
         {
@@ -470,8 +468,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     requeue=task_stop is None or task_stop.is_budget_limit,
                 )
             await self.promotion_hooks.drain()
-            await self.knowledge_live_sidecar.close()
-            await self.checker_sidecar.close(completed=self.is_concluding_as_completed(active_exc))
+            concluding_completed = self.is_concluding_as_completed(active_exc)
+            await self.knowledge_live_sidecar.close(completed=concluding_completed)
+            await self.checker_sidecar.close(completed=concluding_completed)
 
         return await self.finalize_run_outcome()
 
@@ -1461,7 +1460,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         ),
                         knowledge=(
                             pref_profile[2]
-                            if pref_profile is not None and len(pref_profile) >= 3
+                            if pref_profile is not None
                             else (base_cfg.knowledge if base_cfg is not None else ())
                         ),
                     )
@@ -3096,9 +3095,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ),
             "session_knowledge": self.session_knowledge,
             "session_knowledge_directory": (
-                self.session_knowledge_root.resolve()
-                if self.session_knowledge
-                else None
+                self.session_knowledge_root.resolve() if self.session_knowledge else None
             ),
             "pace_telemetry": self.pace_telemetry(),
             "has_experimenter": self.has_team_experimenter(),

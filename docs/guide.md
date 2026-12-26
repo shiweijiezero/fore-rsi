@@ -111,13 +111,13 @@ that improve c=16 throughput without regressing c=1 TPOT or GSM8K accuracy.
 ## Agent team
 - Explorer (4 total, elastic slots enabled):
     - 1 general slot on codex (gpt-5.4, medium): mount all session skills
-    - 1 first-principles slot on claude (claude-opus-4-6, medium): mount only
+    - 1 first-principles slot on agy (gemini-4-carbon, medium): mount only
       `profile-stage-bottlenecks` and `replay-layer-in-seconds`
     - 2 specialized slots on codex (gpt-5.4, medium) for `kernel-and-attention`
       and `scheduler-and-ipc`, mounting matching subsystem skills
 - Experimenter: 1 on codex (gpt-5.4-mini, medium), mounting only
   `cache-compile-and-warm-load`, `hot-reload-live-server`, and `cluster-eval`
-- Checker: 1 on claude (claude-opus-4-6, medium)
+- Checker: 1 on agy (gemini-4-carbon, medium)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
 
 ## Evaluation

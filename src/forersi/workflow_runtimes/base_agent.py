@@ -415,9 +415,7 @@ class BaseAgent:
             if key in seen:
                 continue
             seen.add(key)
-            focus_dir = (
-                matched.resolve_focus_directory(subtopic) if subtopic else matched.directory
-            )
+            focus_dir = matched.resolve_focus_directory(subtopic) if subtopic else matched.directory
             slices.append((matched, subtopic, focus_dir))
         return tuple(slices)
 
@@ -434,8 +432,7 @@ class BaseAgent:
     def mounted_knowledge_specs(self) -> tuple[str, ...]:
         """Return `<slug>` or `<slug>/<subtopic>` labels mounted onto this member."""
         return tuple(
-            f"{kb.slug}/{sub}" if sub else kb.slug
-            for kb, sub, _ in self.mounted_knowledge_slices()
+            f"{kb.slug}/{sub}" if sub else kb.slug for kb, sub, _ in self.mounted_knowledge_slices()
         )
 
     def mounted_knowledge_directories(self) -> tuple[Path, ...]:

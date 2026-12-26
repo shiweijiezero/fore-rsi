@@ -2896,7 +2896,7 @@ class ExplorerPoolDriver:
         slot: ExplorerSlot,
     ) -> tuple[
         Any,
-        tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[str, ...]] | None,
+        tuple[str, tuple[str, ...], tuple[str, ...]] | None,
     ]:
         """Resolve `(preferred_settings, preferred_profile)` across seat rotations and checkpoint resume."""
         pref_settings = slot.preferred_settings

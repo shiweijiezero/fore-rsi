@@ -965,7 +965,10 @@ def build_default_boundary_briefing(
     clarified_goal = " ".join(goal_parts).strip()
 
     facts: list[VerifiedFact] = []
-    if isinstance(shared_dir, Path) and (session_kb := session_dir / "knowledge" / "index.md").is_file():
+    if (
+        isinstance(shared_dir, Path)
+        and (session_kb := session_dir / "knowledge" / "index.md").is_file()
+    ):
         facts.append(
             VerifiedFact(
                 source=str(session_kb.resolve()),

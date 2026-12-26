@@ -306,9 +306,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         submission_file: SubmissionFileInput = None,
         *,
         allow_remote_pr_actions: bool = False,
+        flush_knowledge_curation: bool = False,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, object]:
-        """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog`)."""
+        """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog` + optional `Knowledge`)."""
         prior_revision = workflow.task.current_task
         if prior_revision is not None:
             resolved = resolve_coordinator_task_submission(
@@ -328,10 +329,23 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
             role_guidance=(
                 "(allocate `Maintainer` and `Checker`, plus `Watchdog` on `major_structural` "
-                "runs; omit `Watchdog` on `small_local` and `review_pr`)."
+                "runs; `Knowledge` via `sidecar-knowledge-live` is auto-derived when omitted "
+                "and `knowledge_curation_interval > 0`)."
             ),
         )
-        return {**result, "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions}
+        workflow.sync_knowledge_policy_on_revision(prior_revision, workflow.task.current_task)
+        workflow.save_checkpoint()
+        if flush_knowledge_curation:
+            workflow.request_knowledge_curation_flush(
+                reason="Coordinator requested live knowledge curation flush."
+            )
+        else:
+            workflow.notify_knowledge_curation_progress()
+        return {
+            **result,
+            "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
+            "knowledge_curation_flushed": bool(flush_knowledge_curation),
+        }
 
     async def authorize_remote_pr_actions(
         self,

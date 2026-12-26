@@ -21,7 +21,7 @@ ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域
 4. 用户全局私有目录 `~/.config/forersi/knowledge/<pkg>/`（Windows 为 `%APPDATA%\forersi\knowledge`）
 5. ForeRSI 随包发行的内置目录 `knowledge/<pkg>/`（安装至 `share/forersi/knowledge/`）
 
-运行 `sidecar-knowledge-distill` 或 `sidecar-knowledge-survey` 产出持久知识包时，落盘路径由用户任务指令在上述作用域（显式路径、`local/knowledge/<pkg>/`、`knowledge/<pkg>/`、`~/.config/forersi/knowledge/<pkg>/` 或 `<session>/knowledge/`）中指定。
+运行 `sidecar-knowledge-distill` 或 `sidecar-knowledge-survey` 产出持久知识包时，`Coordinator` 通过 `submit_task(output_dir=...)` 显式写入目标路径（支持显式路径、`local/knowledge/<pkg>/`、`knowledge/<pkg>/`、`~/.config/forersi/knowledge/<pkg>/` 或 `<session>/knowledge/`）。
 
 ## 扁平九小节 Markdown 结构
 
@@ -53,12 +53,12 @@ local/knowledge/
 | 6 | `## Results and Boundaries` | `## 效果与边界` | 相对强基线的真实净收益，以及退化或失效的明确边界 |
 | 7 | `## Pitfalls and Troubleshooting` | `## 常见坑与排查` | 静默出错模式、可观测诊断信号与修复办法 |
 | 8 | `## Related Work` | `## 相关工作与知识关联` | 与外部相近路线的取舍对比，并用 `../<category>/<slug>.md` 相对链接织成包内知识网 |
-| 9 | `## References` | `## 参考资料` | 一手开源仓库、Commit、论文、Issue 或场内原始证据路径 |
+| 9 | `## References` | `## 参考资料` | 带连字符的 `- [1] ...` 编号列表，写全出处并附可点击 `https://...` 链接（如 `[arXiv:XXXX.XXXXX](https://arxiv.org/abs/...)`、`[org/repo@commit (path)](https://github.com/...)` 或官方文档链接），并在正文引用具体公式、基线数字或源码机制处自然标引 `[1]` |
 
 第 4 节按代码规模分流组织，既不把几百行多文件代码硬塞进单个 `.md` 围栏块，也不为压缩篇幅把真实代码删成残缺伪代码：
 
 - 短小精悍的单片段机制（核心代码连探针在 60 至 80 行以内即可独立跑通）：直接内嵌在 `<category>/<slug>.md` 第 4 节。
-- 完整复杂实现、多模块源码、算子或内核（Python、CUDA、Triton、Rust、C++、Bash）、可复用诊断脚本或测试向量集：统一放入同名配套目录 `<category>/<slug>/`（支持 `kernels/...` 等多级子目录）。此时 `<category>/<slug>.md` 第 4 节重点讲透架构边界、核心公开接口骨架与硬不变量，并用标准相对链接 `./<slug>/<file>` 指向配套目录中的完整源码与 `< 15 s` 验证脚本，方便探索席位直接 `import`、拷贝或一行命令执行 `python3 <knowledge_dir>/<category>/<slug>/verify_probe.py`，无需从 Markdown 手工抠代码。
+- 完整复杂实现、多模块源码、算子或内核（Python、CUDA、Triton、Rust、C++、Bash）、可复用诊断脚本或测试向量集（单文件不超过 2 MiB 以保证 `--ssh` 远端镜像完整同步，公开知识包源码文件开头附 Apache-2.0 SPDX 许可证头）：统一放入同名配套目录 `<category>/<slug>/`（支持 `kernels/...` 等多级子目录）。此时 `<category>/<slug>.md` 第 4 节重点讲透架构边界、核心公开接口骨架与硬不变量，并用标准相对链接 `./<slug>/<file>` 指向配套目录中的完整源码与 `< 15 s` 验证脚本，方便探索席位直接 `import`、拷贝或一行命令执行 `python3 <knowledge_dir>/<category>/<slug>/verify_probe.py`，无需从 Markdown 手工抠代码。
 
 `validate_knowledge_tree` 会在 3 ms 内校验整棵目录树：九个二级小节均非空、正文不含双星号粗体墙与行内反引号胶囊串、全树所有 `../<category>/<slug>.md` 与 `./<slug>/...` 相对链接目标文件均真实存在，且不存在缺少主文章的孤儿伴随目录。
 

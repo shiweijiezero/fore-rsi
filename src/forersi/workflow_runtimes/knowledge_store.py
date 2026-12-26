@@ -54,6 +54,7 @@ __all__ = [
     "KnowledgeTurnDiff",
     "copy_knowledge_tree",
     "diff_knowledge_snapshots",
+    "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
     "extract_lead_summary",
     "infer_knowledge_package_name",
@@ -62,6 +63,7 @@ __all__ = [
     "mirror_knowledge_tree",
     "parse_knowledge_markdown",
     "rebuild_knowledge_index",
+    "resolve_session_knowledge_directory",
     "restore_knowledge_files",
     "snapshot_knowledge_files",
     "validate_knowledge_markdown",
@@ -99,7 +101,6 @@ IGNORED_KNOWLEDGE_ASSET_NAMES: frozenset[str] = frozenset(
     {".DS_Store", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
 
-_LEGACY_BRANCH_DIR_NAMES: frozenset[str] = frozenset({"knowledge", "meta-knowledge"})
 _SLUG_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _LOG_STYLE_SLUG_RE = re.compile(
     r"^(?:item|exp|experiment|exploration|review|watchdog|round|note|step|attempt|run|node)-\d+$"
@@ -132,9 +133,9 @@ _MIN_LEAD_CHARS_ZH = 15
 _MIN_LEAD_CHARS_EN = 30
 _MIN_SUMMARY_CHARS = 10
 _MAX_SUMMARY_CHARS = 360
-_MAX_CAPSULES_PER_SENTENCE = 5
-_MAX_ASSET_FILE_BYTES = 8 * 1024 * 1024
-_MAX_ENTRY_ASSETS_BYTES = 32 * 1024 * 1024
+_MAX_CAPSULES_PER_SENTENCE = 2
+_MAX_ASSET_FILE_BYTES = 2 * 1024 * 1024
+_MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,12 +230,17 @@ class KnowledgeStore:
         self,
         session_directory: Path,
         *,
+        directory: Path | None = None,
         package_roots: Sequence[Path] | None = None,
         on_update: Callable[[], None] | None = None,
     ) -> None:
-        """Bind `<session_directory>/knowledge` and read-only `package_roots`."""
+        """Bind `<session_directory>/knowledge` (or explicit `directory`) and read-only `package_roots`."""
         self.session_directory = session_directory.expanduser().resolve()
-        self.directory = self.session_directory / KNOWLEDGE_DIR_NAME
+        self.directory = (
+            directory.expanduser().resolve()
+            if directory is not None
+            else (self.session_directory / KNOWLEDGE_DIR_NAME)
+        )
         resolved_roots = (
             discover_persisted_session_knowledge_roots(self.session_directory)
             if package_roots is None
@@ -427,7 +433,7 @@ def validate_knowledge_markdown(
            plain-language opening summary before the first `## ` heading.
         2. Exact 9 ordered `## ` sections (uniformly English or Simplified Chinese), all non-empty.
         3. Zero `**` Markdown bold walls in body prose and headings outside code/math spans.
-        4. Fewer than 6 inline backtick capsules (`<6`) in any single prose sentence.
+        4. At most 2 inline backtick landmarks (`<= 2`) in any single prose sentence.
     """
     title, lead, sections = parse_knowledge_markdown(markdown_text, source_label=source_label)
     if _has_unfilled_placeholder(title):
@@ -458,6 +464,8 @@ def validate_knowledge_markdown(
                 f"{source_label}: section `## {heading}` must contain substantive content."
             )
 
+    ref_heading, ref_body = sections[-1]
+    _validate_references_section(ref_body, heading=ref_heading, source_label=source_label)
     _validate_prose_craft(markdown_text, source_label=source_label)
     return " ".join(title.split()), lead_summary
 
@@ -508,9 +516,9 @@ def rebuild_knowledge_index(
             or cat_dir.name in IGNORED_KNOWLEDGE_ASSET_NAMES
         ):
             continue
-        if cat_dir.name in _LEGACY_BRANCH_DIR_NAMES and (cat_dir / INDEX_FILENAME).is_file():
+        if (cat_dir / INDEX_FILENAME).exists():
             raise ValueError(
-                f"Legacy nested `{cat_dir.name}/index.md` is not supported under {resolved_root}; "
+                f"Nested `{cat_dir.name}/index.md` is not supported under {resolved_root}; "
                 "place `<category>/<slug>.md` directly under the root directory."
             )
         for md_file in sorted(cat_dir.glob("*.md"), key=lambda p: p.name):
@@ -562,10 +570,10 @@ def validate_knowledge_tree(
     """Deterministically validate a flat 9-section knowledge tree in `<3ms`.
 
     Verifies:
-        - `root` is a non-symlink directory with `<root>/index.md` and zero legacy
-          `knowledge/` or `meta-knowledge/` nested subtrees.
+        - `root` is a non-symlink directory with `<root>/index.md` and zero nested `<subdir>/index.md`
+          subtrees.
         - Every indexed `<category>/<slug>.md` passes `validate_knowledge_markdown()` (9 non-empty
-          sections, zero YAML frontmatter, zero `**` bold walls, `<6` backtick capsules/sentence)
+          sections, zero YAML frontmatter, zero `**` bold walls, `<= 2` backtick landmarks/sentence)
           and matches its `# <Title>` in `index.md`.
         - 100% of `../<category>/<slug>.md` and `./<slug>/...` relative links across ALL articles
           in the tree resolve to real files on disk inside `root`.
@@ -578,10 +586,14 @@ def validate_knowledge_tree(
     if not resolved_root.is_dir():
         raise ValueError(f"Knowledge root {resolved_root} is not a directory.")
 
-    for legacy_branch in _LEGACY_BRANCH_DIR_NAMES:
-        if (resolved_root / legacy_branch / INDEX_FILENAME).exists():
+    for child_dir in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if (
+            child_dir.is_dir()
+            and not child_dir.is_symlink()
+            and (child_dir / INDEX_FILENAME).exists()
+        ):
             raise ValueError(
-                f"Legacy two-layer `{legacy_branch}/index.md` found under {resolved_root}; "
+                f"Nested `{child_dir.name}/index.md` found under {resolved_root}; "
                 "use flat `<root>/index.md` + `<root>/<category>/<slug>.md`."
             )
 
@@ -940,6 +952,58 @@ def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple
     return tuple(ordered)
 
 
+def resolve_session_knowledge_directory(
+    session_directory: Path,
+    raw_checkpoint: Mapping[str, object] | None = None,
+) -> Path:
+    """Resolve the active output `knowledge/` directory for root, standalone, or subworkflow views."""
+    resolved = session_directory.expanduser().resolve()
+    own_kb = (resolved / KNOWLEDGE_DIR_NAME).resolve()
+    is_knowledge_subworkflow = resolved.parent.name == "subworkflows" and resolved.name.startswith(
+        "sidecar-knowledge"
+    )
+    parent_kb = (
+        (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve()
+        if is_knowledge_subworkflow
+        else None
+    )
+    ckpt = raw_checkpoint
+    if ckpt is None:
+        ckpt_path = resolved / "runtime" / "workflow" / "checkpoint.json"
+        if ckpt_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, Mapping):
+                    ckpt = parsed
+    if isinstance(ckpt, Mapping):
+        raw_out = ckpt.get("output_target_dir")
+        if isinstance(raw_out, str) and raw_out.strip():
+            cand = Path(raw_out.strip()).expanduser()
+            if cand.exists():
+                return cand.resolve()
+            if (own_kb / INDEX_FILENAME).is_file():
+                return own_kb
+            if parent_kb is not None and (parent_kb / INDEX_FILENAME).is_file():
+                return parent_kb
+            return cand.resolve()
+    if (own_kb / INDEX_FILENAME).is_file():
+        return own_kb
+    if parent_kb is not None and ((parent_kb / INDEX_FILENAME).is_file() or not own_kb.is_dir()):
+        return parent_kb
+    return own_kb
+
+
+def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
+    """Return snapshotted `runtime/knowledge/*` package roots, inheriting parent roots on sidecars."""
+    resolved = session_directory.expanduser().resolve()
+    roots = discover_persisted_session_knowledge_roots(resolved)
+    if roots:
+        return roots
+    if resolved.parent.name == "subworkflows":
+        return discover_persisted_session_knowledge_roots(resolved.parent.parent)
+    return ()
+
+
 def infer_knowledge_package_name(root: Path) -> str:
     """Infer display package name (`general`, `inference`, `workflows`, etc.) for `root`."""
     resolved = root.expanduser().resolve()
@@ -967,8 +1031,72 @@ def _validate_category_and_slug(category: str, slug: str, *, root: Path) -> None
         )
 
 
+_HIDDEN_LINK_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:(?:\s|$)")
+_NUMBERED_REF_BULLET_RE = re.compile(r"^-\s+\[(\d+)\]\s+(\S.*)$")
+_CLICKABLE_HTTP_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*https?://[^)\s]+\s*\)")
+_RAW_HTTP_URL_RE = re.compile(r"https?://\S+")
+
+
+def _validate_references_section(
+    body: str,
+    *,
+    heading: str,
+    source_label: str,
+) -> None:
+    """Verify `## References` / `## 参考资料` uses `- [1] ...` items and clickable `https://` links."""
+    without_comments = _HTML_COMMENT_RE.sub("", body)
+    active_fence: str | None = None
+    numbered_indices: list[int] = []
+    for raw_line in without_comments.splitlines():
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+
+        if _HIDDEN_LINK_DEF_RE.match(raw_line):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` uses `[n]: ...` link-reference definition "
+                f"syntax (`{stripped[:90]}`), which CommonMark hides from rendered output; "
+                "write explicit hyphenated bullets `- [1] ...` instead."
+            )
+
+        if m_ref := _NUMBERED_REF_BULLET_RE.match(stripped):
+            numbered_indices.append(int(m_ref.group(1)))
+        elif stripped.startswith(("- ", "* ")) and not raw_line.startswith(("  ", "\t")):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` bullet `{stripped[:90]}` must start with "
+                "an explicit numbered citation prefix `- [1] ...`, `- [2] ...`."
+            )
+
+        without_clickable_links = _CLICKABLE_HTTP_LINK_RE.sub(" ", raw_line)
+        if m_bare := _RAW_HTTP_URL_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` contains a non-clickable URL "
+                f"`{m_bare.group(0)[:80]}`; format external URLs as clickable Markdown links "
+                "`[label](https://...)`."
+            )
+
+    if not numbered_indices:
+        raise ValueError(
+            f"{source_label}: section `## {heading}` must list numbered `- [1] ...` reference items."
+        )
+    expected_indices = list(range(1, len(numbered_indices) + 1))
+    if numbered_indices != expected_indices:
+        raise ValueError(
+            f"{source_label}: section `## {heading}` reference numbers must run sequentially "
+            f"`1..{len(numbered_indices)}` (`- [1] ...`, `- [2] ...`); got `{numbered_indices}`."
+        )
+
+
 def _validate_prose_craft(markdown_text: str, *, source_label: str) -> None:
-    """Verify zero `**` Markdown bold walls and `<6` inline backtick capsules per prose sentence."""
+    """Verify zero `**` Markdown bold walls and `<= 2` inline backtick landmarks per prose sentence."""
     without_comments = _HTML_COMMENT_RE.sub(
         lambda m: "\n" * m.group(0).count("\n"),
         markdown_text.lstrip("\ufeff"),
@@ -1100,12 +1228,12 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
         size = candidate.stat().st_size
         if size > _MAX_ASSET_FILE_BYTES:
             raise ValueError(
-                f"Companion asset {candidate} ({size:,} bytes) exceeds 8 MiB per-file limit."
+                f"Companion asset {candidate} ({size:,} bytes) exceeds 2 MiB per-file limit."
             )
         total_bytes += size
         if total_bytes > _MAX_ENTRY_ASSETS_BYTES:
             raise ValueError(
-                f"Companion assets under {resolved_assets} ({total_bytes:,} bytes) exceed 32 MiB limit."
+                f"Companion assets under {resolved_assets} ({total_bytes:,} bytes) exceed 16 MiB limit."
             )
         files.append(candidate)
     if not files:
@@ -1122,11 +1250,18 @@ def _read_indexed_entries(
 ) -> list[KnowledgeEntry]:
     """Read indexed `KnowledgeEntry` records from `<root>/index.md` tolerating read-only views."""
     index_path = root / INDEX_FILENAME
-    if not root.is_dir() or root.is_symlink() or not index_path.is_file() or index_path.is_symlink():
+    if (
+        not root.is_dir()
+        or root.is_symlink()
+        or not index_path.is_file()
+        or index_path.is_symlink()
+    ):
         return []
     try:
         resolved_root = root.resolve(strict=True)
-        raw_index = _HTML_COMMENT_RE.sub("", index_path.read_text(encoding="utf-8").lstrip("\ufeff"))
+        raw_index = _HTML_COMMENT_RE.sub(
+            "", index_path.read_text(encoding="utf-8").lstrip("\ufeff")
+        )
     except (OSError, UnicodeError):
         return []
 
@@ -1178,11 +1313,19 @@ def _tree_signature(directory: Path, *, prefix: str) -> tuple[tuple[str, int, in
         resolved = directory.resolve()
         for candidate in _iter_tree_paths(resolved):
             rel_parts = candidate.relative_to(resolved).parts
-            if _is_ignored_asset_parts(rel_parts) or candidate.is_symlink() or not candidate.is_file():
+            if (
+                _is_ignored_asset_parts(rel_parts)
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
                 continue
             st = candidate.stat()
             rows.append(
-                (f"{prefix}:{candidate.relative_to(resolved).as_posix()}", st.st_mtime_ns, st.st_size)
+                (
+                    f"{prefix}:{candidate.relative_to(resolved).as_posix()}",
+                    st.st_mtime_ns,
+                    st.st_size,
+                )
             )
     return tuple(rows)
 

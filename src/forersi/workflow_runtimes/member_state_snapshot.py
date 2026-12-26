@@ -326,9 +326,7 @@ def build_saved_member_state_entry(
             if not requested or skill.slug in requested or skill.name in requested
         ]
     mounts_kbs = (
-        role_cls.mounts_session_knowledge
-        if role_cls is not None
-        else (role_name != "Checker")
+        role_cls.mounts_session_knowledge if role_cls is not None else (role_name != "Checker")
     )
     saved_kbs: list[str] = []
     if mounts_kbs and workflow.session_knowledge:

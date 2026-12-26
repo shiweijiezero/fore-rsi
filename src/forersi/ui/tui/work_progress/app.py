@@ -1485,7 +1485,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.select_node(event.item)
 
     async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
-        """Expand or collapse one session knowledge or meta-knowledge article inside `ProgressDetails`."""
+        """Expand or collapse one knowledge article inside `ProgressDetails`."""
         if entry_key in self.details.expanded_knowledge_keys:
             self.details.expanded_knowledge_keys.remove(entry_key)
             self.details.show_selection()
