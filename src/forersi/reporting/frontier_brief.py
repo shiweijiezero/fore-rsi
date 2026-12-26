@@ -1356,7 +1356,7 @@ def render_knowledge_index_lines(
         for entry in shown:
             rel_entry = relative_posix_path(entry.path, session_directory)
             code_hint = ""
-            if entry.list_asset_files():
+            if entry.companion_assets:
                 rel_assets = relative_posix_path(entry.assets_directory, session_directory)
                 code_hint = f"；配套代码：`{rel_assets}/`" if is_zh else f"; code: `{rel_assets}/`"
             summary_snippet = compact_report_cell(entry.summary, max_chars=130)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -29,7 +30,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_closed_door_candidates,
 )
 from forersi.workflow_runtimes.inflight_pulse import InFlightPulseMonitor
-from forersi.workflow_runtimes.metric_comparisons import build_reference_match_tokens
 from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import (
@@ -69,6 +69,7 @@ __all__ = [
 OPENING_PROFILE_SCOUT_SIGNATURE = "opening_profile"
 _OPENING_PRIMARY_CACHE_SPARSE_LIMIT = 4
 _SESSION_TRANSCRIPT_SCANNER = InFlightPulseMonitor()
+_ARXIV_ID_RE = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,13 +177,13 @@ class SidecarKnowledgeLiveWorkflow(
             scout_plan = await asyncio.to_thread(
                 evaluate_proactive_scout_plan,
                 target_session_dir=target_dir,
-                target_knowledge_dir=self.resolve_target_knowledge_dir(),
                 items=items,
                 interval=interval,
                 impasse_streak=cadence.impasse_restudy_streak,
                 network_reachability=net_state,
                 scouted_signatures=self.checkpoint.scouted_trigger_signatures,
                 pending_focuses=self.checkpoint.pending_scout_focuses,
+                allow_automatic_triggers=target_live,
             )
             batch_due = (
                 interval > 0
@@ -335,7 +336,6 @@ def scout_focus_signature(focus: str) -> str:
 def evaluate_proactive_scout_plan(
     *,
     target_session_dir: Path,
-    target_knowledge_dir: Path,
     items: Sequence[ExplorationItem],
     interval: int,
     impasse_streak: int,
@@ -343,22 +343,24 @@ def evaluate_proactive_scout_plan(
     scouted_signatures: Sequence[str],
     pending_focuses: Sequence[str] = (),
     workflow_name: str = "",
+    allow_automatic_triggers: bool = True,
 ) -> ProactiveScoutPlan:
     """Evaluate bounded, signature-deduplicated proactive scouting triggers without disk mutation.
 
     Enforces Iron Guardrail 1 (zero unbounded token burn):
         1. Explicit `pending_focuses` (`Watchdog` or `Coordinator` `knowledge_scout_focus`) fire
            at most once per unique normalized focus signature (`focus:<sha1>`).
-        2. Automatic external triggers fire strictly when `interval > 0`,
-           `network_reachability == "open"`, and `not read_no_external_benchmarks_confirmed(...)`:
+        2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
+           `interval > 0`, `network_reachability == "open"`, and
+           `not read_no_external_benchmarks_confirmed(...)`:
            - Trigger S1 (`opening_profile`): fires at most once on Task-layer sessions after
              `shared/target_profile.md` lands when this session's established primary cache
              coverage (`list_cached_corpus_entries` unpacked/cloned during this session or
-             explicitly cited/read by this session) has fewer than 4 primary items.
+             explicitly read/cited as a structured primary source by this session) has fewer than
+             4 primary items.
            - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
              stagnation or closed-door streak bucket relative to the active mature anchor count.
     """
-    _ = target_knowledge_dir
     seen_sigs = set(scouted_signatures)
     signatures: list[str] = []
     descriptions: list[str] = []
@@ -375,7 +377,7 @@ def evaluate_proactive_scout_plan(
         explicit_focuses.append(cleaned)
         descriptions.append(f"explicit blind-spot focus (`{sig}`): {cleaned}")
 
-    if interval <= 0 or network_reachability != "open":
+    if not allow_automatic_triggers or interval <= 0 or network_reachability != "open":
         return ProactiveScoutPlan(
             trigger_signatures=tuple(signatures),
             trigger_descriptions=tuple(descriptions),
@@ -466,7 +468,6 @@ def _resolve_session_birth_mtime_ns(
     runtime_markers = (
         runtime_dir / WorkflowConfig.SESSION_RECORD_NAME,
         runtime_dir / TASK_DIR_NAME / "revision_1.json",
-        runtime_dir / TASK_DIR_NAME / "revision_0001.json",
     )
     marker_ns: list[int] = []
     for marker in runtime_markers:
@@ -515,37 +516,89 @@ def _entry_latest_touch_ns(entry: Path) -> int:
     return max(stamps) if stamps else 0
 
 
+def _strip_cache_entry_extension(raw_name: str) -> str:
+    """Strip common archive or document suffixes while preserving dotted arXiv IDs."""
+    stripped = raw_name.removesuffix(".git")
+    for archive_ext in (".tar.gz", ".tar.bz2", ".tar.xz"):
+        if stripped.endswith(archive_ext) and len(stripped) > len(archive_ext) + 3:
+            return stripped.removesuffix(archive_ext)
+    dot_idx = stripped.rfind(".")
+    if dot_idx >= 4 and stripped[dot_idx + 1 :].isalpha():
+        return stripped[:dot_idx]
+    return stripped
+
+
 def _is_cache_entry_referenced_by_session(
     entry: Path,
     *,
+    cache_bucket: str,
     profile_low: str,
-    landmark_low: str,
+    landmark_sources_low: tuple[str, ...],
     cache_read_tokens: set[str],
 ) -> bool:
-    """Return `True` when a warm `SharedCache` entry is cited in session study docs or read in transcripts."""
+    """Return `True` when a pre-session warm `SharedCache` entry was genuinely read or cited as a structured primary source.
+
+    Avoids matching bare single-word framework names (such as `pytorch`, `triton`, `sglang`,
+    `vllm`, or `cutlass`) against natural-language prose in `shared/target_profile.md` so warm
+    host caches never mask a zero-research session.
+    """
     raw_name = entry.name.strip().lower()
     if not raw_name:
         return False
-    stripped = raw_name
-    for archive_ext in (".tar.gz", ".tar.bz2", ".tar.xz"):
-        if stripped.endswith(archive_ext) and len(stripped) > len(archive_ext) + 3:
-            stripped = stripped.removesuffix(archive_ext)
-            break
-    else:
-        dot_idx = stripped.rfind(".")
-        if dot_idx >= 4 and stripped[dot_idx + 1 :].isalpha():
-            stripped = stripped[:dot_idx]
+    stripped = _strip_cache_entry_extension(raw_name)
 
-    candidates: set[str] = set(build_reference_match_tokens(raw_name))
-    candidates.update(build_reference_match_tokens(stripped))
-    for tok in candidates:
-        if len(tok) < 4:
-            continue
-        if tok in cache_read_tokens or any(tok in read_tok for read_tok in cache_read_tokens):
+    transcript_keys = {
+        raw_name,
+        stripped,
+        f"{cache_bucket}/{raw_name}",
+        f"{cache_bucket}/{stripped}",
+    }
+    if any(
+        key in cache_read_tokens
+        or any(read_tok == key or read_tok.endswith(f"/{key}") for read_tok in cache_read_tokens)
+        for key in transcript_keys
+        if len(key) >= 3
+    ):
+        return True
+
+    structured_tokens: set[str] = {
+        f"cache/{cache_bucket}/{raw_name}",
+        f"cache/{cache_bucket}/{stripped}",
+        str(entry.resolve()).lower(),
+    }
+    if "__" in stripped:
+        owner, repo = stripped.split("__", 1)
+        if owner and repo:
+            structured_tokens.add(stripped)
+            structured_tokens.add(f"{owner}/{repo}")
+    if cache_bucket == "literature":
+        arxiv_cand = stripped.removeprefix("arxiv_").removeprefix("arxiv-")
+        if _ARXIV_ID_RE.match(arxiv_cand):
+            structured_tokens.add(arxiv_cand)
+        else:
+            if raw_name != stripped and len(raw_name) >= 8:
+                structured_tokens.add(raw_name)
+            delim_count = stripped.count("_") + stripped.count("-")
+            if delim_count >= 2 and len(stripped) >= 16:
+                structured_tokens.add(stripped)
+
+    repo_url_re = (
+        re.compile(rf"github\.com/[a-z0-9_.-]+/{re.escape(stripped)}(?:$|[/?#.\s)`\"',;])")
+        if cache_bucket == "repos" and len(stripped) >= 3
+        else None
+    )
+
+    for src_low in landmark_sources_low:
+        if (
+            src_low in transcript_keys
+            or any(tok in src_low for tok in structured_tokens)
+            or (repo_url_re is not None and repo_url_re.search(src_low) is not None)
+        ):
             return True
-        if tok in profile_low or tok in landmark_low:
-            return True
-    return False
+
+    return any(tok in profile_low for tok in structured_tokens) or (
+        repo_url_re is not None and repo_url_re.search(profile_low) is not None
+    )
 
 
 def _count_session_primary_cache_coverage(
@@ -559,8 +612,11 @@ def _count_session_primary_cache_coverage(
         literature_dir=lit_dir,
         repos_dir=repos_dir,
     )
-    all_entries = (*lit_entries, *repo_entries)
-    if not all_entries:
+    tagged_entries = (
+        *(("literature", entry) for entry in lit_entries),
+        *(("repos", entry) for entry in repo_entries),
+    )
+    if not tagged_entries:
         return 0, 0
 
     dedicated_cache = any(
@@ -575,18 +631,21 @@ def _count_session_primary_cache_coverage(
     with suppress(OSError):
         profile_low = profile_path.read_text(encoding="utf-8", errors="replace").lower()
     landmarks = read_reference_landmarks(session_dir)
-    landmark_low = "\n".join(
-        f"{lm.label} {lm.source_ref}" for lm in landmarks if lm.label or lm.source_ref
-    ).lower()
+    landmark_sources_low = tuple(
+        src.strip().lower().replace("\\", "/").rstrip("/")
+        for lm in landmarks
+        if (src := lm.source_ref) and src.strip()
+    )
     cache_reads = _collect_session_cache_read_tokens(session_dir)
 
     session_count = 0
-    for entry in all_entries:
+    for bucket, entry in tagged_entries:
         if _entry_latest_touch_ns(entry) >= birth_ns or _is_cache_entry_referenced_by_session(
             entry,
+            cache_bucket=bucket,
             profile_low=profile_low,
-            landmark_low=landmark_low,
+            landmark_sources_low=landmark_sources_low,
             cache_read_tokens=cache_reads,
         ):
             session_count += 1
-    return session_count, len(all_entries)
+    return session_count, len(tagged_entries)

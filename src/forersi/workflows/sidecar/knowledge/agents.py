@@ -975,7 +975,9 @@ class KnowledgeWorkflowBase[
 
         paired_local_root: Path | None = None
         created_local_root = False
-        if paired_overlay_dir is not None and (anchor := locate_public_knowledge_anchor(target_dir)):
+        if paired_overlay_dir is not None and (
+            anchor := locate_public_knowledge_anchor(target_dir)
+        ):
             base_dir, _ = anchor
             cand_local_root = base_dir / "local"
             if (

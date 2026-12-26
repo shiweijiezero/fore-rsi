@@ -1239,7 +1239,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     def drain_external_knowledge_curation_requests(self) -> bool:
-        """Consume cross-process `knowledge_curation_requests.json` into `request_knowledge_curation_flush`."""
+        """Consume cross-process `knowledge_curation_requests.json` once `TaskRevision` #1 is persisted."""
+        if self.task.current_task is None:
+            return False
         flush_hook = getattr(self, "request_knowledge_curation_flush", None)
         if not callable(flush_hook):
             return False

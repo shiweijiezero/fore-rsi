@@ -82,6 +82,7 @@ from forersi.workflow_runtimes.task_state import (
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
 from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -1777,6 +1778,33 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         ]
         return tuple(live_dirs) if live_dirs else (managed[-1],)
 
+    def _has_unprocessed_outer_empirical_nodes(self) -> bool:
+        """Return `True` when outer `RsiDefaultWorkflow` has settled non-baseline workflow candidates awaiting curation."""
+        settled_ids = collect_settled_empirical_node_ids(self.exploration_pool.list())
+        if not settled_ids:
+            return False
+        sub_wf = self.knowledge_live_sidecar.subworkflow
+        if sub_wf is not None:
+            done_ids = set(sub_wf.checkpoint.processed_node_ids)
+            return any(nid not in done_ids for nid in settled_ids)
+        ckpt_file = (
+            self.session_directory
+            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            / "sidecar-knowledge-live"
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if ckpt_file.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                raw = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping) and isinstance(
+                    proc := raw.get("processed_node_ids"), list
+                ):
+                    done_ids = {str(x).strip() for x in proc if str(x).strip()}
+                    return any(nid not in done_ids for nid in settled_ids)
+        return True
+
     def request_knowledge_curation_flush(
         self,
         *,
@@ -1785,16 +1813,21 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         flush_unsettled_batch: bool = True,
         target_layer: Literal["auto", "inner", "outer"] = "auto",
     ) -> None:
-        """Persistently route knowledge flushes and `scout_focus` to managed inner task sessions when present, or locally to outer `sidecar-knowledge-live`."""
+        """Persistently route knowledge flushes and `scout_focus` to managed inner task sessions, queuing when inner is not yet on disk."""
         if self.shutting_down:
             return
         clean_focus = " ".join((scout_focus or "").split()) or None
         if not flush_unsettled_batch and clean_focus is None:
             return
 
-        inner_targets = (
-            () if target_layer == "outer" else self._resolve_target_managed_inner_directories()
-        )
+        if target_layer == "outer":
+            if flush_unsettled_batch:
+                self.knowledge_live_sidecar.request_flush(scout_focus=clean_focus)
+            elif clean_focus is not None:
+                self.knowledge_live_sidecar.request_scout(clean_focus)
+            return
+
+        inner_targets = self._resolve_target_managed_inner_directories()
         if inner_targets:
             for inner_dir in inner_targets:
                 enqueue_knowledge_curation_request(
@@ -1803,22 +1836,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     scout_focus=clean_focus,
                     reason=reason or "outer_rsi_knowledge_request",
                 )
-            if flush_unsettled_batch and clean_focus is None:
+            if (
+                target_layer == "auto"
+                and flush_unsettled_batch
+                and clean_focus is None
+                and self._has_unprocessed_outer_empirical_nodes()
+            ):
                 self.knowledge_live_sidecar.request_flush()
             return
 
-        if target_layer == "inner":
-            if flush_unsettled_batch:
-                self.checkpoint.pending_inner_knowledge_flush = True
-            if (
-                clean_focus is not None
-                and clean_focus not in self.checkpoint.pending_inner_scout_focuses
-            ):
-                self.checkpoint.pending_inner_scout_focuses.append(clean_focus)
-            self.save_checkpoint()
-            return
-
+        # Managed inner session directory is not on disk yet (`PARSE_TASK` or `BOOTSTRAP_BASELINE`):
+        # buffer inner requests on `RsiCheckpoint` so `_flush_pending_inner_knowledge_requests`
+        # delivers them as soon as the managed inner session is prepared or attached.
+        changed = False
         if flush_unsettled_batch:
-            self.knowledge_live_sidecar.request_flush(scout_focus=clean_focus)
-        elif clean_focus is not None:
-            self.knowledge_live_sidecar.request_scout(clean_focus)
+            if (
+                target_layer == "auto"
+                and clean_focus is None
+                and self._has_unprocessed_outer_empirical_nodes()
+            ):
+                self.knowledge_live_sidecar.request_flush()
+            if not self.checkpoint.pending_inner_knowledge_flush:
+                self.checkpoint.pending_inner_knowledge_flush = True
+                changed = True
+        if (
+            clean_focus is not None
+            and clean_focus not in self.checkpoint.pending_inner_scout_focuses
+        ):
+            self.checkpoint.pending_inner_scout_focuses.append(clean_focus)
+            changed = True
+        if changed:
+            self.save_checkpoint()

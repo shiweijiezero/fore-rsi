@@ -1791,12 +1791,10 @@ def _format_cache_recency_clause(ctx: _SessionTelemetryContext) -> str:
     now_ep = time.time()
     cur_el = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
     birth_ep = now_ep - max(cur_el, 0.0) - 60.0
-    task_dir = ctx.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
-    for rev_name in ("revision_1.json", "revision_0001.json"):
-        if (rev_file := task_dir / rev_name).is_file():
-            with suppress(OSError):
-                birth_ep = min(birth_ep, rev_file.stat().st_mtime - 5.0)
-            break
+    rev_file = ctx.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
+    if rev_file.is_file():
+        with suppress(OSError):
+            birth_ep = min(birth_ep, rev_file.stat().st_mtime - 5.0)
     added_n = sum(1 for mt in mtimes if mt >= birth_ep)
     return f" ({added_n} added/updated in this session, newest entry {max(0, round(now_ep - max(mtimes)))}s ago)"
 

@@ -36,6 +36,7 @@ from forersi.workflows.sidecar.checker.attach import (
 from ..agents import KnowledgeAgent
 from ..dossier import collect_settled_empirical_node_ids
 from .workflow import (
+    ProactiveScoutPlan,
     SidecarKnowledgeLiveWorkflow,
     evaluate_proactive_scout_plan,
     normalize_scout_focus,
@@ -161,7 +162,7 @@ class AttachedKnowledgeLiveSidecar:
         interval = resolve_exploration_cadence_policy(
             self.parent.session_directory
         ).knowledge_curation_interval
-        if interval <= 0 and not self.flush_event.is_set() and not self._pending_scout_focuses:
+        if interval <= 0 and not self.flush_event.is_set():
             return False
         self.flush_event.clear()
         rev = self.parent.task.current_task
@@ -172,7 +173,9 @@ class AttachedKnowledgeLiveSidecar:
         bounded_timeout = (
             min(timeout_seconds, max(5.0, rem_time)) if rem_time is not None else timeout_seconds
         )
-        curate_task = asyncio.create_task(self.maybe_curate(explicit_flush=True))
+        curate_task = asyncio.create_task(
+            self.maybe_curate(explicit_flush=True, allow_proactive_scouting=False)
+        )
         stop_wait = asyncio.create_task(self.parent.stop_requested.wait())
         try:
             done, _ = await asyncio.wait(
@@ -206,11 +209,18 @@ class AttachedKnowledgeLiveSidecar:
                 stop_wait.cancel()
                 await asyncio.gather(stop_wait, return_exceptions=True)
 
-    async def maybe_curate(self, *, explicit_flush: bool = False) -> bool:
+    async def maybe_curate(
+        self,
+        *,
+        explicit_flush: bool = False,
+        allow_proactive_scouting: bool = True,
+    ) -> bool:
         """Ensure 0-token readiness when enabled and run `curate_live_turn` when curation or scouting is due.
 
         Called by `AttachedKnowledgeLiveSidecar.run` on startup, task revisions, `target_profile.md`
-        completion, node settlements, and explicit flushes/scouts, plus `flush_tail_before_closeout`.
+        completion, node settlements, and explicit flushes/scouts, plus `flush_tail_before_closeout`
+        (which passes `allow_proactive_scouting=False` so closeout flushes only unprocessed settled
+        empirical nodes without running terminal blind-spot scouting).
 
         Readiness & dual-duty flow:
             check parent budget/quota/stop guard --> read cadence policy & revision
@@ -224,7 +234,12 @@ class AttachedKnowledgeLiveSidecar:
         async with self._curation_lock:
             if self._parent_blocked_by_budget_quota_or_stop():
                 return False
-            if knowledge_curation_requests_path(self.parent.session_directory).is_file():
+            revision = self.parent.task.current_task
+            if (
+                revision is not None
+                and allow_proactive_scouting
+                and knowledge_curation_requests_path(self.parent.session_directory).is_file()
+            ):
                 ext_req = pop_knowledge_curation_request(self.parent.session_directory)
                 if ext_req is not None:
                     if ext_req.flush_unsettled_batch:
@@ -232,17 +247,16 @@ class AttachedKnowledgeLiveSidecar:
                     for foc in ext_req.scout_focuses:
                         if foc not in self._pending_scout_focuses:
                             self._pending_scout_focuses.append(foc)
-            revision = self.parent.task.current_task
             cadence = resolve_exploration_cadence_policy(self.parent.session_directory)
             interval = cadence.knowledge_curation_interval
-            has_explicit_request = (
-                explicit_flush
-                or bool(self._pending_scout_focuses)
+            has_pending_scouts = allow_proactive_scouting and (
+                bool(self._pending_scout_focuses)
                 or (
                     self.subworkflow is not None
                     and bool(self.subworkflow.checkpoint.pending_scout_focuses)
                 )
             )
+            has_explicit_request = explicit_flush or has_pending_scouts
             if interval <= 0 and not has_explicit_request:
                 if self.subworkflow is not None or self.runner_task is not None:
                     if revision is not None:
@@ -253,6 +267,15 @@ class AttachedKnowledgeLiveSidecar:
                 return False
             if revision is None:
                 return False
+            if not allow_proactive_scouting:
+                items_precheck = await asyncio.to_thread(self.parent.exploration_pool.list)
+                settled_precheck = collect_settled_empirical_node_ids(items_precheck)
+                if not settled_precheck:
+                    return False
+                if self.subworkflow is not None:
+                    done_precheck = set(self.subworkflow.checkpoint.processed_node_ids)
+                    if not any(nid not in done_precheck for nid in settled_precheck):
+                        return False
             if build_knowledge_live_sidecar_submission(self.parent, revision) is None:
                 if self.subworkflow is not None or self.runner_task is not None:
                     await self.sync_with_parent(revision)
@@ -263,12 +286,14 @@ class AttachedKnowledgeLiveSidecar:
             sub_wf = await self._ensure_started()
             if sub_wf is None:
                 return False
-            if self._pending_scout_focuses:
+            if allow_proactive_scouting and self._pending_scout_focuses:
                 queued_now = list(self._pending_scout_focuses)
                 self._pending_scout_focuses.clear()
                 for focus in queued_now:
                     sub_wf.enqueue_scout_focus(focus)
-            allow_zero_interval = explicit_flush or bool(sub_wf.checkpoint.pending_scout_focuses)
+            allow_zero_interval = explicit_flush or (
+                allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses)
+            )
             try:
                 await self.sync_with_parent(
                     revision,
@@ -281,21 +306,23 @@ class AttachedKnowledgeLiveSidecar:
                 done_set = set(sub_wf.checkpoint.processed_node_ids)
                 unprocessed = [nid for nid in settled_ids if nid not in done_set]
 
-                parent_ckpt = getattr(self.parent, "checkpoint", None)
-                parent_net = (getattr(parent_ckpt, "network_reachability", "") or "").strip()
-                net_state = parent_net or await asyncio.to_thread(probe_network_reachability)
-                scout_plan = await asyncio.to_thread(
-                    evaluate_proactive_scout_plan,
-                    target_session_dir=self.parent.session_directory,
-                    target_knowledge_dir=sub_wf.resolve_target_knowledge_dir(),
-                    items=items,
-                    interval=interval,
-                    impasse_streak=cadence.impasse_restudy_streak,
-                    network_reachability=net_state,
-                    scouted_signatures=sub_wf.checkpoint.scouted_trigger_signatures,
-                    pending_focuses=sub_wf.checkpoint.pending_scout_focuses,
-                    workflow_name=self.parent.workflow_name,
-                )
+                if allow_proactive_scouting:
+                    parent_ckpt = getattr(self.parent, "checkpoint", None)
+                    parent_net = (getattr(parent_ckpt, "network_reachability", "") or "").strip()
+                    net_state = parent_net or await asyncio.to_thread(probe_network_reachability)
+                    scout_plan = await asyncio.to_thread(
+                        evaluate_proactive_scout_plan,
+                        target_session_dir=self.parent.session_directory,
+                        items=items,
+                        interval=interval,
+                        impasse_streak=cadence.impasse_restudy_streak,
+                        network_reachability=net_state,
+                        scouted_signatures=sub_wf.checkpoint.scouted_trigger_signatures,
+                        pending_focuses=sub_wf.checkpoint.pending_scout_focuses,
+                        workflow_name=self.parent.workflow_name,
+                    )
+                else:
+                    scout_plan = ProactiveScoutPlan()
 
                 batch_due = bool(unprocessed) and (
                     explicit_flush or (interval > 0 and len(unprocessed) >= interval)
