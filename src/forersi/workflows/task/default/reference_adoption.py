@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -842,6 +843,22 @@ def commit_reference_adoption(
             source_id=plan.nodes[0].source_id,
             adopted_root=root_adopted,
         )
+    hotspot_source_ws = next(
+        (
+            Path(it.code_workspace_path)
+            for cid in reversed(created_ids)
+            if (it := pool.get(cid)).status == "mature"
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
+        ),
+        (
+            Path(root_adopted.code_workspace_path)
+            if root_adopted.code_workspace_path and Path(root_adopted.code_workspace_path).is_dir()
+            else None
+        ),
+    )
+    if hotspot_source_ws is not None:
+        write_codebase_hotspots(hotspot_source_ws, workflow.shared_directory)
 
     logger.info(
         "Adopted {} node(s) ({}) from reference session '{}'.",

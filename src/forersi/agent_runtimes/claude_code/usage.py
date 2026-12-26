@@ -22,6 +22,7 @@ from forersi.agent_runtimes.usage_store import (
     decode_member_entry,
     infer_role_name,
     lookup_cached_member,
+    parse_usage_timestamp_seconds,
     read_binding_text_strict,
     stat_sig,
     store_cached_member,
@@ -335,4 +336,7 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
         provider_cost_usd=raw_cost,
         prompt_tokens=0 if is_sidechain else (input_tokens + cache_read + cache_write),
         track_root_model=not is_sidechain,
+        timestamp_seconds=(
+            None if is_sidechain else parse_usage_timestamp_seconds(parsed.get("timestamp"))
+        ),
     )

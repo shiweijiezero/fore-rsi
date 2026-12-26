@@ -27,6 +27,7 @@ from forersi.agent_runtimes.usage_store import (
     encode_member_stem,
     infer_role_name,
     lookup_cached_member,
+    parse_usage_timestamp_seconds,
     read_binding_text_strict,
     stat_sig,
     store_cached_member,
@@ -634,6 +635,7 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
             cache_write_tokens=cache_write,
             output_tokens=int_field(parsed, "output_tokens"),
             prompt_tokens=input_tokens + cache_read + cache_write,
+            timestamp_seconds=parse_usage_timestamp_seconds(parsed.get("created_at")),
         )
         return
     if rec_type == "CHECKPOINT":
