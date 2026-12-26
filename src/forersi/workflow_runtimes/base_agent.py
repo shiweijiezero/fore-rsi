@@ -195,7 +195,6 @@ class BaseAgent:
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     MAX_INBOX_MESSAGES: ClassVar[int] = 16
     MAX_DRAINED_INBOX_BYTES: ClassVar[int] = 8192
-    MAX_REANCHOR_NOTE_BYTES: ClassVar[int] = 1536
 
     def __init__(
         self,
@@ -227,6 +226,7 @@ class BaseAgent:
         self.observed_call_count: int = 0
         self.observed_conversation_key: str = ""
         self.completed_units_in_window: int = 0
+        self._turns_settled_in_window: int = 0
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
         self.last_dispatched_handoff: bool = False
@@ -529,11 +529,28 @@ class BaseAgent:
         """Return active work node IDs including any temporary companion-challenge binding."""
         return self.active_work_node_ids() or self.temporary_bound_node_ids
 
+    def _is_fresh_window_turn1(self) -> bool:
+        """Return `True` when this non-blind seat has not yet settled Turn 1 of its current window."""
+        if self.role_name == "Checker":
+            return False
+        if (
+            self._turns_settled_in_window > 0
+            or self.last_observed_prompt_tokens > 0
+            or self.observed_call_count > 0
+            or self.observed_compaction_events > 0
+            or bool(self.delivered_operator_intent_digest)
+        ):
+            return False
+        return not self.agent_runtime.has_saved_conversation()
+
     @property
     def reanchor_due(self) -> bool:
-        """Return `True` when a new compaction or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        """Return `True` on anchor turns (fresh Turn 1, pending `Turn1Briefing`, or new compaction)."""
+        if self.role_name == "Checker":
+            return False
         return (
-            self.observed_compaction_events > self.last_reanchored_compaction_events
+            self._is_fresh_window_turn1()
+            or self.observed_compaction_events > self.last_reanchored_compaction_events
             or self.compaction_detected_since_last_step
             or has_pending_turn1_briefing(self)
         )
@@ -606,23 +623,29 @@ class BaseAgent:
         pending_handoff: str | None,
         reanchor_triggered: bool,
         intent_context_block: str,
+        is_fresh_turn1: bool = False,
     ) -> str:
-        """Assemble `message` with key-moment `operator_intent.md` and Turn-1/compaction framing."""
+        """Assemble `message` with zero-truncation 4D anchor context (`operator_intent.md`, heritage, full register)."""
         composed = message
         if intent_context_block and intent_context_block not in composed:
             composed = f"{intent_context_block}\n\n{composed}"
         if pending_handoff:
             composed = f"{pending_handoff}\n\n{composed}"
         elif reanchor_triggered:
-            reanchor_note = build_agent_compaction_note(
-                self, max_bytes=self.MAX_REANCHOR_NOTE_BYTES
-            ).strip()
+            reanchor_note = build_agent_compaction_note(self).strip()
             if reanchor_note:
                 composed = f"{reanchor_note}\n\n{composed}"
-            if not self.agent_runtime.operator_chat_owned and self.role_name not in (
-                "Coordinator",
-                "Checker",
-            ):
+
+        is_anchor_turn = bool(is_fresh_turn1 or pending_handoff is not None or reanchor_triggered)
+        if is_anchor_turn and self.role_name != "Checker":
+            if self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator":
+                coord_reg = self.persistent_register_path()
+                if coord_reg is not None and coord_reg.is_file():
+                    with suppress(OSError, UnicodeDecodeError):
+                        reg_text = coord_reg.read_text(encoding="utf-8", errors="replace").strip()
+                        if reg_text and reg_text not in composed:
+                            composed = f"{composed.rstrip()}\n\n{reg_text}"
+            else:
                 composed = append_working_register_reminder(
                     composed,
                     self.base_workflow.session_directory,
@@ -942,6 +965,7 @@ class BaseAgent:
         ):
             calls.outcome = "submitted"
             self.model_verified = True
+            self._turns_settled_in_window += 1
             self._commit_delivered_operator_intent()
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
@@ -1312,6 +1336,7 @@ class BaseAgent:
         await self.raise_if_turn_kicked(active_generation)
         dispatched_inbox_for_overflow.clear()
         self.model_verified = True
+        self._turns_settled_in_window += 1
         self.agent_scheduler.record_turn_quota_healthy(
             self,
             turn_started_at=turn_started_epoch,
@@ -1400,6 +1425,7 @@ class BaseAgent:
         previous_dispatched_intent_blocks = self.last_dispatched_operator_intent_blocks
         previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
+        is_fresh_turn1 = False
         pending_handoff: str | None = None
         intent_context_block = ""
         if mode == "queue":
@@ -1421,8 +1447,7 @@ class BaseAgent:
             self.agent_runtime.last_prompt_accepted = False
             has_saved_conversation = self.agent_runtime.has_saved_conversation()
             if (
-                not self.agent_runtime.operator_chat_owned
-                and not self.delivered_operator_intent_digest
+                not self.delivered_operator_intent_digest
                 and has_saved_conversation
                 and not has_pending_turn1_briefing(self)
             ):
@@ -1442,86 +1467,74 @@ class BaseAgent:
                     self,
                     include_core_principles=False,
                 )
-            if not self.agent_runtime.operator_chat_owned:
-                reanchor_triggered = (
-                    self.consume_compaction_notice()
-                    or self.observed_compaction_events > self.last_reanchored_compaction_events
-                )
-                self.last_reanchored_compaction_events = self.observed_compaction_events
-                intent_session_dir = self.resolve_operator_intent_session_dir()
-                intent_path, current_digest, _, full_intent_text = read_operator_intent_snapshot(
-                    intent_session_dir
-                )
-                active_intent_lines = (
-                    read_active_operator_intent_lines(intent_path.parent) if current_digest else []
-                )
-                expected_intent_body = (
-                    "\n".join(active_intent_lines).strip()
-                    if active_intent_lines
-                    else full_intent_text
-                )
-                is_fresh_turn1 = (
-                    not self.delivered_operator_intent_digest
-                    and not self.model_verified
-                    and self.observed_call_count == 0
-                    and not has_saved_conversation
-                )
-                revision_changed = bool(
-                    current_digest and current_digest != self.delivered_operator_intent_digest
-                )
-                intent_already_in_transcript = (
-                    previous_prompt_accepted
-                    and bool(current_digest)
-                    and previous_dispatched_intent_digest == current_digest
-                    and has_saved_conversation
-                )
-                payload_carries_full_intent = bool(expected_intent_body) and (
-                    expected_intent_body in message
-                    or (pending_handoff is not None and expected_intent_body in pending_handoff)
-                )
-                current_intent_blocks = (
-                    read_operator_intent_block_signatures(full_intent_text)
-                    if current_digest
-                    else ()
-                )
-                needs_full_intent = (
-                    is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
-                )
-                if (
-                    current_digest
-                    and not intent_already_in_transcript
-                    and not payload_carries_full_intent
-                    and (needs_full_intent or revision_changed)
-                ):
-                    if not needs_full_intent and self.delivered_operator_intent_digest:
-                        (
-                            intent_context_block,
-                            _,
-                            current_intent_blocks,
-                        ) = format_operator_intent_delta_block(
-                            intent_session_dir,
-                            delivered_blocks=self.delivered_operator_intent_blocks,
-                        )
-                    else:
-                        intent_context_block, _ = format_operator_intent_context_block(
-                            intent_session_dir
-                        )
-                    self.last_dispatched_operator_intent_digest = current_digest
-                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
-                elif current_digest and (
-                    intent_already_in_transcript or payload_carries_full_intent
-                ):
-                    self.last_dispatched_operator_intent_digest = current_digest
-                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
+            reanchor_triggered = (
+                self.consume_compaction_notice()
+                or self.observed_compaction_events > self.last_reanchored_compaction_events
+            )
+            self.last_reanchored_compaction_events = self.observed_compaction_events
+            intent_session_dir = self.resolve_operator_intent_session_dir()
+            intent_path, current_digest, _, full_intent_text = read_operator_intent_snapshot(
+                intent_session_dir
+            )
+            active_intent_lines = (
+                read_active_operator_intent_lines(intent_path.parent) if current_digest else []
+            )
+            expected_intent_body = (
+                "\n".join(active_intent_lines).strip() if active_intent_lines else full_intent_text
+            )
+            is_fresh_turn1 = (
+                self._turns_settled_in_window == 0
+                and not self.delivered_operator_intent_digest
+                and self.last_observed_prompt_tokens == 0
+                and self.observed_call_count == 0
+                and not has_saved_conversation
+            )
+            revision_changed = bool(
+                current_digest and current_digest != self.delivered_operator_intent_digest
+            )
+            intent_already_in_transcript = (
+                previous_prompt_accepted
+                and bool(current_digest)
+                and previous_dispatched_intent_digest == current_digest
+                and has_saved_conversation
+            )
+            payload_carries_full_intent = bool(expected_intent_body) and (
+                expected_intent_body in message
+                or (pending_handoff is not None and expected_intent_body in pending_handoff)
+            )
+            current_intent_blocks = (
+                read_operator_intent_block_signatures(full_intent_text) if current_digest else ()
+            )
+            needs_full_intent = (
+                is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
+            )
+            if (
+                current_digest
+                and not intent_already_in_transcript
+                and not payload_carries_full_intent
+                and (needs_full_intent or revision_changed)
+            ):
+                if not needs_full_intent and self.delivered_operator_intent_digest:
+                    (
+                        intent_context_block,
+                        _,
+                        current_intent_blocks,
+                    ) = format_operator_intent_delta_block(
+                        intent_session_dir,
+                        delivered_blocks=self.delivered_operator_intent_blocks,
+                    )
                 else:
-                    self.last_dispatched_operator_intent_digest = ""
-                    self.last_dispatched_operator_intent_blocks = ()
+                    intent_context_block, _ = format_operator_intent_context_block(
+                        intent_session_dir
+                    )
+                self.last_dispatched_operator_intent_digest = current_digest
+                self.last_dispatched_operator_intent_blocks = current_intent_blocks
+            elif current_digest and (
+                intent_already_in_transcript or payload_carries_full_intent
+            ):
+                self.last_dispatched_operator_intent_digest = current_digest
+                self.last_dispatched_operator_intent_blocks = current_intent_blocks
             else:
-                reanchor_triggered = (
-                    self.consume_compaction_notice()
-                    or self.observed_compaction_events > self.last_reanchored_compaction_events
-                )
-                self.last_reanchored_compaction_events = self.observed_compaction_events
                 self.last_dispatched_operator_intent_digest = ""
                 self.last_dispatched_operator_intent_blocks = ()
             if reanchor_triggered and pending_handoff is None and self.role_name != "Checker":
@@ -1539,6 +1552,7 @@ class BaseAgent:
                 pending_handoff=pending_handoff,
                 reanchor_triggered=reanchor_triggered,
                 intent_context_block=intent_context_block,
+                is_fresh_turn1=(is_fresh_turn1 and self.role_name != "Checker"),
             )
             resolved_sender = self.sender_label(sender)
             attribution_sender = resolved_sender
@@ -2520,6 +2534,8 @@ class BaseAgent:
         self.observed_compaction_events = max(0, compaction_events)
         self.last_reanchored_compaction_events = self.observed_compaction_events
         self.observed_call_count = max(0, call_count)
+        if call_count > 0 or latest_prompt_tokens > 0 or compaction_events > 0:
+            self._turns_settled_in_window = max(self._turns_settled_in_window, max(1, call_count))
 
     def consume_compaction_notice(self) -> bool:
         """Return whether context compaction occurred since the previous step and clear the flag."""
@@ -2686,8 +2702,7 @@ class BaseAgent:
     def hydrate_operator_intent_delivery_if_needed(self) -> None:
         """Restore the exact pre-pause delivered `operator_intent.md` digest for a saved conversation."""
         if (
-            self.agent_runtime.operator_chat_owned
-            or self.delivered_operator_intent_digest
+            self.delivered_operator_intent_digest
             or has_pending_turn1_briefing(self)
             or not self.agent_runtime.has_saved_conversation()
         ):
@@ -2713,6 +2728,7 @@ class BaseAgent:
         self.observed_call_count = 0
         self.observed_conversation_key = ""
         self.completed_units_in_window = 0
+        self._turns_settled_in_window = 0
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
         self.last_dispatched_handoff = False
@@ -2998,10 +3014,9 @@ class BaseAgent:
                         ),
                     }
                 elif (
-                    self.consume_compaction_notice()
+                    self.compaction_detected_since_last_step
                     or self.observed_compaction_events > self.last_reanchored_compaction_events
                 ):
-                    self.last_reanchored_compaction_events = self.observed_compaction_events
                     heritage_path: Path | None = None
                     with suppress(OSError, sqlite3.Error, ValueError):
                         heritage_path = await asyncio.to_thread(refresh_seat_live_heritage, self)

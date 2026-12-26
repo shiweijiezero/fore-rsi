@@ -86,6 +86,9 @@ type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
+_MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
+_MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
+_MAX_OBSERVED_CACHE_GAP_SAMPLES = 64
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -771,8 +774,11 @@ class AgentRuntime(ABC):
                         manager.register(self)
                     self._cancel_headless_keepalive_timer()
                     keepalive_s = max(
-                        15.0,
-                        min(300.0, self._calibrated_cache_horizon_seconds()),
+                        _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
+                        min(
+                            _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
+                            self._calibrated_cache_horizon_seconds(),
+                        ),
                     )
                     self._headless_keepalive_task = asyncio.create_task(
                         self._reap_expired_headless_daemon(keepalive_s)
@@ -1590,7 +1596,7 @@ class AgentRuntime(ABC):
             sample_key = (conv, seq_key)
             self._observed_cache_gap_by_key[sample_key] = sample
             self._observed_cache_gap_by_key.move_to_end(sample_key)
-        while len(self._observed_cache_gap_by_key) > 32:
+        while len(self._observed_cache_gap_by_key) > _MAX_OBSERVED_CACHE_GAP_SAMPLES:
             self._observed_cache_gap_by_key.popitem(last=False)
 
     def cache_gap_samples(self) -> tuple[CacheGapSample, ...]:

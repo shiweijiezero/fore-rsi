@@ -138,7 +138,7 @@ INCREMENTAL_FILE_STATE_CACHE: OrderedDict[
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
 
 
-MAX_CACHE_GAP_SAMPLES = 32
+MAX_CACHE_GAP_SAMPLES = 64
 
 
 def parse_usage_timestamp_seconds(raw: object) -> float | None:

@@ -19,7 +19,6 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationNameInput,
@@ -53,6 +52,7 @@ from .worktree import (
     discover_git_changed_paths,
     enforce_evolve_worktree_cleanliness,
     provision_candidate_git_worktree,
+    refresh_maintenance_codebase_hotspots,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
     resolve_parent_worktree_path,
@@ -606,9 +606,9 @@ async def create_maintenance_candidate(
     maintainer.sync_turn_active_work_bindings()
     workflow.save_checkpoint()
     await asyncio.to_thread(
-        write_codebase_hotspots,
-        worktree_dir,
-        workflow.shared_directory,
+        refresh_maintenance_codebase_hotspots,
+        workflow,
+        maintainer,
     )
     record_path = (
         workflow.exploration_pool.item_directory(created_id, cand_item.name)
