@@ -387,9 +387,7 @@ class ExperimentLeaseTable:
                         pass
                     self.fifo_queue.popleft()
 
-                claimable_count = self.count_claimable_queued_experiments()
-                other_runners = len(self._workers_in_run_step - {worker_index})
-                has_claimable = claimable_count > other_runners
+                has_claimable = self.has_claimable_queued_experiment(worker_index=worker_index)
                 has_inbox = bool(agent is not None and agent.inbox)
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     if (
@@ -425,6 +423,7 @@ class ExperimentLeaseTable:
                             and not self.study_in_progress
                             and not self.workflow.has_pending_closeout_request()
                             and bool(self.free_units())
+                            and not self.has_claimable_queued_experiment()
                         )
                         else None
                     )
@@ -454,7 +453,10 @@ class ExperimentLeaseTable:
                             agent = await self.ensure_worker_agent(
                                 worker_index, workspace_id, agent
                             )
-                            if self.has_claimable_queued_experiment() or bool(agent.inbox):
+                            if (
+                                self.has_claimable_queued_experiment(worker_index=worker_index)
+                                or bool(agent.inbox)
+                            ):
                                 continue
                             agent.completed_infra_ready = None
                             self._proactive_infra_agent = agent
@@ -823,7 +825,11 @@ class ExperimentLeaseTable:
                     if not owned_ids:
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
-                    await self.wait_for_due_leases(owned_ids, agent=agent)
+                    await self.wait_for_due_leases(
+                        owned_ids,
+                        agent=agent,
+                        worker_index=worker_index,
+                    )
                     if self.workflow.should_stop_execution():
                         return
                     agent = await self.ensure_worker_agent(
@@ -850,7 +856,7 @@ class ExperimentLeaseTable:
                     now = time.monotonic()
                     due_ids = [eid for eid in live_owned_ids if self.is_lease_due(eid, now=now)]
                     if not due_ids:
-                        if self.has_claimable_queued_experiment():
+                        if self.has_claimable_queued_experiment(worker_index=worker_index):
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 state, ExperimenterStep.RUN_EXPERIMENT
                             )
@@ -1135,9 +1141,13 @@ class ExperimentLeaseTable:
             return 0
         return sum(needed <= free_count for needed in self._queued_unit_requirements().values())
 
-    def has_claimable_queued_experiment(self) -> bool:
-        """Return `True` when a non-deferred `queued_for_experiment` item fits in `self.free_units()`."""
-        return self.count_claimable_queued_experiments() > 0
+    def has_claimable_queued_experiment(self, *, worker_index: int | None = None) -> bool:
+        """Return `True` when queued items fitting in `free_units()` exceed peer workers claiming."""
+        claimable = self.count_claimable_queued_experiments()
+        if worker_index is None:
+            return claimable > 0
+        other_runners = len(self._workers_in_run_step - {worker_index})
+        return claimable > other_runners
 
     def recommended_batch_claim_limit(
         self,
@@ -2720,6 +2730,7 @@ class ExperimentLeaseTable:
         owned_ids: list[str],
         *,
         agent: ExperimenterAgent | None = None,
+        worker_index: int | None = None,
     ) -> None:
         """Sleep at 0 LLM tokens until a tracked lease is due/exited, quota retires `agent`, or free units can run queued items."""
         while not self.workflow.should_stop_execution():
@@ -2737,7 +2748,7 @@ class ExperimentLeaseTable:
                 or self.workflow.agent_scheduler.is_agent_over_quota(agent)
             ):
                 return
-            if self.has_claimable_queued_experiment():
+            if self.has_claimable_queued_experiment(worker_index=worker_index):
                 return
 
             earliest_due = min(
