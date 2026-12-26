@@ -712,7 +712,7 @@ class ProgressChartsView(Static):
         cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         condition, metric, unit, direction = key
         objective = "Higher is better" if direction == "higher" else "Lower is better"
-        title = f"{condition} · {metric} ({unit}) · {objective}"
+        title = f"{condition}  {metric} ({unit})  {objective}"
         has_base = any(
             isinstance(item, ExplorationItem) and item.exploration_id == BASELINE_ID
             for item in raw_items

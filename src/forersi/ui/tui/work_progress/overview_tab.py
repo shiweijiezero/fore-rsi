@@ -71,10 +71,7 @@ from .i18n import (
     resolve_node_display_color,
 )
 from .pause_recovery import render_overview_pause_card
-from .resource_status import (
-    InnerExperimentPulse,
-    read_inner_experiment_pulse,
-)
+from .resource_status import InnerExperimentPulse
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -127,15 +124,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         return Text(app.empty_message(), style="dim")
 
     active_conditions = active_benchmark_conditions(details)
-    inner_pulse = (
-        (
-            app.inner_experiment_pulse
-            if getattr(app, "inner_experiment_pulse_polled", False)
-            else read_inner_experiment_pulse(app.session_directory)
-        )
-        if is_root
-        else None
-    )
+    inner_pulse = app.inner_experiment_pulse if is_root else None
     prenode_rows = tuple(active_prenode_activities(details))
     static_section_sig = tuple(
         (k, v)
@@ -314,37 +303,69 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     )
 
                 fixed_w = max_name_w + max_wf_w + max_prog_w + open_w
-                col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
-                node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
-                sess_table = Table(
-                    box=None,
-                    pad_edge=False,
-                    show_header=False,
-                    padding=(0, col_gap),
-                    expand=False,
-                )
-                for _ in range(5):
-                    sess_table.add_column(no_wrap=True)
-                for (
-                    name_cell,
-                    wf_cell,
-                    chain,
-                    clean_nm,
-                    is_live,
-                    prog_cell,
-                    open_cell,
-                ) in prepared_rows:
-                    node_cell = Text(no_wrap=True)
-                    if chain:
-                        node_cell.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
-                        rem = node_budget - display_cell_len(chain) - 1
-                        if clean_nm and rem >= 4:
-                            nm_snip, _ = summarize_lead_text(clean_nm, rem)
-                            node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
-                    else:
-                        node_cell.append("—", style="dim")
-                    sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
-                head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
+                if avail_w < 68 or fixed_w + 8 > avail_w:
+                    for s_idx, (
+                        name_cell,
+                        wf_cell,
+                        chain,
+                        _clean_nm,
+                        is_live,
+                        prog_cell,
+                        open_cell,
+                    ) in enumerate(prepared_rows):
+                        if s_idx > 0:
+                            head_parts.append(Text(""))
+                        top_grid = Table.grid(expand=False)
+                        name_budget = max(12, avail_w - open_w - 2)
+                        name_fitted = name_cell.copy()
+                        name_fitted.no_wrap = True
+                        name_fitted.truncate(name_budget, overflow="ellipsis", pad=True)
+                        top_grid.add_column(width=name_budget, no_wrap=True)
+                        top_grid.add_column(width=open_w, justify="right", no_wrap=True)
+                        top_grid.add_row(name_fitted, open_cell)
+                        head_parts.append(top_grid)
+                        sub_line = ProseText("    ")
+                        sub_line.append_text(prog_cell)
+                        if wf_cell.plain != "—":
+                            sub_line.append(f"  {wf_cell.plain}", style="dim")
+                        if chain:
+                            sub_line.append("  ")
+                            sub_line.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
+                        head_parts.append(MaxWidthBlock(sub_line, max_width=avail_w))
+                else:
+                    col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
+                    node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
+                    sess_table = Table(
+                        box=None,
+                        pad_edge=False,
+                        show_header=False,
+                        padding=(0, col_gap),
+                        expand=False,
+                    )
+                    for _ in range(5):
+                        sess_table.add_column(no_wrap=True)
+                    for (
+                        name_cell,
+                        wf_cell,
+                        chain,
+                        clean_nm,
+                        is_live,
+                        prog_cell,
+                        open_cell,
+                    ) in prepared_rows:
+                        node_cell = Text(no_wrap=True)
+                        if chain:
+                            node_cell.append(
+                                chain, style=f"bold {COLOR_BLUE}" if is_live else "dim"
+                            )
+                            rem = node_budget - display_cell_len(chain) - 1
+                            if clean_nm and rem >= 4:
+                                nm_snip, _ = summarize_lead_text(clean_nm, rem)
+                                node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
+                        else:
+                            node_cell.append("—", style="dim")
+                        sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
+                    head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
 
         # Section 4: Complete exploration progress ordered by status and distinguished by color.
         tail_parts = []
