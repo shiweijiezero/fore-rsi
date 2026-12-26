@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    parse_exploration_record,
 )
 from forersi.workflow_runtimes.git_lineage import (
     NodeSnapshotRef,
@@ -125,6 +126,11 @@ WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
 )
 ADOPTION_HEADER_RE = re.compile(
     r"^(?:\*\*|###\s+)Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+ADOPTION_SUPPLEMENT_BLOCK_RE = re.compile(
+    r"(?:^|\n+)###\s+Adopted from reference session `[^`]+`[^\n]*"
+    r"(?:\n.*?- Reference record: `[^`\n]+`[ \t]*(?=\n|$)|\n.*$|$)",
     flags=re.DOTALL,
 )
 ADOPTION_FOOTER_RE = re.compile(
@@ -633,11 +639,11 @@ def commit_reference_adoption(
             )
             source_record_path = node.source_item_dir / "record.md"
             raw_source_record = (
-                source_record_path.read_text(encoding="utf-8", errors="replace").strip()
+                source_record_path.read_text(encoding="utf-8", errors="replace")
                 if source_record_path.is_file()
                 else ""
             )
-            source_record = strip_adoption_provenance(raw_source_record)
+            parsed_source_record = parse_exploration_record(raw_source_record, src_item)
             has_valid_measurements = any(m.status == "valid" for m in remapped_measurements)
             cond_validity: dict[str, bool] = {}
             for m in remapped_measurements:
@@ -716,9 +722,19 @@ def commit_reference_adoption(
                 f"- Checker review: {checker_reason}\n"
                 f"- Reference record: `{source_record_path}`\n"
             )
-            combined_record = (
-                f"{source_record}\n\n---\n\n{provenance}" if source_record else provenance
-            )
+            if parsed_source_record.is_structured:
+                prior_supplement = strip_adoption_provenance(parsed_source_record.supplement)
+                combined_record = (
+                    f"{prior_supplement}\n\n{provenance}" if prior_supplement else provenance
+                )
+            else:
+                source_record = strip_adoption_provenance(raw_source_record)
+                legacy_excerpt = "\n".join(source_record.splitlines()[:24]).strip()
+                if len(legacy_excerpt) > 900:
+                    legacy_excerpt = legacy_excerpt[:900].rsplit(" ", 1)[0].rstrip() + "..."
+                combined_record = (
+                    f"{legacy_excerpt}\n\n{provenance}" if legacy_excerpt else provenance
+                )
             origin_model = resolve_reference_explorer_model(
                 src_item,
                 node.reference.directory,
@@ -731,6 +747,49 @@ def commit_reference_adoption(
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
                 if node.new_id == BASELINE_ID
                 else list(src_item.target_metrics)
+            )
+            adopted_probe_cmd = (
+                rewrite_reference_local_paths(
+                    src_item.probe_command,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if src_item.probe_command
+                else ""
+            )
+            adopted_probe_summary = (
+                rewrite_reference_local_paths(
+                    src_item.probe_summary,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if src_item.probe_summary
+                else ""
+            )
+            adopted_causal_notes = (
+                ""
+                if clear_source_evaluation
+                else (
+                    rewrite_reference_local_paths(
+                        src_item.causal_notes,
+                        source_session_dir=node.reference.directory,
+                        source_item_dir=node.source_item_dir,
+                        source_workspace=node.original_workspace or node.source_workspace,
+                        dest_session_dir=workflow.session_directory,
+                        dest_item_dir=target_dir,
+                        dest_workspace=dest_ws,
+                    )
+                    if src_item.causal_notes
+                    else ""
+                )
             )
             adopted_reusable = [
                 rewrite_reference_local_paths(
@@ -775,11 +834,14 @@ def commit_reference_adoption(
                 target_metrics=adopted_targets,
                 mechanism_family=src_item.mechanism_family,
                 external_refs=list(src_item.external_refs),
+                probe_command=adopted_probe_cmd,
+                probe_summary=adopted_probe_summary,
                 reusable_contributions=adopted_reusable,
                 experiment_result=adopted_exp_result,
                 experiment_summary=adopted_exp_summary,
                 measurements=adopted_measurements,
                 analysis_summary=adopted_analysis,
+                causal_notes=adopted_causal_notes,
                 adopted_conditions=adopted_conds,
                 workgroup_name=workgroup_name,
                 explorer_name=explorer_name,
@@ -1417,11 +1479,12 @@ def resolve_python_shared_imports(
 
 
 def strip_adoption_provenance(markdown_text: str) -> str:
-    """Remove stacked `**Adopted from reference session ...**` blocks so the node's own record leads."""
+    """Remove stacked `Adopted from reference session ...` blocks so the node's own record leads."""
     cleaned = markdown_text.strip()
     while ADOPTION_HEADER_RE.match(cleaned):
         cleaned = ADOPTION_HEADER_RE.sub("", cleaned, count=1).strip()
     cleaned = ADOPTION_FOOTER_RE.sub("", cleaned).strip()
+    cleaned = ADOPTION_SUPPLEMENT_BLOCK_RE.sub("", cleaned).strip()
     return cleaned
 
 

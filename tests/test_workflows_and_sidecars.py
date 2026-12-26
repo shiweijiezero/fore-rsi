@@ -23,6 +23,7 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
+from forersi.ui.tui.work_progress.node_tabs import clean_inline_record_markdown
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
@@ -41,6 +42,7 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class_from_directory,
 )
+from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
 from forersi.workflow_runtimes.task import read_task_active_windows
 from forersi.workflow_runtimes.telemetry_header import (
     build_zero_prose_telemetry_header,
@@ -368,6 +370,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'name': 'Baseline',\n"
         "                    'description': 'Unmodified starting baseline checkout.',\n"
         "                    'code_workspace_path': str(ws0),\n"
+        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
         "                    'target_metrics': [{'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s', 'direction': 'higher'}],\n"
         "                })\n"
         "                assert not tool_err(res), res\n"
@@ -386,9 +389,12 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                assert tool_err(bad_res) is True\n"
         "                res = await client.call_tool('submit_exploration_item', {\n"
         "                    'name': 'TiledKernel',\n"
-        "                    'description': 'Shared-memory tiled fusion reaching 168 tok/s.',\n"
+        "                    'description': 'Shared-memory tiled fusion eliminating global HBM epilogue round-trips on c16.',\n"
         "                    'parent_exploration_ids': ['0'],\n"
         "                    'mechanism_family': 'tiled-fusion',\n"
+        "                    'probe_command': 'python -c \"import pathlib; print(len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()))\"',\n"
+        "                    'probe_summary': 'Verified unfused epilogue executes 30 scalar lines on active c16 dispatch (42% HBM share).',\n"
+        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
         "                    'external_refs': ['https://arxiv.org/abs/2502.00001'],\n"
         "                })\n"
         "                assert not tool_err(res), res\n"
@@ -401,6 +407,10 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'exploration_id': '1',\n"
         "                    'has_experiment': True,\n"
         "                    'evaluation_mode': 'full',\n"
+        "                    'probe_command': 'python -c \"import pathlib; assert len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()) == 45\"',\n"
+        "                    'probe_summary': '64-element CTA tile passes c16 replay (+65% vs #0) and c1 edge-batch fp16 regression check.',\n"
+        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
+        "                    'causal_notes': 'Target c16 and non-target c1 parity probes passed in <1s.',\n"
         "                    'target_metrics': [{\n"
         "                        'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s',\n"
         "                        'direction': 'higher', 'expected_value': 165.0,\n"
@@ -414,6 +424,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'exploration_id': '0',\n"
         "                        'action': 'continue_exploration',\n"
         "                        'analysis_summary': 'Baseline #0 measured at 100.0 tok/s.',\n"
+        "                        'causal_notes': 'Calibrated unmodified #0 throughput floor at 100.0 tok/s.',\n"
         "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
         "                    })\n"
@@ -429,6 +440,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'exploration_id': '1',\n"
         "                        'action': 'finish',\n"
         "                        'analysis_summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
+        "                        'causal_notes': 'Measured 168.0 tok/s (+68%) matching 165.0 tok/s target; disproved knowledge/inference/naive-unroll.md above tile=64 due to register spill.',\n"
         "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
         "                    })\n"
@@ -540,6 +552,27 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert win_item.adopted_conditions == ["c16"]
         assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
+        assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
+        assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
+        assert not (sess_dir / "runtime" / "workflow" / "drafts").exists()
+        for checked_eid, checked_item in (("0", base_item), ("1", win_item)):
+            rec_path = pool.item_file(
+                checked_eid,
+                "record.md",
+                name=checked_item.name,
+            )
+            assert rec_path.is_file()
+            rec_bytes = rec_path.read_bytes()
+            assert 0 < len(rec_bytes) < 3072
+            rec_text = rec_bytes.decode("utf-8")
+            assert "**" not in rec_text
+            assert "## Evaluation & Targets" in rec_text
+            assert "## Outcome & Causal Notes" in rec_text
+        win_record_text = pool.item_file("1", "record.md", name=win_item.name).read_text(
+            encoding="utf-8"
+        )
+        assert "## Fast Probe (<15s)" in win_record_text
+        assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {p.name for p in (sess_dir / "shared").glob("*.md")} == {
             "operator_intent.md",
             "target_profile.md",
@@ -669,19 +702,20 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     init_git_repo(cached_repo)
 
     prior_name = "prior-s1"
+    orig_prior_dir = isolated_forersi_sandbox.root / "orig_host_outputs" / prior_name
     prior_dir = output_dir / prior_name
     prior_wf = forersi.TaskDefaultWorkflow(
         WorkflowConfig(workflow_name="task-default"),
-        prior_dir,
+        orig_prior_dir,
         cache_directory=cache_dir,
     )
     sub = build_sample_submission("Optimize inference throughput.")
     prior_wf.task.publish_task(sub)
 
-    ws0 = prior_dir / "workspaces" / "0-baseline"
-    ws1 = prior_dir / "workspaces" / "1-frontier"
-    ws2 = prior_dir / "workspaces" / "2-reclaimed-retired"
-    ws3 = prior_dir / "workspaces" / "3-reclaimed-mature"
+    ws0 = orig_prior_dir / "workspaces" / "0-baseline"
+    ws1 = orig_prior_dir / "workspaces" / "1-frontier"
+    ws2 = orig_prior_dir / "workspaces" / "2-reclaimed-retired"
+    ws3 = orig_prior_dir / "workspaces" / "3-reclaimed-mature"
     ws0.parent.mkdir(parents=True, exist_ok=True)
     for target_ws in (ws0, ws1, ws2, ws3):
         subprocess.run(
@@ -710,7 +744,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         status="valid",
         evidence="artifacts/win.json",
     )
-    pool = ExplorationPool(prior_dir)
+    pool = ExplorationPool(orig_prior_dir)
     pool.add(
         ExplorationItem(
             name="Baseline",
@@ -725,14 +759,35 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     leaf_id = pool.add(
         ExplorationItem(
             name="FrontierWin",
-            description="Adopted fastpath",
+            description=(
+                "Adopted fastpath eliminating dispatch round-trips across c16..c96 buckets, "
+                "expecting +45% c16 throughput within the 38% dispatch overhead ceiling. "
+                + ("Verified across warp dispatch traces. " * 10)
+            ),
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws1),
-            status="mature",
-            adopted_conditions=["c16"],
-            measurements=[win_metric],
+            status="queued_for_experiment",
+            mechanism_family="fast-dispatch",
+            external_refs=[f"https://arxiv.org/abs/2502.0000{i}" for i in range(1, 6)],
+            probe_command="python shared/eval_probe.py --quick",
+            probe_summary="Verified fastpath cuts dispatch overhead by 31% in <2s. " * 6,
+            experiment_spec="python eval_fast.py --condition c16 --verify-parity\n" * 8,
+            target_metrics=[
+                MetricTarget(
+                    condition=f"c{16 * idx}",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    expected_value=140.0 + idx,
+                )
+                for idx in range(1, 6)
+            ],
         ),
         task_revision_number=1,
+        record_entry=(
+            "### Follow-up context\n\n"
+            + ("Early dispatch sweep across small and medium batch buckets held fp16 parity. " * 6)
+        ),
     )
     reclaimed_retired_id = pool.add(
         ExplorationItem(
@@ -788,20 +843,20 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
     write_private_text(
-        prior_dir / "shared" / "target_profile.md",
+        orig_prior_dir / "shared" / "target_profile.md",
         "# Target Profile\n- Fast probe: `python shared/eval_probe.py --quick`\n",
     )
-    write_private_text(prior_dir / "shared" / "experiment_runbook.md", "# Runbook\n")
-    write_private_text(prior_dir / "shared" / "eval_probe.py", "PROBE = True\n")
-    write_private_text(prior_dir / "shared" / "one_off_scratch_dump.py", "SCRATCH = 1\n")
-    write_private_text(prior_dir / "shared" / "explorers.md", "Old workgroup chat\n")
+    write_private_text(orig_prior_dir / "shared" / "experiment_runbook.md", "# Runbook\n")
+    write_private_text(orig_prior_dir / "shared" / "eval_probe.py", "PROBE = True\n")
+    write_private_text(orig_prior_dir / "shared" / "one_off_scratch_dump.py", "SCRATCH = 1\n")
+    write_private_text(orig_prior_dir / "shared" / "explorers.md", "Old workgroup chat\n")
     write_private_text(
-        prior_dir / "shared" / "messages" / "global.md",
+        orig_prior_dir / "shared" / "messages" / "global.md",
         "Old team broadcast chatter\n",
     )
-    (prior_dir / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
+    (orig_prior_dir / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(
-        prior_dir / "runtime" / "workflow.json",
+        orig_prior_dir / "runtime" / "workflow.json",
         json.dumps(
             {
                 "session_name": prior_name,
@@ -813,57 +868,134 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         + "\n",
     )
 
-    next_runner = WorkflowRunner(
-        forersi.TaskInferenceWorkflow,
-        WorkflowConfig(workflow_name="task-inference", references=(prior_name,)),
-        "next-s2",
-        output_dir,
-        cache_dir=cache_dir,
+    # Relocate `prior-s1` across directories, rebase workspaces, and settle in-flight `#1`:
+    # structured `record.md` must refresh status, rebased path, measurements, commands,
+    # contributions, and causal notes rather than freezing as misclassified legacy prose.
+    shutil.move(str(orig_prior_dir), str(prior_dir))
+    assert (
+        rebase_relocated_session_directory(
+            prior_dir,
+            output_dir=output_dir,
+            cache_dir=cache_dir,
+            force=True,
+        )
+        is True
     )
-    next_wf = next_runner.workflow
-    assert isinstance(next_wf, forersi.TaskDefaultWorkflow)
-    next_wf.task.publish_task(sub)
-
-    for bad_ids in (["999"], [reclaimed_retired_id], [unmeasured_id]):
-        with pytest.raises(ValueError):
-            plan_reference_adoption(
-                ReferenceAdoptionSubmission(
-                    nodes=[
-                        ReferenceNodeSelection(session=prior_name, exploration_id=eid)
-                        for eid in bad_ids
-                    ],
-                    rationale="reject invalid or anchorless non-mature node",
-                ),
-                workflow=next_wf,
-            )
-
-    plan = plan_reference_adoption(
-        ReferenceAdoptionSubmission(
-            nodes=[
-                ReferenceNodeSelection(session=prior_name, exploration_id="0"),
-                ReferenceNodeSelection(session=prior_name, exploration_id=leaf_id),
-                ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_retired_id),
-            ],
-            rationale="Adopt #0, mature #1, and reclaimed retired #2 snapshot.",
+    relocated_pool = ExplorationPool(prior_dir)
+    relocated_pool.update(
+        leaf_id,
+        status="mature",
+        adopted_conditions=["c16"],
+        experiment_commands=["python eval_fast.py --condition c16"],
+        measurements=[win_metric],
+        analysis_summary="Fastpath reached 145.0 tok/s (+45%) on c16.",
+        causal_notes=(
+            "Confirmed +45% c16 gain with c1 parity intact; disproved "
+            "knowledge/inference/old-dispatch.md above c16."
         ),
-        workflow=next_wf,
+        reusable_contributions=["shared/eval_probe.py: fast dispatch probe"],
     )
-    committed = commit_reference_adoption(
-        plan,
-        workflow=next_wf,
-        workgroup_name="explorers",
-        explorer_name="explorer-1",
-        checker_name="checker-1",
-        checker_reason="Verified parity.",
-    )
-    assert committed == ["0", "1", "2"]
-    adopted_leaf = next_wf.exploration_pool.get("1")
-    assert adopted_leaf.status == "mature"
-    assert adopted_leaf.reused_from == f"{prior_name} #{leaf_id}"
-    assert (Path(adopted_leaf.code_workspace_path or "") / "fastpath.py").is_file()
-    adopted_snap = next_wf.exploration_pool.get("2")
-    assert adopted_snap.status == "retired"
-    assert (Path(adopted_snap.code_workspace_path or "") / "reclaimed_opt.py").is_file()
+    relocated_rec1_text = relocated_pool.item_file(
+        leaf_id, "record.md", name="FrontierWin"
+    ).read_text(encoding="utf-8")
+    assert "- Status: `mature` (adopted: `c16`)" in relocated_rec1_text
+    assert str((prior_dir / "workspaces" / "1-frontier").resolve()) in relocated_rec1_text
+    assert "orig_host_outputs" not in relocated_rec1_text
+    assert "145 tok/s" in relocated_rec1_text
+    assert "python eval_fast.py --condition c16" in relocated_rec1_text
+    assert "knowledge/inference/old-dispatch.md" in relocated_rec1_text
+    assert "shared/eval_probe.py: fast dispatch probe" in relocated_rec1_text
+    assert "### Follow-up context" in relocated_rec1_text
+
+    # Copy `prior-s1` to a moved read-only reference directory (`0o555` / `0o444` on POSIX) so
+    # `--reference` exercises both shrunk `<2,900`-byte structured headers and un-rebased on-disk
+    # read-only paths simultaneously without duplicating headers below `---`.
+    ro_ref_dir = isolated_forersi_sandbox.root / "moved_readonly_refs" / prior_name
+    ro_ref_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(prior_dir, ro_ref_dir)
+    locked_ro_dirs: list[Path] = []
+    if os.name != "nt":
+        for root_str, _, filenames in os.walk(ro_ref_dir, topdown=False):
+            dp = Path(root_str)
+            for fname in filenames:
+                (dp / fname).chmod(0o444)
+            dp.chmod(0o555)
+            locked_ro_dirs.append(dp)
+
+    try:
+        next_runner = WorkflowRunner(
+            forersi.TaskInferenceWorkflow,
+            WorkflowConfig(workflow_name="task-inference", references=(str(ro_ref_dir),)),
+            "next-s2",
+            output_dir,
+            cache_dir=cache_dir,
+        )
+        next_wf = next_runner.workflow
+        assert isinstance(next_wf, forersi.TaskDefaultWorkflow)
+        next_wf.task.publish_task(sub)
+
+        for bad_ids in (["999"], [reclaimed_retired_id], [unmeasured_id]):
+            with pytest.raises(ValueError):
+                plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[
+                            ReferenceNodeSelection(session=prior_name, exploration_id=eid)
+                            for eid in bad_ids
+                        ],
+                        rationale="reject invalid or anchorless non-mature node",
+                    ),
+                    workflow=next_wf,
+                )
+
+        plan = plan_reference_adoption(
+            ReferenceAdoptionSubmission(
+                nodes=[
+                    ReferenceNodeSelection(session=prior_name, exploration_id="0"),
+                    ReferenceNodeSelection(session=prior_name, exploration_id=leaf_id),
+                    ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_retired_id),
+                ],
+                rationale="Adopt #0, mature #1, and reclaimed retired #2 snapshot.",
+            ),
+            workflow=next_wf,
+        )
+        committed = commit_reference_adoption(
+            plan,
+            workflow=next_wf,
+            workgroup_name="explorers",
+            explorer_name="explorer-1",
+            checker_name="checker-1",
+            checker_reason="Verified parity.",
+        )
+        assert committed == ["0", "1", "2"]
+        adopted_leaf = next_wf.exploration_pool.get("1")
+        assert adopted_leaf.status == "mature"
+        assert adopted_leaf.reused_from == f"{prior_name} #{leaf_id}"
+        assert "cuts dispatch overhead" in adopted_leaf.probe_summary
+        assert "c1 parity intact" in adopted_leaf.causal_notes
+        adopted_leaf_record = next_wf.exploration_pool.item_file(
+            "1", "record.md", name=adopted_leaf.name
+        ).read_bytes()
+        assert 0 < len(adopted_leaf_record) < 3072
+        adopted_leaf_text = adopted_leaf_record.decode("utf-8")
+        assert adopted_leaf_text.count("# #1: FrontierWin") == 1
+        assert adopted_leaf_text.count("- Status:") == 1
+        assert adopted_leaf_text.count("## Fast Probe (<15s)") == 1
+        assert "### Follow-up context" in adopted_leaf_text
+        inline_supplement = clean_inline_record_markdown(adopted_leaf_text, item=adopted_leaf)
+        assert "# #1: FrontierWin" not in inline_supplement
+        assert "- Status:" not in inline_supplement
+        assert "### Adopted from reference session" in inline_supplement
+        assert "### Follow-up context" in inline_supplement
+        assert (Path(adopted_leaf.code_workspace_path or "") / "fastpath.py").is_file()
+        adopted_snap = next_wf.exploration_pool.get("2")
+        assert adopted_snap.status == "retired"
+        assert (Path(adopted_snap.code_workspace_path or "") / "reclaimed_opt.py").is_file()
+    finally:
+        for locked_p in reversed(locked_ro_dirs):
+            locked_p.chmod(0o755)
+            for child in locked_p.iterdir():
+                if child.is_file() and not child.is_symlink():
+                    child.chmod(0o644)
 
     archive_dir = next_wf.session_directory / "runtime" / "reference_shared_archive" / prior_name
     assert (archive_dir / "messages" / "global.md").is_file()

@@ -30,6 +30,7 @@ from loguru import logger
 from forersi.agent_runtimes import HARNESS_STORAGE_DIRS, get_agent_runtime_class
 from forersi.config import Config, WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_git_repair import repair_relocated_git_workspaces
 from forersi.workflow_runtimes.session_location import (
@@ -1643,6 +1644,11 @@ def rebase_lineage_workspaces(
                             "UPDATE explorations SET workflow_source = ? WHERE exploration_id = ?",
                             source_updates,
                         )
+                updated_ids = [
+                    *(eid for _, eid in workspace_updates),
+                    *(eid for _, eid in source_updates),
+                ]
+                sync_rebased_exploration_files(session_root, connection, updated_ids)
     except sqlite3.Error as error:
         logger.debug("Skipping SQLite workspace rebase for {}: {}", database_path, error)
 

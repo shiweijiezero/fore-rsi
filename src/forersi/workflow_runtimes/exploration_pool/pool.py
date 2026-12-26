@@ -14,7 +14,7 @@ from __future__ import annotations
 import builtins
 import json
 import math
-import re
+import os
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
@@ -43,9 +43,11 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     ExplorationItemStatus,
     SessionProgress,
     claim_uncovered_active_work_window,
+    exploration_item_directory,
     latest_closed_overlap_end,
     merge_closed_active_work_interval,
     progress_markdown,
+    record_markdown,
 )
 from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     ADDITIVE_EXPLORATION_COLUMNS,
@@ -55,14 +57,15 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     UPDATE_EXPLORATION_SQL,
     allocate_item_workspace,
     ancestor_ids_for_parents,
-    append_record_file,
     database_commit_token,
     downgrade_measurements_to_failed,
+    initial_record_markdown,
     item_from_row,
     next_evaluation_step,
     read_items,
     row_values,
     sync_progress_file,
+    sync_record_file,
     sync_report_json_measurements,
     validate_exploration_schema,
     validate_parent_links,
@@ -153,7 +156,7 @@ class PoolChangeMonitor:
                 reopened = self._connection is None or self._db_identity != identity
                 if reopened:
                     self._close_connection_locked()
-                    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                    uri = _read_only_sqlite_uri(db_path)
                     self._connection = sqlite3.connect(
                         uri,
                         uri=True,
@@ -221,7 +224,6 @@ class ExplorationPool:
 
     next_evaluation_step = staticmethod(next_evaluation_step)
     read_items = staticmethod(read_items)
-    append_record_file = staticmethod(append_record_file)
 
     def __init__(
         self,
@@ -424,9 +426,7 @@ class ExplorationPool:
 
     def item_directory(self, exploration_id: str, name: str) -> Path:
         """Return `<pool>/<encoded-id>-<sanitized-name>` for an exploration item's working files."""
-        key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
-        label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-        return self.directory / f"{key}-{label}"
+        return exploration_item_directory(self.directory, exploration_id, name)
 
     def item_file(self, exploration_id: str, filename: str, *, name: str | None = None) -> Path:
         """Return the absolute path of `filename` inside `exploration_id`'s directory without following symlinks."""
@@ -527,7 +527,7 @@ class ExplorationPool:
             directory.mkdir(mode=0o700)
             undo.callback(directory.rmdir)
             record = directory / EXPLORATION_RECORD_FILENAME
-            write_private_text(record, record_entry.rstrip("\n") + "\n" if record_entry else "")
+            write_private_text(record, initial_record_markdown(item, extra_entry=record_entry))
             undo.callback(record.unlink)
             progress = directory / PROGRESS_FILENAME
             write_private_text(progress, progress_markdown(item))
@@ -559,7 +559,7 @@ class ExplorationPool:
         parent_entries: Mapping[str, str] | None = None,
         **fields: object,
     ) -> ExplorationItem:
-        """Update an exploration node, refresh `progress.md`, and append optional item/parent records.
+        """Update an exploration node, refresh `record.md` and `progress.md`, and append follow-ups.
 
         Pass `reset_experiment="advance"` to archive the completed stage into
         `prior_stage_evaluations` and `experiment_report.stage-<k>-<tag>.{json,md}`, or
@@ -569,9 +569,9 @@ class ExplorationPool:
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> merge & validate `ExplorationItem` --> recheck parent DAG & ancestors
                 --> stamp evaluation completion / node settlement timing --> UPDATE `explorations` row
-                --> rename item directory if `name` changed --> rewrite `progress.md` if changed
-                --> append `record_entry` and attributed follow-ups on ancestor items
-                --> COMMIT (or truncate/restore files via `ExitStack`) --> fire `on_update`
+                --> rename item directory if `name` changed --> sync `progress.md` and `record.md`
+                --> append optional `record_entry` and attributed follow-ups on ancestor items
+                --> COMMIT (or restore files via `ExitStack`) --> fire `on_update`
         """
         if not (changes or fields or record_entry or parent_entries or reset_experiment):
             return self.get(exploration_id)
@@ -650,8 +650,7 @@ class ExplorationPool:
                 replace_path(previous_dir, directory)
                 undo.callback(replace_path, directory, previous_dir)
             sync_progress_file(directory, item, updated, undo)
-            if record_entry:
-                append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
+            sync_record_file(directory, item, updated, undo, extra_entry=record_entry)
             self.append_parent_followups(exploration_id, directory, parents, undo)
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
@@ -709,6 +708,7 @@ class ExplorationPool:
             "estimated_seconds": None,
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
+            "causal_notes": "",
             "adopted_conditions": [],
         }
 
@@ -777,13 +777,6 @@ class ExplorationPool:
                     undo.callback(replace_path, archive, report)
 
         return changes
-
-    def append_record(self, exploration_id: str, record_entry: str) -> None:
-        """Append Markdown working notes to `record.md` under SQLite's write lock."""
-        with self.write_transaction(notify=False, invalidate_items=False) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
-            append_record_file(path, record_entry, undo)
 
     def remove_unsettled_baseline(self) -> bool:
         """Delete an unsettled `#0` row when zero derived nodes exist so a new team can recreate `#0`."""
@@ -883,6 +876,7 @@ class ExplorationPool:
                 if pending_analysis_summary is not None
                 else (item.analysis_summary or "")
             ).strip()
+            orig_causal = item.causal_notes.strip()
             orig_exp_summary = (item.experiment_summary or "").strip()
             orig_stop_reason = (item.branch_stop_reason or "").strip()
             raw_contributions = (
@@ -894,7 +888,7 @@ class ExplorationPool:
                 " ".join(entry.split()) for entry in raw_contributions if str(entry).strip()
             ]
             needs_claim_scrub = all_usable_gone and bool(
-                orig_analysis or orig_exp_summary or orig_contributions
+                orig_analysis or orig_causal or orig_exp_summary or orig_contributions
             )
             needs_status_or_checker = (
                 (retire and exploration_id != BASELINE_ID)
@@ -941,6 +935,7 @@ class ExplorationPool:
                 if pending_analysis_summary is not None
                 else item.analysis_summary
             )
+            new_causal_notes = item.causal_notes
             new_experiment_summary = item.experiment_summary
             new_reusable_contributions = (
                 orig_contributions
@@ -949,6 +944,7 @@ class ExplorationPool:
             )
             if all_usable_gone:
                 new_analysis_summary = None
+                new_causal_notes = ""
                 new_experiment_summary = None
                 new_reusable_contributions = []
 
@@ -963,6 +959,7 @@ class ExplorationPool:
                     "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
                     "analysis_summary": new_analysis_summary,
+                    "causal_notes": new_causal_notes,
                     "experiment_summary": new_experiment_summary,
                     "reusable_contributions": new_reusable_contributions,
                     "checker_name": (
@@ -1010,6 +1007,8 @@ class ExplorationPool:
             if all_usable_gone:
                 if orig_analysis:
                     note_sections.append(f"Original analysis: {orig_analysis}")
+                if orig_causal and orig_causal != orig_analysis:
+                    note_sections.append(f"Original causal notes: {orig_causal}")
                 if orig_exp_summary and orig_exp_summary != orig_analysis:
                     note_sections.append(f"Original experiment summary: {orig_exp_summary}")
                 if orig_stop_reason and orig_stop_reason not in (
@@ -1024,10 +1023,12 @@ class ExplorationPool:
                         "Unverified contributions:\n"
                         + "\n".join(f"- {c}" for c in orig_contributions)
                     )
-            append_record_file(
-                directory / EXPLORATION_RECORD_FILENAME,
-                "\n" + "\n\n".join(note_sections) + "\n",
+            sync_record_file(
+                directory,
+                item,
+                updated,
                 undo,
+                extra_entry="\n\n".join(note_sections),
             )
             sync_progress_file(directory, item, updated, undo)
         became_reclaimable = (
@@ -1507,8 +1508,11 @@ class ExplorationPool:
     @contextmanager
     def connection(self, *, check_same_thread: bool = True) -> Generator[sqlite3.Connection]:
         """Open a SQLite connection (`ro` for viewers, `rwc` for workflow writers) and close on exit."""
-        mode = "ro" if self.read_only else "rwc"
-        uri = f"{self.database_path.resolve().as_uri()}?mode={mode}"
+        uri = (
+            _read_only_sqlite_uri(self.database_path)
+            if self.read_only
+            else f"{self.database_path.resolve().as_uri()}?mode=rwc"
+        )
         try:
             connection = sqlite3.connect(
                 uri,
@@ -1694,10 +1698,12 @@ class ExplorationPool:
         for parent_id, (parent, entry) in parents.items():
             parent_directory = self.item_directory(parent_id, parent.name)
             link = f"../{quote(child_directory.name)}/{EXPLORATION_RECORD_FILENAME}"
-            append_record_file(
-                parent_directory / EXPLORATION_RECORD_FILENAME,
-                f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n",
+            sync_record_file(
+                parent_directory,
+                parent,
+                parent,
                 undo,
+                extra_entry=f"### Follow-up from [exploration #{exploration_id}]({link})\n\n{entry}",
             )
 
     def initialize_schema(self) -> None:
@@ -1745,10 +1751,43 @@ class ExplorationPool:
                 WHERE exploration_id NOT GLOB '*[^0-9]*'"""
             )
             for row in database.execute("SELECT * FROM explorations"):
-                path = self.item_directory(row["exploration_id"], row["name"]) / PROGRESS_FILENAME
-                text = progress_markdown(item_from_row(row))
+                decoded_item = item_from_row(row, session_directory=self.directory.parent)
+                item_dir = self.item_directory(row["exploration_id"], row["name"])
+                path = item_dir / PROGRESS_FILENAME
+                text = progress_markdown(decoded_item)
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     write_private_text(path, text)
+                rec_path = item_dir / EXPLORATION_RECORD_FILENAME
+                if not rec_path.exists() or rec_path.stat().st_size == 0:
+                    write_private_text(rec_path, record_markdown(decoded_item))
+                elif item_dir.is_dir():
+                    with ExitStack() as init_undo, suppress(OSError):
+                        sync_record_file(
+                            item_dir,
+                            decoded_item,
+                            decoded_item,
+                            init_undo,
+                            only_if_exists=True,
+                        )
+                        init_undo.pop_all()
+
+
+def _read_only_sqlite_uri(database_path: Path) -> str:
+    """Build a read-only SQLite file URI, falling back to `immutable=1` on unwriteable WAL dirs."""
+    base_uri = database_path.resolve().as_uri()
+    shm_path = database_path.with_name(f"{database_path.name}-shm")
+    wal_path = database_path.with_name(f"{database_path.name}-wal")
+    can_open_wal_shm = os.access(database_path.parent, os.W_OK) or (
+        shm_path.is_file() and os.access(shm_path, os.W_OK)
+    )
+    has_live_wal = False
+    with suppress(OSError):
+        has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    return (
+        f"{base_uri}?mode=ro"
+        if (can_open_wal_shm or has_live_wal)
+        else f"{base_uri}?mode=ro&immutable=1"
+    )
 
 
 def _stat_file_inode(path: Path) -> tuple[int, int] | None:
