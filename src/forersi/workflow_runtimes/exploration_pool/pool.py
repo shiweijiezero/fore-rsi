@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     latest_closed_overlap_end,
     merge_closed_active_work_interval,
     progress_markdown,
+    record_markdown,
 )
 from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     ADDITIVE_EXPLORATION_COLUMNS,
@@ -58,11 +59,13 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     append_record_file,
     database_commit_token,
     downgrade_measurements_to_failed,
+    initial_record_markdown,
     item_from_row,
     next_evaluation_step,
     read_items,
     row_values,
     sync_progress_file,
+    sync_record_file,
     sync_report_json_measurements,
     validate_exploration_schema,
     validate_parent_links,
@@ -527,7 +530,7 @@ class ExplorationPool:
             directory.mkdir(mode=0o700)
             undo.callback(directory.rmdir)
             record = directory / EXPLORATION_RECORD_FILENAME
-            write_private_text(record, record_entry.rstrip("\n") + "\n" if record_entry else "")
+            write_private_text(record, initial_record_markdown(item, extra_entry=record_entry))
             undo.callback(record.unlink)
             progress = directory / PROGRESS_FILENAME
             write_private_text(progress, progress_markdown(item))
@@ -650,8 +653,7 @@ class ExplorationPool:
                 replace_path(previous_dir, directory)
                 undo.callback(replace_path, directory, previous_dir)
             sync_progress_file(directory, item, updated, undo)
-            if record_entry:
-                append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
+            sync_record_file(directory, item, updated, undo, extra_entry=record_entry)
             self.append_parent_followups(exploration_id, directory, parents, undo)
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
@@ -709,6 +711,7 @@ class ExplorationPool:
             "estimated_seconds": None,
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
+            "causal_notes": "",
             "adopted_conditions": [],
         }
 
@@ -779,11 +782,11 @@ class ExplorationPool:
         return changes
 
     def append_record(self, exploration_id: str, record_entry: str) -> None:
-        """Append Markdown working notes to `record.md` under SQLite's write lock."""
+        """Append supplemental Markdown working notes onto `record.md` under SQLite's write lock."""
         with self.write_transaction(notify=False, invalidate_items=False) as (database, undo):
             item = self.fetch_item(database, exploration_id)
-            path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
-            append_record_file(path, record_entry, undo)
+            directory = self.item_directory(exploration_id, item.name)
+            sync_record_file(directory, item, item, undo, extra_entry=record_entry)
 
     def remove_unsettled_baseline(self) -> bool:
         """Delete an unsettled `#0` row when zero derived nodes exist so a new team can recreate `#0`."""
@@ -883,6 +886,7 @@ class ExplorationPool:
                 if pending_analysis_summary is not None
                 else (item.analysis_summary or "")
             ).strip()
+            orig_causal = item.causal_notes.strip()
             orig_exp_summary = (item.experiment_summary or "").strip()
             orig_stop_reason = (item.branch_stop_reason or "").strip()
             raw_contributions = (
@@ -894,7 +898,7 @@ class ExplorationPool:
                 " ".join(entry.split()) for entry in raw_contributions if str(entry).strip()
             ]
             needs_claim_scrub = all_usable_gone and bool(
-                orig_analysis or orig_exp_summary or orig_contributions
+                orig_analysis or orig_causal or orig_exp_summary or orig_contributions
             )
             needs_status_or_checker = (
                 (retire and exploration_id != BASELINE_ID)
@@ -941,6 +945,7 @@ class ExplorationPool:
                 if pending_analysis_summary is not None
                 else item.analysis_summary
             )
+            new_causal_notes = item.causal_notes
             new_experiment_summary = item.experiment_summary
             new_reusable_contributions = (
                 orig_contributions
@@ -949,6 +954,7 @@ class ExplorationPool:
             )
             if all_usable_gone:
                 new_analysis_summary = None
+                new_causal_notes = ""
                 new_experiment_summary = None
                 new_reusable_contributions = []
 
@@ -963,6 +969,7 @@ class ExplorationPool:
                     "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
                     "analysis_summary": new_analysis_summary,
+                    "causal_notes": new_causal_notes,
                     "experiment_summary": new_experiment_summary,
                     "reusable_contributions": new_reusable_contributions,
                     "checker_name": (
@@ -1010,6 +1017,8 @@ class ExplorationPool:
             if all_usable_gone:
                 if orig_analysis:
                     note_sections.append(f"Original analysis: {orig_analysis}")
+                if orig_causal and orig_causal != orig_analysis:
+                    note_sections.append(f"Original causal notes: {orig_causal}")
                 if orig_exp_summary and orig_exp_summary != orig_analysis:
                     note_sections.append(f"Original experiment summary: {orig_exp_summary}")
                 if orig_stop_reason and orig_stop_reason not in (
@@ -1024,10 +1033,12 @@ class ExplorationPool:
                         "Unverified contributions:\n"
                         + "\n".join(f"- {c}" for c in orig_contributions)
                     )
-            append_record_file(
-                directory / EXPLORATION_RECORD_FILENAME,
-                "\n" + "\n\n".join(note_sections) + "\n",
+            sync_record_file(
+                directory,
+                item,
+                updated,
                 undo,
+                extra_entry="\n\n".join(note_sections),
             )
             sync_progress_file(directory, item, updated, undo)
         became_reclaimable = (
@@ -1694,10 +1705,12 @@ class ExplorationPool:
         for parent_id, (parent, entry) in parents.items():
             parent_directory = self.item_directory(parent_id, parent.name)
             link = f"../{quote(child_directory.name)}/{EXPLORATION_RECORD_FILENAME}"
-            append_record_file(
-                parent_directory / EXPLORATION_RECORD_FILENAME,
-                f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n",
+            sync_record_file(
+                parent_directory,
+                parent,
+                parent,
                 undo,
+                extra_entry=f"### Follow-up from [exploration #{exploration_id}]({link})\n\n{entry}",
             )
 
     def initialize_schema(self) -> None:
@@ -1745,10 +1758,15 @@ class ExplorationPool:
                 WHERE exploration_id NOT GLOB '*[^0-9]*'"""
             )
             for row in database.execute("SELECT * FROM explorations"):
-                path = self.item_directory(row["exploration_id"], row["name"]) / PROGRESS_FILENAME
-                text = progress_markdown(item_from_row(row))
+                decoded_item = item_from_row(row)
+                item_dir = self.item_directory(row["exploration_id"], row["name"])
+                path = item_dir / PROGRESS_FILENAME
+                text = progress_markdown(decoded_item)
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     write_private_text(path, text)
+                rec_path = item_dir / EXPLORATION_RECORD_FILENAME
+                if not rec_path.exists() or rec_path.stat().st_size == 0:
+                    write_private_text(rec_path, record_markdown(decoded_item))
 
 
 def _stat_file_inode(path: Path) -> tuple[int, int] | None:

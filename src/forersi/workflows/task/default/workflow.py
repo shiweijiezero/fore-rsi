@@ -54,6 +54,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     ExplorationSubmission,
 )
+from forersi.workflow_runtimes.exploration_pool import (
+    record_markdown as render_exploration_record_markdown,
+)
 from forersi.workflow_runtimes.knowledge import (
     snapshot_session_knowledge,
 )
@@ -2078,21 +2081,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         ),
                     )
                 )
-        draft_dir = self.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
-        for draft_name in ("record_draft.md", "spec_draft.md"):
-            draft_path = draft_dir / draft_name
-            if draft_path.is_file():
-                with suppress(OSError):
-                    if draft_path.stat().st_size > 0:
-                        facts.append(
-                            VerifiedFact(
-                                source=str(draft_path.resolve()),
-                                fact=(
-                                    f"Preserved slot draft `{draft_name}` (`{draft_path.resolve()}`): "
-                                    f"review and update before calling the step submission tool."
-                                ),
-                            )
-                        )
         return briefing.model_copy(update={"verified_code_and_env_facts": tuple(facts)})
 
     async def execute_watchdog_kick(
@@ -2159,7 +2147,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             reset_ws = item.code_workspace_path
 
             if effective_preserve:
-                slot.preserve_existing_drafts_once = True
                 slot.kick_preserve_node = True
                 slot.kick_reset_target = (
                     slot.state
@@ -2177,7 +2164,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     archive_patch=archive_patch,
                 )
             else:
-                slot.preserve_existing_drafts_once = False
                 slot.kick_preserve_node = False
                 if requires_restudy or (preserve_node and slot.state == ExplorerStep.STUDY_PRIMARY):
                     reset_target = (
@@ -2952,16 +2938,23 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def validate_direction_submission(
         self,
         submission: ExplorationSubmission,
-        record_markdown: str,
+        record_markdown: str | None = None,
     ) -> None:
         """Validate a derived candidate direction proposal before SQLite registration."""
         if not submission.parent_exploration_ids:
             raise WorkflowValidationError(
                 "Derived exploration proposals require at least one parent anchor in `parent_exploration_ids`."
             )
-        if not record_markdown.strip():
+        effective_record = (
+            render_exploration_record_markdown(
+                ExplorationItem(**submission.model_dump(), status="exploring")
+            )
+            if record_markdown is None
+            else record_markdown
+        )
+        if not effective_record.strip():
             raise WorkflowValidationError(
-                "Provide non-empty mechanism hypothesis and design notes in `record_draft.md` or `description`."
+                "Provide a non-empty mechanism hypothesis and expected net delta in `description`."
             )
         if (
             submission.code_workspace_path is not None
@@ -2976,7 +2969,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "validate_direction_submission",
                 lambda _s, _r: None,
                 submission,
-                record_markdown,
+                effective_record,
                 overlay=overlay,
                 allow_validation_rejection=True,
             )
@@ -2985,14 +2978,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self,
         item: ExplorationItem,
         *,
-        record_markdown: str,
+        record_markdown: str | None = None,
         experiment_spec: str | None,
         evaluation_mode: EvaluationMode | None,
     ) -> None:
         """Validate physical submission contracts and dispatch optional workflow-overlay hooks."""
-        if not record_markdown.strip():
+        effective_record = (
+            render_exploration_record_markdown(item) if record_markdown is None else record_markdown
+        )
+        if not effective_record.strip():
             raise WorkflowValidationError(
-                "Record implemented mechanism notes and verified probe observations in `record_draft.md` before submitting."
+                "Provide a non-empty `description` and concise `probe_summary` when submitting an exploration update."
             )
         if (
             evaluation_mode is not None
@@ -3000,7 +2996,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             and not item.target_metrics
         ):
             raise WorkflowValidationError(
-                "Specify concrete evaluation conditions in `spec_draft.md` or declare `target_metrics` before queuing an experiment."
+                "Pass concrete evaluation flags/invariants in `experiment_spec` or declare `target_metrics` before queuing an experiment."
             )
         overlay = self.overlay_for_node(item.exploration_id)
         if overlay is not None:
@@ -3010,7 +3006,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 item,
                 overlay=overlay,
                 allow_validation_rejection=True,
-                record_markdown=record_markdown,
+                record_markdown=effective_record,
                 experiment_spec=experiment_spec,
                 evaluation_mode=evaluation_mode,
             )

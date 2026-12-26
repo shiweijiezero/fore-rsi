@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Typed exploration lineage models, progress Markdown rendering, and 1D active-work intervals.
+"""Typed exploration lineage models, deterministic `record.md` / `progress.md` rendering, and 1D spans.
 
 Owns the `ExplorationSubmission`, `ExplorationItem`, and `SessionProgress` domain contracts,
-human-readable duration and `progress.md` formatters, and non-overlapping 1D active-work span
-interval algebra shared across `ExplorationPool` and runtime telemetry readers.
+deterministic `<3 KB` `record.md` and `progress.md` formatters, and non-overlapping 1D active-work
+span interval algebra shared across `ExplorationPool` and runtime telemetry readers.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ __all__ = [
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
     "MAX_EXPLORATION_NAME_CELLS",
+    "MAX_STRUCTURED_RECORD_BYTES",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
@@ -51,6 +52,7 @@ __all__ = [
     "ExplorationSubmission",
     "SessionProgress",
     "claim_uncovered_active_work_window",
+    "clip_record_lines_bytes",
     "format_compact_duration",
     "format_item_execution_efficiency",
     "format_minute_duration",
@@ -58,6 +60,7 @@ __all__ = [
     "latest_closed_overlap_end",
     "merge_closed_active_work_interval",
     "progress_markdown",
+    "record_markdown",
     "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
 ]
@@ -67,6 +70,7 @@ EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
 MAX_EXPLORATION_NAME_CELLS = 64
+MAX_STRUCTURED_RECORD_BYTES = 2900
 EXPLORATION_NAME_FIELD_DESCRIPTION = (
     "Natural everyday engineering title in the active task's language within 64 display cells "
     "(<= 32 Chinese characters or <= 64 English characters): for derived nodes, state plainly "
@@ -146,7 +150,8 @@ class ExplorationSubmission(BaseModel):
             "concrete target value on the actual requested evaluation condition (`screen` or `full`, "
             "matching `target_metrics[i].expected_value`), and (3) the targeted sub-component's "
             "measured cost/loss ceiling from `target_profile.md`, diagnostic artifacts, or `<5-15s` "
-            "probes bounding that prediction, keeping full derivations and iteration logs in `record.md`."
+            "probes bounding that prediction. `ExplorationPool` renders `record.md` deterministically "
+            "from your structured submission fields."
         )
     )
     parent_exploration_ids: list[RequiredText] = Field(
@@ -199,6 +204,22 @@ class ExplorationSubmission(BaseModel):
             "this node's mechanism."
         ),
     )
+    probe_command: str = Field(
+        default="",
+        description=(
+            "Optional `<15s` local feasibility, call-chain, or capability + regression-boundary "
+            "probe command executed off shared evaluation leases (leave empty on `#0` or pure "
+            "architectural decoupling nodes when no numeric probe applies)."
+        ),
+    )
+    probe_summary: str = Field(
+        default="",
+        description=(
+            "Optional concise 1-3 sentence empirical summary of what the `<15s` probe verified on "
+            "target and non-target regression boundaries (call-chain execution, sub-component sink "
+            "share, intermediate observables, and parity checks)."
+        ),
+    )
     reusable_contributions: list[SingleLineText] = Field(
         default_factory=list,
         description=(
@@ -215,6 +236,12 @@ class ExplorationSubmission(BaseModel):
     def normalize_mechanism_family(cls, value: str) -> str:
         """Collapse whitespace so mechanism-family labels group cleanly across nodes."""
         return " ".join(value.split())
+
+    @field_validator("probe_command", "probe_summary")
+    @classmethod
+    def strip_probe_fields(cls, value: str) -> str:
+        """Strip outer whitespace from optional `<15s` probe command and observation text."""
+        return value.strip()
 
 
 class ExplorationItem(ExplorationSubmission):
@@ -330,6 +357,15 @@ class ExplorationItem(ExplorationSubmission):
     )
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
     analysis_summary: RequiredText | None = None
+    causal_notes: str = Field(
+        default="",
+        description=(
+            "Concise post-run `actual vs expected` gap attribution from raw `artifacts/` (or "
+            "falsification triad `mechanism / blocking physical premise / measured delta` when "
+            "retiring), plus any disproved or narrowed `knowledge/<category>/<slug>.md` or "
+            "`shared/target_profile.md` claim with primary counter-evidence."
+        ),
+    )
     adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     workgroup_name: SingleLineText | None = None
     explorer_name: SingleLineText | None = None
@@ -347,6 +383,12 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
     )
+
+    @field_validator("causal_notes")
+    @classmethod
+    def strip_causal_notes(cls, value: str) -> str:
+        """Strip outer whitespace from post-run causal reconciliation and counter-evidence notes."""
+        return value.strip()
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -923,6 +965,16 @@ def progress_markdown(item: ExplorationItem) -> str:
         sections.append(
             "\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n"
         )
+    if item.probe_command or item.probe_summary:
+        probe_parts = ["\n## Fast probe\n\n"]
+        if item.probe_command:
+            if "\n" in item.probe_command:
+                probe_parts.append(f"```sh\n{item.probe_command}\n```\n\n")
+            else:
+                probe_parts.append(f"- Command: `{item.probe_command}`\n")
+        if item.probe_summary:
+            probe_parts.append(f"{item.probe_summary}\n")
+        sections.append("".join(probe_parts))
     if item.experiment_spec:
         sections.append(f"\n## Experiment request\n\n{item.experiment_spec}\n")
     if item.experiment_commands:
@@ -956,13 +1008,205 @@ def progress_markdown(item: ExplorationItem) -> str:
                     f"{parent.value} ({parent.evidence})\n"
                 )
                 sections.append(indent(comparison, "  "))
-    if item.analysis_summary or item.adopted_conditions:
+    if item.analysis_summary or item.causal_notes or item.adopted_conditions:
         sections.append("\n## Analysis\n\n")
         if item.analysis_summary:
             sections.append(f"{item.analysis_summary}\n\n")
+        if item.causal_notes and item.causal_notes != (item.analysis_summary or ""):
+            sections.append(f"{item.causal_notes}\n\n")
         if item.adopted_conditions:
             sections.append("Adopted conditions: " + ", ".join(item.adopted_conditions) + "\n")
     return "".join(sections)
+
+
+def _clip_prose_bytes(text: str, *, max_bytes: int) -> str:
+    """Bound `text` cleanly within `max_bytes` UTF-8 bytes without bold markup or mid-char cuts."""
+    cleaned = text.replace("**", "").strip()
+    raw = cleaned.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return cleaned
+    budget = max(32, max_bytes - 4)
+    clipped = raw[:budget].decode("utf-8", errors="ignore").rstrip()
+    for sep in ("\n", "。", ". ", "；", "; ", "，", ", ", " "):
+        cut = clipped.rfind(sep)
+        if cut >= len(clipped) // 2:
+            clipped = clipped[: cut + (1 if sep in ("。", "；", "，") else 0)].rstrip()
+            break
+    return f"{clipped}..."
+
+
+def clip_record_lines_bytes(text: str, *, max_bytes: int = MAX_STRUCTURED_RECORD_BYTES) -> str:
+    """Guarantee rendered `record.md` stays within `max_bytes` while closing any open code fence."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    kept: list[str] = []
+    used = 0
+    in_fence = False
+    reserve = 24
+    for line in text.splitlines():
+        line_bytes = len(line.encode("utf-8")) + 1
+        if used + line_bytes + (4 if in_fence else 0) + reserve > max_bytes:
+            break
+        kept.append(line)
+        used += line_bytes
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+    if in_fence:
+        kept.append("```")
+    kept.append("...")
+    return "\n".join(kept).rstrip() + "\n"
+
+
+def record_markdown(
+    item: ExplorationItem,
+    *,
+    max_bytes: int = MAX_STRUCTURED_RECORD_BYTES,
+) -> str:
+    """Deterministically render `item`'s `<3 KB`, 10-second human-readable `record.md` single source of truth."""
+    eid_label = f"#{item.exploration_id}" if item.exploration_id is not None else "Draft"
+    clean_title = item.name.replace("**", "").strip()
+    lead_desc = _clip_prose_bytes(item.description, max_bytes=620)
+
+    status = "blocked" if item.cleanup_pending else item.status
+    if status == "mature":
+        if item.adopted_conditions:
+            adopted_txt = ", ".join(f"`{c}`" for c in item.adopted_conditions)
+            status_clause = f"`mature` (adopted: {adopted_txt})"
+        elif item.exploration_id == BASELINE_ID:
+            status_clause = "`mature` (baseline anchor)"
+        else:
+            status_clause = "`mature` (`adopted_conditions=[]` stepping stone)"
+    else:
+        status_clause = f"`{status}`"
+
+    parents_txt = (
+        ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids)
+        if item.parent_exploration_ids
+        else "none (root baseline)"
+    )
+    primary_parent = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+    parent_notes: list[str] = []
+    if item.provisioned_from_parent_id and (
+        len(item.parent_exploration_ids) > 1 or item.provisioned_from_parent_id != primary_parent
+    ):
+        parent_notes.append(f"provisioned from `#{item.provisioned_from_parent_id}`")
+    if item.reused_from:
+        parent_notes.append(f"reused from `{item.reused_from}`")
+    parent_suffix = f" ({'; '.join(parent_notes)})" if parent_notes else ""
+
+    meta_lines = [
+        f"- Status: {status_clause}",
+        f"- Parents: {parents_txt}{parent_suffix}",
+    ]
+    if item.mechanism_family:
+        meta_lines.append(f"- Mechanism family: `{item.mechanism_family}`")
+    if item.code_workspace_path:
+        meta_lines.append(f"- Workspace: `{item.code_workspace_path}`")
+    if item.external_refs:
+        refs_txt = ", ".join(f"`{ref}`" for ref in item.external_refs[:6])
+        more_refs = f" (+{len(item.external_refs) - 6} more)" if len(item.external_refs) > 6 else ""
+        meta_lines.append(f"- External references: {refs_txt}{more_refs}")
+    norm_analysis = " ".join((item.analysis_summary or "").split())
+    norm_stop = " ".join((item.branch_stop_reason or "").split())
+    if norm_stop and norm_stop != norm_analysis:
+        meta_lines.append(f"- Stop reason: {_clip_prose_bytes(norm_stop, max_bytes=280)}")
+
+    blocks: list[str] = [
+        f"# {eid_label}: {clean_title}",
+        lead_desc,
+        "\n".join(meta_lines),
+    ]
+
+    if item.probe_command or item.probe_summary:
+        probe_lines = ["## Fast Probe (<15s)"]
+        if item.probe_command:
+            cmd_txt = _clip_prose_bytes(item.probe_command, max_bytes=320)
+            if "\n" in cmd_txt:
+                probe_lines.append(f"```sh\n{cmd_txt}\n```")
+            else:
+                probe_lines.append(f"Command: `{cmd_txt}`")
+        if item.probe_summary:
+            probe_lines.append(_clip_prose_bytes(item.probe_summary, max_bytes=480))
+        blocks.append("\n\n".join(probe_lines))
+
+    if item.target_metrics or item.experiment_spec or item.experiment_commands:
+        eval_parts = ["## Evaluation & Targets"]
+        if item.target_metrics:
+            t_lines: list[str] = []
+            for target in item.target_metrics[:6]:
+                exp_txt = (
+                    f"expected {target.expected_value:g}"
+                    if target.expected_value is not None
+                    else "baseline anchor"
+                )
+                unit_txt = f" {target.unit}" if target.unit else ""
+                t_lines.append(
+                    f"- Target `{target.condition} / {target.metric}`: "
+                    f"{exp_txt}{unit_txt} (`{target.direction}` is better)"
+                )
+            if len(item.target_metrics) > 6:
+                t_lines.append(f"- (+{len(item.target_metrics) - 6} more declared target metrics)")
+            eval_parts.append("\n".join(t_lines))
+        if item.experiment_spec:
+            eval_parts.append(_clip_prose_bytes(item.experiment_spec, max_bytes=460))
+        if item.experiment_commands:
+            cmds_txt = _clip_prose_bytes("\n".join(item.experiment_commands[:4]), max_bytes=320)
+            eval_parts.append(f"```sh\n{cmds_txt}\n```")
+        blocks.append("\n\n".join(eval_parts))
+
+    has_outcome = bool(
+        item.measurements
+        or item.analysis_summary
+        or item.experiment_summary
+        or item.causal_notes
+        or item.reusable_contributions
+    )
+    if has_outcome:
+        out_parts = ["## Outcome & Causal Notes"]
+        if item.measurements:
+            m_lines: list[str] = []
+            for m in item.measurements[:6]:
+                val_txt = (
+                    "no value"
+                    if m.value is None
+                    else f"{m.value:g}{f' {m.unit}' if m.unit else ''}"
+                )
+                p_clause = (
+                    f", parent #{m.parents[0].exploration_id}: {m.parents[0].value:g}"
+                    if m.parents
+                    else ""
+                )
+                ev_clause = (
+                    f", evidence: `{_clip_prose_bytes(m.evidence, max_bytes=80)}`"
+                    if m.evidence
+                    else ""
+                )
+                m_lines.append(
+                    f"- Measured `{m.condition} / {m.metric}`: "
+                    f"{val_txt} (`{m.status}`{p_clause}{ev_clause})"
+                )
+            if len(item.measurements) > 6:
+                m_lines.append(
+                    f"- (+{len(item.measurements) - 6} more measurements in `experiment_report.json`)"
+                )
+            out_parts.append("\n".join(m_lines))
+        headline = (item.analysis_summary or item.experiment_summary or "").strip()
+        if headline:
+            out_parts.append(_clip_prose_bytes(headline, max_bytes=360))
+        norm_causal = " ".join(item.causal_notes.split())
+        if norm_causal and norm_causal not in (norm_analysis, norm_stop):
+            out_parts.append(_clip_prose_bytes(item.causal_notes, max_bytes=680))
+        if item.reusable_contributions:
+            contrib_txt = _clip_prose_bytes(
+                "; ".join(item.reusable_contributions[:6]),
+                max_bytes=320,
+            )
+            out_parts.append(f"- Reusable contributions: {contrib_txt}")
+        blocks.append("\n\n".join(out_parts))
+
+    rendered = "\n\n".join(blocks).rstrip() + "\n"
+    return clip_record_lines_bytes(rendered, max_bytes=max_bytes)
 
 
 def merge_closed_active_work_interval(

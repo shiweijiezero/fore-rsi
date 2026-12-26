@@ -167,10 +167,6 @@ class ExplorerPoolDriver:
                 +-- [BLIND_CHECK] --> Checker review --> mature | 1-shot prose fix | Option-A kick respawn
                 +-> render_slot_step_prompt() --> agent.request_submission() --> validate_transition()
         """
-        draft_dir = self.workflow.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
-        draft_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        record_draft = draft_dir / "record_draft.md"
-        spec_draft = draft_dir / "spec_draft.md"
         fault_guard = MemberTurnFaultGuard()
 
         while not self.workflow.should_stop_execution():
@@ -191,8 +187,6 @@ class ExplorerPoolDriver:
                 await self._settle_removed_family_slot(
                     slot,
                     locked_family=locked_family,
-                    record_draft=record_draft,
-                    spec_draft=spec_draft,
                 )
                 continue
 
@@ -282,11 +276,7 @@ class ExplorerPoolDriver:
                         ):
                             await self._yield_idle_slot_agent_preserving_identity(slot)
                         else:
-                            await self._retire_slot_agent_if_over_quota(
-                                slot,
-                                record_draft=record_draft,
-                                spec_draft=spec_draft,
-                            )
+                            await self._retire_slot_agent_if_over_quota(slot)
                 if (
                     is_unbound_overflow_slot
                     and slot.agent is None
@@ -336,11 +326,7 @@ class ExplorerPoolDriver:
                             ):
                                 await self._yield_idle_slot_agent_preserving_identity(slot)
                             elif slot.agent is not None:
-                                await self._retire_slot_agent_if_over_quota(
-                                    slot,
-                                    record_draft=record_draft,
-                                    spec_draft=spec_draft,
-                                )
+                                await self._retire_slot_agent_if_over_quota(slot)
                 if slot.agent is None and not slot.saved_agent_name:
                     with suppress(FileNotFoundError):
                         bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
@@ -359,7 +345,6 @@ class ExplorerPoolDriver:
                 if item.status == "retired":
                     slot.active_item_id = None
                     slot.kick_preserve_node = False
-                    slot.preserve_existing_drafts_once = False
                     next_step = self._resolve_unbound_kick_target(
                         slot,
                         slot.kick_reset_target,
@@ -416,8 +401,6 @@ class ExplorerPoolDriver:
                     self.workflow.save_checkpoint()
                     self.workflow.publish_agent_states()
                     continue
-                if slot.active_item_id is not None:
-                    slot.preserve_existing_drafts_once = True
                 if self.primary_study_owner_slot == slot.slot_index:
                     self.primary_study_owner_slot = None
                 if self.baseline_claim_owner_slot == slot.slot_index:
@@ -428,14 +411,7 @@ class ExplorerPoolDriver:
                     continue
                 raise
             agent.bound_slot = slot
-            agent.record_draft_path = record_draft
-            agent.spec_draft_path = spec_draft
             agent.step_next_state = None
-            if slot.preserve_existing_drafts_once:
-                slot.preserve_existing_drafts_once = False
-            else:
-                record_draft.unlink(missing_ok=True)
-                spec_draft.unlink(missing_ok=True)
 
             if slot.state == ExplorerStep.BLIND_CHECK:
                 if (
@@ -469,8 +445,6 @@ class ExplorerPoolDriver:
                     slot,
                     agent,
                     template=spec.template,
-                    record_draft=record_draft,
-                    spec_draft=spec_draft,
                 )
                 if (
                     slot.agent is not agent
@@ -535,8 +509,6 @@ class ExplorerPoolDriver:
                         slot,
                         agent,
                         post_quota_err,
-                        record_draft=record_draft,
-                        spec_draft=spec_draft,
                     )
                     continue
                 if next_state != ExplorerStep.BLIND_CHECK:
@@ -572,16 +544,12 @@ class ExplorerPoolDriver:
                     slot,
                     agent,
                     transient_err,
-                    record_draft=record_draft,
-                    spec_draft=spec_draft,
                 )
             except AgentQuotaExhaustedError as quota_err:
                 await self.handle_explorer_quota_failover(
                     slot,
                     agent,
                     quota_err,
-                    record_draft=record_draft,
-                    spec_draft=spec_draft,
                 )
             except AgentTurnError as turn_err:
                 if not is_conversation_local_turn_fault(
@@ -593,8 +561,6 @@ class ExplorerPoolDriver:
                     slot,
                     agent,
                     turn_err,
-                    record_draft=record_draft,
-                    spec_draft=spec_draft,
                 )
             except RuntimeError as rt_err:
                 if is_closed_runtime_turn_race(
@@ -783,7 +749,6 @@ class ExplorerPoolDriver:
                     ),
                     prose_fix_used=slot.prose_fix_used,
                     dormant=not is_spawned,
-                    latest_working_mode_reflection=slot.latest_working_mode_reflection,
                 )
             )
         return out
@@ -794,8 +759,6 @@ class ExplorerPoolDriver:
         agent: ExplorerAgent,
         *,
         template: str,
-        record_draft: Path,
-        spec_draft: Path,
         pool_items_all: list[ExplorationItem],
     ) -> tuple[str, list[str], Path | None, bool]:
         """Render `common/user.j2` + the active small-step `.j2` template body on the event loop."""
@@ -835,8 +798,6 @@ class ExplorerPoolDriver:
             stagnant_streak=stagnant_now if is_cycle_origin else 0,
         )
         ctx: dict[str, Any] = {
-            "record_draft_path": record_draft,
-            "spec_draft_path": spec_draft,
             "feedback": slot.feedback,
             "member_specialty": agent.specialty,
             "mounted_skills": agent.mounted_skills(),
@@ -1042,10 +1003,6 @@ class ExplorerPoolDriver:
                 )
         if slot.suggested_direction:
             slot_rows.append(f"- Queued requested direction: {slot.suggested_direction}")
-        if slot.latest_working_mode_reflection:
-            slot_rows.append(
-                f"- Prior reference-frame reflection: {slot.latest_working_mode_reflection}"
-            )
         if slot.feedback:
             slot_rows.append(f"- Active step feedback: {slot.feedback}")
         return merged, slot_rows, active_ws, compaction_reanchor_due
@@ -1056,8 +1013,6 @@ class ExplorerPoolDriver:
         agent: ExplorerAgent,
         *,
         template: str,
-        record_draft: Path,
-        spec_draft: Path,
     ) -> str:
         """Render `common/user.j2` + the active small-step `.j2` template with exact disk paths."""
         pool_items_all = self.workflow.exploration_pool.list()
@@ -1065,8 +1020,6 @@ class ExplorerPoolDriver:
             slot,
             agent,
             template=template,
-            record_draft=record_draft,
-            spec_draft=spec_draft,
             pool_items_all=pool_items_all,
         )
         return append_working_register_reminder(
@@ -1088,8 +1041,6 @@ class ExplorerPoolDriver:
         agent: ExplorerAgent,
         *,
         template: str,
-        record_draft: Path,
-        spec_draft: Path,
     ) -> str:
         """Assemble the active step prompt while offloading disk scans and network probes off the event loop."""
         if not self.workflow.checkpoint.network_reachability and slot.state in (
@@ -1106,8 +1057,6 @@ class ExplorerPoolDriver:
             slot,
             agent,
             template=template,
-            record_draft=record_draft,
-            spec_draft=spec_draft,
             pool_items_all=pool_items_all,
         )
         return await asyncio.to_thread(
@@ -1257,11 +1206,10 @@ class ExplorerPoolDriver:
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Select and validate one causally attributable hypothesis (pushing a climbing route "
-                "further, keeping a parent's engineering foundation while swapping in a different "
-                "core solver approach, recombining complementary branches, or branching cleanly "
-                "from `#0`) after checking primary sources, bottleneck headroom in "
-                "`target_profile.md`, and a `<5-15s` capability probe aligned with `#0`."
+                "Run a `<15s` read-only feasibility/call-chain probe against the chosen parent "
+                "checkout when applicable, then register and validate one cohesive, independently "
+                "falsifiable mechanism hypothesis (or orthogonal synthesis / `adopted_conditions=[]` "
+                "stepping stone) grounded in primary sources and `target_profile.md`."
             ),
             applicable_principles=(
                 "Inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), and re-read relevant principle and code/doc style files in full.",
@@ -1361,7 +1309,6 @@ class ExplorerPoolDriver:
                     active_item_id=item_id,
                     suggested_direction=saved.suggested_direction if item_id is None else None,
                     prose_fix_used=saved.prose_fix_used,
-                    latest_working_mode_reflection=saved.latest_working_mode_reflection,
                 )
             )
 
@@ -1700,7 +1647,6 @@ class ExplorerPoolDriver:
             is_finish=is_finish,
             requested_adopted_conditions=pending.adopted_conditions,
             author_claim_headline=pending.analysis_summary,
-            working_mode_reflection=pending.working_mode_reflection,
         )
         try:
             (
@@ -1978,9 +1924,6 @@ class ExplorerPoolDriver:
         slot: ExplorerSlot,
         agent: ExplorerAgent,
         error: AgentTurnError,
-        *,
-        record_draft: Path,
-        spec_draft: Path,
     ) -> None:
         """Isolate a persistent single-slot turn fault after `BaseAgent`'s fresh Turn-1 retry."""
         await isolate_local_worker_fault(agent, reason=f"{slot.state}: {error}")
@@ -1999,8 +1942,6 @@ class ExplorerPoolDriver:
             slot.pending_conclusion = None
             slot.prose_fix_used = False
             slot.feedback = None
-            record_draft.unlink(missing_ok=True)
-            spec_draft.unlink(missing_ok=True)
             slot.state = self.default_reset_origin()
             self.workflow.request_watchdog_review(
                 f"explorer_slot_fault_retired(node=#{active_eid})", urgent=True
@@ -2283,8 +2224,6 @@ class ExplorerPoolDriver:
         *,
         prior_member: str,
         reason: str,
-        record_draft: Path | None = None,
-        spec_draft: Path | None = None,
     ) -> Turn1Briefing:
         """Synthesize a `kind='boundary'` `Turn1Briefing` preserving in-flight work across 429 profile failover."""
         base = self.build_slot_depoisoned_briefing(slot, reason=reason)
@@ -2306,26 +2245,13 @@ class ExplorerPoolDriver:
                             f"Preserved in-flight node `#{active_eid}` (`{item.name}`) at step "
                             f"`{slot.state}` (status=`{item.status}`, workspace=`{item.code_workspace_path}`). "
                             f"Previous account profile on `{prior_member}` hit quota exhaustion; "
-                            f"continue directly from the existing workspace and drafts without re-starting.{ws_summary}"
+                            f"continue directly from the existing workspace and `record.md` without re-starting.{ws_summary}"
                         ),
                     )
                 )
-        for label, draft_path in (
-            ("record_draft.md", record_draft),
-            ("spec_draft.md", spec_draft),
-        ):
-            if draft_path is not None and draft_path.is_file():
-                with suppress(OSError):
-                    if draft_path.stat().st_size > 0:
-                        facts.append(
-                            VerifiedFact(
-                                source=str(draft_path.resolve()),
-                                fact=f"Preserved slot draft `{label}` on disk (`{draft_path.resolve()}`): inspect and continue or refine before submitting.",
-                            )
-                        )
         stage_goal = (
             f"Resume candidate `#{active_eid}` in `{slot.state}` on the failover account profile, "
-            f"inspecting the preserved workspace and slot drafts first before completing the current step."
+            f"inspecting the preserved workspace and `record.md` first before completing the current step."
             if active_eid
             else f"Resume `{slot.state}` cleanly on the failover account profile."
         )
@@ -2350,11 +2276,7 @@ class ExplorerPoolDriver:
                 ExplorerStep.IMPLEMENT_AND_PROBE,
                 ExplorerStep.CONCLUDE_EXPLORATION,
             )
-            if preserve_in_place:
-                target = slot.state
-                slot.preserve_existing_drafts_once = True
-            else:
-                target = self.default_reset_origin()
+            target = slot.state if preserve_in_place else self.default_reset_origin()
         elif slot.active_item_id:
             eid = slot.active_item_id
             item_alive = False
@@ -2383,13 +2305,10 @@ class ExplorerPoolDriver:
                     if slot.state == ExplorerStep.CONCLUDE_EXPLORATION
                     else ExplorerStep.IMPLEMENT_AND_PROBE
                 )
-                slot.preserve_existing_drafts_once = True
             else:
                 slot.active_item_id = None
-                slot.preserve_existing_drafts_once = False
                 target = self._resolve_unbound_kick_target(slot, slot.kick_reset_target)
         else:
-            slot.preserve_existing_drafts_once = False
             target = self._resolve_unbound_kick_target(slot, slot.kick_reset_target)
 
         slot.kick_reset_target = None
@@ -2649,8 +2568,6 @@ class ExplorerPoolDriver:
         slot: ExplorerSlot,
         *,
         locked_family: str,
-        record_draft: Path,
-        spec_draft: Path,
     ) -> None:
         """Deterministically retire an unsettled node whose locked model family was removed from `Explorer`.
 
@@ -2732,8 +2649,6 @@ class ExplorerPoolDriver:
                             ),
                         )
                         slot.state = next_step
-                        record_draft.unlink(missing_ok=True)
-                        spec_draft.unlink(missing_ok=True)
                         self.workflow.save_checkpoint()
                         self.workflow.publish_agent_states()
                         return
@@ -2778,10 +2693,7 @@ class ExplorerPoolDriver:
         slot.feedback = None
         slot.kick_reset_target = None
         slot.kick_preserve_node = False
-        slot.preserve_existing_drafts_once = False
         slot.state = self.default_reset_origin()
-        record_draft.unlink(missing_ok=True)
-        spec_draft.unlink(missing_ok=True)
         self.workflow.save_checkpoint()
         self.workflow.publish_agent_states()
         self.workflow.request_report_refresh()
@@ -2806,9 +2718,6 @@ class ExplorerPoolDriver:
     async def _retire_slot_agent_if_over_quota(
         self,
         slot: ExplorerSlot,
-        *,
-        record_draft: Path | None = None,
-        spec_draft: Path | None = None,
     ) -> bool:
         """Retire idle over-quota `slot.agent` under `self._slot_lock(slot.slot_index)` onto its successor seat."""
         agent = slot.agent
@@ -2832,20 +2741,12 @@ class ExplorerPoolDriver:
             family_still_configured or slot.slot_index < self.workflow.authorized_explorer_slots()
         )
         if keep_seat:
-            draft_dir = (
-                self.workflow.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
-            )
-            rec_path = record_draft or (draft_dir / "record_draft.md")
-            spc_path = spec_draft or (draft_dir / "spec_draft.md")
             if slot.active_item_id is not None and family_still_configured:
-                slot.preserve_existing_drafts_once = True
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
                     slot,
                     prior_member=prior_full_name,
                     reason="Live backend/model allocation switch",
-                    record_draft=rec_path,
-                    spec_draft=spc_path,
                 )
             else:
                 failover_briefing = await asyncio.to_thread(
@@ -2890,8 +2791,6 @@ class ExplorerPoolDriver:
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
-            if slot.active_item_id is not None:
-                slot.preserve_existing_drafts_once = True
             successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
             slot.agent = None
             slot.saved_agent_name = successor_name
@@ -3111,16 +3010,11 @@ class ExplorerPoolDriver:
         slot: ExplorerSlot,
         agent: ExplorerAgent,
         error: AgentQuotaExhaustedError,
-        *,
-        record_draft: Path | None = None,
-        spec_draft: Path | None = None,
     ) -> None:
         """Report quota depletion on `agent`; fail over onto backup quota or pause `agent` in place."""
         prior_full_name = agent.get_full_name()
 
         def preserve_slot_on_pause() -> None:
-            if slot.active_item_id is not None:
-                slot.preserve_existing_drafts_once = True
             if self.primary_study_owner_slot == slot.slot_index:
                 self.primary_study_owner_slot = None
             if self.baseline_claim_owner_slot == slot.slot_index:
@@ -3133,14 +3027,11 @@ class ExplorerPoolDriver:
         async def assign_slot_successor_before_replace() -> None:
             nonlocal successor_short, failover_briefing
             if slot.active_item_id is not None:
-                slot.preserve_existing_drafts_once = True
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
                     slot,
                     prior_member=prior_full_name,
                     reason=str(error),
-                    record_draft=record_draft,
-                    spec_draft=spec_draft,
                 )
             else:
                 failover_briefing = await asyncio.to_thread(

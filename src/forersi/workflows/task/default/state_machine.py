@@ -112,7 +112,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Autonomously route into primary study or register one causally attributable hypothesis, paradigm pivot, stepping stone, or synthesis node #k.",
+            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
@@ -131,7 +131,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.IMPLEMENT_AND_PROBE,
-            purpose="Implement the candidate hypothesis cleanly on the chosen workspace base and verify via a <5-15s local capability probe before queueing.",
+            purpose="Implement the node's single cohesive mechanism cleanly and verify both target gain and non-target regression boundaries via a <15s local probe before queueing.",
             template="explorer/exploration.j2",
             exit_tools=frozenset({"submit_exploration_update"}),
             allowed_next=frozenset(
@@ -158,7 +158,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.CONCLUDE_EXPLORATION,
-            purpose="Reconcile pre-run predictions against raw artifacts and choose upgrade, promotion, or retirement.",
+            purpose="Reconcile raw artifacts against pre-run targets and advance, promote (including zero-extra-burn adopted_conditions=[] stepping stones and bugfixes), or retire.",
             template="explorer/conclude_exploration.j2",
             exit_tools=frozenset({"submit_next_action"}),
             allowed_next=frozenset(
@@ -265,7 +265,6 @@ class PendingConclusionSubmission:
     analysis_summary: str
     adopted_conditions: tuple[str, ...]
     publish: bool
-    working_mode_reflection: str = ""
     reusable_contributions: tuple[str, ...] | None = None
 
 
@@ -286,11 +285,9 @@ class ExplorerSlot:
     no_viable_direction_parked: bool = False
     kick_reset_target: ExplorerStep | None = None
     kick_preserve_node: bool = False
-    preserve_existing_drafts_once: bool = False
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
-    latest_working_mode_reflection: str = ""
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""

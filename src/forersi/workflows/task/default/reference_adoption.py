@@ -54,6 +54,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.exploration_pool import (
+    record_markdown as record_markdown_for_reference,
+)
 from forersi.workflow_runtimes.git_lineage import (
     NodeSnapshotRef,
     materialize_snapshot_ref_readonly,
@@ -716,9 +719,16 @@ def commit_reference_adoption(
                 f"- Checker review: {checker_reason}\n"
                 f"- Reference record: `{source_record_path}`\n"
             )
-            combined_record = (
-                f"{source_record}\n\n---\n\n{provenance}" if source_record else provenance
-            )
+            src_structured_base = record_markdown_for_reference(src_item).rstrip("\n")
+            if not source_record or source_record.startswith(src_structured_base):
+                combined_record = provenance
+            else:
+                legacy_excerpt = "\n".join(source_record.splitlines()[:24]).strip()
+                if len(legacy_excerpt) > 900:
+                    legacy_excerpt = legacy_excerpt[:900].rsplit(" ", 1)[0].rstrip() + "..."
+                combined_record = (
+                    f"{legacy_excerpt}\n\n{provenance}" if legacy_excerpt else provenance
+                )
             origin_model = resolve_reference_explorer_model(
                 src_item,
                 node.reference.directory,
@@ -731,6 +741,49 @@ def commit_reference_adoption(
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
                 if node.new_id == BASELINE_ID
                 else list(src_item.target_metrics)
+            )
+            adopted_probe_cmd = (
+                rewrite_reference_local_paths(
+                    src_item.probe_command,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if src_item.probe_command
+                else ""
+            )
+            adopted_probe_summary = (
+                rewrite_reference_local_paths(
+                    src_item.probe_summary,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                if src_item.probe_summary
+                else ""
+            )
+            adopted_causal_notes = (
+                ""
+                if clear_source_evaluation
+                else (
+                    rewrite_reference_local_paths(
+                        src_item.causal_notes,
+                        source_session_dir=node.reference.directory,
+                        source_item_dir=node.source_item_dir,
+                        source_workspace=node.original_workspace or node.source_workspace,
+                        dest_session_dir=workflow.session_directory,
+                        dest_item_dir=target_dir,
+                        dest_workspace=dest_ws,
+                    )
+                    if src_item.causal_notes
+                    else ""
+                )
             )
             adopted_reusable = [
                 rewrite_reference_local_paths(
@@ -775,11 +828,14 @@ def commit_reference_adoption(
                 target_metrics=adopted_targets,
                 mechanism_family=src_item.mechanism_family,
                 external_refs=list(src_item.external_refs),
+                probe_command=adopted_probe_cmd,
+                probe_summary=adopted_probe_summary,
                 reusable_contributions=adopted_reusable,
                 experiment_result=adopted_exp_result,
                 experiment_summary=adopted_exp_summary,
                 measurements=adopted_measurements,
                 analysis_summary=adopted_analysis,
+                causal_notes=adopted_causal_notes,
                 adopted_conditions=adopted_conds,
                 workgroup_name=workgroup_name,
                 explorer_name=explorer_name,

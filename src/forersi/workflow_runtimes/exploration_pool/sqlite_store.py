@@ -27,10 +27,14 @@ from forersi.workflow_runtimes.experiment_report import (
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
+    EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    MAX_STRUCTURED_RECORD_BYTES,
     PROGRESS_FILENAME,
     ExplorationItem,
+    clip_record_lines_bytes,
     progress_markdown,
+    record_markdown,
 )
 from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 
@@ -45,11 +49,13 @@ __all__ = [
     "append_record_file",
     "database_commit_token",
     "downgrade_measurements_to_failed",
+    "initial_record_markdown",
     "item_from_row",
     "next_evaluation_step",
     "read_items",
     "row_values",
     "sync_progress_file",
+    "sync_record_file",
     "sync_report_json_measurements",
     "validate_exploration_schema",
     "validate_parent_links",
@@ -107,6 +113,9 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("workflow_source", "TEXT"),
     ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("probe_command", "TEXT NOT NULL DEFAULT ''"),
+    ("probe_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("causal_notes", "TEXT NOT NULL DEFAULT ''"),
     ("reusable_contributions", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
@@ -128,6 +137,9 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "active_work_started_at_seconds": "REAL",
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
+    "probe_command": "TEXT NOT NULL DEFAULT ''",
+    "probe_summary": "TEXT NOT NULL DEFAULT ''",
+    "causal_notes": "TEXT NOT NULL DEFAULT ''",
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
     "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
     "expected_duration_seconds": "INTEGER",
@@ -364,6 +376,9 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "workflow_source": item.workflow_source,
         "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
+        "probe_command": item.probe_command,
+        "probe_summary": item.probe_summary,
+        "causal_notes": item.causal_notes,
         "reusable_contributions": json.dumps(item.reusable_contributions, ensure_ascii=False),
     }
 
@@ -384,6 +399,12 @@ def item_from_row(
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
+    if fields.get("probe_command") is None:
+        fields["probe_command"] = ""
+    if fields.get("probe_summary") is None:
+        fields["probe_summary"] = ""
+    if fields.get("causal_notes") is None:
+        fields["causal_notes"] = ""
     if fields.get("profile_paths") is None:
         fields["profile_paths"] = []
     if fields.get("reusable_contributions") is None:
@@ -560,6 +581,130 @@ def append_record_file(path: Path, entry: str, undo: ExitStack) -> None:
         size = record.seek(0, SEEK_END)
         undo.callback(truncate_record, path, size)
         record.write((entry.rstrip("\n") + "\n").encode("utf-8"))
+
+
+def _normalize_supplemental_entry(item: ExplorationItem, raw_entry: str | None) -> str:
+    """Strip outer whitespace/bold and drop `raw_entry` when it merely repeats `record_markdown(item)`."""
+    if not raw_entry or not raw_entry.strip():
+        return ""
+    cleaned = raw_entry.replace("**", "").strip()
+    base = record_markdown(item).strip()
+    if cleaned == base:
+        return ""
+    non_heading_lines = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not non_heading_lines:
+        return ""
+    collapsed_body = " ".join(" ".join(non_heading_lines).split())
+    collapsed_desc = " ".join(item.description.replace("**", "").split())
+    return "" if collapsed_body == collapsed_desc else cleaned
+
+
+def _compose_structured_record_text(item: ExplorationItem, supplement: str) -> str:
+    """Combine `record_markdown(item)` and optional `supplement` within `MAX_STRUCTURED_RECORD_BYTES`."""
+    clean_supplement = supplement.replace("**", "").strip()
+    base = record_markdown(item).rstrip("\n")
+    if not clean_supplement:
+        return f"{base}\n"
+    combined = f"{base}\n\n---\n\n{clean_supplement}\n"
+    if len(combined.encode("utf-8")) <= MAX_STRUCTURED_RECORD_BYTES:
+        return combined
+    clipped_supplement = clip_record_lines_bytes(
+        f"{clean_supplement}\n",
+        max_bytes=760,
+    ).rstrip("\n")
+    supp_overhead = len(f"\n\n---\n\n{clipped_supplement}\n".encode())
+    shrunk_base = record_markdown(
+        item,
+        max_bytes=max(1200, MAX_STRUCTURED_RECORD_BYTES - supp_overhead),
+    ).rstrip("\n")
+    return clip_record_lines_bytes(
+        f"{shrunk_base}\n\n---\n\n{clipped_supplement}\n",
+        max_bytes=MAX_STRUCTURED_RECORD_BYTES,
+    )
+
+
+def _is_structured_record_head(head_text: str, before_base: str) -> bool:
+    """Return True when `head_text` was rendered by `record_markdown(before_item, ...)`."""
+    cleaned = head_text.rstrip("\n")
+    if cleaned == before_base:
+        return True
+    if cleaned.endswith("\n..."):
+        prefix = cleaned[:-4].removesuffix("\n```")
+        return len(prefix) >= 32 and before_base.startswith(prefix)
+    return False
+
+
+def initial_record_markdown(item: ExplorationItem, *, extra_entry: str = "") -> str:
+    """Render initial `<directory>/record.md` combining deterministic `record_markdown` and notes."""
+    supplement = _normalize_supplemental_entry(item, extra_entry)
+    return _compose_structured_record_text(item, supplement)
+
+
+def sync_record_file(
+    directory: Path,
+    before_item: ExplorationItem,
+    after_item: ExplorationItem,
+    undo: ExitStack,
+    *,
+    extra_entry: str | None = None,
+    only_if_exists: bool = False,
+) -> None:
+    """Refresh `<directory>/record.md` deterministically from `after_item` while preserving notes.
+
+    Preserves any supplemental provenance, invalidation, or child follow-up notes appended below
+    `---` within `MAX_STRUCTURED_RECORD_BYTES`, leaves pre-existing legacy hand-written `record.md`
+    files intact on resumed sessions, and restores prior file contents on SQLite transaction rollback.
+    """
+    record_path = directory / EXPLORATION_RECORD_FILENAME
+    file_existed = record_path.is_file()
+    if only_if_exists and not file_existed:
+        return
+    if file_existed:
+        require_record_file(record_path)
+        before_text = record_path.read_text(encoding="utf-8", errors="replace")
+    else:
+        before_text = ""
+
+    before_base = record_markdown(before_item).rstrip("\n")
+    stripped_before = before_text.rstrip("\n")
+    structured_managed = False
+    existing_supplement = ""
+    if not stripped_before:
+        structured_managed = True
+    else:
+        head_part, sep, tail_part = before_text.partition("\n\n---\n\n")
+        if _is_structured_record_head(head_part, before_base):
+            structured_managed = True
+            existing_supplement = tail_part.strip() if sep else ""
+            if existing_supplement.endswith("\n..."):
+                existing_supplement = existing_supplement[:-4].rstrip()
+
+    new_supplement = _normalize_supplemental_entry(after_item, extra_entry)
+    if structured_managed:
+        parts: list[str] = []
+        if existing_supplement:
+            parts.append(existing_supplement)
+        if new_supplement and new_supplement not in existing_supplement:
+            parts.append(new_supplement)
+        after_text = _compose_structured_record_text(after_item, "\n\n".join(parts))
+    else:
+        raw_extra = (extra_entry or "").strip()
+        after_text = (
+            f"{before_text.rstrip()}\n\n{raw_extra}\n"
+            if raw_extra and raw_extra not in before_text
+            else before_text
+        )
+
+    if after_text != before_text:
+        write_private_text(record_path, after_text)
+        if file_existed:
+            undo.callback(write_private_text, record_path, before_text)
+        else:
+            undo.callback(record_path.unlink)
 
 
 def sync_progress_file(

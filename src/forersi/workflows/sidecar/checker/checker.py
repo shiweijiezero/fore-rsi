@@ -97,7 +97,6 @@ class PublicationCandidateSpec:
     requested_adopted_conditions: tuple[str, ...]
     author_claim_headline: str
     verification_workspace: Path | None = None
-    working_mode_reflection: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -835,7 +834,7 @@ def write_candidate_author_claim_file(
     spec: PublicationCandidateSpec,
     item: ExplorationItem,
 ) -> Path:
-    """Persist untrusted author claim, reflection, and knowledge-note prose to disk outside Turn 1."""
+    """Persist untrusted author claim headline and post-run causal notes to disk outside Turn 1."""
     safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in spec.exploration_id)
     claim_path = (claims_dir / f"candidate-{safe_id or 'item'}.md").resolve()
     sections = [
@@ -847,12 +846,12 @@ def write_candidate_author_claim_file(
         "## Author Claim Headline",
         spec.author_claim_headline.strip() or "(none supplied)",
     ]
-    if spec.working_mode_reflection.strip():
+    if item.causal_notes.strip():
         sections.extend(
             [
                 "",
-                "## Author Reference-Frame & Working-Mode Reflection",
-                spec.working_mode_reflection.strip(),
+                "## Author Post-Run Causal Notes",
+                item.causal_notes.strip(),
             ]
         )
     write_private_text(claim_path, "\n".join(sections).rstrip() + "\n")

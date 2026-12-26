@@ -368,6 +368,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'name': 'Baseline',\n"
         "                    'description': 'Unmodified starting baseline checkout.',\n"
         "                    'code_workspace_path': str(ws0),\n"
+        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
         "                    'target_metrics': [{'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s', 'direction': 'higher'}],\n"
         "                })\n"
         "                assert not tool_err(res), res\n"
@@ -386,9 +387,12 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                assert tool_err(bad_res) is True\n"
         "                res = await client.call_tool('submit_exploration_item', {\n"
         "                    'name': 'TiledKernel',\n"
-        "                    'description': 'Shared-memory tiled fusion reaching 168 tok/s.',\n"
+        "                    'description': 'Shared-memory tiled fusion eliminating global HBM epilogue round-trips on c16.',\n"
         "                    'parent_exploration_ids': ['0'],\n"
         "                    'mechanism_family': 'tiled-fusion',\n"
+        "                    'probe_command': 'python -c \"import pathlib; print(len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()))\"',\n"
+        "                    'probe_summary': 'Verified unfused epilogue executes 30 scalar lines on active c16 dispatch (42% HBM share).',\n"
+        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
         "                    'external_refs': ['https://arxiv.org/abs/2502.00001'],\n"
         "                })\n"
         "                assert not tool_err(res), res\n"
@@ -401,6 +405,10 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'exploration_id': '1',\n"
         "                    'has_experiment': True,\n"
         "                    'evaluation_mode': 'full',\n"
+        "                    'probe_command': 'python -c \"import pathlib; assert len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()) == 45\"',\n"
+        "                    'probe_summary': '64-element CTA tile passes c16 replay (+65% vs #0) and c1 edge-batch fp16 regression check.',\n"
+        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
+        "                    'causal_notes': 'Target c16 and non-target c1 parity probes passed in <1s.',\n"
         "                    'target_metrics': [{\n"
         "                        'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s',\n"
         "                        'direction': 'higher', 'expected_value': 165.0,\n"
@@ -414,6 +422,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'exploration_id': '0',\n"
         "                        'action': 'continue_exploration',\n"
         "                        'analysis_summary': 'Baseline #0 measured at 100.0 tok/s.',\n"
+        "                        'causal_notes': 'Calibrated unmodified #0 throughput floor at 100.0 tok/s.',\n"
         "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
         "                    })\n"
@@ -429,6 +438,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'exploration_id': '1',\n"
         "                        'action': 'finish',\n"
         "                        'analysis_summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
+        "                        'causal_notes': 'Measured 168.0 tok/s (+68%) matching 165.0 tok/s target; disproved knowledge/inference/naive-unroll.md above tile=64 due to register spill.',\n"
         "                        'adopted_conditions': ['c16'],\n"
         "                        'publish': True,\n"
         "                    })\n"
@@ -540,6 +550,27 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert win_item.adopted_conditions == ["c16"]
         assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
+        assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
+        assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
+        assert not (sess_dir / "runtime" / "workflow" / "drafts").exists()
+        for checked_eid, checked_item in (("0", base_item), ("1", win_item)):
+            rec_path = pool.item_file(
+                checked_eid,
+                "record.md",
+                name=checked_item.name,
+            )
+            assert rec_path.is_file()
+            rec_bytes = rec_path.read_bytes()
+            assert 0 < len(rec_bytes) < 3072
+            rec_text = rec_bytes.decode("utf-8")
+            assert "**" not in rec_text
+            assert "## Evaluation & Targets" in rec_text
+            assert "## Outcome & Causal Notes" in rec_text
+        win_record_text = pool.item_file("1", "record.md", name=win_item.name).read_text(
+            encoding="utf-8"
+        )
+        assert "## Fast Probe (<15s)" in win_record_text
+        assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {p.name for p in (sess_dir / "shared").glob("*.md")} == {
             "operator_intent.md",
             "target_profile.md",
@@ -729,6 +760,9 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws1),
             status="mature",
+            probe_command="python shared/eval_probe.py --quick",
+            probe_summary="Verified fastpath cuts dispatch overhead by 31% in <2s.",
+            causal_notes="Confirmed +45% c16 gain with c1 parity intact.",
             adopted_conditions=["c16"],
             measurements=[win_metric],
         ),
@@ -860,6 +894,13 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     adopted_leaf = next_wf.exploration_pool.get("1")
     assert adopted_leaf.status == "mature"
     assert adopted_leaf.reused_from == f"{prior_name} #{leaf_id}"
+    assert "cuts dispatch overhead" in adopted_leaf.probe_summary
+    assert "c1 parity intact" in adopted_leaf.causal_notes
+    adopted_leaf_record = next_wf.exploration_pool.item_file(
+        "1", "record.md", name=adopted_leaf.name
+    ).read_bytes()
+    assert 0 < len(adopted_leaf_record) < 3072
+    assert adopted_leaf_record.decode("utf-8").count("## Fast Probe (<15s)") == 1
     assert (Path(adopted_leaf.code_workspace_path or "") / "fastpath.py").is_file()
     adopted_snap = next_wf.exploration_pool.get("2")
     assert adopted_snap.status == "retired"

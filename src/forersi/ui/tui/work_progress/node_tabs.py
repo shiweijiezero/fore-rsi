@@ -1307,18 +1307,30 @@ def clean_inline_record_markdown(
     if heading_match := re.match(r"^#{1,3}[ \t]+(.+)$", first_line.strip()):
         heading_title = heading_match.group(1).strip()
         item_title = (name or "").strip()
+        clean_item_title = item_title.replace("**", "").strip()
         if item_title and (
-            heading_title == item_title
+            heading_title in (item_title, clean_item_title)
             or heading_title.startswith((f"{item_title}（", f"{item_title} ("))
             or (
                 bool(exploration_id)
                 and f"#{exploration_id}" in heading_title
-                and item_title in heading_title
+                and (item_title in heading_title or clean_item_title in heading_title)
             )
         ):
             cleaned = rest.strip()
 
-    if not cleaned or " ".join(cleaned.split()) == " ".join(description.split()):
+    norm_desc = " ".join(description.replace("**", "").split())
+    if cleaned and norm_desc:
+        lead_para, sep, trailing = cleaned.partition("\n\n")
+        norm_lead = " ".join(lead_para.replace("**", "").split())
+        if norm_lead == norm_desc or (
+            norm_lead.endswith("...")
+            and len(norm_lead) > 32
+            and norm_desc.startswith(norm_lead[:-3].rstrip())
+        ):
+            cleaned = trailing.strip() if sep else ""
+
+    if not cleaned or " ".join(cleaned.split()) == norm_desc:
         return ""
     return cleaned
 

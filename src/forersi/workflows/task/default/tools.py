@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     is_genuine_external_reference,
     is_multi_parent_synthesis,
+    record_markdown,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
@@ -99,13 +100,10 @@ __all__ = [
     "ExperimenterAgent",
     "ExplorerAgent",
     "ReferenceLandmarkKind",
-    "WorkingModeReflectionInput",
-    "append_working_mode_reflection_block",
     "persist_discovered_reference_landmarks",
 ]
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
-REFLECTION_SECTION_HEADING = "### Reference-Frame & Working-Mode Reflection"
 
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
@@ -113,19 +111,6 @@ type ReferenceLandmarkKind = Literal[
     "official_reference",
     "leaderboard_target",
     "theoretical_bound",
-]
-
-type WorkingModeReflectionInput = Annotated[
-    str,
-    Field(
-        description=(
-            "Concise reflection on non-baseline `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, "
-            "`CONCLUDE_EXPLORATION`, and post-compaction steps summarizing unmet user targets "
-            "from `shared/operator_intent.md`, verified full-module and raw `artifacts/` findings "
-            "versus remaining technical bottlenecks, and official idioms/principles applied "
-            "(keep concise without reciting session dollar spend or re-pasting your visible reply)."
-        ),
-    ),
 ]
 
 
@@ -343,8 +328,6 @@ class ExplorerAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.bound_slot: ExplorerSlot | None = None
-        self.record_draft_path: Path | None = None
-        self.spec_draft_path: Path | None = None
         self.step_next_state: ExplorerStep | None = None
 
         tools = [
@@ -383,10 +366,6 @@ class ExplorerAgent(BaseAgent):
                     f"parents={list(item.parent_exploration_ids)}): workspace=`{item.code_workspace_path}`, "
                     f"record=`{item_dir / item.exploration_record_path}`, artifacts=`{item_dir / 'artifacts'}`"
                 )
-        if slot.latest_working_mode_reflection:
-            lines.append(
-                f"- Latest reference-frame reflection: {slot.latest_working_mode_reflection}"
-            )
         if slot.feedback:
             lines.append(f"- Pending step feedback: {slot.feedback}")
         return tuple(lines)
@@ -402,14 +381,6 @@ class ExplorerAgent(BaseAgent):
         return self.bound_slot is not None and self.bound_slot.is_waiting_externally_at(
             self.step_next_state
         )
-
-    def read_draft_text(self, draft_path: Path | None) -> str:
-        """Read and strip text written to a temporary step draft path if present."""
-        if draft_path is None or not draft_path.is_file():
-            return ""
-        with suppress(OSError):
-            return draft_path.read_text(encoding="utf-8").strip()
-        return ""
 
     # ------------------------------------------------------------------
     # Prompt refresh and step-gated MCP tool mutations
@@ -719,8 +690,10 @@ class ExplorerAgent(BaseAgent):
         orthogonal_parallel_tracks: int | None = None,
         mechanism_family: str = "",
         external_refs: list[str] | None = None,
+        probe_command: str = "",
+        probe_summary: str = "",
+        experiment_spec: str | None = None,
         supersede_queued_ids: list[str] | None = None,
-        working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Register `#0` baseline (`PREPARE_BASELINE`) or a new candidate `#k` (`SELECT_DIRECTION`)."""
         self.require_tool_submission("submit_exploration_item")
@@ -728,9 +701,6 @@ class ExplorerAgent(BaseAgent):
         assert slot is not None
         is_baseline = not self.workflow.has_baseline_item()
         chosen_parent = BASELINE_ID
-        cleaned_reflection = " ".join(working_mode_reflection.split())
-        if cleaned_reflection:
-            slot.latest_working_mode_reflection = cleaned_reflection
         try:
             if is_baseline:
                 parents: list[str] = []
@@ -741,9 +711,11 @@ class ExplorerAgent(BaseAgent):
                     primary_parent_id=primary_parent_id,
                 )
 
-            base_record = self.read_draft_text(self.record_draft_path) or description.strip()
-            record_md = append_working_mode_reflection_block(base_record, cleaned_reflection)
-            spec_md = self.read_draft_text(self.spec_draft_path) or None
+            spec_md = (
+                experiment_spec.strip()
+                if (experiment_spec is not None and experiment_spec.strip())
+                else None
+            )
             clean_family = " ".join(mechanism_family.split())[:120]
             clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
             if not is_baseline and clean_refs:
@@ -772,14 +744,20 @@ class ExplorerAgent(BaseAgent):
                 description=description.strip(),
                 parent_exploration_ids=parents,
                 code_workspace_path=code_workspace_path,
+                experiment_spec=spec_md,
                 required_units=normalized_units,
                 expected_duration_seconds=normalized_expected_dur,
                 target_metrics=target_metrics or [],
                 mechanism_family=clean_family,
                 external_refs=clean_refs,
+                probe_command=probe_command.strip(),
+                probe_summary=probe_summary.strip(),
             )
             if not is_baseline:
-                self.workflow.validate_direction_submission(sub, record_md)
+                preview_record = record_markdown(
+                    ExplorationItem(**sub.model_dump(), status="exploring")
+                )
+                self.workflow.validate_direction_submission(sub, preview_record)
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
@@ -831,6 +809,8 @@ class ExplorerAgent(BaseAgent):
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
                 external_refs=sub.external_refs,
+                probe_command=sub.probe_command,
+                probe_summary=sub.probe_summary,
                 status=initial_status,
                 workgroup_name=self.workgroup.workgroup_name,
                 explorer_name=self.agent_name,
@@ -841,7 +821,7 @@ class ExplorerAgent(BaseAgent):
             try:
                 self.workflow.validate_exploration_submission(
                     baseline_candidate,
-                    record_markdown=record_md,
+                    record_markdown=record_markdown(baseline_candidate),
                     experiment_spec=spec_md if queues_experiment else None,
                     evaluation_mode="full" if queues_experiment else None,
                 )
@@ -850,7 +830,6 @@ class ExplorerAgent(BaseAgent):
             eid = self.workflow.exploration_pool.add(
                 baseline_candidate,
                 task_revision_number=rev_num,
-                record_entry=record_md,
             )
             self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid
@@ -879,11 +858,14 @@ class ExplorerAgent(BaseAgent):
                 description=sub.description,
                 parent_exploration_ids=parents,
                 provisioned_from_parent_id=chosen_parent,
+                experiment_spec=sub.experiment_spec,
                 required_units=sub.required_units,
                 expected_duration_seconds=sub.expected_duration_seconds,
                 target_metrics=sub.target_metrics,
                 mechanism_family=sub.mechanism_family,
                 external_refs=sub.external_refs,
+                probe_command=sub.probe_command,
+                probe_summary=sub.probe_summary,
                 status="exploring",
                 workgroup_name=self.workgroup.workgroup_name,
                 explorer_name=self.agent_name,
@@ -891,7 +873,6 @@ class ExplorerAgent(BaseAgent):
                 workflow_source=self.workflow.active_workflow_source(),
             ),
             task_revision_number=rev_num,
-            record_entry=record_md,
         )
         self._retire_superseded_queued_items(validated_supersede_ids, superseded_by_id=eid)
         target_ws = (
@@ -983,40 +964,28 @@ class ExplorerAgent(BaseAgent):
         required_units: int = 1,
         evaluation_mode: EvaluationMode = "full",
         expected_duration_seconds: int | None = None,
+        experiment_spec: str | None = None,
         target_metrics: list[MetricTarget] | None = None,
+        probe_command: str | None = None,
+        probe_summary: str | None = None,
         parent_notes: dict[str, str] | None = None,
         supersede_queued_ids: list[str] | None = None,
         parent_exploration_ids: list[str] | None = None,
         disproof_summary: str | None = None,
+        causal_notes: str | None = None,
         mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
-        working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, retiring on local probe disproof, or concluding."""
         self.require_tool_submission("submit_exploration_update")
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
-        cleaned_reflection = " ".join(working_mode_reflection.split())
-        if cleaned_reflection and self.bound_slot is not None:
-            self.bound_slot.latest_working_mode_reflection = cleaned_reflection
-        record_md = append_working_mode_reflection_block(
-            self.read_draft_text(self.record_draft_path),
-            cleaned_reflection,
+        spec_md = (
+            (experiment_spec.strip() or None)
+            if experiment_spec is not None
+            else item.experiment_spec
         )
-        if parent_notes:
-            formatted_notes = "\n".join(
-                f"- Parent `#{pid.strip().lstrip('#')}`: {note.strip()}"
-                for pid, note in parent_notes.items()
-                if str(pid).strip() and str(note).strip()
-            )
-            if formatted_notes:
-                record_md = (
-                    f"{record_md}\n\n### Parent Comparison Notes\n{formatted_notes}"
-                    if record_md
-                    else f"### Parent Comparison Notes\n{formatted_notes}"
-                )
-        spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
 
         normalized_units = self._validate_requested_experiment_units(
             required_units,
@@ -1028,6 +997,25 @@ class ExplorerAgent(BaseAgent):
             updates["expected_duration_seconds"] = int(expected_duration_seconds)
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
+        if probe_command is not None:
+            updates["probe_command"] = probe_command.strip()
+        if probe_summary is not None:
+            updates["probe_summary"] = probe_summary.strip()
+        note_parts: list[str] = []
+        if causal_notes is not None and causal_notes.strip():
+            note_parts.append(causal_notes.strip())
+        elif causal_notes is None and item.causal_notes:
+            note_parts.append(item.causal_notes)
+        if parent_notes:
+            formatted_notes = "\n".join(
+                f"- Parent `#{pid.strip().lstrip('#')}`: {note.strip()}"
+                for pid, note in parent_notes.items()
+                if str(pid).strip() and str(note).strip()
+            )
+            if formatted_notes and formatted_notes not in "\n".join(note_parts):
+                note_parts.append(formatted_notes)
+        if causal_notes is not None or parent_notes:
+            updates["causal_notes"] = "\n\n".join(note_parts).strip()
         if mechanism_family is not None:
             updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
         if external_refs is not None:
@@ -1092,16 +1080,12 @@ class ExplorerAgent(BaseAgent):
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),
             )
-        if spec_md:
+        if experiment_spec is not None or spec_md:
             updates["experiment_spec"] = spec_md
 
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
             reason_text = disproof_summary.strip()
-            self.workflow.exploration_pool.update(
-                eid,
-                updates,
-                record_entry=record_md or None,
-            )
+            self.workflow.exploration_pool.update(eid, updates)
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
                 await self.workflow.explorers.settle_retired_candidate(
@@ -1120,15 +1104,15 @@ class ExplorerAgent(BaseAgent):
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
             return {"exploration_id": eid, "status": "retired"}
 
-        item_for_validation = (
-            item.model_copy(update={"target_metrics": target_metrics})
-            if target_metrics is not None
-            else item
+        item_for_validation = item.model_copy(
+            update={
+                key: value for key, value in updates.items() if key in ExplorationItem.model_fields
+            }
         )
         try:
             self.workflow.validate_exploration_submission(
                 item_for_validation,
-                record_markdown=record_md or item.description,
+                record_markdown=record_markdown(item_for_validation),
                 experiment_spec=spec_md if has_experiment else None,
                 evaluation_mode=evaluation_mode if has_experiment else None,
             )
@@ -1164,7 +1148,6 @@ class ExplorerAgent(BaseAgent):
                     eid,
                     updates,
                     reset_experiment="retry" if has_unarchived_attempt else None,
-                    record_entry=record_md or None,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
@@ -1172,7 +1155,7 @@ class ExplorerAgent(BaseAgent):
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             return {"exploration_id": eid, "status": "queued_for_experiment"}
 
-        self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
+        self.workflow.exploration_pool.update(eid, updates)
         self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
         return {"exploration_id": eid, "status": item.status}
 
@@ -1184,13 +1167,14 @@ class ExplorerAgent(BaseAgent):
         *,
         adopted_conditions: list[str] | None = None,
         publish: bool = False,
+        causal_notes: str = "",
+        experiment_spec: str | None = None,
         queue_full_directly: bool = False,
         required_units: int | None = None,
         expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
-        working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Complete `CONCLUDE_EXPLORATION` by advancing evaluation tier, requesting blind promotion, or retiring."""
         self.require_tool_submission("submit_next_action")
@@ -1204,14 +1188,21 @@ class ExplorerAgent(BaseAgent):
             if reusable_contributions is not None
             else None
         )
-        cleaned_reflection = " ".join(working_mode_reflection.split())
-        if cleaned_reflection:
-            slot.latest_working_mode_reflection = cleaned_reflection
-        record_md = append_working_mode_reflection_block(
-            self.read_draft_text(self.record_draft_path),
-            cleaned_reflection,
+        clean_causal = causal_notes.strip()
+        spec_md = (
+            (experiment_spec.strip() or None)
+            if experiment_spec is not None
+            else item.experiment_spec
         )
-        spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
+        conclusion_preview = record_markdown(
+            item.model_copy(
+                update={
+                    "analysis_summary": analysis_summary.strip() or item.analysis_summary,
+                    "causal_notes": clean_causal or item.causal_notes,
+                    "adopted_conditions": clean_adopted,
+                }
+            )
+        )
 
         try:
             self.workflow.validate_conclusion_submission(
@@ -1220,7 +1211,7 @@ class ExplorerAgent(BaseAgent):
                 analysis_summary=analysis_summary.strip(),
                 adopted_conditions=clean_adopted,
                 publish=bool(publish or action == "finish"),
-                conclusion_markdown=record_md or None,
+                conclusion_markdown=conclusion_preview,
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
@@ -1234,6 +1225,10 @@ class ExplorerAgent(BaseAgent):
         pre_updates: dict[str, Any] = {}
         if clean_reusable is not None:
             pre_updates["reusable_contributions"] = list(clean_reusable)
+        if clean_causal:
+            pre_updates["causal_notes"] = clean_causal
+        if experiment_spec is not None:
+            pre_updates["experiment_spec"] = spec_md
         continuing = action in ("retry_experiment", "advance_experiment") and not publish
         direct_full_queue = bool(
             continuing
@@ -1277,7 +1272,7 @@ class ExplorerAgent(BaseAgent):
             try:
                 self.workflow.validate_exploration_submission(
                     next_item,
-                    record_markdown=record_md or item.description,
+                    record_markdown=record_markdown(next_item),
                     experiment_spec=spec_md,
                     evaluation_mode="full",
                 )
@@ -1288,13 +1283,12 @@ class ExplorerAgent(BaseAgent):
         reset_mode: Literal["retry", "advance"] | None = (
             ("advance" if action == "advance_experiment" else "retry") if continuing else None
         )
-        if pre_updates or record_md or reset_mode is not None:
+        if pre_updates or reset_mode is not None:
             try:
                 self.workflow.exploration_pool.update(
                     eid,
                     pre_updates or None,
                     reset_experiment=reset_mode,
-                    record_entry=record_md or None,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
@@ -1357,15 +1351,15 @@ class ExplorerAgent(BaseAgent):
                 analysis_summary=analysis_summary.strip(),
                 adopted_conditions=tuple(clean_adopted),
                 publish=True,
-                working_mode_reflection=cleaned_reflection or slot.latest_working_mode_reflection,
                 reusable_contributions=clean_reusable,
             )
             self.step_next_state = ExplorerStep.BLIND_CHECK
             return {"exploration_id": eid, "next_step": "blind_check"}
 
+        latest_item = self.workflow.exploration_pool.get(eid)
         await self.workflow.explorers.settle_retired_candidate(
             slot,
-            item,
+            latest_item,
             reason=analysis_summary.strip(),
             continue_as_parent=(action == "continue_exploration"),
             reusable_contributions=clean_reusable,
@@ -2230,20 +2224,8 @@ class ExperimenterAgent(BaseAgent):
 
 
 # ------------------------------------------------------------------
-# Shared team-messaging and filesystem slug helpers
+# Shared landmark persistence and filesystem slug helpers
 # ------------------------------------------------------------------
-
-
-def append_working_mode_reflection_block(record_markdown: str, reflection: str) -> str:
-    """Append a structured reference-frame and working-mode reflection block to `record_markdown`."""
-    cleaned = reflection.strip()
-    base = record_markdown.strip()
-    if not cleaned:
-        return base
-    if REFLECTION_SECTION_HEADING in base or cleaned in base:
-        return base
-    block = f"{REFLECTION_SECTION_HEADING}\n{cleaned}"
-    return f"{base}\n\n{block}" if base else block
 
 
 def persist_discovered_reference_landmarks(
