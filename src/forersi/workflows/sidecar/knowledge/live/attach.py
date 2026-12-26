@@ -22,7 +22,11 @@ from forersi.workflow_runtimes.subworkflows import (
     subworkflows_directory,
 )
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
+from forersi.workflow_runtimes.task_state import (
+    knowledge_curation_requests_path,
+    pop_knowledge_curation_request,
+    resolve_exploration_cadence_policy,
+)
 from forersi.workflows.sidecar.checker.attach import (
     _is_kernel_inference_or_rsi_task,
     _is_opus_model,
@@ -220,6 +224,14 @@ class AttachedKnowledgeLiveSidecar:
         async with self._curation_lock:
             if self._parent_blocked_by_budget_quota_or_stop():
                 return False
+            if knowledge_curation_requests_path(self.parent.session_directory).is_file():
+                ext_req = pop_knowledge_curation_request(self.parent.session_directory)
+                if ext_req is not None:
+                    if ext_req.flush_unsettled_batch:
+                        explicit_flush = True
+                    for foc in ext_req.scout_focuses:
+                        if foc not in self._pending_scout_focuses:
+                            self._pending_scout_focuses.append(foc)
             revision = self.parent.task.current_task
             cadence = resolve_exploration_cadence_policy(self.parent.session_directory)
             interval = cadence.knowledge_curation_interval
@@ -282,6 +294,7 @@ class AttachedKnowledgeLiveSidecar:
                     network_reachability=net_state,
                     scouted_signatures=sub_wf.checkpoint.scouted_trigger_signatures,
                     pending_focuses=sub_wf.checkpoint.pending_scout_focuses,
+                    workflow_name=self.parent.workflow_name,
                 )
 
                 batch_due = bool(unprocessed) and (

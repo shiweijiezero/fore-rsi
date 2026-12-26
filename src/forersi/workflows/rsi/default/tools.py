@@ -276,6 +276,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         flush_knowledge_curation: bool = False,
         knowledge_scout_focus: str | None = None,
+        knowledge_target_layer: Literal["auto", "inner", "outer"] = "auto",
         workflow: RsiDefaultWorkflow,
     ) -> dict[str, object]:
         """Submit or revise the outer Workflow-layer evolution task (`constraints.cost_budget`/`token_budget`/`time_budget` govern the combined outer + managed inner total)."""
@@ -292,6 +293,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 reason="Coordinator requested live knowledge curation or blind-spot scouting.",
                 scout_focus=clean_scout_focus,
                 flush_unsettled_batch=bool(flush_knowledge_curation),
+                target_layer=knowledge_target_layer,
             )
         else:
             workflow.notify_knowledge_curation_progress()
@@ -299,6 +301,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             **result,
             "knowledge_curation_flushed": bool(flush_knowledge_curation),
             "knowledge_scout_focus": clean_scout_focus,
+            "knowledge_target_layer": knowledge_target_layer,
         }
 
     async def steer_supervisor(

@@ -73,7 +73,7 @@ def run_falsification_probe() -> None:
     corpus = {
         "quantum_circuits": frozenset({"peephole_clifford"}),
         "compiler_egraphs": frozenset({"equality_saturation", "semilattice_analysis"}),
-        "eda_logic_synthesis": frozenset({"sat_exact_window", "phase_polynomial_ parity"}),
+        "eda_logic_synthesis": frozenset({"sat_exact_window", "phase_polynomial_parity"}),
     }
     needed = frozenset({"peephole_clifford", "equality_saturation", "sat_exact_window"})
     lit_recall, iso_recall = estimate_snowball_recall_gain(
