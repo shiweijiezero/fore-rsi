@@ -203,7 +203,7 @@ def render_proposal_expected_targets(
         return []
     app = details.app
     is_zh = app.language == "zh"
-    items_by_id = app.items_by_id or {
+    items_by_id = app.effective_items_by_id or {
         it.exploration_id: it for it in app.items if it.exploration_id is not None
     }
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
@@ -395,7 +395,7 @@ def format_expected_target_cell(
     app = details.app
     anchor_note = ""
     if pid == BASELINE_ID:
-        baseline = app.baselines.get(comparison_key(expected))
+        baseline = app.effective_baselines.get(comparison_key(expected))
         if baseline is None:
             return Text("—", style="dim", no_wrap=True)
         ref_value = baseline.value
@@ -577,7 +577,9 @@ def render_node_header_block(
     app = details.app
     status = app.display_status(item)
     subphase = app.live_exploring_subphase(item) if status == "exploring" else None
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.effective_items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
     if subphase == "blind_check":
         color = COLOR_SKY
         glyph = STATUS_GLYPHS.get("experimenting", "●")
@@ -586,7 +588,7 @@ def render_node_header_block(
         glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
     else:
         color = resolve_node_display_color(
-            item, status, baselines=app.baselines, items_by_id=items_by_id
+            item, status, baselines=app.effective_baselines, items_by_id=items_by_id
         )
         glyph = STATUS_GLYPHS.get(status, "◦")
     status_style = (
@@ -809,12 +811,15 @@ def render_node_subworkflows_section(
 def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list[RenderableType]:
     """Build condition-grouped `Measurements` tables comparing against `#0` and direct parents."""
     app = details.app
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.effective_items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
+    baselines = app.effective_baselines
     strongest_id: str | None = None
 
     if item.exploration_id == BASELINE_ID:
         has_external_control = any(
-            (base := app.baselines.get(comparison_key(r))) is not None
+            (base := baselines.get(comparison_key(r))) is not None
             and base.source.exploration_id != BASELINE_ID
             for r in item.measurements
         )
@@ -1007,9 +1012,10 @@ def format_reference_comparison_cell(
     Screen-reference pairs keep amber values with an amber rise or rose drop, matching card rows.
     """
     app = details.app
+    baselines = app.effective_baselines
     key = comparison_key(result)
     if item.exploration_id == BASELINE_ID:
-        baseline = app.baselines.get(key)
+        baseline = baselines.get(key)
         if baseline is not None and baseline.source.exploration_id != BASELINE_ID:
             tag = app.tr("control #{source}").format(source=baseline.source.exploration_id)
             return Text(
@@ -1042,7 +1048,7 @@ def format_reference_comparison_cell(
         ref_value = control.value
         ref_status = "reference" if result.status == "reference" else "valid"
     elif pid == BASELINE_ID:
-        baseline = app.baselines.get(key)
+        baseline = baselines.get(key)
         if baseline is not None:
             ref_value = baseline.value
             ref_status = (
@@ -1100,7 +1106,7 @@ def format_reference_comparison_cell(
         has_non_base_parent = any(p != BASELINE_ID for p in item.parent_exploration_ids)
         if pid == BASELINE_ID and has_non_base_parent:
             tier = classify_measurement_gain(
-                item, result, baselines=app.baselines, items_by_id=items_by_id
+                item, result, baselines=baselines, items_by_id=items_by_id
             )
             gain_style = f"bold {COLOR_GREEN}" if tier == "parent" else COLOR_LIME
         else:

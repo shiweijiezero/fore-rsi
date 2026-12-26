@@ -959,12 +959,12 @@ def resolve_session_knowledge_directory(
     """Resolve the active output `knowledge/` directory for root, standalone, or subworkflow views."""
     resolved = session_directory.expanduser().resolve()
     own_kb = (resolved / KNOWLEDGE_DIR_NAME).resolve()
-    is_knowledge_subworkflow = resolved.parent.name == "subworkflows" and resolved.name.startswith(
-        "sidecar-knowledge"
+    shares_parent_kb = resolved.parent.name == "subworkflows" and resolved.name.startswith(
+        ("sidecar-knowledge", "sidecar-checker")
     )
     parent_kb = (
         (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve()
-        if is_knowledge_subworkflow
+        if shares_parent_kb
         else None
     )
     ckpt = raw_checkpoint
@@ -986,6 +986,15 @@ def resolve_session_knowledge_directory(
             if parent_kb is not None and (parent_kb / INDEX_FILENAME).is_file():
                 return parent_kb
             return cand.resolve()
+        raw_target = ckpt.get("target_session")
+        if (
+            isinstance(raw_target, str)
+            and raw_target.strip()
+            and not (own_kb / INDEX_FILENAME).is_file()
+        ):
+            target_kb = (Path(raw_target.strip()).expanduser() / KNOWLEDGE_DIR_NAME).resolve()
+            if (target_kb / INDEX_FILENAME).is_file():
+                return target_kb
     if (own_kb / INDEX_FILENAME).is_file():
         return own_kb
     if parent_kb is not None and ((parent_kb / INDEX_FILENAME).is_file() or not own_kb.is_dir()):

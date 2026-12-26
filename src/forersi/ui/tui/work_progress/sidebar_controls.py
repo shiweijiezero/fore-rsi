@@ -253,11 +253,12 @@ async def focus_team_member_pane(
     workgroup: str,
     agent: str,
     root_inner_sessions: Sequence[InnerSessionSummary] = (),
+    explicit_inner_session: str = "",
 ) -> bool:
     """Focus `(workgroup, agent)`'s live or dormant terminal pane via Herdr RPC when present."""
     term_session = active_terminal_session_name(root_session_directory.name)
     viewed_inner = (
-        ""
+        explicit_inner_session.strip()
         if is_root_view
         else resolve_viewed_inner_session_name(
             root_session_directory,

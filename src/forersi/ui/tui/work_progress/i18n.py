@@ -196,6 +196,20 @@ KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
     "evaluation": "评测与实验基建",
     "speculative decoding": "投机解码",
     "speculative-decoding": "投机解码",
+    "attention and kda": "注意力与线性注意力",
+    "attention-and-kda": "注意力与线性注意力",
+    "disaggregated 1p2d": "1P2D 分离式推理",
+    "disaggregated-1p2d": "1P2D 分离式推理",
+    "moe and ep": "MoE 与专家并行",
+    "moe-and-ep": "MoE 与专家并行",
+    "memory and kv cache": "显存与 KV 缓存",
+    "memory-and-kv-cache": "显存与 KV 缓存",
+    "quantization": "量化与数值精度",
+    "parallelism": "分布式与并行策略",
+    "scheduling": "批调度与流水线",
+    "communication": "跨卡与跨机通信",
+    "profiling": "性能剖析与诊断",
+    "compilation": "图捕获与编译优化",
     "engineering": "工程与代码演进",
     "architecture": "架构设计",
     "kernels": "算子与内核",
@@ -589,7 +603,8 @@ def resolve_node_role_model(
     if team_snapshot is not None:
         fallback_model = ""
         for member in team_snapshot.members:
-            if member.agent in agent_candidates and member.model:
+            prior_set = getattr(member, "prior_agents", ())
+            if (member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)) and member.model:
                 if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
@@ -636,7 +651,8 @@ def resolve_node_agent_role(
     if team_snapshot is not None:
         fallback_match = ""
         for member in team_snapshot.members:
-            if member.agent in agent_candidates and member.role:
+            prior_set = getattr(member, "prior_agents", ())
+            if (member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)) and member.role:
                 role_val = infer_role_name(member.role, {}) if "/" in member.role else member.role
                 if not effective_wg or member.workgroup == effective_wg:
                     return role_val
@@ -773,7 +789,58 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "actual {duration}": "实际 {duration}",
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
+    "Knowledge graph": "知识图谱",
+    "Review verdicts": "审查裁决",
+    "Oversight timeline": "巡检脉络",
     "Oversight steps": "巡检步骤",
+    "Waiting for candidate reviews…": "等待候选节点进入盲审…",
+    "Waiting for Watchdog check-in…": "等待首次巡检报告发布…",
+    "Shift {gen}": "第{gen}棒",
+    "{count} reports": "{count} 份报告",
+    "{count} checks": "{count} 次",
+    "{count} cards": "{count} 篇卡",
+    "{count} reviewed": "已审 {count}",
+    "{count} evals": "已测 {count}",
+    "{count} delivered": "已交付 {count}",
+    "{count} done": "交付 {count}",
+    "Verifying knowledge cards…": "校验九小节知识卡片…",
+    "Inspecting target session…": "巡检目标会话中…",
+    "Upstream input": "上游输入源",
+    "Verification & cards": "盲审与成卡",
+    "Pending review queue": "上游待审队列",
+    "Monitored target session": "被监督目标会话",
+    "Parent session": "父级目标会话",
+    "Empirical stream": "实证输入流",
+    "Reference sessions": "历史参考会话",
+    "Reference archive": "历史归档源",
+    "Completed session distillation": "历史会话跨分支提纯",
+    "Survey sources": "多源调研输入",
+    "Multi-source literature & code survey": "多源一手文献与源码拓荒",
+    "Candidate queue": "候选待审队列",
+    "Node verification": "节点盲审",
+    "Frontier & seats": "席位与前沿脉搏",
+    "Eval pipeline": "评测与租约流水",
+    "Reflection cadence": "战略反思节律",
+    "Empirical": "本场实证",
+    "Distilled": "历史提纯",
+    "Survey prior": "调研先验",
+    "+{count} scripts": "+{count} 脚本",
+    "Turn {turn} verified": "已核验（第 {turn} 轮）",
+    "Checker verified": "盲审已核验",
+    "{count} linked": "关联 {count} 篇",
+    "Adopted": "已通过",
+    "Stepping stone": "垫脚石",
+    "Not passed": "未通过",
+    "Knowledge verified": "知识已核验",
+    "Pool repair": "池校准回退",
+    "Seat respawn": "重启换班",
+    "Preempt steer": "即时纠偏",
+    "Step steer": "步界指引",
+    "Healthy pulse": "巡检正常",
+    "Oversight pulse": "常规巡检",
+    "Strategic reflection": "战略反思",
+    "★ Reflection #{cycle}": "★ 战略反思 #{cycle}",
+    "nodes": "节点",
     "Agent team": "团队",
     "Progress charts": "进展曲线",
     "Milestones": "里程碑演进",

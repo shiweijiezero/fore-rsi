@@ -37,6 +37,11 @@ from .i18n import (
     compact_metric_unit,
 )
 from .node_timing import ActiveNodePhase
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    WatchdogAuditNode,
+)
 from .subworkflow_sessions import NodeInnerSession
 
 __all__ = [
@@ -68,18 +73,23 @@ __all__ = [
     "format_compact_metric_row",
     "format_node_sessions_card_row",
     "format_parent_lineage_tag",
+    "graph_node_identity",
     "layout",
     "layout_card_rows",
+    "layout_parent_dag",
     "measure_card_natural_width",
     "merge_branch_rows",
     "nodes_equal",
     "place_column_toward_targets",
     "select_card_measurements",
     "select_lead_measurement",
+    "wire_selection_id",
     "wrap_card_title",
 ]
 
-type GraphNode = ExplorationItem | Path
+type GraphNode = (
+    ExplorationItem | Path | KnowledgeCardNode | CheckerVerdictNode | WatchdogAuditNode
+)
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
@@ -238,6 +248,47 @@ def layout(
     dict[object, int],
     dict[tuple[object, object], set[tuple[str, str]]],
 ]:
+    """Compute `(positions, edges, heights, parents, depths, edge_lineages)` for `ExplorationItem`s."""
+    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+    parents: dict[str, list[str]] = {
+        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
+        for item in items
+        if item.exploration_id is not None
+    }
+    if not parents:
+        return {}, [], {}, parents, {}, {}
+    resolved_counts = {
+        key: (
+            body_row_counts[key]
+            if body_row_counts is not None and key in body_row_counts
+            else count_default_body_rows(by_id.get(key))
+        )
+        for key in parents
+    }
+    return layout_parent_dag(
+        parents,
+        body_row_counts=resolved_counts,
+        column_step=column_step,
+        card_height=card_height,
+        row_gap=row_gap,
+    )
+
+
+def layout_parent_dag(
+    raw_parents: Mapping[str, Sequence[str]],
+    *,
+    body_row_counts: Mapping[str, int] | None = None,
+    column_step: int = COLUMN_STEP,
+    card_height: int = CARD_HEIGHT,
+    row_gap: int = ROW_GAP,
+) -> tuple[
+    dict[object, tuple[int, int]],
+    list[tuple[object, object]],
+    dict[object, int],
+    dict[str, list[str]],
+    dict[object, int],
+    dict[tuple[object, object], set[tuple[str, str]]],
+]:
     """Compute `(positions, edges, heights, parents, depths, edge_lineages)` with shared skip trunks.
 
     Layout pipeline:
@@ -246,11 +297,9 @@ def layout(
             --> 3 symmetric forward/backward PAV V-cycles (keeping trunks horizontally centered)
             --> final forward polish pass & normalize `(CANVAS_PAD_X, CANVAS_PAD_Y)`
     """
-    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
     parents: dict[str, list[str]] = {
-        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
-        for item in items
-        if item.exploration_id is not None
+        key: list(dict.fromkeys(p for p in p_list if p and p != key))
+        for key, p_list in raw_parents.items()
     }
     if not parents:
         return {}, [], {}, parents, {}, {}
@@ -301,9 +350,9 @@ def layout(
         else:
             in_deg = len(incoming_adj.get(key, ()))
             row_count = (
-                body_row_counts.get(str(key))
-                if body_row_counts is not None and str(key) in body_row_counts
-                else count_default_body_rows(by_id.get(str(key)))
+                body_row_counts.get(str(key), 0)
+                if body_row_counts is not None
+                else 1
             )
             base_chrome_rows = 2 if card_height <= 3 else 4
             min_card_h = max(card_height, base_chrome_rows + (row_count or 0))
@@ -500,17 +549,52 @@ def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int
     return [target_y + min(interior, start_offset + idx) for idx in range(count)]
 
 
+def graph_node_identity(node: GraphNode | None) -> str | None:
+    """Return a canonical identity string across `ExplorationItem`, `Path`, and sidecar graph nodes."""
+    if node is None:
+        return None
+    if isinstance(node, ExplorationItem):
+        return f"item:{node.exploration_id}" if node.exploration_id is not None else None
+    if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode)):
+        return node.node_key
+    if isinstance(node, WatchdogAuditNode):
+        return f"wd:{node.report_path}"
+    if isinstance(node, Path):
+        return f"wd:{node}"
+    return None
+
+
+def wire_selection_id(node: GraphNode | None) -> str | None:
+    """Return the wire-lineage token highlighted when `node` is selected in `ExplorationGraph`."""
+    if node is None:
+        return None
+    if isinstance(node, ExplorationItem):
+        return node.exploration_id
+    if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode, WatchdogAuditNode)):
+        return node.node_key
+    if isinstance(node, Path):
+        return f"wd:{node.name}"
+    return None
+
+
 def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:
-    """Return whether two `GraphNode` values identify the same exploration ID or report `Path`."""
-    if isinstance(left, ExplorationItem) and isinstance(right, ExplorationItem):
-        return left.exploration_id == right.exploration_id
+    """Return whether two `GraphNode` values identify the same graph entity."""
+    if left is None or right is None:
+        return left is right
+    left_id = graph_node_identity(left)
+    right_id = graph_node_identity(right)
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
     return left == right
 
 
 def node_sort_key(node: object) -> tuple[int, int, str]:
-    """Sort numeric exploration IDs naturally ahead of lexical IDs and pass-through tuples."""
+    """Sort numeric exploration and `chk:<id>` IDs naturally ahead of lexical IDs and waypoints."""
     if isinstance(node, str):
-        return (0, int(node), "") if node.isdecimal() else (1, 0, node)
+        bare = node.removeprefix("chk:")
+        if bare.isdecimal():
+            return (0, int(bare), "")
+        return (1, 0, node)
     return (2, 0, repr(node))
 
 
