@@ -313,6 +313,7 @@ class BaseWorkflow(ABC):
             default_harness=self.default_agent_config.harness,
             companion_role_names=self.companion_role_names,
             default_elastic_slots=config.elastic_slots,
+            session_directory=self.session_directory,
         )
         self._initialize_session_skills()
         self._initialize_session_knowledge()
@@ -2226,7 +2227,7 @@ class BaseWorkflow(ABC):
             agent.state == AgentState.QUOTA_EXHAUSTED for agent in live_agents
         )
         has_pending_cred_reload = any(
-            agent.agent_runtime.sync_profile_reload_if_needed() for agent in live_agents
+            agent.agent_runtime.has_pending_credential_reload() for agent in live_agents
         )
         has_subworkflow_work = any(
             not child.shutting_down
@@ -2234,7 +2235,11 @@ class BaseWorkflow(ABC):
             and (
                 child.agent_scheduler.has_depleted_quota_shift
                 or any(
-                    a.state == AgentState.QUOTA_EXHAUSTED
+                    not a.agent_runtime.closed
+                    and (
+                        a.state == AgentState.QUOTA_EXHAUSTED
+                        or a.agent_runtime.has_pending_credential_reload()
+                    )
                     for g in tuple(child.workgroups.values())
                     for a in tuple(g.agents.values())
                 )

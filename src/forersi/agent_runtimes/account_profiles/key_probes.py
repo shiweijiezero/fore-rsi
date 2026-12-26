@@ -29,7 +29,6 @@ from urllib.parse import urlsplit
 import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
-from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
@@ -39,6 +38,7 @@ from .inspection import (
     find_pi_cli,
     profile_config,
     read_json_dict,
+    state_root_for_home,
 )
 from .provisioning import resolve_profile_config_dir
 from .quota_state import (
@@ -832,8 +832,8 @@ def _format_single_verdict_reason(verdict: ApiKeyProbeVerdict, *, is_zh: bool) -
 
 
 def _probe_cache_path() -> Path:
-    """Return `<user_state_dir>/account_profiles/api_key_probes.json` (`0o600`, digest-only)."""
-    return user_state_dir() / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
+    """Return `<state_root>/account_profiles/api_key_probes.json` (`0o600`, digest-only)."""
+    return state_root_for_home() / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
 
 
 def _read_probe_cache() -> dict[str, object]:

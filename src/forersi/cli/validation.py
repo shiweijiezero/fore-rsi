@@ -23,6 +23,7 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--workflow",
         "--skill",
         "--knowledge",
+        "--account-profile",
         "--cache-dir",
         "--model",
         "--effort",
@@ -38,6 +39,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
     {
         "--session",
         "--ssh",
+        "--account-profile",
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
@@ -333,6 +335,18 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
         try:
             canonical_harness_name(config.workflow.harness)
+        except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+
+    if config.workflow.account_profiles:
+        from forersi.agent_runtimes.session_profiles import validate_cli_account_profile_specs
+
+        try:
+            validate_cli_account_profile_specs(
+                config.workflow.account_profiles,
+                default_harness=config.workflow.harness_or_default,
+            )
         except ValueError as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
