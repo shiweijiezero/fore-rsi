@@ -660,14 +660,21 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             if (in_aux_pool and (working or is_waiting))
             else ""
         )
+        right_badge = Text(item_badge, style=f"bold {role_color}", no_wrap=True)
+        left_name = self._format_member_name_cell(
+            member,
+            name_style=name_style,
+            width=width,
+            right_width=right_badge.cell_len if in_aux_pool else 0,
+        )
         top_line = (
             format_left_right_card_line(
-                left=Text(member.agent, style=name_style, no_wrap=True),
-                right=Text(item_badge, style=f"bold {role_color}", no_wrap=True),
+                left=left_name,
+                right=right_badge,
                 width=width,
             )
             if in_aux_pool
-            else padded_card_line(Text(member.agent, style=name_style, no_wrap=True), width)
+            else padded_card_line(left_name, width)
         )
         if refresh_due:
             status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
@@ -747,9 +754,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         ex_label = self.describe_member_activity(member, ex_state, queued_ids=queued_ids)
         if review_count > 0 and not working and not is_waiting:
             ex_label = f"{ex_label}  {self.app.tr('{count} reviews').format(count=review_count)}"
+        right_badge = Text(item_badge, style=badge_style, no_wrap=True)
         top_line = format_left_right_card_line(
-            left=Text(member.agent, style=name_style, no_wrap=True),
-            right=Text(item_badge, style=badge_style, no_wrap=True),
+            left=self._format_member_name_cell(
+                member,
+                name_style=name_style,
+                width=width,
+                right_width=right_badge.cell_len,
+            ),
+            right=right_badge,
             width=width,
         )
         wire_ids = (
@@ -818,7 +831,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             right_chip.append(item_badge, style=badge_color)
 
         top_line = format_left_right_card_line(
-            left=Text(member.agent, style=name_style, no_wrap=True),
+            left=self._format_member_name_cell(
+                member,
+                name_style=name_style,
+                width=width,
+                right_width=right_chip.cell_len,
+            ),
             right=right_chip,
             width=width,
         )
@@ -835,6 +853,37 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             status_text=self.describe_member_activity(member, eff_state),
             status_style=status_style,
         )
+
+    def _format_member_name_cell(
+        self,
+        member: AgentMemberSnapshot,
+        *,
+        name_style: str,
+        width: int,
+        right_width: int = 0,
+    ) -> Text:
+        """Render `member.agent` followed by a muted integer step count without middle-dot noise."""
+        inner_w = max(8, width - 4)
+        eff_right_w = (
+            min(right_width, max(4, inner_w - max(8, inner_w // 2) - 2)) if right_width > 0 else 0
+        )
+        avail = inner_w if eff_right_w <= 0 else max(6, inner_w - eff_right_w - 2)
+        if member.tool_calls <= 0:
+            name_cell = Text(member.agent, style=name_style, no_wrap=True)
+            if name_cell.cell_len > avail:
+                name_cell.truncate(avail, overflow="ellipsis")
+            return name_cell
+        steps_str = str(member.tool_calls)
+        steps_w = len(steps_str)
+        if avail > steps_w + 3:
+            max_name_w = avail - 1 - steps_w
+            shortened = _truncate_member_name_preserving_seat(member.agent, max_name_w)
+            name_cell = Text(shortened, style=name_style, no_wrap=True)
+            name_cell.append(f" {steps_str}", style="dim")
+            return name_cell
+        name_cell = Text(member.agent, style=name_style, no_wrap=True)
+        name_cell.truncate(avail, overflow="ellipsis")
+        return name_cell
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
         """Render a compact 3-row dashed card for pending explorer pool slots."""
@@ -1147,3 +1196,30 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
     def action_cancel(self) -> None:
         """Cancel Coordinator rotation without touching the live terminal pane."""
         self.dismiss(False)
+
+
+def _truncate_member_name_preserving_seat(agent_name: str, max_width: int) -> str:
+    """Shorten a numbered seat label (`experimenter-1-10` -> `exper…-1-10`) keeping its seat suffix."""
+    full_text = Text(agent_name, no_wrap=True)
+    if full_text.cell_len <= max_width:
+        return agent_name
+    seat_tail_start: int | None = None
+    if "-" in agent_name:
+        rest, last_tail = agent_name.rsplit("-", 1)
+        if last_tail.isdecimal() and rest:
+            if "-" in rest:
+                head, mid_tail = rest.rsplit("-", 1)
+                if head and mid_tail.isdecimal():
+                    seat_tail_start = len(head)
+            if seat_tail_start is None:
+                seat_tail_start = len(rest)
+    if seat_tail_start is not None:
+        head, tail = agent_name[:seat_tail_start], agent_name[seat_tail_start:]
+        tail_w = Text(tail, no_wrap=True).cell_len
+        if max_width >= tail_w + 4:
+            head_text = Text(head, no_wrap=True)
+            head_text.truncate(max_width - tail_w, overflow="ellipsis")
+            if head_text.plain and head_text.plain != "…":
+                return f"{head_text.plain}{tail}"
+    full_text.truncate(max_width, overflow="ellipsis")
+    return full_text.plain

@@ -33,9 +33,9 @@ pub(in crate::client::shell) use controls::{
 };
 use controls::{
     effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for, token,
-    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, ENTRY_TOKEN, GROUP_ORDER_TOKEN, GROUP_TOKEN,
-    INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY, INNER_SESSION_TOKEN,
-    LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
+    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, AGENT_TOOL_CALLS_METADATA_KEY, ENTRY_TOKEN,
+    GROUP_ORDER_TOKEN, GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY,
+    INNER_SESSION_TOKEN, LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
     brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
@@ -98,7 +98,13 @@ impl MemberStateColumn {
             compact_width = compact_width.max(display_width(compact_agent_state(state, is_zh)));
             // Status icons are one cell wide and followed by one blank cell.
             let name_x = member_indent(*depth, *inner_rail).saturating_add(2);
-            names.push((name_x, display_width(member_label(*member, is_zh))));
+            let steps_extra = member_tool_calls(*member).map_or(0, |steps| {
+                1u16.saturating_add(display_width(&steps.to_string()))
+            });
+            names.push((
+                name_x,
+                display_width(member_label(*member, is_zh)).saturating_add(steps_extra),
+            ));
         }
         let names_fit = |column_width: u16| {
             let reserved = column_width.saturating_add(MEMBER_STATE_GAP);
@@ -1264,14 +1270,60 @@ fn render_row(
                 status_icon,
                 icon_style,
             );
-            put_text(
-                buffer,
-                name_x,
-                content.y,
-                name_width,
-                &crate::ui::truncate_end(label, usize::from(name_width)),
-                name_style,
-            );
+            let step_badge = member_tool_calls(*member).map(|steps| steps.to_string());
+            let step_style = if agent_state == Some("retired") {
+                Style::default()
+                    .fg(palette.overlay0)
+                    .add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+                    .fg(palette.overlay1)
+                    .add_modifier(Modifier::DIM)
+            };
+            let avail = usize::from(name_width);
+            if let Some(badge) = step_badge.as_deref() {
+                let badge_w = usize::from(display_width(badge));
+                if avail > badge_w.saturating_add(3) {
+                    let max_name_w = avail - 1 - badge_w;
+                    let trunc_name = truncate_member_label_preserving_seat(label, max_name_w);
+                    let drawn_name_w = display_width(&trunc_name);
+                    put_text(
+                        buffer,
+                        name_x,
+                        content.y,
+                        drawn_name_w,
+                        &trunc_name,
+                        name_style,
+                    );
+                    let badge_x = name_x.saturating_add(drawn_name_w).saturating_add(1);
+                    put_text(
+                        buffer,
+                        badge_x,
+                        content.y,
+                        name_limit.saturating_sub(badge_x),
+                        badge,
+                        step_style,
+                    );
+                } else {
+                    put_text(
+                        buffer,
+                        name_x,
+                        content.y,
+                        name_width,
+                        &crate::ui::truncate_end(label, avail),
+                        name_style,
+                    );
+                }
+            } else {
+                put_text(
+                    buffer,
+                    name_x,
+                    content.y,
+                    name_width,
+                    &crate::ui::truncate_end(label, avail),
+                    name_style,
+                );
+            }
             if let Some(state_text) = state_text.filter(|_| state_x > name_x) {
                 put_text(
                     buffer,
@@ -1579,6 +1631,42 @@ fn member_agent_state<'a>(
         }
         state => state,
     }
+}
+
+fn member_tool_calls(member: Member<'_>) -> Option<u64> {
+    member
+        .token(AGENT_TOOL_CALLS_METADATA_KEY)?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&steps| steps > 0)
+}
+
+/// Shorten a numbered seat label (`experimenter-1-10` -> `exper…-1-10`) without clipping its seat suffix.
+fn truncate_member_label_preserving_seat(label: &str, max_width: usize) -> String {
+    if usize::from(display_width(label)) <= max_width {
+        return label.to_owned();
+    }
+    let seat_tail_start = label.rsplit_once('-').and_then(|(rest, last_tail)| {
+        last_tail.parse::<u64>().ok()?;
+        if let Some((head, mid_tail)) = rest.rsplit_once('-') {
+            if !head.is_empty() && mid_tail.parse::<u64>().is_ok() {
+                return Some(head.len());
+            }
+        }
+        (!rest.is_empty()).then_some(rest.len())
+    });
+    if let Some(split_idx) = seat_tail_start {
+        let (head, tail) = label.split_at(split_idx);
+        let tail_w = usize::from(display_width(tail));
+        if max_width >= tail_w.saturating_add(4) {
+            let head_with_ellipsis = crate::ui::truncate_end(head, max_width - tail_w);
+            if !head_with_ellipsis.is_empty() && head_with_ellipsis != "…" {
+                return format!("{head_with_ellipsis}{tail}");
+            }
+        }
+    }
+    crate::ui::truncate_end(label, max_width)
 }
 
 fn parse_workflow_member_name(name: &str) -> (&str, u64, u64) {
@@ -2017,13 +2105,44 @@ pub(in crate::client::shell) fn collect_fore_rsi_mobile_rows(
                     .saturating_add(display_width(icon))
                     .saturating_add(1);
                 let state_w = display_width(state_word);
-                let max_name_w = content_width
+                let avail_before_state = content_width
                     .saturating_sub(lead_w)
                     .saturating_sub(state_w.saturating_add(u16::from(state_w > 0) * 2))
                     .max(6);
-                let trunc_name = crate::ui::truncate_end(label, usize::from(max_name_w));
+                let step_badge = member_tool_calls(member).map(|steps| steps.to_string());
+                let step_style = Style::default()
+                    .fg(if agent_state == Some("retired") {
+                        palette.overlay0
+                    } else {
+                        palette.overlay1
+                    })
+                    .bg(bg)
+                    .add_modifier(Modifier::DIM);
+                let (max_name_w, shown_badge) = match step_badge.as_deref() {
+                    Some(badge)
+                        if usize::from(avail_before_state)
+                            > usize::from(display_width(badge)).saturating_add(3) =>
+                    {
+                        (
+                            avail_before_state
+                                .saturating_sub(display_width(badge).saturating_add(1)),
+                            Some(badge),
+                        )
+                    }
+                    _ => (avail_before_state, None),
+                };
+                let trunc_name = if shown_badge.is_some() {
+                    truncate_member_label_preserving_seat(label, usize::from(max_name_w))
+                } else {
+                    crate::ui::truncate_end(label, usize::from(max_name_w))
+                };
+                let badge_cells = shown_badge.map_or(0, |b| display_width(b).saturating_add(1));
                 let pad_cells = content_width
-                    .saturating_sub(lead_w.saturating_add(display_width(&trunc_name)))
+                    .saturating_sub(
+                        lead_w
+                            .saturating_add(display_width(&trunc_name))
+                            .saturating_add(badge_cells),
+                    )
                     .saturating_sub(state_w)
                     .max(1);
                 let mut spans = vec![
@@ -2032,6 +2151,9 @@ pub(in crate::client::shell) fn collect_fore_rsi_mobile_rows(
                     Span::styled(" ", Style::default().bg(bg)),
                     Span::styled(trunc_name, name_style),
                 ];
+                if let Some(badge) = shown_badge {
+                    spans.push(Span::styled(format!(" {badge}"), step_style));
+                }
                 if !state_word.is_empty() {
                     spans.push(Span::styled(
                         " ".repeat(usize::from(pad_cells)),
