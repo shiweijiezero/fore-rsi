@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# State a Concrete Mechanism and Verified Payoff in the Title
+# State a Vendor-Neutral Parameterized Mechanism and Verified Payoff in the Title
 
-Write one or two plain sentences summarizing the problem, core mechanism, and applicability boundary so `rebuild_knowledge_index()` can build `index.md` directly from this opening paragraph.
+Write one or two plain sentences summarizing the problem, core cross-platform mechanism, and three-tier applicability boundary so `rebuild_knowledge_index()` can build `index.md` directly from this opening paragraph (name a single vendor SKU in the title only when the entire card addresses a vendor-exclusive defect).
 
 ## Motivation
 
@@ -13,15 +13,15 @@ Explain why this problem matters in real workloads, where naive or prior approac
 
 ## Applicability
 
-State the workload, scale, data distribution, hardware or software prerequisites, observable diagnostic signals, and counter-example regimes where this method causes negative transfer.
+Stratify applicability into three clear layers: (1) the core mathematical, algorithmic, or systems invariant that holds across hardware vendors, frameworks, or isomorphic domains; (2) the hardware or workload parameters (such as warp/wavefront width, compute-unit count, cache bytes, Roofline ridge point, or batch scale) requiring recalibration via a sub-15-second probe on new targets; and (3) any true vendor, driver, compiler, or version-specific constraints plus negative-transfer counterexamples.
 
 ## Principles and Analysis
 
-Open with a two-to-four-sentence mental model before introducing equations, define every mathematical symbol and tensor shape in surrounding prose on first appearance, and cite numbered sources inline such as [1] where specific theorems, baseline figures, or upstream code mechanisms are used.
+Open with a two-to-four-sentence mental model before introducing equations, factor universal invariants away from single-host constants via explicit symbolic parameters, define every mathematical symbol and tensor shape in surrounding prose on first appearance, and cite numbered sources inline such as [1] where specific theorems, baseline figures, or upstream code mechanisms are used.
 
 ## Method and Implementation
 
-State module integration boundaries and hard correctness invariants. Embed compact single-snippet mechanisms of up to 80 lines (including a runnable self-check probe under 15 seconds) directly below. Place multi-module code, operator kernels, diagnostic scripts, or test vectors inside `./<slug>/` with Apache-2.0 SPDX headers on public source files, and link `./<slug>/verify_probe.py` here.
+State module integration boundaries and hard correctness invariants, exposing hardware or scale quantities as explicit function parameters rather than hardcoded single-machine literals. Embed compact single-snippet mechanisms of up to 80 lines (including a runnable self-check probe under 15 seconds) directly below. Place multi-module code, operator kernels, diagnostic scripts, or test vectors inside `./<slug>/` with Apache-2.0 SPDX headers on public source files, and link `./<slug>/verify_probe.py` here.
 
 ```python
 def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:
@@ -54,11 +54,11 @@ if __name__ == "__main__":
 
 ## Experimental Setup
 
-Record the task objective, dataset or load profile, problem scale, software/hardware environment, and strong comparison baseline [1, 2] without chronological node run logs.
+Record the bounded empirical provenance where reported numbers were actually measured (task objective, dataset or load profile, problem scale, exact hardware SKU and software versions, and strong comparison baseline [1, 2]) without fabricating unmeasured platforms and without chronological node run logs.
 
 ## Results and Boundaries
 
-Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1]), overhead costs, and regime crossover bounds.
+Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1]), overhead costs, parameter recalibration rules across hardware or scale shifts, and regime crossover bounds.
 
 ## Pitfalls and Troubleshooting
 

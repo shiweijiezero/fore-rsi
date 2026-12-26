@@ -17,5 +17,5 @@ forersi run --workflow sidecar-knowledge-distill \
 
 ## Responsibilities
 
-- Primary trajectory synthesis: Inspects full-lifecycle trajectories across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside candidate workspace diffs and raw `artifacts/`, stripping single-session hyperparameter constants and chronological node diaries.
-- In-place verified package updates: Edits the target knowledge directory specified via `submit_task(output_dir=...)` (such as `local/knowledge/<pkg>/`, `knowledge/<pkg>/`, user config packages, or `<session>/knowledge/`), revises or deletes cards disproved by empirical data, validates nine-section structure and relative links in under 3 ms, and passes the diff through `sidecar-checker`.
+- Deep primary-source synthesis: Mounts `general/research-and-learning` meta-knowledge plus any domain packages snapshotted on `--reference` sessions, inspecting full-lifecycle trajectories across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside complete owning workspace modules, official specifications, cached papers or repositories, and raw `artifacts/` rather than summarizing `record.md` prose.
+- Write-time belief revision and package updates: Edits the target knowledge directory specified via `submit_task(output_dir=...)` (including evolving meta-knowledge packages when targeted), factors findings by invariant coupling, narrows or deletes cards disproved by empirical data while updating dependent links, runs local verification probes under 15 seconds, and passes the diff through `sidecar-checker`.
