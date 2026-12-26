@@ -45,12 +45,25 @@ _KNOWLEDGE_COUNTEREVIDENCE_RE = re.compile(
 )
 
 
-def collect_settled_empirical_node_ids(items: Sequence[ExplorationItem]) -> list[str]:
-    """Return ordered non-baseline settled empirical node IDs (`mature` or hardware-tested `retired`)."""
+def collect_settled_empirical_node_ids(
+    items: Sequence[ExplorationItem],
+    *,
+    include_reused: bool = False,
+) -> list[str]:
+    """Return ordered non-baseline settled empirical node IDs (`mature` or hardware-tested `retired`).
+
+    Called by `AttachedKnowledgeLiveSidecar.maybe_curate` and standalone
+    `SidecarKnowledgeLiveWorkflow.run_lead_subflow`. Excludes `--reference` imported nodes
+    (`item.reused_from is not None`) by default so adopted historical anchors stay in full `0..N`
+    dossiers via `write_empirical_dossier` without triggering a false Turn-1 live curation pass
+    before new empirical nodes settle in the active session.
+    """
     settled_ids: list[str] = []
     for item in items:
         eid = (item.exploration_id or "").strip()
         if not eid or eid == BASELINE_ID:
+            continue
+        if not include_reused and item.reused_from is not None:
             continue
         if item.status == "mature" or (
             item.status == "retired" and not is_zero_hardware_local_retirement(item)

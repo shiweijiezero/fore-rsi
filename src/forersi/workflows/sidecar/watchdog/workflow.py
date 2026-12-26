@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.knowledge import (
 )
 from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
     extract_recent_operator_intent_lines,
@@ -525,6 +526,8 @@ class SidecarWatchdogWorkflow(
         if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:
             for member in list(group.agents.values()):
                 await member.retire_if_over_quota()
+        self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
 
     def render_role_prompt(
         self,

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 `SidecarCheckerWorkflow` (`--workflow sidecar-checker`) provides fresh-context blind verification over baselines, `--reference` node imports, candidate branch promotions, in-place 9-section `knowledge/` turns from `sidecar-knowledge-{live,distill,survey}`, and whole-task stop conditions. Each check runs in a zero-history conversation backed by an objective physical telemetry header and an isolated checkout snapshot so the reviewer checks raw diffs, workload parity, and output artifacts independently of author persuasion.
 
-Task workflows (`task-default`, `task-inference`, and custom `TaskDefaultWorkflow` subclasses) mount `sidecar-checker` automatically during normal runs. Run `--workflow sidecar-checker` standalone when you want an independent verification pass over an existing saved session.
+Task workflows (`task-default`, `task-inference`, and custom `TaskDefaultWorkflow` subclasses) mount `sidecar-checker` at zero tokens upon task publication (`checker-1` visible as sleeping in the left sidebar before the first check runs). Run `--workflow sidecar-checker` standalone when you want an independent verification pass over an existing saved session.
 
 ## Launch and embedding
 

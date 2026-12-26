@@ -33,7 +33,7 @@ from forersi.ui.tui.coordinator_attach import (
     build_coordinator_attach_command,
     query_outer_pane_views,
 )
-from forersi.ui.tui.tui_runner import inside_forersi_pane
+from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.utils.terminal import (
     PANE_FOCUS_EVENTS,
     PANE_FOCUS_SUBSCRIPTIONS,
@@ -180,7 +180,7 @@ class InnerSessionPaneRegistry:
         if not inside_forersi_pane():
             self.reconciled_server_panes = True
             return
-        terminal_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
+        terminal_session = active_terminal_session_name(root_session_directory.name)
         workspace_id = os.environ.get("HERDR_WORKSPACE_ID")
         if not workspace_id:
             self.reconciled_server_panes = True
@@ -344,11 +344,7 @@ class InnerSessionPaneRegistry:
                 has_transcript = (workgroup_name, agent_name) in saved_pairs or (
                     bool(transcript_path) and not is_ssh_mirror and Path(transcript_path).is_file()
                 )
-                if (
-                    not has_transcript
-                    and not is_live_coordinator
-                    and not (inner_session.live and member_state == "running")
-                ):
+                if not has_transcript and not is_live_coordinator and member_state == "retired":
                     continue
                 pane_key = (
                     f"forersi.inner.{inner_session.name}."

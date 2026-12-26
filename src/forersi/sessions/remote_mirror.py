@@ -611,7 +611,7 @@ class RemoteSessionMirror:
             if (
                 (workgroup_name, agent_name) not in saved_pairs
                 and not is_live_coordinator
-                and not (session_live and member_state == "running")
+                and member_state == "retired"
             ):
                 continue
             is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)

@@ -45,7 +45,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.member_state_snapshot import (
+    build_saved_member_state_entry,
+    sync_workflow_sidebar_panes,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.step_tools import StepModelValidator
@@ -724,6 +727,8 @@ class LeadCheckerPoolWorkflow[
         self.can_clear_task_stop = False
         self.task.start_clock()
         self.save_checkpoint()
+        self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
         if self.has_owned_exploration_pool():
             self.request_report_refresh()
 
@@ -1125,34 +1130,85 @@ class LeadCheckerPoolWorkflow[
         """Return the running idle state (`'waiting'` or `'sleeping'`) for an uninstantiated lead member."""
         return "sleeping"
 
+    def _has_active_role_quota(self, role_cls: type[BaseAgent]) -> bool:
+        """Return `True` when `role_cls` currently holds at least one non-zero quota allocation."""
+        if self.task.current_task is None:
+            return False
+        raw_role = self.task.current_task.task_submission.agent_team.roles.get(role_cls.role_name)
+        if raw_role and not any(alloc.quota != 0 for alloc in raw_role):
+            return False
+        max_cap = self.agent_scheduler.max_concurrent_role(role_cls)
+        if max_cap == "unlimited" or int(max_cap) > 0:
+            return True
+        effective = self.effective_team_roles(
+            self.task.current_task.task_submission.agent_team.roles
+        )
+        return any(alloc.quota != 0 for alloc in effective.get(role_cls.role_name, ()))
+
+    def _is_retired_member_name(self, workgroup_name: str, agent_name: str) -> bool:
+        """Return `True` when `(workgroup_name, agent_name)` is recorded in `retired_records`."""
+        full_key = f"{workgroup_name}/{agent_name}"
+        if full_key in self.checkpoint.retired_records:
+            return True
+        group = self.workgroups.workgroups_by_name.get(workgroup_name)
+        return group is not None and full_key in group.retired_records
+
+    def _default_unspawned_lead_name(self) -> str | None:
+        """Return the reserved lead member name before Turn-1 instantiation when lead quota is active."""
+        if self.saved_lead_agent_name:
+            if not self._has_active_role_quota(self.lead_role_cls) and self._is_retired_member_name(
+                self.lead_workgroup_name,
+                self.saved_lead_agent_name,
+            ):
+                return None
+            return self.saved_lead_agent_name
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is not None and lead_group.agents:
+            return None
+        if not self._has_active_role_quota(self.lead_role_cls):
+            return None
+        return f"{self.lead_role_cls.role_name.lower()}-1"
+
+    def _effective_unspawned_lead_name(self) -> str | None:
+        """Return the checkpointed or attached-sidecar unspawned lead member name when active."""
+        if saved := self.saved_lead_agent_name:
+            if not self._has_active_role_quota(self.lead_role_cls) and self._is_retired_member_name(
+                self.lead_workgroup_name,
+                saved,
+            ):
+                return None
+            return saved
+        if self.enclosing_parent_workflow is not None:
+            return self._default_unspawned_lead_name()
+        return None
+
+    def _effective_unspawned_checker_name(self, *, lead_name: str | None) -> str | None:
+        """Return `checkpoint.checker_name` when distinct from `(lead_workgroup_name, lead_name)`."""
+        checker_name = self.checkpoint.checker_name
+        if not checker_name:
+            return None
+        if (self.checker_workgroup_name, checker_name) == (self.lead_workgroup_name, lead_name):
+            return None
+        if not self._has_active_role_quota(self.checker_role_cls) and self._is_retired_member_name(
+            self.checker_workgroup_name,
+            checker_name,
+        ):
+            return None
+        return checker_name
+
     def saved_live_member_states(self) -> dict[tuple[str, str], str]:
-        """Return `(workgroup_name, agent_name) -> state` for active checkpointed members on resume."""
+        """Return `(workgroup_name, agent_name) -> state` for active uninstantiated members."""
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return {}
         states: dict[tuple[str, str], str] = {}
         if self.checkpoint.coordinator_name:
             states[self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name] = "ready"
-        if lead_name := self.saved_lead_agent_name:
+        lead_name = self._effective_unspawned_lead_name()
+        if lead_name:
             states[self.lead_workgroup_name, lead_name] = self.lead_saved_idle_state()
-        if self.checkpoint.checker_name:
-            states[self.checker_workgroup_name, self.checkpoint.checker_name] = "sleeping"
+        if checker_name := self._effective_unspawned_checker_name(lead_name=lead_name):
+            states[self.checker_workgroup_name, checker_name] = "sleeping"
         return states
-
-    def _default_unspawned_lead_name(self) -> str | None:
-        """Return the reserved lead member name before Turn-1 instantiation when lead quota is active."""
-        if self.saved_lead_agent_name:
-            return self.saved_lead_agent_name
-        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if lead_group is not None and lead_group.agents:
-            return None
-        if self.task.current_task is None:
-            return None
-        effective = self.effective_team_roles(
-            self.task.current_task.task_submission.agent_team.roles
-        )
-        if not any(alloc.quota != 0 for alloc in effective.get(self.lead_role_cls.role_name, ())):
-            return None
-        return f"{self.lead_role_cls.role_name.lower()}-1"
 
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
         """Return saved or reserved lead/checker member names awaiting lazy instantiation."""
@@ -1173,11 +1229,7 @@ class LeadCheckerPoolWorkflow[
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return ()
         entries: list[dict[str, object]] = []
-        lead_name = self.saved_lead_agent_name or (
-            self._default_unspawned_lead_name()
-            if self.enclosing_parent_workflow is not None
-            else None
-        )
+        lead_name = self._effective_unspawned_lead_name()
         if lead_name:
             lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
             if lead_group is None or lead_name not in lead_group.agents:
@@ -1194,7 +1246,7 @@ class LeadCheckerPoolWorkflow[
                         paused_all=paused_all,
                     )
                 )
-        if checker_name := self.checkpoint.checker_name:
+        if checker_name := self._effective_unspawned_checker_name(lead_name=lead_name):
             checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
             if checker_group is None or checker_name not in checker_group.agents:
                 entries.append(
@@ -1559,6 +1611,10 @@ class LeadCheckerPoolWorkflow[
             if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
                 for member in tuple(group.agents.values()):
                     await member.retire_if_over_quota()
+        self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
+        if callable(notify_kb := getattr(self, "notify_knowledge_curation_progress", None)):
+            notify_kb()
         if previous is not None and self.same_task_requirements(previous, revision):
             self.save_checkpoint()
             return

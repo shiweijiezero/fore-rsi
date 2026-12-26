@@ -400,6 +400,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.ensure_worker_pool_capacity()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
+        await self.checker_sidecar.ensure_ready_if_enabled(revision)
         self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
         self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
         for extra_coro in self.extra_subflow_workers(workspace_id, revision):
@@ -1749,7 +1750,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.sync_units_from_revision(previous=previous, current=current)
         self.sync_exploration_policy_from_revision(previous=previous, current=current)
         self.ensure_worker_pool_capacity()
-        await self.checker_sidecar.sync_with_parent(current)
+        await self.checker_sidecar.ensure_ready_if_enabled(current)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
@@ -1774,7 +1775,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
         self.ensure_worker_pool_capacity()
-        await self.checker_sidecar.sync_with_parent(revision)
+        await self.checker_sidecar.ensure_ready_if_enabled(revision)
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
@@ -2316,7 +2317,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if updated_quotas:
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
-                await self.checker_sidecar.sync_with_parent(rev)
+                await self.checker_sidecar.ensure_ready_if_enabled(rev)
+            self.notify_knowledge_curation_progress()
             await self.explorers.rotate_over_quota_idle_agents()
             await self.experiments.rotate_over_quota_idle_agents()
             self.experiments.notify_queue()
@@ -2676,7 +2678,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 elastic_slots=team.elastic_slots,
             ):
                 pass
-            await self.checker_sidecar.sync_with_parent(current_rev)
+            await self.checker_sidecar.ensure_ready_if_enabled(current_rev)
+            self.notify_knowledge_curation_progress()
             self.ensure_worker_pool_capacity()
             self.explorers.wake_all()
             self.experiments.notify_queue()

@@ -40,7 +40,7 @@ from forersi.reporting import (
     MeasuredBaseline,
     Observation,
 )
-from forersi.ui.tui.tui_runner import inside_forersi_pane
+from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -58,7 +58,6 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .agent_team_graph import (
-    AgentMemberSnapshot,
     AgentTeamGraph,
     AgentTeamSnapshot,
 )
@@ -119,13 +118,16 @@ from .sidebar_controls import (
     build_budget_settings_modal,
     build_coordinator_refresh_modal,
     consume_sidebar_request_file,
+    find_rotatable_coordinator_member,
     focus_team_member_pane,
+    format_sidebar_workflow_status,
     publish_sidebar_resume_metadata,
     query_terminal_viewer_active,
     render_masthead_cost_badge,
     render_masthead_session_status,
     render_pause_action_bar,
     resolve_inner_target_directory,
+    resolve_viewed_inner_session_name,
     resume_child_session,
     resume_root_session,
     terminate_root_session,
@@ -135,10 +137,6 @@ from .subworkflow_sessions import (
     InnerSessionSummary,
     NodeInnerSession,
     file_stat_signature,
-)
-from .team_snapshot import (
-    PAUSED_PANE_STATES,
-    TERMINAL_PANE_STATES,
 )
 from .work_progress_runner import enclosing_viewer_pane_alive
 from .work_progress_runtime import (
@@ -627,27 +625,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return self.root_stopping_mode
         return None
 
-    def sidebar_workflow_status(self) -> str:
-        """Return the canonical root workflow lifecycle token displayed in the left terminal sidebar."""
-        state = self.effective_root_workflow_state
-        if self.effective_stopping_mode == "finish":
-            return "stopping"
-        if state == WorkflowState.RUNNING and self.effective_root_task_stop is None:
-            if self.effective_stopping_mode == "pause":
-                return "pausing"
-            return "running"
-        if (diag := self.root_pause_diagnostic()) is not None:
-            return diag.sidebar_token
-        if state == WorkflowState.STOPPED:
-            return "paused"
-        if state == WorkflowState.COMPLETED:
-            return "completed"
-        if state == WorkflowState.FAILED:
-            return "failed"
-        if state == WorkflowState.INTERRUPTED:
-            return "interrupted"
-        return ""
-
     def sidebar_budget_attention(
         self,
         resolution: PauseAlertResolution | None = None,
@@ -661,21 +638,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else None,
             quota_notices=self.team_snapshot.quota_notices if self.show_live_progress else (),
         )
-
-    def rotatable_coordinator_member(self) -> AgentMemberSnapshot | None:
-        """Return a live idle `Coordinator` member flagged with `rotation_recommended`, if any."""
-        if not self.show_live_progress:
-            return None
-        for member in self.team_snapshot.members:
-            if (
-                member.workgroup == "global"
-                and member.role == "Coordinator"
-                and member.rotation_recommended
-                and member.state
-                not in ({"running", "queued"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
-            ):
-                return member
-        return None
 
     # -------------------------------------------------------------------------
     # App composition, lifecycle, snapshot polling, and session drill-down
@@ -872,6 +834,29 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details.overview_benchmark_cache = None
         self.details.reset_node_state()
 
+    async def _switch_viewed_session(
+        self,
+        target_dir: Path,
+        *,
+        next_stack: list[tuple[Path, str | None]],
+        return_node_id: str | None = None,
+        focus_graph: bool = False,
+    ) -> None:
+        """Rebind `self.session_directory`, publish sidebar view token immediately, and refresh."""
+        async with self.refresh_lock:
+            self.view_stack = next_stack
+            self.rebind_session_directory(target_dir)
+            await self.sync_sidebar_resume_metadata()
+            await self.poll_session_state()
+        target_item = (
+            next((it for it in self.items if it.exploration_id == return_node_id), None)
+            if return_node_id
+            else None
+        )
+        self.redraw(selection=target_item)
+        if focus_graph and self.graph.display:
+            self.graph.focus()
+
     async def action_open_inner_session(
         self,
         session_name: str,
@@ -884,11 +869,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.node_inner_sessions,
             session_name,
         )
-        if resolved is None:
+        if resolved is None or resolved[0].resolve() == self.session_directory:
             return
         target_dir, fallback_node_id = resolved
-        if target_dir == self.session_directory:
-            return
         return_node = (
             from_node_id.strip()
             or (
@@ -896,30 +879,23 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             )
             or fallback_node_id
         )
-        async with self.refresh_lock:
-            self.view_stack.append((self.session_directory, return_node))
-            self.rebind_session_directory(target_dir)
-            await self.poll_session_state()
-        self.redraw()
-        if self.graph.display:
-            self.graph.focus()
+        await self._switch_viewed_session(
+            target_dir,
+            next_stack=[*self.view_stack, (self.session_directory, return_node)],
+            focus_graph=True,
+        )
 
     async def action_return_parent_session(self) -> None:
         """Pop back up to the enclosing outer RSI workflow session and re-select the parent node."""
         if not self.view_stack:
             return
-        async with self.refresh_lock:
-            parent_dir, return_node_id = self.view_stack.pop()
-            self.rebind_session_directory(parent_dir)
-            await self.poll_session_state()
-        target_item = (
-            next((it for it in self.items if it.exploration_id == return_node_id), None)
-            if return_node_id
-            else None
+        parent_dir, return_node_id = self.view_stack[-1]
+        await self._switch_viewed_session(
+            parent_dir,
+            next_stack=self.view_stack[:-1],
+            return_node_id=return_node_id,
+            focus_graph=True,
         )
-        self.redraw(selection=target_item)
-        if self.graph.display:
-            self.graph.focus()
 
     def check_stamp_reload(self) -> bool:
         """Perform an O(1) runtime stamp stat check when running from a staged macOS directory."""
@@ -947,7 +923,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def _enclosing_terminal_lost(self) -> bool:
         """Return `True` when this embedded pane lost its owning `forersi-terminal` server."""
         return not enclosing_viewer_pane_alive(
-            self.root_session_directory.name,
+            active_terminal_session_name(self.root_session_directory.name),
             self._initial_ppid,
             in_managed_pane=inside_forersi_pane(),
         )
@@ -1125,7 +1101,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         )
                     )
 
-        if self.charts_view.charts_tab_available() != self.charts_tab.display or (
+        charts_tab_shown = self.charts_tab.display and not self.charts_tab.has_class("-hidden")
+        if self.charts_view.charts_tab_available() != charts_tab_shown or (
             self.active_graph_mode == "charts"
             and self.charts_view.inline_charts_available() != self.charts_view.display
         ):
@@ -1242,18 +1219,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
         charts_tab_supported = self.charts_view.charts_tab_available()
-        has_chart_nodes = self.charts_view.inline_charts_available()
-        self.charts_tab.display = charts_tab_supported
+        has_chart_nodes = charts_tab_supported and self.charts_view.inline_charts_available()
 
-        if allow_auto_fallback or (self.active_graph_mode == "charts" and not charts_tab_supported):
+        if self.active_graph_mode == "charts" and not charts_tab_supported:
+            self.user_selected_graph_tab = False
+            allow_auto_fallback = True
+        if allow_auto_fallback:
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
         target_graph_tab = GRAPH_MODE_TO_TAB_ID[self.active_graph_mode]
         graph_tabs = self.query_one("#graph-tabs", Tabs)
-        if graph_tabs.active != target_graph_tab:
-            with graph_tabs.prevent(Tabs.TabActivated):
+        with graph_tabs.prevent(Tabs.TabActivated):
+            if graph_tabs.active != target_graph_tab:
                 graph_tabs.active = target_graph_tab
+            self.charts_tab.display = charts_tab_supported
+            if charts_tab_supported:
+                if self.charts_tab.has_class("-hidden"):
+                    graph_tabs.show("charts-graph-tab")
+            elif not self.charts_tab.has_class("-hidden"):
+                graph_tabs.hide("charts-graph-tab")
 
         if self.active_graph_mode == "team":
             team_sig = (
@@ -1379,9 +1364,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.apply_split()
 
     def action_switch_upper_view(self, mode: str) -> None:
-        """Switch the upper canvas via `1` (`Exploration graph`), `2` (`Agent team`), or `3` (`Charts`)."""
+        """Switch the upper canvas across `Exploration graph`, `Agent team`, and `Progress charts`."""
         target_id = GRAPH_MODE_TO_TAB_ID.get(mode)
-        if not target_id or (mode == "charts" and not self.charts_tab.display):
+        charts_hidden = not self.charts_tab.display or self.charts_tab.has_class("-hidden")
+        if not target_id or (mode == "charts" and charts_hidden):
             return
         self.query_one("#graph-tabs", Tabs).active = target_id
 
@@ -1398,6 +1384,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             viewed_session_directory=self.session_directory,
             workgroup=workgroup,
             agent=agent,
+            root_inner_sessions=self.root_inner_sessions,
         )
         if not focused and fallback_item_id:
             await self.action_jump_to_node(fallback_item_id, "proposal-tab")
@@ -1632,31 +1619,23 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if payload == "root":
             if not self.view_stack:
                 return
-            _, root_node_id = self.view_stack[0]
-            async with self.refresh_lock:
-                self.view_stack.clear()
-                self.rebind_session_directory(self.root_session_directory)
-                await self.poll_session_state()
-            target_item = (
-                next((it for it in self.items if it.exploration_id == root_node_id), None)
-                if root_node_id
-                else None
+            await self._switch_viewed_session(
+                self.root_session_directory,
+                next_stack=[],
+                return_node_id=self.view_stack[0][1],
             )
-            self.redraw(selection=target_item)
             return
         if payload.startswith("inner:"):
             inner_name = payload.removeprefix("inner:").strip()
             resolved = resolve_inner_target_directory(
-                self.session_directory,
+                self.root_session_directory,
                 self.root_inner_sessions,
-                self.node_inner_sessions,
+                self.node_inner_sessions if self.is_root_view else {},
                 inner_name,
             )
-            if resolved is None:
+            if resolved is None or resolved[0].resolve() == self.session_directory:
                 return
             target_dir, primary_node_id = resolved
-            if target_dir == self.session_directory:
-                return
             root_return_node = (
                 self.view_stack[0][1]
                 if self.view_stack
@@ -1669,11 +1648,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     )
                 )
             )
-            async with self.refresh_lock:
-                self.view_stack = [(self.root_session_directory, root_return_node)]
-                self.rebind_session_directory(target_dir)
-                await self.poll_session_state()
-            self.redraw()
+            await self._switch_viewed_session(
+                target_dir,
+                next_stack=[(self.root_session_directory, root_return_node)],
+            )
 
     async def action_open_budget_settings(self, target_dir: Path | None = None) -> None:
         """Open the zero-LLM modal for editing subscriptions, sign-in, per-backend caps, and role models."""
@@ -1881,10 +1859,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def action_resume_viewed_session(self) -> None:
         """Resume a stopped session, or confirm in-place Coordinator refresh when live and degraded."""
-        if (
-            not self.can_resume_session
-            and (coord := self.rotatable_coordinator_member()) is not None
-        ):
+        coord = find_rotatable_coordinator_member(
+            self.team_snapshot,
+            show_live_progress=self.show_live_progress,
+        )
+        if not self.can_resume_session and coord is not None:
             modal = build_coordinator_refresh_modal(coord, language=self.language)
 
             def handle_decision(confirmed: bool | None) -> None:
@@ -1903,16 +1882,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Publish root workflow status, cross-page global alerts, nested catalog, and control tokens."""
         pause_resolution = self.resolve_pause_alerts()
         stopping = self.effective_stopping_mode
+        workflow_status = format_sidebar_workflow_status(
+            workflow_state=self.effective_root_workflow_state,
+            task_stop=self.effective_root_task_stop,
+            stopping_mode=stopping,
+            pause_diagnostic=self.root_pause_diagnostic(),
+        )
         self.published_controls = await publish_sidebar_resume_metadata(
             self.root_session_directory,
             can_resume=(self.can_resume_session and not self.resuming_session and stopping is None),
             can_pause=self.can_pause_session and stopping is None,
             can_finish=(self.can_finish_session and not self.resuming_session and stopping is None),
-            workflow_status=self.sidebar_workflow_status(),
+            workflow_status=workflow_status,
             budget_attention=self.sidebar_budget_attention(pause_resolution),
             alert_target=pause_resolution.global_alert_target,
             language=self.language,
-            viewed_inner="" if self.is_root_view else self.session_directory.name,
+            viewed_inner=resolve_viewed_inner_session_name(
+                self.root_session_directory,
+                self.session_directory,
+                self.root_inner_sessions,
+            ),
             inner_sessions=self.root_inner_sessions,
             prior_controls=self.published_controls,
         )
@@ -1920,7 +1909,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     async def sync_inner_session_sidebar_panes(self) -> None:
         """Mount or refresh zero-PTY dormant member panes and on-focus Coordinator attaches."""
         if inside_forersi_pane():
-            terminal_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+            terminal_session = active_terminal_session_name(self.root_session_directory.name)
             self.inner_panes.ensure_focus_listener(
                 terminal_session,
                 self.sync_inner_session_sidebar_panes,
@@ -2071,6 +2060,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             ("watchdog-tab", "Watchdog report"),
         ):
             self.query_one(f"#{tab_id}", Tab).label = self.tr(label)
+        with suppress(NoMatches, WrongType):
+            graph_tabs = self.query_one("#graph-tabs", Tabs)
+            graph_tabs.call_after_refresh(graph_tabs._highlight_active)
 
     async def sync_client_theme(self) -> None:
         """Switch between `forersi-ansi-dark` and `forersi-ansi-light` when `.client-light` updates."""

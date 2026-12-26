@@ -23,6 +23,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.turn_errors import (
@@ -224,8 +225,37 @@ class AttachedCheckerSidecar:
     # Sidecar startup, parent sync, cross-family leasing, and telemetry
     # ------------------------------------------------------------------
 
+    async def ensure_ready_if_enabled(
+        self,
+        revision: TaskRevision | None = None,
+    ) -> SidecarCheckerWorkflow | None:
+        """Initialize `<session>/subworkflows/sidecar-checker/` at 0 LLM tokens when `Checker` is enabled.
+
+        Called by `TaskDefaultWorkflow.run_workflow` upon task activation and across task/overlay
+        revision hooks so `sidecar-checker` (`checker-1` sleeping) is immediately visible in the
+        left sidebar without spawning any LLM CLI process until a blind review is requested.
+        """
+        active_rev = revision or self.parent.task.current_task
+        if (
+            active_rev is None
+            or self.closing
+            or self.parent.shutting_down
+            or self.parent.stop_requested.is_set()
+            or self.parent.task.should_stop
+        ):
+            return None
+        submission = build_checker_sidecar_submission(self.parent, active_rev)
+        if not any(
+            alloc.quota != 0
+            for alloc in submission.agent_team.roles.get(CheckerAgent.role_name, ())
+        ):
+            if self.subworkflow is not None:
+                await self.sync_with_parent(active_rev)
+            return None
+        return await self.ensure_started()
+
     async def ensure_started(self) -> SidecarCheckerWorkflow:
-        """Lazily start `<session>/subworkflows/sidecar-checker/` on first verification demand."""
+        """Start or reuse `<session>/subworkflows/sidecar-checker/` at 0 idle LLM tokens."""
         async with self.start_lock:
             revision = self.parent.task.current_task
             if revision is None:
@@ -311,6 +341,11 @@ class AttachedCheckerSidecar:
                         sub_wf.effective_team_roles(new_sub.agent_team.roles),
                         constraints=active_rev.task_submission.constraints,
                     )
+                    if not any(a.quota != 0 for a in next_checker_allocs):
+                        effective[CheckerAgent.role_name] = [
+                            a.model_copy(update={"quota": 0})
+                            for a in effective.get(CheckerAgent.role_name, ())
+                        ]
                     async with sub_wf.agent_scheduler.role_quota_update(
                         effective,
                         auto_compact_tokens=new_sub.agent_team.effective_auto_compact_tokens,
@@ -343,6 +378,8 @@ class AttachedCheckerSidecar:
                             next_name = group.allocate_successor_member_name(prior_name)
                             if next_name not in group.saved_member_names:
                                 group.saved_member_names.append(next_name)
+            sub_wf.publish_agent_states()
+            await sync_workflow_sidebar_panes(sub_wf)
 
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""

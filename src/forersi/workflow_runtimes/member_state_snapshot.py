@@ -696,7 +696,14 @@ async def sync_workflow_sidebar_panes(
     *,
     include_live_panes: bool = False,
 ) -> None:
-    """Synchronize terminal sidebar `forersi_state` badges for live and uninstantiated saved panes."""
+    """Synchronize terminal sidebar `forersi_state` badges and zero-PTY dormant seat panes.
+
+    Called by `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, and attached companion sidecars upon
+    activation, standby/resume, and quota updates. Mounts zero-PTY dormant placeholder panes for
+    uninstantiated sleeping/waiting seats (such as `knowledge-1`, `checker-1`, and `watchdog-1`
+    before Turn 1), updates `forersi_state` badges on existing dormant panes, and removes unused
+    zero-transcript placeholder panes when a role's quota is shrunk to `0` before Turn 1.
+    """
     if include_live_panes:
         for group in tuple(workflow.workgroups.values()):
             for agent in tuple(group.agents.values()):
@@ -723,58 +730,157 @@ async def sync_workflow_sidebar_panes(
             raw_states.update(read_preserved_pause_member_states(workflow.runtime_directory))
     else:
         raw_states = dict(workflow.saved_live_member_states())
-    if not raw_states:
-        return
 
     from forersi.agent_runtimes.base_runtime import (
         AGENT_STATE_METADATA_KEY,
         member_pane_key,
     )
+    from forersi.agent_runtimes.saved_transcript import (
+        discover_saved_members,
+        sync_dormant_member_pane,
+        workgroup_order,
+    )
+    from forersi.utils.terminal import (
+        call_terminal_rpc,
+        list_terminal_panes,
+        report_terminal_metadata,
+        run_terminal,
+    )
 
-    desired_by_key: dict[str, str] = {}
+    inner_prefix = workflow.subworkflow_pane_prefix or ""
+    uninstantiated_by_pair: dict[tuple[str, str], Mapping[str, object]] = {
+        (str(entry.get("workgroup") or ""), str(entry.get("agent") or "")): entry
+        for entry in workflow.uninstantiated_member_state_entries(paused_all=workflow.standby)
+        if entry.get("workgroup") and entry.get("agent")
+    }
+    desired_by_key: dict[str, tuple[str, str, str]] = {}
     for (wg_name, ag_name), desired_state in raw_states.items():
         group = workflow.workgroups.workgroups_by_name.get(wg_name)
         if group is not None and ag_name in group.agents:
             continue
         base_key = member_pane_key(wg_name, ag_name)
-        pane_key = (
-            f"forersi.inner.{workflow.subworkflow_pane_prefix}.{base_key}"
-            if workflow.subworkflow_pane_prefix
-            else base_key
-        )
-        desired_by_key[pane_key] = desired_state
-    if not desired_by_key:
-        return
-
-    from forersi.utils.terminal import list_terminal_panes, report_terminal_metadata
+        pane_key = f"forersi.inner.{inner_prefix}.{base_key}" if inner_prefix else base_key
+        desired_by_key[pane_key] = (wg_name, ag_name, desired_state)
 
     with suppress(OSError, ValueError, RuntimeError, CalledProcessError):
         panes = await list_terminal_panes(workflow.terminal_session_name)
-        if not panes:
+        if panes is None:
             return
-        updates = []
+        panes_by_key: dict[str, Mapping[str, object]] = {}
         for pane in panes:
             managed_key = pane.get("managed_key")
-            pane_id = pane.get("pane_id")
-            if not isinstance(managed_key, str) or not isinstance(pane_id, str) or not pane_id:
+            if isinstance(managed_key, str) and managed_key:
+                panes_by_key[managed_key] = pane
+
+        updates = []
+        for pane_key, (wg_name, ag_name, target_state) in desired_by_key.items():
+            existing = panes_by_key.get(pane_key)
+            if existing is not None:
+                pane_id = existing.get("pane_id")
+                if not isinstance(pane_id, str) or not pane_id:
+                    continue
+                tokens = existing.get("tokens")
+                current_state = (
+                    tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
+                )
+                if current_state != target_state:
+                    updates.append(
+                        report_terminal_metadata(
+                            workflow.terminal_session_name,
+                            "pane",
+                            pane_id,
+                            {AGENT_STATE_METADATA_KEY: target_state},
+                        )
+                    )
                 continue
-            target_state = desired_by_key.get(managed_key)
-            if not target_state:
+
+            if workflow.standby or target_state == "retired":
                 continue
-            tokens = pane.get("tokens")
-            current_state = (
-                tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
+            entry_meta = uninstantiated_by_pair.get((wg_name, ag_name), {})
+            harness_val = str(entry_meta.get("harness") or "").strip()
+            model_val = str(entry_meta.get("model") or "").strip()
+            model_label = (
+                f"{harness_val}:{model_val}"
+                if harness_val and model_val
+                else (model_val or harness_val)
             )
-            if current_state == target_state:
-                continue
+            pane_label = (
+                f"{inner_prefix}:{wg_name}/{ag_name}" if inner_prefix else f"{wg_name}/{ag_name}"
+            )
+            pane_tokens: dict[str, str] = {
+                "forersi_group": wg_name,
+                "forersi_group_order": workgroup_order(wg_name),
+                "forersi_member": ag_name,
+                AGENT_STATE_METADATA_KEY: target_state,
+            }
+            if inner_prefix:
+                pane_tokens["forersi_inner_session"] = inner_prefix
             updates.append(
-                report_terminal_metadata(
+                sync_dormant_member_pane(
                     workflow.terminal_session_name,
-                    "pane",
-                    pane_id,
-                    {AGENT_STATE_METADATA_KEY: target_state},
+                    pane_key=pane_key,
+                    working_directory=workflow.session_directory,
+                    workspace_id=workflow.active_workspace_id,
+                    label=pane_label,
+                    tokens=pane_tokens,
+                    session_directory=workflow.session_directory,
+                    workgroup_name=wg_name,
+                    agent_name=ag_name,
+                    model_label=model_label,
+                    live_headless=False,
+                    hydrate_full=True,
                 )
             )
+
+        if not workflow.standby:
+            stale_candidates: list[tuple[str, str, str, str]] = []
+            for managed_key, pane in panes_by_key.items():
+                if managed_key in desired_by_key or pane.get("dormant") is not True:
+                    continue
+                tokens = pane.get("tokens")
+                if not isinstance(tokens, Mapping):
+                    continue
+                pane_inner = str(tokens.get("forersi_inner_session") or "").strip()
+                if pane_inner != inner_prefix:
+                    continue
+                wg_name = str(tokens.get("forersi_group") or "").strip()
+                ag_name = str(tokens.get("forersi_member") or "").strip()
+                terminal_id = str(pane.get("terminal_id") or "").strip()
+                if not wg_name or not ag_name or not terminal_id:
+                    continue
+                group = workflow.workgroups.workgroups_by_name.get(wg_name)
+                if group is not None and (
+                    ag_name in group.agents or f"{wg_name}/{ag_name}" in group.retired_records
+                ):
+                    continue
+                stale_candidates.append((managed_key, terminal_id, wg_name, ag_name))
+            if stale_candidates:
+                saved_pairs = await asyncio.to_thread(
+                    discover_saved_members,
+                    workflow.session_directory,
+                )
+                for managed_key, terminal_id, wg_name, ag_name in stale_candidates:
+                    if (wg_name, ag_name) in saved_pairs:
+                        continue
+                    removed = await call_terminal_rpc(
+                        workflow.terminal_session_name,
+                        "pane.remove",
+                        {"key": managed_key, "terminal_id": terminal_id},
+                    )
+                    if removed is None:
+                        await run_terminal(
+                            [
+                                "pane",
+                                "remove",
+                                "--key",
+                                managed_key,
+                                "--terminal-id",
+                                terminal_id,
+                            ],
+                            workflow.terminal_session_name,
+                            capture_output=True,
+                        )
+
         if updates:
             await asyncio.gather(*updates, return_exceptions=True)
 

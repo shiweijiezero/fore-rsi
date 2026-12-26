@@ -48,6 +48,7 @@ from forersi.agent_runtimes.quota_monitor import (
     refresh_account,
 )
 from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
+from forersi.ui.tui.tui_runner import active_terminal_session_name
 from forersi.utils.terminal import (
     call_terminal_rpc,
     ensure_terminal_pane,
@@ -918,7 +919,7 @@ async def open_harness_login_pane(
     """Open an interactive login pane in the active terminal session and return `(launched, message)`."""
     normalized_harness = normalize_budget_harness_key(harness_key)
     badge = display_harness_badge(normalized_harness)
-    term_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
+    term_session = active_terminal_session_name(root_session_directory.name)
     workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or None
     pane_label = f"登录 {badge}" if is_zh else f"login-{badge}"
     pane_key = f"forersi.login.{badge}"
