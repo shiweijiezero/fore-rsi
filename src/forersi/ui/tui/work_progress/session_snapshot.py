@@ -317,13 +317,13 @@ class SessionPollCache:
         knowledge_entries = tuple(self.knowledge_store.list_all())
         shared_entries = tuple(self.shared_docs.list_entries())
         phase_timing_context = self.phase_timing_cache.poll(raw_checkpoint=raw_ckpt)
+        discovered_subs = discover_session_subworkflows(self.session_directory)
         team_snapshot = self.read_team_snapshot(
             report_paths,
             raw_ckpt=raw_ckpt,
             phase_timing_context=phase_timing_context,
+            discovered_subworkflows=discovered_subs,
         )
-
-        discovered_subs = discover_session_subworkflows(self.session_directory)
         node_inner_sessions = resolve_node_inner_sessions(
             self.session_directory,
             self.items,
@@ -574,9 +574,19 @@ class SessionPollCache:
         *,
         raw_ckpt: Mapping[str, object] | None = None,
         phase_timing_context: SessionPhaseTimingContext | None = None,
+        discovered_subworkflows: Sequence[object] = (),
     ) -> AgentTeamSnapshot:
-        """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
+        """Read `runtime/agent_states.json` + attached sidecar states + `checkpoint.json` + pool."""
         states_sig = file_stat_signature(self.agent_states_path)
+        sidecar_paths = tuple(
+            b_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+            for b in discovered_subworkflows
+            if isinstance(b_dir := getattr(b, "directory", None), Path)
+            and b_dir.is_dir()
+            and b_dir != self.session_directory
+            and str(getattr(b, "name", "") or "").startswith("sidecar-")
+        )
+        sidecar_sigs = tuple((p, file_stat_signature(p)) for p in sidecar_paths)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
         report_names = tuple(p.name for p in report_paths)
         items_sig = tuple(
@@ -599,10 +609,23 @@ class SessionPollCache:
             if phase_timing_context is not None
             else ()
         )
-        combined_sig = (states_sig, ckpt_sig, report_names, items_sig, slots_sig, leases_sig)
+        combined_sig = (
+            states_sig,
+            sidecar_sigs,
+            ckpt_sig,
+            report_names,
+            items_sig,
+            slots_sig,
+            leases_sig,
+        )
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
+        extra_state_maps = tuple(
+            sub_map
+            for p, sig in sidecar_sigs
+            if sig is not None and isinstance(sub_map := read_json_file_dict(p), Mapping)
+        )
         if raw_ckpt is None and ckpt_sig is not None:
             raw_ckpt = read_json_file_dict(self.checkpoint_path)
         self.team_state_sig = combined_sig
@@ -614,6 +637,7 @@ class SessionPollCache:
             watchdog_review_count=len(report_paths),
             report_names=report_names,
             phase_timing_context=phase_timing_context,
+            extra_state_maps=extra_state_maps,
         )
         return self.team_snapshot
 

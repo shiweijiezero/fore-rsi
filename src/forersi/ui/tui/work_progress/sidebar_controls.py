@@ -271,6 +271,7 @@ async def focus_team_member_pane(
     panes = snapshot.get("panes")
     if not isinstance(panes, list):
         return False
+    fallback_pane_id = ""
     for raw_pane in panes:
         if not isinstance(raw_pane, Mapping):
             continue
@@ -283,20 +284,24 @@ async def focus_team_member_pane(
             for pair in raw_tokens
             if isinstance(pair, (list, tuple)) and len(pair) == 2
         }
-        if (
-            tok_map.get("forersi_group") == workgroup
-            and tok_map.get("forersi_member") == agent
-            and tok_map.get("forersi_inner_session", "") == viewed_inner
-        ):
-            focused = await call_terminal_rpc(term_session, "pane.focus", {"pane_id": pane_id})
-            if focused is None:
-                with suppress(OSError, subprocess.CalledProcessError):
-                    await run_terminal(
-                        ["pane", "focus", pane_id],
-                        term_session,
-                        capture_output=True,
-                    )
-            return True
+        if tok_map.get("forersi_group") != workgroup or tok_map.get("forersi_member") != agent:
+            continue
+        pane_inner = tok_map.get("forersi_inner_session", "")
+        if pane_inner == viewed_inner:
+            fallback_pane_id = pane_id
+            break
+        if is_root_view and pane_inner.startswith("sidecar-") and not fallback_pane_id:
+            fallback_pane_id = pane_id
+    if fallback_pane_id:
+        focused = await call_terminal_rpc(term_session, "pane.focus", {"pane_id": fallback_pane_id})
+        if focused is None:
+            with suppress(OSError, subprocess.CalledProcessError):
+                await run_terminal(
+                    ["pane", "focus", fallback_pane_id],
+                    term_session,
+                    capture_output=True,
+                )
+        return True
     return False
 
 
@@ -699,6 +704,7 @@ def render_masthead_session_status(
         if index:
             line.append("   ", style="dim")
         line.append_text(part)
+    status_widget.styles.padding = (0, 1) if segments else (0, 0)
     status_widget.update(line)
     status_widget.tooltip = Text("\n\n".join(details)) if details else None
 
@@ -709,8 +715,9 @@ def render_masthead_cost_badge(
     usage_summary: SessionUsageSummary,
     task_budgets: TaskBudgets,
     language: UiLanguage,
+    available_columns: int | None = None,
 ) -> None:
-    """Render the clickable `#session-cost` pill (cost/tokens + active runtime/time budget) in `#masthead`."""
+    """Render the clickable `#session-cost` pill, adapting cleanly to narrow viewport widths."""
     tot = usage_summary.total
     active_sec = float(usage_summary.active_seconds or 0.0)
     has_token_or_cost_cap = (
@@ -727,47 +734,85 @@ def render_masthead_cost_badge(
         return
     badge_widget.display = True
     click = {"@click": "app.show_cost"}
-    badge = Text(no_wrap=True)
-    badge.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
-    wrote_primary = False
-    if tot.has_cost or task_budgets.cost_budget is not None:
-        cost_str = format_usd(tot.cost_usd, partial=bool(usage_summary.unpriced_models))
-        badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
-        if task_budgets.cost_budget is not None:
-            badge.append(
-                f" / {format_usd(task_budgets.cost_budget)}",
-                Style(dim=True, meta=click),
-            )
-        wrote_primary = True
-    elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
-        tok_text = format_token_count(tot.total_tokens)
-        if task_budgets.token_budget is not None:
-            tok_text = f"{tok_text} / {format_token_count(task_budgets.token_budget)}"
-        badge.append(
-            translate("{tokens} tok", language).format(tokens=tok_text),
-            Style(color=COLOR_SKY, bold=True, meta=click),
-        )
-        wrote_primary = True
-    elif not has_runtime_or_time_cap:
-        badge.append(
-            f"{translate('Experiment compute', language)} {format_seconds(usage_summary.experiment_seconds)}",
-            Style(color=COLOR_AMBER, meta=click),
-        )
-        wrote_primary = True
 
-    if has_runtime_or_time_cap:
-        if wrote_primary:
-            badge.append("  ", Style(dim=True, meta=click))
-        badge.append(
-            format_seconds(round(active_sec)),
-            Style(color=COLOR_SKY, bold=True, meta=click),
-        )
-        if task_budgets.time_budget is not None:
-            badge.append(
-                f" / {format_seconds(round(task_budgets.time_budget))}",
-                Style(dim=True, meta=click),
+    def _build_candidate(
+        *,
+        include_primary_cap: bool,
+        include_time_cap: bool,
+        include_runtime: bool,
+        gap: str = "  ",
+        compact_runtime: bool = False,
+    ) -> Text:
+        cand = Text(no_wrap=True)
+        cand.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
+        wrote_primary = False
+        if tot.has_cost or task_budgets.cost_budget is not None:
+            cost_str = format_usd(tot.cost_usd, partial=bool(usage_summary.unpriced_models))
+            cand.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
+            if include_primary_cap and task_budgets.cost_budget is not None:
+                cand.append(
+                    f" / {format_usd(task_budgets.cost_budget)}",
+                    Style(dim=True, meta=click),
+                )
+            wrote_primary = True
+        elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
+            tok_text = format_token_count(tot.total_tokens)
+            if include_primary_cap and task_budgets.token_budget is not None:
+                tok_text = f"{tok_text} / {format_token_count(task_budgets.token_budget)}"
+            cand.append(
+                translate("{tokens} tok", language).format(tokens=tok_text),
+                Style(color=COLOR_SKY, bold=True, meta=click),
             )
-    badge.append("]", Style(color=COLOR_BLUE, dim=True, meta=click))
+            wrote_primary = True
+        elif not has_runtime_or_time_cap:
+            exp_dur = format_seconds(usage_summary.experiment_seconds)
+            exp_txt = (
+                exp_dur
+                if compact_runtime
+                else f"{translate('Experiment compute', language)} {exp_dur}"
+            )
+            cand.append(exp_txt, Style(color=COLOR_AMBER, meta=click))
+            wrote_primary = True
+
+        if has_runtime_or_time_cap and (include_runtime or not wrote_primary):
+            if wrote_primary:
+                cand.append(gap, Style(dim=True, meta=click))
+            rt_str = format_seconds(round(active_sec))
+            if compact_runtime:
+                rt_str = rt_str.replace(" ", "")
+            cand.append(rt_str, Style(color=COLOR_SKY, bold=True, meta=click))
+            if include_time_cap and task_budgets.time_budget is not None:
+                cap_str = format_seconds(round(task_budgets.time_budget))
+                if compact_runtime:
+                    cap_str = cap_str.replace(" ", "")
+                cand.append(f" / {cap_str}", Style(dim=True, meta=click))
+        cand.append("]", Style(color=COLOR_BLUE, dim=True, meta=click))
+        return cand
+
+    candidates = (
+        _build_candidate(include_primary_cap=True, include_time_cap=True, include_runtime=True),
+        _build_candidate(include_primary_cap=True, include_time_cap=False, include_runtime=True),
+        _build_candidate(include_primary_cap=False, include_time_cap=False, include_runtime=True),
+        _build_candidate(
+            include_primary_cap=False,
+            include_time_cap=False,
+            include_runtime=True,
+            gap=" ",
+            compact_runtime=True,
+        ),
+        _build_candidate(
+            include_primary_cap=False,
+            include_time_cap=False,
+            include_runtime=False,
+            compact_runtime=True,
+        ),
+    )
+    badge = candidates[0]
+    if available_columns is not None and available_columns > 0:
+        badge = next(
+            (cand for cand in candidates if cand.cell_len <= available_columns),
+            candidates[-1],
+        )
     badge_widget.update(badge)
 
     tooltip_lines = [translate("Click for cost & usage details", language)]

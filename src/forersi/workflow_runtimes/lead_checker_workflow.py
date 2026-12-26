@@ -595,6 +595,8 @@ class LeadCheckerPoolWorkflow[
             )
         )
         meta: dict[str, object] = {}
+        if self.has_owned_exploration_pool():
+            meta["authored_workgroups"] = [self.lead_workgroup_name]
         if pending_ids:
             meta["pool_queues"] = {self.checker_workgroup_name: pending_ids}
         if (

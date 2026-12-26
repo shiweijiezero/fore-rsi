@@ -56,8 +56,10 @@ class AgentMemberSnapshot:
     role: str
     state: str
     step: str | None = None
+    turn_started_at_seconds: float | None = None
     model: str | None = None
     effort: str | None = None
+    specialty: str | None = None
     item_ids: tuple[str, ...] = ()
     slot_stage: str | None = None
     leased_units: tuple[str, ...] = ()
@@ -114,6 +116,7 @@ def build_agent_team_snapshot(
     watchdog_review_count: int = 0,
     report_names: Sequence[str] = (),
     phase_timing_context: SessionPhaseTimingContext | None = None,
+    extra_state_maps: Sequence[Mapping[str, Any]] = (),
 ) -> AgentTeamSnapshot:
     """Merge live `agent_states.json`, `checkpoint.json`, reports, and pool items generically."""
     standby_ids = (
@@ -135,8 +138,23 @@ def build_agent_team_snapshot(
     pool_queues: dict[str, list[str]] = {}
     active_links: list[tuple[str, str]] = []
     control_pools: list[str] = []
+    authored_workgroups: list[str] = []
 
+    raw_queued_ids: list[str] = []
     if isinstance(raw_states, Mapping):
+        if isinstance(raw_qe := raw_states.get("queued_experiment_ids"), list):
+            for raw_qid in raw_qe:
+                qid_str = str(raw_qid).strip().lstrip("#")
+                if qid_str and qid_str not in raw_queued_ids:
+                    raw_queued_ids.append(qid_str)
+        if isinstance(raw_authored := raw_states.get("authored_workgroups"), list):
+            for wg_item in raw_authored:
+                if (
+                    isinstance(wg_item, str)
+                    and wg_item.strip()
+                    and wg_item.strip() not in authored_workgroups
+                ):
+                    authored_workgroups.append(wg_item.strip())
         if isinstance(raw_ctrl := raw_states.get("control_pools"), list):
             for wg_item in raw_ctrl:
                 if (
@@ -151,6 +169,11 @@ def build_agent_team_snapshot(
                     tokens = [str(x).strip() for x in q_list if str(x).strip()]
                     if tokens:
                         pool_queues[wg_key] = tokens
+        if isinstance(raw_pc := raw_states.get("pending_conclusion_ids"), list):
+            for raw_cid in raw_pc:
+                cid_str = str(raw_cid).strip().lstrip("#")
+                if cid_str and cid_str not in pending_conclusion_ids:
+                    pending_conclusion_ids.append(cid_str)
         if isinstance(raw_links := raw_states.get("active_links"), list):
             for link in raw_links:
                 if isinstance(link, Mapping):
@@ -160,9 +183,17 @@ def build_agent_team_snapshot(
                         active_links.append((src, dst))
 
     observing_cid: str | None = None
+    active_maint_cid: str | None = None
+    raw_member_states: dict[str, str] = {}
+    if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list):
+        for raw_m in raw_states["members"]:
+            if isinstance(raw_m, Mapping) and raw_m.get("agent") and raw_m.get("state"):
+                raw_member_states[str(raw_m["agent"])] = str(raw_m["state"])
     if isinstance(raw_checkpoint, Mapping):
         if obs_raw := raw_checkpoint.get("observing_candidate_id"):
             observing_cid = str(obs_raw)
+        if maint_cid_raw := raw_checkpoint.get("active_candidate_id"):
+            active_maint_cid = str(maint_cid_raw)
         for ck_key, ck_val in raw_checkpoint.items():
             if ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip():
                 role_stem = ck_key.removesuffix("_name")
@@ -175,8 +206,28 @@ def build_agent_team_snapshot(
                 )
                 role_title = infer_role_name(role_stem, {})
                 saved_members[wg_name, ag_name] = (role_title, "paused")
-                if observing_cid and role_stem == "supervisor":
-                    checkpoint_agent_items.setdefault(ag_name, observing_cid)
+                if role_stem == "supervisor":
+                    if observing_cid:
+                        checkpoint_agent_items.setdefault(ag_name, observing_cid)
+                    elif (
+                        isinstance(raw_cycle := raw_checkpoint.get("pending_cycle_state"), Mapping)
+                        and raw_cycle
+                    ):
+                        sup_stage = (
+                            "evolve_or_observe" if raw_cycle.get("diagnosis") else "diagnose_inner"
+                        )
+                        slot_meta.setdefault(ag_name, (sup_stage, None))
+                    elif raw_member_states.get(ag_name) in ("quota_exhausted", "auth_required"):
+                        sup_stage = "bootstrap_baseline" if not items else "diagnose_inner"
+                        slot_meta.setdefault(ag_name, (sup_stage, None))
+                elif role_stem == "maintainer":
+                    if active_maint_cid:
+                        checkpoint_agent_items.setdefault(ag_name, active_maint_cid)
+                    elif (
+                        isinstance(raw_stage := raw_checkpoint.get("current_stage"), str)
+                        and raw_stage.strip()
+                    ):
+                        slot_meta.setdefault(ag_name, (raw_stage.strip(), None))
             elif ck_key.endswith("_pool_agents"):
                 role_stem = ck_key.removesuffix("_pool_agents")
                 wg_name = "knowledge" if role_stem == "knowledge" else f"{role_stem}s"
@@ -272,8 +323,9 @@ def build_agent_team_snapshot(
                             unit_bucket.append(str(u))
 
     queued_ids: list[str] = []
+    actively_running_exp_ids: set[str] = set()
+    exploring_without_eval_ids: set[str] = set()
     experiment_authors: dict[str, str] = {}
-    authored_workgroups: list[str] = []
     checker_active_items: dict[str, tuple[int, str]] = {}
     for item in items:
         eid = item.exploration_id
@@ -287,7 +339,8 @@ def build_agent_team_snapshot(
         if bare_explorer:
             experiment_authors[eid] = bare_explorer
         if item.status == "queued_for_experiment" or eid in standby_ids:
-            queued_ids.append(eid)
+            if eid not in queued_ids:
+                queued_ids.append(eid)
             if (
                 eid == "0"
                 and bare_explorer
@@ -295,6 +348,7 @@ def build_agent_team_snapshot(
             ):
                 slot_meta[bare_explorer] = ("await_experiment", eid)
         elif item.status == "experimenting":
+            actively_running_exp_ids.add(eid)
             if bare_experimenter:
                 id_bucket = experimenter_items.setdefault(bare_experimenter, [])
                 if eid not in id_bucket:
@@ -305,11 +359,22 @@ def build_agent_team_snapshot(
                 and slot_meta.get(bare_explorer, (None, None))[1] is None
             ):
                 slot_meta[bare_explorer] = ("await_experiment", eid)
-        elif bare_checker and item.status in ("exploring", "mature"):
+        elif (
+            item.status == "exploring"
+            and not item.branch_stop_reason
+            and not item.experiment_result
+            and not item.measurements
+            and item.measured_at_seconds is None
+        ):
+            exploring_without_eval_ids.add(eid)
+        if bare_checker and item.status in ("exploring", "mature"):
             cand = (int(eid) if eid.isdecimal() else -1, eid)
             prior = checker_active_items.get(bare_checker)
             if prior is None or cand > prior:
                 checker_active_items[bare_checker] = cand
+    for qid in raw_queued_ids:
+        if qid not in actively_running_exp_ids and qid not in queued_ids:
+            queued_ids.append(qid)
 
     reports_by_agent: dict[str, int] = {}
     for fname in report_names:
@@ -363,17 +428,25 @@ def build_agent_team_snapshot(
                             reason=str(raw_qn.get("reason") or ""),
                         )
                     )
-    raw_list: Sequence[Any] = (
-        raw_states.get("members", ())
-        if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list)
-        else ()
-    )
-    for raw in raw_list:
+    raw_list: list[tuple[Any, bool]] = []
+    if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list):
+        raw_list.extend((entry, False) for entry in raw_states["members"])
+    for extra_map in extra_state_maps:
+        if isinstance(extra_map, Mapping):
+            if isinstance(extra_map.get("auth_required_harnesses"), list):
+                for raw_h in extra_map["auth_required_harnesses"]:
+                    if isinstance(raw_h, str) and raw_h.strip():
+                        auth_harnesses.add(raw_h.strip())
+            if isinstance(extra_map.get("members"), list):
+                raw_list.extend((entry, True) for entry in extra_map["members"])
+    for raw, from_sidecar in raw_list:
         if not isinstance(raw, Mapping):
             continue
         wg = str(raw.get("workgroup") or "")
         ag = str(raw.get("agent") or "")
         role = str(raw.get("role") or "")
+        if from_sidecar and (wg == "global" or role == "Coordinator" or (wg, ag) in seen):
+            continue
         state = str(raw.get("state") or "ready")
         if (
             state == "auth_required"
@@ -413,6 +486,18 @@ def build_agent_team_snapshot(
         is_resource_pool = wg == "experimenters" or bool(units)
         if state == "ready" and wg != "global" and role != "Coordinator" and step_name:
             state = "running"
+        raw_turn_start = raw.get("turn_started_at_seconds")
+        turn_started = (
+            float(raw_turn_start)
+            if (
+                isinstance(raw_turn_start, int | float)
+                and not isinstance(raw_turn_start, bool)
+                and float(raw_turn_start) >= 0.0
+            )
+            else None
+        )
+        raw_specialty = raw.get("specialty")
+        specialty = raw_specialty.strip() or None if isinstance(raw_specialty, str) else None
         members.append(
             AgentMemberSnapshot(
                 workgroup=wg,
@@ -420,8 +505,10 @@ def build_agent_team_snapshot(
                 role=role,
                 state=state,
                 step=step_name,
+                turn_started_at_seconds=turn_started,
                 model=str(raw["model"]) if raw.get("model") else None,
                 effort=str(raw["effort"]) if raw.get("effort") else None,
+                specialty=specialty,
                 item_ids=member_item_ids,
                 slot_stage=stage,
                 leased_units=units if is_resource_pool else (),
@@ -493,6 +580,51 @@ def build_agent_team_snapshot(
                     monitoring_gpu=monitoring_gpu if is_resource_pool else False,
                 )
             )
+
+    if not authored_workgroups:
+        if isinstance(raw_checkpoint, Mapping):
+            if "explorer_pool_slots" in raw_checkpoint:
+                authored_workgroups.append("explorers")
+            if raw_checkpoint.get("supervisor_name"):
+                authored_workgroups.append("supervisors")
+            if raw_checkpoint.get("maintainer_name"):
+                authored_workgroups.append("maintainers")
+        if not authored_workgroups:
+            ctrl_set = set(control_pools)
+            for candidate_wg in ("explorers", "supervisors", "maintainers"):
+                if candidate_wg not in ctrl_set and any(
+                    m.workgroup == candidate_wg for m in members
+                ):
+                    authored_workgroups.append(candidate_wg)
+
+    for m in members:
+        if (
+            m.state not in ("running", "queued")
+            and (m.slot_stage == "await_experiment" or m.step == "await_experiment")
+            and (
+                for_await_ids := [
+                    cid
+                    for cid in m.item_ids
+                    if cid in exploring_without_eval_ids and cid not in queued_ids
+                ]
+            )
+        ):
+            queued_ids.extend(for_await_ids)
+
+    if "checkers" in pool_queues:
+        active_checker_tokens = {
+            f"#{cid.lstrip('#')}"
+            for m in members
+            if (m.workgroup == "checkers" or m.role == "Checker") and m.state == "running"
+            for cid in m.item_ids
+            if cid
+        }
+        if active_checker_tokens:
+            remaining_chk = [t for t in pool_queues["checkers"] if t not in active_checker_tokens]
+            if remaining_chk:
+                pool_queues["checkers"] = remaining_chk
+            else:
+                pool_queues.pop("checkers", None)
 
     if explorer_slots is not None and isinstance(explorer_slots[1], int):
         active_explorers = {
