@@ -630,19 +630,28 @@ class ForersiMaintainWorkflow(
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Persist Watchdog-tuned `knowledge_curation_interval` on `ForersiMaintainCheckpoint`."""
+        """Persist Watchdog-tuned knowledge and reflection cadences on `ForersiMaintainCheckpoint`."""
         _ = (max_inflight_syntheses, min_non_merge_nodes_between_syntheses, impasse_restudy_streak)
-        if knowledge_curation_interval is None:
+        applied: dict[str, int] = {}
+        if knowledge_curation_interval is not None:
+            clean_kb = max(0, int(knowledge_curation_interval))
+            self.checkpoint.knowledge_curation_interval_override = clean_kb
+            applied["knowledge_curation_interval"] = clean_kb
+        if watchdog_reflection_interval is not None:
+            clean_wd = max(0, int(watchdog_reflection_interval))
+            self.checkpoint.watchdog_reflection_interval_override = clean_wd
+            applied["watchdog_reflection_interval"] = clean_wd
+        if not applied:
             return {}
-        clean_kb = max(0, int(knowledge_curation_interval))
-        self.checkpoint.knowledge_curation_interval_override = clean_kb
         rev = self.task.current_task
         self.checkpoint.exploration_policy_revision = rev.revision_number if rev is not None else 1
         self.save_checkpoint()
-        self.notify_knowledge_curation_progress()
+        if "knowledge_curation_interval" in applied:
+            self.notify_knowledge_curation_progress()
         self.request_report_refresh()
-        return {"knowledge_curation_interval": clean_kb}
+        return applied
 
     def notify_knowledge_curation_progress(self) -> None:
         """Wake `AttachedKnowledgeLiveSidecar` to check settled maintenance candidates."""

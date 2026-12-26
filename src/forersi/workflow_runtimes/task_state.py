@@ -33,6 +33,7 @@ DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
 DEFAULT_IMPASSE_RESTUDY_STREAK = 3
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 3
+DEFAULT_WATCHDOG_REFLECTION_INTERVAL = 5
 
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
@@ -60,6 +61,7 @@ __all__ = [
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -167,16 +169,17 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, restudy, and live knowledge cadence."""
+    """Resolved search-tree synthesis concurrency, merge spacing, restudy, knowledge, and Watchdog reflection cadence."""
 
     max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
     min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
     impasse_restudy_streak: int = DEFAULT_IMPASSE_RESTUDY_STREAK
     knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
+    watchdog_reflection_interval: int = DEFAULT_WATCHDOG_REFLECTION_INTERVAL
     has_overrides: bool = False
 
     def format_summary(self, *, is_zh: bool = False) -> str:
-        """Format active exploration cadence, restudy, and live knowledge thresholds in plain words."""
+        """Format active exploration cadence, restudy, knowledge, and Watchdog reflection thresholds."""
         if is_zh:
             merge_cap = (
                 "暂停多父合流（`max_inflight_syntheses=0`）"
@@ -188,12 +191,17 @@ class ExplorationCadencePolicy:
                 if self.knowledge_curation_interval == 0
                 else f"场内知识整理步长 `{self.knowledge_curation_interval}`"
             )
+            wd_cap = (
+                "看门狗周期战略反思关闭（`watchdog_reflection_interval=0`）"
+                if self.watchdog_reflection_interval == 0
+                else f"看门狗战略反思步长 `{self.watchdog_reflection_interval}`"
+            )
             source = "（含运行时动态调整）" if self.has_overrides else ""
             return (
                 f"{merge_cap}，合流最小非合并节点间隔 "
                 f"`{self.min_non_merge_nodes_between_syntheses}`，"
                 f"卡点重学连续无进展阈值 `{self.impasse_restudy_streak}`，"
-                f"{kb_cap}{source}"
+                f"{kb_cap}，{wd_cap}{source}"
             )
         merge_cap = (
             "multi-parent merges paused (`max_inflight_syntheses=0`)"
@@ -205,12 +213,17 @@ class ExplorationCadencePolicy:
             if self.knowledge_curation_interval == 0
             else f"live knowledge interval `{self.knowledge_curation_interval}`"
         )
+        wd_cap = (
+            "watchdog owner reflection disabled (`watchdog_reflection_interval=0`)"
+            if self.watchdog_reflection_interval == 0
+            else f"watchdog owner reflection every `{self.watchdog_reflection_interval}` check-ins"
+        )
         source = " (live runtime override active)" if self.has_overrides else ""
         return (
             f"{merge_cap}, min non-merge spacing "
             f"`{self.min_non_merge_nodes_between_syntheses}`, "
             f"impasse restudy streak `{self.impasse_restudy_streak}`, "
-            f"{kb_cap}{source}"
+            f"{kb_cap}, {wd_cap}{source}"
         )
 
 
@@ -778,6 +791,11 @@ def parse_task_exploration_policy(
             minimum=0,
             default=DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
         ),
+        watchdog_reflection_interval=_coerce_non_negative_int(
+            constraints.get("watchdog_reflection_interval"),
+            minimum=0,
+            default=DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+        ),
     )
 
 
@@ -881,6 +899,7 @@ def resolve_exploration_cadence_policy(
     raw_ovr_gap = ckpt.get("min_non_merge_nodes_between_syntheses_override")
     raw_ovr_streak = ckpt.get("impasse_restudy_streak_override")
     raw_ovr_kb = ckpt.get("knowledge_curation_interval_override")
+    raw_ovr_wd = ckpt.get("watchdog_reflection_interval_override")
     ovr_max = (
         int(raw_ovr_max)
         if isinstance(raw_ovr_max, int) and not isinstance(raw_ovr_max, bool) and raw_ovr_max >= 0
@@ -903,7 +922,18 @@ def resolve_exploration_cadence_policy(
         if isinstance(raw_ovr_kb, int) and not isinstance(raw_ovr_kb, bool) and raw_ovr_kb >= 0
         else None
     )
-    if ovr_max is None and ovr_gap is None and ovr_streak is None and ovr_kb is None:
+    ovr_wd = (
+        int(raw_ovr_wd)
+        if isinstance(raw_ovr_wd, int) and not isinstance(raw_ovr_wd, bool) and raw_ovr_wd >= 0
+        else None
+    )
+    if (
+        ovr_max is None
+        and ovr_gap is None
+        and ovr_streak is None
+        and ovr_kb is None
+        and ovr_wd is None
+    ):
         return declared_now
 
     raw_policy_rev = ckpt.get("exploration_policy_revision")
@@ -930,22 +960,30 @@ def resolve_exploration_cadence_policy(
                 != declared_at_override.knowledge_curation_interval
             ):
                 ovr_kb = None
+            if (
+                declared_now.watchdog_reflection_interval
+                != declared_at_override.watchdog_reflection_interval
+            ):
+                ovr_wd = None
 
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
     eff_streak = ovr_streak if ovr_streak is not None else declared_now.impasse_restudy_streak
     eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
+    eff_wd = ovr_wd if ovr_wd is not None else declared_now.watchdog_reflection_interval
     has_overrides = (
         (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
         or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
         or (ovr_streak is not None and ovr_streak != declared_now.impasse_restudy_streak)
         or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
+        or (ovr_wd is not None and ovr_wd != declared_now.watchdog_reflection_interval)
     )
     return ExplorationCadencePolicy(
         max_inflight_syntheses=eff_max,
         min_non_merge_nodes_between_syntheses=eff_gap,
         impasse_restudy_streak=eff_streak,
         knowledge_curation_interval=eff_kb,
+        watchdog_reflection_interval=eff_wd,
         has_overrides=has_overrides,
     )
 

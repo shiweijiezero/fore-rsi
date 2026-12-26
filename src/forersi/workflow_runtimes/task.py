@@ -42,6 +42,7 @@ from forersi.workflow_runtimes.task_state import (
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
@@ -75,6 +76,7 @@ __all__ = [
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -242,6 +244,15 @@ class TaskConstraints(BaseModel):
             "`sidecar-knowledge-live` curation waves into `<session>/knowledge/` "
             "(defaults to `3`; set to `0` to disable automatic live and default closeout curation "
             "at zero background overhead, responding only to explicit manual flushes)."
+        ),
+    )
+    watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+        description=(
+            "Number of Watchdog (or outer Supervisor) check-ins between full-owner strategic "
+            "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
+            "set to `0` to disable periodic strategic reflection while keeping lean incremental "
+            "circuit-breaker check-ins active)."
         ),
     )
 
@@ -488,6 +499,7 @@ class Task:
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
     ) -> TaskRevision | None:
         """Persist updated runtime preferences or cadence policy without clearing stops or starting clocks."""
         self.reload_external_revisions()
@@ -525,6 +537,12 @@ class Task:
                 raise ValueError("`knowledge_curation_interval` must be >= 0.")
             if current_constraints.knowledge_curation_interval != clean_kb_interval:
                 constraint_updates["knowledge_curation_interval"] = clean_kb_interval
+        if watchdog_reflection_interval is not None:
+            clean_wd_interval = int(watchdog_reflection_interval)
+            if clean_wd_interval < 0:
+                raise ValueError("`watchdog_reflection_interval` must be >= 0.")
+            if current_constraints.watchdog_reflection_interval != clean_wd_interval:
+                constraint_updates["watchdog_reflection_interval"] = clean_wd_interval
 
         updates: dict[str, object] = {}
         if constraint_updates:

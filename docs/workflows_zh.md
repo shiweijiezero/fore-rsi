@@ -24,7 +24,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中盲审基线、历史导入、候选晋级与知识修订差异 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
-| 通用子工作流 | `sidecar-watchdog` | 按物理异常脉冲与自主调节的唤醒阈值巡检，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
+| 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次将全角色实验证据整理进 `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | 通用子工作流 | `sidecar-knowledge-survey` | 交叉核验外部开源仓库、完整论文与 Issue 历史，构建领域知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
@@ -206,11 +206,11 @@ super().__init__(
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
 | 同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 剥离工具输出噪音后的完整压缩前问答或步骤结论，经 `compaction_reanchor_paths()` 注入 |
-| 正常水位换班 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、跨 `-1..-k` 全棒次关键决策与已证伪死路、席位持久工作记录及实时 `shared/` 现场 |
+| 正常水位换班与配额耗尽切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、跨 `-1..-k` 全棒次关键决策与已证伪死路、席位持久工作记录及实时 `shared/` 现场 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合多路并行探索、实验评测与盲审晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类继承已挂载 `knowledge/` 知识包与 `SharedCache` 外部源码论文的双源调研流程，将一切知识卡片与前序结论视为需经 15 秒内本地探针检验的先验假设，并在反证出现时交由 `sidecar-knowledge-live` 原地修正；同时继承同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定，用少量代码即可叠加领域提示词、知识包与提交校验：
+如果任务符合多路并行探索、实验评测与盲审晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类继承已挂载 `knowledge/` 知识包（除 `index.md` 索引外一并读取九小节 `<category>/<slug>.md` 正文及同名 `<category>/<slug>/` 配套代码与探针）与 `SharedCache` 外部源码论文的双源调研流程；全角色将一切知识卡片、配套脚本、技能手册、论文、上游或厂商算子库及前序结论视为需经 15 秒内本地探针检验的先验假设，并在反证出现时交由 `sidecar-knowledge-live` 原地修正；同时继承同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定，用少量代码即可叠加领域提示词、知识包与提交校验：
 
 ```python
 from pathlib import Path

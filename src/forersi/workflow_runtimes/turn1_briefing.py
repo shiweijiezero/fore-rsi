@@ -102,6 +102,7 @@ __all__ = [
     "Turn1Briefing",
     "VerifiedFact",
     "build_agent_compaction_note",
+    "build_default_boundary_briefing",
     "check_boundary_rotation_due",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",

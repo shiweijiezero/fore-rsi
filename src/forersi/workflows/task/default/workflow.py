@@ -89,6 +89,7 @@ from forersi.workflow_runtimes.task_state import (
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     ExplorationCadencePolicy,
     read_reference_landmarks,
 )
@@ -786,25 +787,34 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if constraints is not None
             else DEFAULT_KNOWLEDGE_CURATION_INTERVAL
         )
+        base_wd = (
+            int(constraints.watchdog_reflection_interval)
+            if constraints is not None
+            else DEFAULT_WATCHDOG_REFLECTION_INTERVAL
+        )
         ovr_max = self.checkpoint.max_inflight_syntheses_override
         ovr_gap = self.checkpoint.min_non_merge_nodes_between_syntheses_override
         ovr_streak = self.checkpoint.impasse_restudy_streak_override
         ovr_kb = self.checkpoint.knowledge_curation_interval_override
+        ovr_wd = self.checkpoint.watchdog_reflection_interval_override
         eff_max = max(0, int(ovr_max)) if ovr_max is not None else max(0, base_max)
         eff_gap = max(0, int(ovr_gap)) if ovr_gap is not None else max(0, base_gap)
         eff_streak = max(1, int(ovr_streak)) if ovr_streak is not None else max(1, base_streak)
         eff_kb = max(0, int(ovr_kb)) if ovr_kb is not None else max(0, base_kb)
+        eff_wd = max(0, int(ovr_wd)) if ovr_wd is not None else max(0, base_wd)
         has_overrides = (
             (ovr_max is not None and eff_max != base_max)
             or (ovr_gap is not None and eff_gap != base_gap)
             or (ovr_streak is not None and eff_streak != base_streak)
             or (ovr_kb is not None and eff_kb != base_kb)
+            or (ovr_wd is not None and eff_wd != base_wd)
         )
         return ExplorationCadencePolicy(
             max_inflight_syntheses=eff_max,
             min_non_merge_nodes_between_syntheses=eff_gap,
             impasse_restudy_streak=eff_streak,
             knowledge_curation_interval=eff_kb,
+            watchdog_reflection_interval=eff_wd,
             has_overrides=has_overrides,
         )
 
@@ -824,6 +834,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             or ckpt.min_non_merge_nodes_between_syntheses_override is not None
             or ckpt.impasse_restudy_streak_override is not None
             or ckpt.knowledge_curation_interval_override is not None
+            or ckpt.watchdog_reflection_interval_override is not None
         )
         if not has_any_override:
             ckpt.exploration_policy_revision = 0
@@ -857,12 +868,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ckpt.impasse_restudy_streak_override = None
             if prev_c.knowledge_curation_interval != curr_c.knowledge_curation_interval:
                 ckpt.knowledge_curation_interval_override = None
+            if prev_c.watchdog_reflection_interval != curr_c.watchdog_reflection_interval:
+                ckpt.watchdog_reflection_interval_override = None
 
         still_has_override = (
             ckpt.max_inflight_syntheses_override is not None
             or ckpt.min_non_merge_nodes_between_syntheses_override is not None
             or ckpt.impasse_restudy_streak_override is not None
             or ckpt.knowledge_curation_interval_override is not None
+            or ckpt.watchdog_reflection_interval_override is not None
         )
         ckpt.exploration_policy_revision = rev.revision_number if still_has_override else 0
 
@@ -873,8 +887,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis, restudy, and live-knowledge cadence overrides."""
+        """Atomically persist Watchdog-tuned synthesis, restudy, knowledge, and reflection cadence overrides."""
         applied: dict[str, int] = {}
         if max_inflight_syntheses is not None:
             clean_max = max(0, int(max_inflight_syntheses))
@@ -892,6 +907,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             clean_kb = max(0, int(knowledge_curation_interval))
             self.checkpoint.knowledge_curation_interval_override = clean_kb
             applied["knowledge_curation_interval"] = clean_kb
+        if watchdog_reflection_interval is not None:
+            clean_wd = max(0, int(watchdog_reflection_interval))
+            self.checkpoint.watchdog_reflection_interval_override = clean_wd
+            applied["watchdog_reflection_interval"] = clean_wd
         if not applied:
             return {}
         rev = self.task.current_task
@@ -3108,6 +3127,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
+            "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
 
     def active_prompt_context(self, exploration_id: str | None = None) -> dict[str, object]:

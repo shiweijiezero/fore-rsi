@@ -49,10 +49,12 @@ from forersi.workflow_runtimes.metric_comparisons import (
     compute_ancestors_map,
     format_declared_expected_vs_parents,
 )
+from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
 from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.turn1_briefing import (
     Turn1Briefing,
     VerifiedFact,
+    build_default_boundary_briefing,
     rebind_pending_turn1_briefing,
     write_pending_turn1_briefing,
 )
@@ -3135,12 +3137,14 @@ class ExperimentLeaseTable:
         error: AgentQuotaExhaustedError,
     ) -> None:
         """Fail over onto backup quota when available, or pause `agent` in place with its leases intact."""
+        prior_short = agent.agent_name if agent is not None else ""
+        successor_short = ""
 
-        def handoff_leases_before_replace() -> None:
+        async def handoff_leases_before_replace() -> None:
+            nonlocal successor_short
             if agent is None:
                 return
             prior_full = agent.get_full_name()
-            prior_short = agent.agent_name
             cfg = agent.agent_runtime.agent_config
             prior_slot = self.workflow.agent_scheduler.active_agents.get(agent)
             prior_settings: ModelSettings = (
@@ -3148,8 +3152,21 @@ class ExperimentLeaseTable:
                 if prior_slot is not None
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
+            await asyncio.to_thread(
+                persist_rotation_seat_heritage,
+                agent,
+                predecessor_member=prior_full,
+            )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
-            briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
+            briefing = (
+                self._build_lease_handoff_briefing(agent)
+                if has_owned
+                else await asyncio.to_thread(
+                    build_default_boundary_briefing,
+                    agent,
+                    kind="boundary",
+                )
+            )
             matched_worker_idx: int | None = None
             for w_idx, live in list(self._live_worker_agents.items()):
                 if live is agent:
@@ -3159,9 +3176,10 @@ class ExperimentLeaseTable:
                         w_idx < len(self.saved_agent_names)
                         and self.saved_agent_names[w_idx] == prior_short
                     ):
-                        self.saved_agent_names[w_idx] = (
-                            agent.workgroup.allocate_successor_member_name(prior_short)
+                        successor_short = agent.workgroup.allocate_successor_member_name(
+                            prior_short
                         )
+                        self.saved_agent_names[w_idx] = successor_short
             target_w_idx = 0 if matched_worker_idx is None else matched_worker_idx
             self._preferred_worker_settings[target_w_idx] = (
                 prior_settings,
@@ -3170,19 +3188,18 @@ class ExperimentLeaseTable:
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:
                     lease.owner = ""
-            if briefing is not None:
-                write_pending_turn1_briefing(
-                    self.workflow.workflow_runtime_directory,
-                    prior_full,
-                    kind="boundary",
-                    reason=f"Quota failover from {prior_full}: {error}",
-                    role=agent.role_name,
-                    slot_reserved=True,
-                    briefing=briefing,
-                )
-                self._pending_handoff_by_worker[
-                    0 if matched_worker_idx is None else matched_worker_idx
-                ] = prior_full
+            write_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                prior_full,
+                kind="boundary",
+                reason=f"Quota failover from {prior_full}: {error}",
+                role=agent.role_name,
+                slot_reserved=True,
+                briefing=briefing,
+                predecessor_member=prior_full,
+                ledger_member=prior_full,
+            )
+            self._pending_handoff_by_worker[target_w_idx] = prior_full
 
         if not await self.workflow.resolve_quota_exhaustion(
             agent,
@@ -3192,5 +3209,12 @@ class ExperimentLeaseTable:
         ):
             raise error
         if agent is not None:
+            if (
+                prior_short
+                and successor_short
+                and (moved_inbox := agent.workgroup.saved_inboxes.pop(prior_short, None))
+            ):
+                agent.workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+                self.workflow.save_checkpoint()
             self.notify_queue()
         return None

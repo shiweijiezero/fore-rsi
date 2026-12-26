@@ -24,7 +24,7 @@ Each built-in workflow documents its own roles, directory conventions, and exten
 | Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, candidate promotions, and knowledge diffs in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
-| Sidecar | `sidecar-watchdog` | Wakes on physical anomalies and self-tuned wakeup thresholds to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
+| Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | Sidecar | `sidecar-knowledge-live` | Synthesizes settled empirical trajectories into `<session>/knowledge/` during live task runs | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
@@ -206,11 +206,11 @@ When passing large artifacts or evaluations between workgroups, write them to fi
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
 | Intra-seat auto-compaction | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | Full noise-stripped pre-compaction dialogue or step conclusions passed via `compaction_reanchor_paths()` |
-| Healthy boundary rotation | `briefings/<seat>_shift_heritage.md`, `briefings/<seat_base>_lineage_heritage.md`, `registers/<seat>.md` | Predecessor visible Q&A, cumulative cross-generation (`-1..-k`) decisions and dead ends, seat register, and live `shared/` state |
+| Healthy boundary rotation or quota failover | `briefings/<seat>_shift_heritage.md`, `briefings/<seat_base>_lineage_heritage.md`, `registers/<seat>.md` | Predecessor visible Q&A, cumulative cross-generation (`-1..-k`) decisions and dead ends, seat register, and live `shared/` state |
 
 ## Extend `TaskDefaultWorkflow`
 
-If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. Subclasses inherit dual-engine primary research across mounted `knowledge/` packages and external repositories or papers cached in `SharedCache`, treating every article and prior result as a falsifiable hypothesis tested with a local probe under 15 seconds on current code and flagging disproved cards for `sidecar-knowledge-live` repair. They also inherit multi-candidate co-leasing, fast JSON report settlement, and `shared/` probe conventions while letting you layer domain prompts, knowledge packages, and validation hooks in a small package:
+If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. Subclasses inherit dual-engine primary research across mounted `knowledge/` packages (reading full nine-section `<category>/<slug>.md` articles and `<category>/<slug>/` companion scripts beyond `index.md`) and external repositories or papers cached in `SharedCache`. Every role treats all knowledge articles, companion probes, skills, papers, upstream or vendor libraries, and prior records as falsifiable hypotheses tested with a local probe under 15 seconds on current code and flags disproved cards for `sidecar-knowledge-live` repair. They also inherit multi-candidate co-leasing, fast JSON report settlement, and `shared/` probe conventions while letting you layer domain prompts, knowledge packages, and validation hooks in a small package:
 
 ```python
 from pathlib import Path

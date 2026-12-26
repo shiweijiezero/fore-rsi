@@ -140,6 +140,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "min_non_merge_nodes_between_syntheses": True,
         "impasse_restudy_streak": True,
         "knowledge_curation_interval": True,
+        "watchdog_reflection_interval": True,
     },
     "extra_knowledge": True,
 }

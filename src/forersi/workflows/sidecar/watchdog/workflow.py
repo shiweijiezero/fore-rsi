@@ -52,21 +52,27 @@ from forersi.workflow_runtimes.subworkflows import (
 from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
+from forersi.workflow_runtimes.task_state import (
+    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+    parse_task_exploration_policy,
+    read_latest_task_revision_with_number,
+    read_task_revision_by_number,
+    resolve_exploration_cadence_policy,
+)
 
 from . import PROMPTS_DIR
 from .checkpoint import (
     AUDITORS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     SidecarWatchdogCheckpoint,
+    format_active_wake_policy_summary,
 )
-from .watchdog_loop import (
+from .tools import (
     AuditorAgent,
     CoordinatorAgent,
-    format_active_wake_policy_summary,
     resolve_target_task_declaration_path,
-    run_watchdog_loop,
 )
+from .watchdog_loop import run_watchdog_loop
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -401,6 +407,10 @@ class SidecarWatchdogWorkflow(
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
         )
         policy = resolve_exploration_cadence_policy(inner_dir or target_root)
+        reflection_interval = self.effective_watchdog_reflection_interval(
+            target_root,
+            inner_dir=inner_dir,
+        )
         return {
             **inherited,
             "session_directory": self.session_directory,
@@ -430,11 +440,69 @@ class SidecarWatchdogWorkflow(
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
+            "watchdog_reflection_interval": reflection_interval,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,
             ),
         }
+
+    def effective_watchdog_reflection_interval(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> int:
+        """Resolve active `watchdog_reflection_interval` (`0` disables periodic owner reflection)."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        resolved_inner = inner_dir or self.resolve_managed_inner_session_dir(resolved_target)
+        policy_root = resolved_inner or resolved_target
+        latest_num, latest_payload = read_latest_task_revision_with_number(policy_root)
+        local_override = self.checkpoint.watchdog_reflection_interval_override
+        if local_override is not None:
+            rec_rev = self.checkpoint.reflection_policy_revision
+            if rec_rev > 0 and latest_num > rec_rev and latest_payload is not None:
+                prior_payload = read_task_revision_by_number(policy_root, rec_rev)
+                if (
+                    prior_payload is not None
+                    and parse_task_exploration_policy(latest_payload).watchdog_reflection_interval
+                    != parse_task_exploration_policy(prior_payload).watchdog_reflection_interval
+                ):
+                    self.checkpoint.watchdog_reflection_interval_override = None
+                    self.checkpoint.reflection_policy_revision = 0
+                    local_override = None
+        if local_override is not None:
+            return max(0, int(local_override))
+        if latest_num > 0:
+            return resolve_exploration_cadence_policy(
+                policy_root,
+                revision_payload=latest_payload,
+                revision_number=latest_num,
+            ).watchdog_reflection_interval
+        own_rev = self.task.current_task
+        if own_rev is not None:
+            return max(0, int(own_rev.task_submission.constraints.watchdog_reflection_interval))
+        return DEFAULT_WATCHDOG_REFLECTION_INTERVAL
+
+    def apply_local_reflection_interval_override(
+        self,
+        interval: int,
+        *,
+        target_dir: Path | None = None,
+        inner_dir: Path | None = None,
+    ) -> int:
+        """Persist a live `watchdog_reflection_interval` override on `SidecarWatchdogCheckpoint`."""
+        clean_val = max(0, int(interval))
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        policy_root = inner_dir or self.resolve_managed_inner_session_dir(resolved_target) or resolved_target
+        latest_num, _ = read_latest_task_revision_with_number(policy_root)
+        self.checkpoint.watchdog_reflection_interval_override = clean_val
+        self.checkpoint.reflection_policy_revision = latest_num if latest_num > 0 else 1
+        return clean_val
 
     # ------------------------------------------------------------------
     # Target-session binding, parent sync, member provisioning, and prompt rendering

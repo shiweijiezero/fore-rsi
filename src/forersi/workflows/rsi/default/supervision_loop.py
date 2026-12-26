@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
     read_task_stop,
+    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -404,14 +405,28 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 for token in ("rolled_back", "rejected", "kick", "rework", "stagnation")
             )
         )
+        next_review_num = workflow.checkpoint.supervisor_review_number + 1
+        policy_root = inner_dir if inner_dir is not None and inner_dir.is_dir() else workflow.session_directory
+        active_cadence = resolve_exploration_cadence_policy(policy_root)
+        refl_interval = active_cadence.watchdog_reflection_interval
+        is_owner_reflection_turn = (
+            refl_interval > 0 and next_review_num > 0 and next_review_num % refl_interval == 0
+        )
+        reflection_cycle_number = (
+            next_review_num // refl_interval if is_owner_reflection_turn else 0
+        )
         replenish_principles = should_replenish_full_principles(
-            turn_index=workflow.checkpoint.supervisor_review_number + 1,
+            turn_index=next_review_num,
             compacted=compacted_now,
             stage_inflection=rsi_inflection,
         )
         launch_defaults = await asyncio.to_thread(build_inner_launch_defaults, workflow)
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
+            "supervisor_review_number": next_review_num,
+            "watchdog_reflection_interval": refl_interval,
+            "is_owner_reflection_turn": is_owner_reflection_turn,
+            "reflection_cycle_number": reflection_cycle_number,
             "task_file": rev.revision_file_path.resolve(),
             "output_directory": output_root,
             "active_inner_session": workflow.checkpoint.active_inner_session,
@@ -1442,7 +1457,7 @@ def build_supervisor_observe_briefing(
                 fact=(
                     f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`; "
                     f"read `{inner_dir / 'shared' / 'target_profile.md'}`, "
-                    f"`{inner_dir / 'knowledge' / 'index.md'}`, "
+                    f"`{inner_dir / 'knowledge'}` (`index.md`, 9-section `<category>/<slug>.md` cards, and `<category>/<slug>/` companion files), "
                     f"`{inner_dir / 'shared' / 'reference_landmarks.json'}`, "
                     f"`{inner_dir / 'workspaces'}`, and `{inner_dir / 'explorations'}` raw `artifacts/` directly."
                 ),

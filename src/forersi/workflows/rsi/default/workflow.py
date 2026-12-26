@@ -689,6 +689,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "impasse_restudy_streak": policy.impasse_restudy_streak,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
+            "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
 
     def reference_session_directories(self) -> frozenset[Path]:
@@ -1425,8 +1426,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         min_non_merge_nodes_between_syntheses: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Apply Watchdog live-knowledge cadence locally and forward inner-task cadence updates."""
+        """Apply Watchdog cadence overrides locally and forward inner-task cadence updates."""
         applied: dict[str, int] = {}
         if max_inflight_syntheses is not None:
             applied["max_inflight_syntheses"] = max(0, int(max_inflight_syntheses))
@@ -1440,11 +1442,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             clean_kb = max(0, int(knowledge_curation_interval))
             applied["knowledge_curation_interval"] = clean_kb
             self.checkpoint.knowledge_curation_interval_override = clean_kb
+        if watchdog_reflection_interval is not None:
+            clean_wd = max(0, int(watchdog_reflection_interval))
+            applied["watchdog_reflection_interval"] = clean_wd
+            self.checkpoint.watchdog_reflection_interval_override = clean_wd
+        if "knowledge_curation_interval" in applied or "watchdog_reflection_interval" in applied:
             rev = self.task.current_task
             self.checkpoint.exploration_policy_revision = (
                 rev.revision_number if rev is not None else 1
             )
             self.save_checkpoint()
+        if "knowledge_curation_interval" in applied:
             self.notify_knowledge_curation_progress()
         if not applied:
             return {}
@@ -1463,13 +1471,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         ),
                         impasse_restudy_streak=applied.get("impasse_restudy_streak"),
                         knowledge_curation_interval=applied.get("knowledge_curation_interval"),
+                        watchdog_reflection_interval=applied.get("watchdog_reflection_interval"),
                     )
                     return applied
-        return (
-            {"knowledge_curation_interval": applied["knowledge_curation_interval"]}
-            if "knowledge_curation_interval" in applied
-            else {}
-        )
+        return {
+            key: applied[key]
+            for key in ("knowledge_curation_interval", "watchdog_reflection_interval")
+            if key in applied
+        }
 
     def notify_knowledge_curation_progress(self) -> None:
         """Wake `AttachedKnowledgeLiveSidecar` when outer workflow candidates settle."""
