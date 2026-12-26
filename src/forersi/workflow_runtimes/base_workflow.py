@@ -214,7 +214,7 @@ class BaseWorkflow(ABC):
     Storage layout exposed to every workflow:
         `self.session_directory`          — `<output-dir>/<session>/` (user-facing deliverables root)
         `self.runtime_directory`          — `<session>/runtime/` (host, harness, and task state)
-        `self.workflow_runtime_directory` — `<session>/runtime/workflow/` (workflow checkpoints & drafts)
+        `self.workflow_runtime_directory` — `<session>/runtime/workflow/` (workflow checkpoints)
         `self.cache_directory`            — `<cache-dir>/` (cross-session reusable cache root)
         `self.shared_cache`               — typed `SharedCache` view over `self.cache_directory`
 

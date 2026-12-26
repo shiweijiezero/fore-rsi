@@ -1281,9 +1281,7 @@ class ProgressDetails(Vertical):
             if record_item is not None:
                 cleaned_record = clean_inline_record_markdown(
                     raw_text,
-                    exploration_id=record_item.exploration_id,
-                    name=record_item.name,
-                    description=record_item.description,
+                    item=record_item,
                 )
                 norm_record = normalize_prose_markdown(cleaned_record)
                 prewarmed_record = (

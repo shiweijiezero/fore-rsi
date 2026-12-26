@@ -41,18 +41,23 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     ExplorationItemStatus,
     ExplorationNameInput,
     ExplorationSubmission,
+    ParsedExplorationRecord,
     SessionProgress,
     format_compact_duration,
     format_item_execution_efficiency,
     format_minute_duration,
     format_seconds,
     merge_closed_active_work_interval,
+    parse_exploration_record,
     record_markdown,
     summarize_evaluation_turnaround_telemetry,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool, PoolChangeMonitor
-from forersi.workflow_runtimes.exploration_pool.sqlite_store import database_commit_token
+from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
+    database_commit_token,
+    sync_rebased_exploration_files,
+)
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
@@ -72,6 +77,7 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationPool",
     "ExplorationSubmission",
+    "ParsedExplorationRecord",
     "PoolChangeMonitor",
     "SessionProgress",
     "SynthesisCadenceSummary",
@@ -96,10 +102,12 @@ __all__ = [
     "map_superseded_parents",
     "measure_self_retire_escalation",
     "merge_closed_active_work_interval",
+    "parse_exploration_record",
     "record_markdown",
     "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
+    "sync_rebased_exploration_files",
     "validate_and_select_parent_anchors",
 ]

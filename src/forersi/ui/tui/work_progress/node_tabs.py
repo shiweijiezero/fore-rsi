@@ -30,7 +30,10 @@ from forersi.reporting import (
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from forersi.workflow_runtimes.exploration_pool import format_minute_duration
+from forersi.workflow_runtimes.exploration_pool import (
+    format_minute_duration,
+    parse_exploration_record,
+)
 
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
@@ -103,6 +106,11 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     if item.analysis_summary:
         localized_conclusion = localize_system_summary(item.analysis_summary, app.language)
         callout_blocks.append(details.cached_markdown(localized_conclusion))
+    norm_analysis = " ".join((item.analysis_summary or "").split())
+    norm_stop = " ".join((item.branch_stop_reason or "").split())
+    norm_causal = " ".join(item.causal_notes.split())
+    if norm_causal and norm_causal not in (norm_analysis, norm_stop):
+        callout_blocks.append(details.cached_markdown(item.causal_notes))
     meta_callout = ProseText()
     if item.adopted_conditions:
         append_meta_line(
@@ -111,6 +119,14 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             ", ".join(item.adopted_conditions),
             label_style="dim",
             value_style=COLOR_GREEN,
+        )
+    if item.reusable_contributions:
+        append_meta_line(
+            meta_callout,
+            app.tr("Reusable contributions"),
+            "; ".join(item.reusable_contributions),
+            label_style="dim",
+            value_style="",
         )
     if item.branch_stop_reason and (cleaned_stop := format_branch_stop_reason(item)):
         append_meta_line(
@@ -156,11 +172,48 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
                 indent="  ",
             )
         )
+        proposal_meta = ProseText()
+        if item.mechanism_family:
+            append_meta_line(
+                proposal_meta,
+                app.tr("Mechanism family"),
+                item.mechanism_family,
+                label_style="dim",
+                value_style=COLOR_BLUE,
+            )
+        if item.external_refs:
+            refs_preview = ", ".join(item.external_refs[:6])
+            if len(item.external_refs) > 6:
+                refs_preview = f"{refs_preview} (+{len(item.external_refs) - 6})"
+            append_meta_line(
+                proposal_meta,
+                app.tr("External references"),
+                refs_preview,
+                label_style="dim",
+                value_style="",
+            )
+        if proposal_meta:
+            parts.append(
+                MaxWidthBlock(
+                    proposal_meta,
+                    max_width=PROSE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
         if expected_blocks := render_proposal_expected_targets(details, item):
             parts.extend(expected_blocks)
 
-    # Section 3: Collapsible disclosures (`Design & iteration log`, `Experiment request`, `Commands`).
+    # Section 3: Collapsible disclosures (`Fast probe (<15s)`, `Design & iteration log`, `Experiment request`, `Commands`).
     disclosures: list[list[RenderableType]] = []
+    if probe_markdown := _format_fast_probe_markdown(item):
+        disclosures.append(
+            render_collapsible_markdown_section(
+                details,
+                title=app.tr("Fast probe (<15s)"),
+                section_key="node:probe",
+                markdown_text=probe_markdown,
+            )
+        )
     if inline_record := extract_inline_record_markdown(details, item):
         disclosures.append(
             render_collapsible_markdown_section(
@@ -1283,14 +1336,42 @@ def format_node_phase_timing_line(
     return line
 
 
+def _format_fast_probe_markdown(item: ExplorationItem) -> str:
+    """Format `item.probe_command` and `item.probe_summary` into a concise Markdown disclosure body."""
+    parts: list[str] = []
+    if item.probe_command:
+        if "\n" in item.probe_command:
+            parts.append(f"```sh\n{item.probe_command}\n```")
+        else:
+            parts.append(f"`{item.probe_command}`")
+    if item.probe_summary:
+        parts.append(item.probe_summary)
+    return "\n\n".join(parts)
+
+
 def clean_inline_record_markdown(
     raw_text: str,
     *,
-    exploration_id: str | None,
-    name: str | None,
-    description: str,
+    exploration_id: str | None = None,
+    name: str | None = None,
+    description: str = "",
+    item: ExplorationItem | None = None,
 ) -> str:
-    """Clean `record.md` prose into the canonical single-owner Markdown string rendered inline."""
+    """Extract incremental `---` notes from structured `record.md` or clean legacy prose records.
+
+    Delegates structured-head detection and `---` supplement splitting to `exploration_pool`'s
+    authoritative `parse_exploration_record` when `item` is provided so `Proposal` never repeats
+    structured metadata, targets, commands, or measurements already rendered natively, while
+    pre-structured legacy hand-written `record.md` essays continue to render in full.
+    """
+    if item is not None:
+        parsed = parse_exploration_record(raw_text, item)
+        if parsed.is_structured:
+            return parsed.supplement
+        exploration_id = item.exploration_id
+        name = item.name
+        description = item.description
+
     cleaned = raw_text.lstrip("\ufeff").strip()
     if not cleaned:
         return ""
@@ -1322,12 +1403,7 @@ def clean_inline_record_markdown(
     norm_desc = " ".join(description.replace("**", "").split())
     if cleaned and norm_desc:
         lead_para, sep, trailing = cleaned.partition("\n\n")
-        norm_lead = " ".join(lead_para.replace("**", "").split())
-        if norm_lead == norm_desc or (
-            norm_lead.endswith("...")
-            and len(norm_lead) > 32
-            and norm_desc.startswith(norm_lead[:-3].rstrip())
-        ):
+        if " ".join(lead_para.replace("**", "").split()) == norm_desc:
             cleaned = trailing.strip() if sep else ""
 
     if not cleaned or " ".join(cleaned.split()) == norm_desc:
@@ -1336,7 +1412,7 @@ def clean_inline_record_markdown(
 
 
 def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
-    """Return cleaned `record.md` technical logic for inline display below `item.description`."""
+    """Return incremental `record.md` supplement notes (or legacy design prose) for inline display."""
     record_path = details.item_record_path(item)
     if record_path is None:
         return ""
@@ -1345,9 +1421,7 @@ def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationIt
         return ""
     return clean_inline_record_markdown(
         cached[2],
-        exploration_id=item.exploration_id,
-        name=item.name,
-        description=item.description,
+        item=item,
     )
 
 

@@ -15,10 +15,10 @@ import re
 import sqlite3
 from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
-from os import SEEK_END
 from pathlib import Path
 from stat import S_ISREG
-from urllib.parse import quote
+
+from pydantic import ValidationError
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
@@ -33,6 +33,8 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     PROGRESS_FILENAME,
     ExplorationItem,
     clip_record_lines_bytes,
+    exploration_item_directory,
+    parse_exploration_record,
     progress_markdown,
     record_markdown,
 )
@@ -46,7 +48,6 @@ __all__ = [
     "UPDATE_EXPLORATION_SQL",
     "allocate_item_workspace",
     "ancestor_ids_for_parents",
-    "append_record_file",
     "database_commit_token",
     "downgrade_measurements_to_failed",
     "initial_record_markdown",
@@ -55,6 +56,7 @@ __all__ = [
     "read_items",
     "row_values",
     "sync_progress_file",
+    "sync_rebased_exploration_files",
     "sync_record_file",
     "sync_report_json_measurements",
     "validate_exploration_schema",
@@ -462,9 +464,11 @@ def _backfill_legacy_retry_evaluations(
     required_units: int,
 ) -> list[dict[str, object]]:
     """Hydrate `prior_retry_evaluations` from legacy `experiment_report.attempt-*.json` files."""
-    key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
-    label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    item_dir = session_directory / EXPLORATIONS_DIR_NAME / f"{key}-{label}"
+    item_dir = exploration_item_directory(
+        session_directory / EXPLORATIONS_DIR_NAME,
+        exploration_id,
+        name,
+    )
     if not item_dir.is_dir():
         return []
     try:
@@ -568,21 +572,6 @@ def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: Exi
     return candidate.resolve()
 
 
-def truncate_record(path: Path, size: int) -> None:
-    """Restore `path` to byte length `size` when rolling back an aborted `write_transaction`."""
-    with path.open("r+b") as record:
-        record.truncate(size)
-
-
-def append_record_file(path: Path, entry: str, undo: ExitStack) -> None:
-    """Append `entry` to regular file `path` and register a byte-offset truncation callback on `undo`."""
-    require_record_file(path)
-    with path.open("r+b") as record:
-        size = record.seek(0, SEEK_END)
-        undo.callback(truncate_record, path, size)
-        record.write((entry.rstrip("\n") + "\n").encode("utf-8"))
-
-
 def _normalize_supplemental_entry(item: ExplorationItem, raw_entry: str | None) -> str:
     """Strip outer whitespace/bold and drop `raw_entry` when it merely repeats `record_markdown(item)`."""
     if not raw_entry or not raw_entry.strip():
@@ -627,17 +616,6 @@ def _compose_structured_record_text(item: ExplorationItem, supplement: str) -> s
     )
 
 
-def _is_structured_record_head(head_text: str, before_base: str) -> bool:
-    """Return True when `head_text` was rendered by `record_markdown(before_item, ...)`."""
-    cleaned = head_text.rstrip("\n")
-    if cleaned == before_base:
-        return True
-    if cleaned.endswith("\n..."):
-        prefix = cleaned[:-4].removesuffix("\n```")
-        return len(prefix) >= 32 and before_base.startswith(prefix)
-    return False
-
-
 def initial_record_markdown(item: ExplorationItem, *, extra_entry: str = "") -> str:
     """Render initial `<directory>/record.md` combining deterministic `record_markdown` and notes."""
     supplement = _normalize_supplemental_entry(item, extra_entry)
@@ -669,26 +647,13 @@ def sync_record_file(
     else:
         before_text = ""
 
-    before_base = record_markdown(before_item).rstrip("\n")
-    stripped_before = before_text.rstrip("\n")
-    structured_managed = False
-    existing_supplement = ""
-    if not stripped_before:
-        structured_managed = True
-    else:
-        head_part, sep, tail_part = before_text.partition("\n\n---\n\n")
-        if _is_structured_record_head(head_part, before_base):
-            structured_managed = True
-            existing_supplement = tail_part.strip() if sep else ""
-            if existing_supplement.endswith("\n..."):
-                existing_supplement = existing_supplement[:-4].rstrip()
-
+    parsed_before = parse_exploration_record(before_text, before_item)
     new_supplement = _normalize_supplemental_entry(after_item, extra_entry)
-    if structured_managed:
+    if parsed_before.is_structured:
         parts: list[str] = []
-        if existing_supplement:
-            parts.append(existing_supplement)
-        if new_supplement and new_supplement not in existing_supplement:
+        if parsed_before.supplement:
+            parts.append(parsed_before.supplement)
+        if new_supplement and new_supplement not in parsed_before.supplement:
             parts.append(new_supplement)
         after_text = _compose_structured_record_text(after_item, "\n\n".join(parts))
     else:
@@ -705,6 +670,64 @@ def sync_record_file(
             undo.callback(write_private_text, record_path, before_text)
         else:
             undo.callback(record_path.unlink)
+
+
+def sync_rebased_exploration_files(
+    session_directory: Path,
+    database: sqlite3.Connection,
+    exploration_ids: Sequence[str],
+) -> None:
+    """Refresh on-disk `progress.md` and structured `record.md` files after SQLite path rebasing.
+
+    Called by `session_portability.rebase_lineage_workspaces` after committing relocated
+    `code_workspace_path` or `workflow_source` updates in `lineage.sqlite3`. Re-renders structured
+    `record.md` headers (preserving any `---` supplement notes) and `progress.md` summaries so disk
+    artifacts match SQLite immediately, while leaving legacy hand-written `record.md` prose intact.
+    """
+    unique_ids = tuple(dict.fromkeys(eid for eid in exploration_ids if eid))
+    if not unique_ids:
+        return
+    session_root = session_directory.resolve()
+    explorations_dir = session_root / EXPLORATIONS_DIR_NAME
+    if not explorations_dir.is_dir():
+        return
+    placeholders = ", ".join("?" for _ in unique_ids)
+    previous_factory = database.row_factory
+    database.row_factory = sqlite3.Row
+    try:
+        rows = database.execute(
+            f"SELECT * FROM explorations WHERE exploration_id IN ({placeholders})",
+            unique_ids,
+        ).fetchall()
+    finally:
+        database.row_factory = previous_factory
+
+    for row in rows:
+        with suppress(ValidationError, ValueError, KeyError, TypeError, OSError):
+            rebased_item = item_from_row(row, session_directory=session_root)
+            if rebased_item.exploration_id is None:
+                continue
+            item_dir = exploration_item_directory(
+                explorations_dir,
+                rebased_item.exploration_id,
+                rebased_item.name,
+            )
+            if not item_dir.is_dir():
+                continue
+            progress_path = item_dir / PROGRESS_FILENAME
+            if progress_path.is_file():
+                rendered_progress = progress_markdown(rebased_item)
+                if progress_path.read_text(encoding="utf-8", errors="replace") != rendered_progress:
+                    write_private_text(progress_path, rendered_progress)
+            with ExitStack() as undo:
+                sync_record_file(
+                    item_dir,
+                    rebased_item,
+                    rebased_item,
+                    undo,
+                    only_if_exists=True,
+                )
+                undo.pop_all()
 
 
 def sync_progress_file(

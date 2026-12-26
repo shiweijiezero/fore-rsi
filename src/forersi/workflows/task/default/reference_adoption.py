@@ -53,9 +53,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
-)
-from forersi.workflow_runtimes.exploration_pool import (
-    record_markdown as record_markdown_for_reference,
+    parse_exploration_record,
 )
 from forersi.workflow_runtimes.git_lineage import (
     NodeSnapshotRef,
@@ -128,6 +126,11 @@ WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
 )
 ADOPTION_HEADER_RE = re.compile(
     r"^(?:\*\*|###\s+)Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+ADOPTION_SUPPLEMENT_BLOCK_RE = re.compile(
+    r"(?:^|\n+)###\s+Adopted from reference session `[^`]+`[^\n]*"
+    r"(?:\n.*?- Reference record: `[^`\n]+`[ \t]*(?=\n|$)|\n.*$|$)",
     flags=re.DOTALL,
 )
 ADOPTION_FOOTER_RE = re.compile(
@@ -636,11 +639,11 @@ def commit_reference_adoption(
             )
             source_record_path = node.source_item_dir / "record.md"
             raw_source_record = (
-                source_record_path.read_text(encoding="utf-8", errors="replace").strip()
+                source_record_path.read_text(encoding="utf-8", errors="replace")
                 if source_record_path.is_file()
                 else ""
             )
-            source_record = strip_adoption_provenance(raw_source_record)
+            parsed_source_record = parse_exploration_record(raw_source_record, src_item)
             has_valid_measurements = any(m.status == "valid" for m in remapped_measurements)
             cond_validity: dict[str, bool] = {}
             for m in remapped_measurements:
@@ -719,10 +722,13 @@ def commit_reference_adoption(
                 f"- Checker review: {checker_reason}\n"
                 f"- Reference record: `{source_record_path}`\n"
             )
-            src_structured_base = record_markdown_for_reference(src_item).rstrip("\n")
-            if not source_record or source_record.startswith(src_structured_base):
-                combined_record = provenance
+            if parsed_source_record.is_structured:
+                prior_supplement = strip_adoption_provenance(parsed_source_record.supplement)
+                combined_record = (
+                    f"{prior_supplement}\n\n{provenance}" if prior_supplement else provenance
+                )
             else:
+                source_record = strip_adoption_provenance(raw_source_record)
                 legacy_excerpt = "\n".join(source_record.splitlines()[:24]).strip()
                 if len(legacy_excerpt) > 900:
                     legacy_excerpt = legacy_excerpt[:900].rsplit(" ", 1)[0].rstrip() + "..."
@@ -1473,11 +1479,12 @@ def resolve_python_shared_imports(
 
 
 def strip_adoption_provenance(markdown_text: str) -> str:
-    """Remove stacked `**Adopted from reference session ...**` blocks so the node's own record leads."""
+    """Remove stacked `Adopted from reference session ...` blocks so the node's own record leads."""
     cleaned = markdown_text.strip()
     while ADOPTION_HEADER_RE.match(cleaned):
         cleaned = ADOPTION_HEADER_RE.sub("", cleaned, count=1).strip()
     cleaned = ADOPTION_FOOTER_RE.sub("", cleaned).strip()
+    cleaned = ADOPTION_SUPPLEMENT_BLOCK_RE.sub("", cleaned).strip()
     return cleaned
 
 
