@@ -72,6 +72,13 @@ from .resource_status import (
     read_inner_experiment_pulse,
     read_resource_telemetry,
 )
+from .sidecar_graphs import (
+    SidecarGraphPollCache,
+    SidecarViewProjection,
+    build_own_sidecar_delivery_bundle,
+    companion_sidecar_stat_signature,
+    read_companion_sidecar_bundle,
+)
 from .subworkflow_sessions import (
     ChildSessionStatsCache,
     InnerSessionSummary,
@@ -140,6 +147,7 @@ class SessionViewSnapshot:
     due_child_auto_resumes: tuple[tuple[str, Path, tuple[int, int]], ...]
     archive_stamp_sig: tuple[int, int] | None
     ui_package_mtime_ns: int
+    sidecar_projection: SidecarViewProjection | None = None
 
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
@@ -170,6 +178,9 @@ class SessionViewSnapshot:
             self.viewed_auto_resume,
             self.root_auto_resume,
             self.pause_alerts,
+            self.sidecar_projection.graph_signature()
+            if self.sidecar_projection is not None
+            else None,
         )
 
 
@@ -195,6 +206,7 @@ class SessionPollCache:
         self.root_session_directory = resolved
         self.session_directory = resolved
         self.inner_stats_cache: ChildSessionStatsCache = {}
+        self.sidecar_graph_cache = SidecarGraphPollCache()
         self.reload_poll_tick = 0
         self.pool_revision = 0
         self.cached_ui_package_mtime_ns = installed_ui_package_mtime_ns()
@@ -245,6 +257,7 @@ class SessionPollCache:
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
         self.reference_models: dict[str, str] = {}
+        self.sidecar_graph_cache.clear()
 
     def rebind(self, target_dir: Path) -> None:
         """Close the previous SQLite change monitor and re-point stores to `target_dir`."""
@@ -331,10 +344,27 @@ class SessionPollCache:
         knowledge_entries = tuple(self.knowledge_store.list_all())
         shared_entries = tuple(self.shared_docs.list_entries())
         phase_timing_context = self.phase_timing_cache.poll(raw_checkpoint=raw_ckpt)
+        workflow_name, supports_charts, workflow_state, standby_live, stop_reason = (
+            parse_workflow_record(
+                workflow,
+                fallback_charts=bool(self.items and not report_paths),
+            )
+        )
+        sidecar_projection = self.sidecar_graph_cache.poll(
+            session_directory=self.session_directory,
+            root_session_directory=self.root_session_directory,
+            workflow_name=workflow_name,
+            raw_ckpt=raw_ckpt,
+            knowledge_entries=knowledge_entries,
+            report_paths=report_paths,
+            language=language,
+        )
         team_snapshot = self.read_team_snapshot(
             report_paths,
             raw_ckpt=raw_ckpt,
             phase_timing_context=phase_timing_context,
+            language=language,
+            sidecar_projection=sidecar_projection,
         )
 
         discovered_subs = discover_session_subworkflows(self.session_directory)
@@ -406,12 +436,6 @@ class SessionPollCache:
         )
         resource_telemetry = read_resource_telemetry(self.session_directory, self.items)
 
-        workflow_name, supports_charts, workflow_state, standby_live, stop_reason = (
-            parse_workflow_record(
-                workflow,
-                fallback_charts=bool(self.items and not report_paths),
-            )
-        )
         _, _, root_workflow_state, root_standby_live, root_stop_reason = parse_workflow_record(
             root_workflow,
             fallback_charts=False,
@@ -552,6 +576,7 @@ class SessionPollCache:
             due_child_auto_resumes=due_child_auto_resumes,
             archive_stamp_sig=archive_stamp_sig,
             ui_package_mtime_ns=self.cached_ui_package_mtime_ns,
+            sidecar_projection=sidecar_projection,
         )
 
     def poll_usage_summary(
@@ -589,8 +614,10 @@ class SessionPollCache:
         *,
         raw_ckpt: Mapping[str, object] | None = None,
         phase_timing_context: SessionPhaseTimingContext | None = None,
+        language: UiLanguage = "en",
+        sidecar_projection: SidecarViewProjection | None = None,
     ) -> AgentTeamSnapshot:
-        """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
+        """Read `runtime/agent_states.json` + `checkpoint.json` + companion sidecars into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
         report_names = tuple(p.name for p in report_paths)
@@ -614,12 +641,35 @@ class SessionPollCache:
             if phase_timing_context is not None
             else ()
         )
-        combined_sig = (states_sig, ckpt_sig, report_names, items_sig, slots_sig, leases_sig)
+        companion_sig = (
+            sidecar_projection.team_context_cards
+            if sidecar_projection is not None
+            else companion_sidecar_stat_signature(self.session_directory)
+        )
+        combined_sig = (
+            states_sig,
+            ckpt_sig,
+            report_names,
+            items_sig,
+            slots_sig,
+            leases_sig,
+            language,
+            companion_sig,
+        )
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
         if raw_ckpt is None and ckpt_sig is not None:
             raw_ckpt = read_json_file_dict(self.checkpoint_path)
+        companion_bundle = (
+            build_own_sidecar_delivery_bundle(self.session_directory, sidecar_projection)
+            if sidecar_projection is not None
+            else read_companion_sidecar_bundle(
+                self.session_directory,
+                items=self.items,
+                language=language,
+            )
+        )
         self.team_state_sig = combined_sig
         self.team_snapshot = build_agent_team_snapshot(
             raw_states,
@@ -629,6 +679,10 @@ class SessionPollCache:
             watchdog_review_count=len(report_paths),
             report_names=report_names,
             phase_timing_context=phase_timing_context,
+            companion_bundle=companion_bundle,
+            context_cards=(
+                sidecar_projection.team_context_cards if sidecar_projection is not None else ()
+            ),
         )
         return self.team_snapshot
 
