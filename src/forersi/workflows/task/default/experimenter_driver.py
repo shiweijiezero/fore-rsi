@@ -33,6 +33,7 @@ from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExecutionMode,
     ExperimentMetricResult,
     ExperimentReport,
     ExperimentReportSubmission,
@@ -85,6 +86,7 @@ from .experiment_timing import (
     pop_active_lease_and_advance_standby,
     reconcile_completed_lease_queue_wait,
     resolve_settled_experiment_timing,
+    resolve_tracked_lease_duration_targets,
     restore_checkpoint_leases_and_queue,
 )
 from .lease_teardown import is_pid_alive, teardown_owner_experiment_leases
@@ -1265,10 +1267,12 @@ class ExperimentLeaseTable:
                 interrupted=lease.interrupted,
                 last_cleanup_status=lease.last_cleanup_status,
                 evaluation_mode=lease.evaluation_mode,
+                execution_mode=lease.execution_mode,
                 started_at_epoch=lease.started_at_epoch,
                 started_at_elapsed=lease.started_at_elapsed,
                 experiment_commands=list(lease.experiment_commands),
                 estimated_seconds=lease.estimated_seconds,
+                live_target_seconds=lease.live_target_seconds,
                 shared_pipeline=lease.shared_pipeline,
                 co_lease_standby=lease.co_lease_standby,
                 promoted_standby_seconds=lease.promoted_standby_seconds,
@@ -1729,6 +1733,8 @@ class ExperimentLeaseTable:
             "units": list(lease.units) if lease is not None else [],
             "resource_grant": ", ".join(lease.units) if lease is not None else "menu_claim",
             "evaluation_mode": eval_mode,
+            "execution_mode": lease.execution_mode if lease is not None else item.execution_mode,
+            "expected_duration_seconds": item.expected_duration_seconds,
             "has_prior_screen_evidence": prior_screen,
             "queue_priority_tier": tier_labels.get(tier_num, "unscreened_full"),
             "declared_expected_summary": self._summarize_declared_expected_metrics(
@@ -1867,7 +1873,9 @@ class ExperimentLeaseTable:
         )
         merged = merge_prompts([user_hdr, body])
         own_leases = [
-            f"- Lease `#{lid}`: units={list(lease.units)}, mode=`{lease.evaluation_mode}`, "
+            f"- Lease `#{lid}`: units={list(lease.units)}, mode=`{lease.evaluation_mode}`"
+            f"{f', execution_mode=`{lease.execution_mode}`' if lease.execution_mode else ''}, "
+            f"estimated={lease.estimated_seconds}s, "
             f"pid={lease.pid} ({'running' if is_pid_alive(lease.pid) else 'not running'})"
             for lid, lease in sorted(self.active_leases.items())
             if lease.owner == agent.agent_name or not lease.owner
@@ -2137,6 +2145,7 @@ class ExperimentLeaseTable:
         resource_ids: list[str] | None,
         note: str = "",
         experimenter_model: str | None = None,
+        execution_mode: ExecutionMode | None = None,
     ) -> ActiveExperimentLease:
         """Atomically lease free or same-owner co-leased hardware units onto `exploration_id` for `owner`."""
         eid = exploration_id.strip()
@@ -2169,6 +2178,25 @@ class ExperimentLeaseTable:
         if existing := self.active_leases.get(eid):
             if existing.owner != owner:
                 raise ValueError(f"Item `#{eid}` is already leased by `{existing.owner}`.")
+            if execution_mode is not None and existing.execution_mode != execution_mode:
+                prev_exec = existing.execution_mode
+                existing.execution_mode = execution_mode
+                item_now = self.workflow.exploration_pool.get(eid)
+                recalibrated, live_target = resolve_tracked_lease_duration_targets(
+                    self.workflow.exploration_pool.list(),
+                    lease=existing,
+                    explorer_expected_seconds=item_now.expected_duration_seconds,
+                    execution_mode=execution_mode,
+                    previous_execution_mode=prev_exec,
+                )
+                existing.estimated_seconds = recalibrated
+                existing.live_target_seconds = live_target
+                self.workflow.exploration_pool.update(
+                    eid,
+                    execution_mode=execution_mode,
+                    estimated_seconds=recalibrated,
+                )
+                self.workflow.publish_agent_states()
             if not requested or tuple(requested) == existing.units:
                 return existing
             unknown = [
@@ -2253,6 +2281,8 @@ class ExperimentLeaseTable:
         calibrated_estimate, _ = calibrate_experiment_duration_estimate(
             self.workflow.exploration_pool.list(),
             mode,
+            execution_mode=execution_mode,
+            explorer_expected_seconds=item.expected_duration_seconds,
         )
         now_mono = time.monotonic()
         now_epoch = time.time()
@@ -2269,6 +2299,7 @@ class ExperimentLeaseTable:
             units=chosen_units,
             unit_descriptions={uid: self.resource_units[uid] for uid in chosen_units},
             evaluation_mode=mode,
+            execution_mode=execution_mode,
             note=note,
             due_at_monotonic=now_mono + 15.0,
             started_at_monotonic=now_mono,
@@ -2279,13 +2310,15 @@ class ExperimentLeaseTable:
             co_lease_standby=is_co_leased,
         )
         self.active_leases[eid] = lease
-        self.workflow.exploration_pool.update(
-            eid,
-            status="experimenting",
-            experimenter_name=owner,
-            experimenter_model=experimenter_model,
-            estimated_seconds=calibrated_estimate,
-        )
+        claim_updates: dict[str, object] = {
+            "status": "experimenting",
+            "experimenter_name": owner,
+            "experimenter_model": experimenter_model,
+            "estimated_seconds": calibrated_estimate,
+        }
+        if execution_mode is not None:
+            claim_updates["execution_mode"] = execution_mode
+        self.workflow.exploration_pool.update(eid, claim_updates)
         self.workflow.publish_agent_states()
         if self._has_idle_proactive_infra_window():
             self.notify_queue()
@@ -2579,6 +2612,11 @@ class ExperimentLeaseTable:
             end_elapsed=end_elapsed,
         )
 
+        resolved_exec_mode = (
+            submission.execution_mode
+            if submission.execution_mode is not None
+            else (lease.execution_mode if lease is not None else item.execution_mode)
+        )
         pool_updates: dict[str, object] = {
             "status": "exploring",
             "experiment_result": report.text,
@@ -2586,7 +2624,7 @@ class ExperimentLeaseTable:
             "measurements": list(submission.measurements),
             "experiment_commands": resolved_commands,
             "estimated_seconds": resolved_estimate,
-            "execution_mode": submission.execution_mode,
+            "execution_mode": resolved_exec_mode,
             "startup_load_seconds": submission.startup_load_seconds,
             "active_eval_seconds": submission.active_eval_seconds,
             "profile_paths": list(submission.profile_paths),

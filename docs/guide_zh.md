@@ -397,7 +397,7 @@ forersi resume --session /data/runs/sglang-round1
 
 - 调整探索方向：通知 Coordinator 停掉低收益分支、补充新的技术线索（空闲的 Explorer 会按序接手），或开关弹性并发槽位。
 - 热更新预算与团队规模：在 `Work progress` 按 `b` 打开账号与预算面板，可在不中断在跑成员的前提下修改时长、Token 与美元上限、各后端分项限额、角色并发数与模型，也可直接在聊天窗让 Coordinator 修改。
-- 异常巡检与知识子工作流：已启用的伴随子工作流 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live` 在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，而最终产出的九小节知识卡片直接写入外层 `<session>/knowledge/`。内置 Watchdog 在运行平稳时保持零 Token 休眠，仅在捕获物理进度异常时唤醒，核对代码差异与退出码、向健康槽位同步新事实、秒级打断跑偏回合并用干净交接书重开，以及修正无效测量记录。`sidecar-knowledge-live` 按可调结算批次将全角色实验证据整理进 `<session>/knowledge/`，所有卡片改动均经 `sidecar-checker` 独立盲审，并在 `Knowledge` 配额有效时支持通过 Coordinator 或 Watchdog 按需即时刷盘。你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，用 `sidecar-knowledge-distill` 从历史会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
+- 异常巡检与知识子工作流：已启用的伴随子工作流 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live` 在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，而最终产出的九小节知识卡片直接写入外层 `<session>/knowledge/`。内置 Watchdog 在运行平稳时保持零 Token 休眠，仅在捕获物理进度异常时唤醒，核对代码差异、退出码以及各席位跨节点的预期与实际结果对比轨迹，向健康槽位同步新事实、秒级打断跑偏或耗时失控的回合并用干净交接书重开，以及修正无效测量记录。`sidecar-knowledge-live` 按可调结算批次将全角色实验证据整理进 `<session>/knowledge/`，所有卡片改动均经 `sidecar-checker` 独立盲审，并在 `Knowledge` 配额有效时支持通过 Coordinator 或 Watchdog 按需即时刷盘。你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，用 `sidecar-knowledge-distill` 从历史会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
 
 <details>
 <summary>手动执行外部集群实验与解除资源清理受阻状态</summary>

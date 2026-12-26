@@ -83,6 +83,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("prior_retry_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_commands", "TEXT NOT NULL DEFAULT '[]'"),
+    ("expected_duration_seconds", "INTEGER"),
     ("estimated_seconds", "INTEGER"),
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
@@ -129,6 +130,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
     "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
+    "expected_duration_seconds": "INTEGER",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -314,6 +316,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
+        "expected_duration_seconds": item.expected_duration_seconds,
         "estimated_seconds": item.estimated_seconds,
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
@@ -388,6 +391,13 @@ def item_from_row(
         )
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
         fields["execution_mode"] = None
+    raw_exp_dur = fields.get("expected_duration_seconds")
+    if raw_exp_dur is not None:
+        try:
+            ival = int(raw_exp_dur)
+            fields["expected_duration_seconds"] = ival if ival > 0 else None
+        except (TypeError, ValueError):
+            fields["expected_duration_seconds"] = None
     for sec_key in ("startup_load_seconds", "active_eval_seconds"):
         raw_sec = fields.get(sec_key)
         if raw_sec is not None:

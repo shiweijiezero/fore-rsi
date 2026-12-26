@@ -94,6 +94,7 @@ from .node_timing import (
     NodePhaseTimings,
     SessionPhaseTimingContext,
     is_co_lease_standby_node,
+    minute_display_bucket,
     resolve_node_phase_timings,
 )
 from .pause_recovery import (
@@ -560,7 +561,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         subphase,
                         timings.active_phase,
                         timings.co_lease_standby,
-                        timings.estimated_experiment_seconds,
+                        (
+                            minute_display_bucket(timings.estimated_experiment_seconds)
+                            if timings.estimated_experiment_seconds is not None
+                            else None
+                        ),
                     )
                 )
         return tuple(entries)

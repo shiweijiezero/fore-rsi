@@ -172,6 +172,14 @@ class ExplorationSubmission(BaseModel):
         default=1,
         description="Number of units from experiment_resources.units required concurrently by the experiment.",
     )
+    expected_duration_seconds: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Optional pre-run wall-clock benchmark duration prediction in seconds declared by the "
+            "Explorer for the requested evaluation round (preserved separately from scheduler "
+            "runtime calibration)."
+        ),
+    )
     target_metrics: list[MetricTarget] = Field(
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
@@ -840,13 +848,43 @@ def progress_markdown(item: ExplorationItem) -> str:
         else ""
     )
     timing_details: list[str] = []
-    if item.estimated_seconds is not None:
-        timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-    exp_secs = item.total_experiment_seconds()
-    if item.experiment_duration_seconds is not None or exp_secs > 0:
-        timing_details.append(f"actual: {format_seconds(exp_secs)}")
-    if eff_tag := format_item_execution_efficiency(item, is_zh=False):
-        timing_details.append(eff_tag)
+    cur_exp_secs = item.current_experiment_seconds()
+    total_exp_secs = item.total_experiment_seconds()
+    if item.prior_stage_evaluations:
+        latest_bits: list[str] = []
+        if item.expected_duration_seconds is not None:
+            latest_bits.append(f"expected: {format_seconds(item.expected_duration_seconds)}")
+        if item.estimated_seconds is not None:
+            latest_bits.append(f"estimated: {format_seconds(item.estimated_seconds)}")
+        if item.experiment_duration_seconds is not None or cur_exp_secs > 0:
+            latest_bits.append(f"actual: {format_seconds(cur_exp_secs)}")
+        if eff_tag := format_item_execution_efficiency(item, is_zh=False):
+            latest_bits.append(eff_tag)
+        stage_count = len(item.prior_stage_evaluations) + (
+            1
+            if (
+                latest_bits
+                or item.measurements
+                or item.experiment_result is not None
+                or item.status in ("queued_for_experiment", "experimenting")
+            )
+            else 0
+        )
+        if latest_bits:
+            timing_details.append(f"latest stage ({', '.join(latest_bits)})")
+        if total_exp_secs > 0:
+            timing_details.append(
+                f"cumulative across {stage_count} stages: {format_seconds(total_exp_secs)}"
+            )
+    else:
+        if item.expected_duration_seconds is not None:
+            timing_details.append(f"expected: {format_seconds(item.expected_duration_seconds)}")
+        if item.estimated_seconds is not None:
+            timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
+        if item.experiment_duration_seconds is not None or total_exp_secs > 0:
+            timing_details.append(f"actual: {format_seconds(total_exp_secs)}")
+        if eff_tag := format_item_execution_efficiency(item, is_zh=False):
+            timing_details.append(eff_tag)
     timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reusable_line = (

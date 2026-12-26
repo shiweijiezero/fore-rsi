@@ -617,6 +617,7 @@ class ExplorationPool:
 
         archive_stem: str | None = None
         if mode == "advance":
+            changes["expected_duration_seconds"] = None
             if had_evaluation:
                 history = item.prior_stage_evaluations
                 stage_number = history[-1].stage + 1 if history else 1
@@ -624,6 +625,8 @@ class ExplorationPool:
                     stage=stage_number,
                     duration_seconds=duration_secs,
                     unit_seconds=unit_secs,
+                    expected_duration_seconds=item.expected_duration_seconds,
+                    estimated_seconds=item.estimated_seconds,
                     measured_at_seconds=item.measured_at_seconds,
                     evaluation_step=item.evaluation_step,
                     execution_mode=item.execution_mode,

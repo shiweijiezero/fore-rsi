@@ -1395,15 +1395,29 @@ def _format_synthesis_policy_line(ctx: _SessionTelemetryContext, *, label: str) 
 def _build_eval_pipeline_lines(
     ctx: _SessionTelemetryContext, *, frontier: _FrontierSummary
 ) -> list[str]:
-    """Assemble shared evaluation queue backlog, turnaround economics, expected ambition, and unabsorbed node lines."""
+    """Assemble shared evaluation queue backlog, turnaround economics, expected ambition, longitudinal accuracy, and unabsorbed node lines."""
     q_stats, q_line = _summarize_evaluation_queue_backlog(ctx)
     turnaround = summarize_evaluation_turnaround_telemetry(
         ctx.items, oldest_queued_wait_seconds=int(q_stats.get("oldest_wait_seconds") or 0)
+    )
+    cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    longitudinal = mc.summarize_longitudinal_expectation_calibration(
+        ctx.items,
+        ctx.items_by_id,
+        frontier.baselines_by_key,
+        hardware_leases=ctx.hardware_leases,
+        now_epoch=time.time(),
+        active_elapsed_seconds=cur_elapsed if cur_elapsed > 0.0 else None,
     )
     candidates = (
         q_line,
         f"- Evaluation turnaround economics: {turnaround}." if turnaround else "",
         _build_inflight_expected_ambition_line(ctx, frontier=frontier),
+        (
+            f"- Longitudinal expectation vs actual trajectory ({longitudinal})."
+            if longitudinal
+            else ""
+        ),
         _build_unabsorbed_adoptable_nodes_line(ctx),
     )
     return [ln for ln in candidates if ln]
@@ -2346,6 +2360,20 @@ def _build_inspected_nodes_lines(
                             st_eff = f", {', '.join(st_m)}" if st_m else ""
                             out.append(
                                 f"    * prior stage {st.stage} ({st.duration_seconds}s{at_txt}{st_eff}): {', '.join(s_parts)}"
+                            )
+                    if eid != BASELINE_ID:
+                        reconcile_rows = mc.format_node_expectation_reconciliation(
+                            item,
+                            ctx.items_by_id,
+                            frontier.baselines_by_key,
+                            exec_mode_override=exec_mode or None,
+                            load_seconds_override=load_s,
+                            active_eval_seconds_override=act_s,
+                        )
+                        if reconcile_rows:
+                            out.append(
+                                "  - pre-run expectation vs actual reconciliation: "
+                                + " | ".join(reconcile_rows)
                             )
                     m_rows, align_notes = mc.format_recorded_measurement_comparisons(
                         item,

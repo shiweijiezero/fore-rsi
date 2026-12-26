@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.experiment_report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
@@ -86,10 +87,12 @@ class InterruptedRunCheckpoint(BaseModel):
     interrupted: bool = False
     last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
+    execution_mode: ExecutionMode | None = None
     started_at_epoch: float | None = None
     started_at_elapsed: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
+    live_target_seconds: int | None = None
     shared_pipeline: bool = False
     co_lease_standby: bool | None = None
     promoted_standby_seconds: float = 0.0
